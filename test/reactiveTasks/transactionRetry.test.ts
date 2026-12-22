@@ -1,0 +1,89 @@
+import { ClientSession } from 'mongodb';
+import { getNewInstance, waitUntil } from '../testHelpers';
+
+describe('reactiveTasks - completion inside a transaction', () => {
+    let instance: ReturnType<typeof getNewInstance>;
+
+    beforeEach(async () => {
+        instance = getNewInstance();
+        await instance.initInstance({ visibilityTimeoutMs: 1000 });
+        instance.mongodash.configureForTesting();
+        // A transaction cannot always create collections.
+        await instance.mongodash.getCollection<any>('orders').insertOne({ _id: 'seed', ignored: true });
+        await instance.mongodash.getCollection<any>('invoices').insertOne({ _id: 'seed' });
+    }, 10000);
+
+    afterEach(async () => {
+        await instance.cleanUpInstance();
+    });
+
+    const invoices = () => instance.mongodash.getCollection<any>('invoices').find({ orderId: 'order' }).toArray();
+    const record = () => instance.mongodash.getCollection<any>('orders_tasks').findOne({ sourceDocId: 'order' });
+
+    const startTask = async (inTransaction: (session: ClientSession, complete: () => Promise<void>) => Promise<void>) => {
+        let runs = 0;
+        await instance.mongodash.reactiveTask({
+            task: 'invoice',
+            collection: 'orders',
+            filter: { ignored: { $exists: false } },
+            retryPolicy: { type: 'fixed', interval: '10ms' },
+            handler: async ({ docId, markCompleted }) => {
+                runs += 1;
+                await instance.mongodash.withTransaction(async (session) => {
+                    await instance.mongodash.getCollection<any>('invoices').insertOne({ orderId: docId, run: runs }, { session });
+                    await inTransaction(session, () => markCompleted({ session }));
+                });
+            },
+        });
+        await instance.mongodash.startReactiveTasks();
+        await instance.mongodash.getCollection<any>('orders').insertOne({ _id: 'order' });
+        return () => runs;
+    };
+
+    it('completes the task when the driver repeats the transaction', async () => {
+        const { MongoError } = require('mongodb');
+        let attempts = 0;
+        const getRuns = await startTask(async (_session, complete) => {
+            attempts += 1;
+            await complete();
+            if (attempts === 1) {
+                const error = new MongoError('write conflict');
+                error.addErrorLabel('TransientTransactionError');
+                throw error;
+            }
+        });
+
+        await waitUntil(async () => (await record())?.status === 'completed', { message: 'the task is completed' });
+
+        expect(attempts).toBe(2);
+        expect(getRuns()).toBe(1);
+        expect(await invoices()).toHaveLength(1);
+    });
+
+    it('allows more calls in one transaction', async () => {
+        const getRuns = await startTask(async (_session, complete) => {
+            await complete();
+            await complete();
+        });
+
+        await waitUntil(async () => (await record())?.status === 'completed', { message: 'the task is completed' });
+
+        expect(getRuns()).toBe(1);
+        expect(await invoices()).toHaveLength(1);
+    });
+
+    it('does not commit the transaction of a run that lost its lock', async () => {
+        let isStolen = false;
+        await startTask(async (_session, complete) => {
+            if (!isStolen) {
+                isStolen = true;
+                await instance.mongodash.getCollection<any>('orders_tasks').updateOne({ sourceDocId: 'order' }, { $set: { startedAt: new Date(0) } });
+            }
+            await complete();
+        });
+
+        await waitUntil(async () => (await record())?.status === 'completed', { message: 'the next run completed the task' });
+
+        expect(await invoices()).toEqual([expect.objectContaining({ run: 2 })]);
+    });
+});
