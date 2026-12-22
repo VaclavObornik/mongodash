@@ -5,6 +5,7 @@ import { refreshState, refreshAll, formatDateTime } from '../store'
 import { queryText, useList } from '../useList'
 import type { FacetStats, GetReactiveTasksResponse, ReactiveTaskRecord } from '@shared/types'
 import LiveTimeAgo from '../components/LiveTimeAgo.vue'
+import ModalDialog from '../components/ModalDialog.vue'
 
 const stats = ref<FacetStats>({ statuses: [], errorCount: 0 })
 
@@ -65,6 +66,16 @@ const list = useList<GetReactiveTasksResponse>({
   }
 })
 const { items, page, maxPage, paginationInfo, loading, loadError, goToPage, applyFilters, applyFiltersSoon } = list
+
+function toggleStatus(status: string) {
+  filters.statuses = filters.statuses.includes(status) ? filters.statuses.filter(selected => selected !== status) : [...filters.statuses, status]
+  applyFilters()
+}
+
+function toggleHasError() {
+  filters.hasError = !filters.hasError
+  applyFilters()
+}
 
 // Browsers offer the clipboard only over HTTPS and on localhost
 const canCopy = Boolean(navigator.clipboard)
@@ -145,10 +156,15 @@ function getStatusCount(status: string) {
             <th style="width: 200px">
                Status
                <div style="margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px;">
-                  <label v-for="status in statusOptions" :key="status" class="status-checkbox">
-                    <input type="checkbox" :value="status" v-model="filters.statuses" @change="applyFilters">
-                    <span class="status-badge" :class="'status-' + status" style="font-size: 11px; padding: 2px 6px;">{{ status }} <span style="opacity:0.8; font-size: 0.9em; margin-left: 2px;">{{ getStatusCount(status) }}</span></span>
-                  </label>
+                  <button
+                    v-for="status in statusOptions"
+                    :key="status"
+                    type="button"
+                    class="status-badge filter-toggle"
+                    :class="'status-' + status"
+                    :aria-pressed="filters.statuses.includes(status)"
+                    @click="toggleStatus(status)"
+                  >{{ status }} <span style="opacity:0.8; font-size: 0.9em; margin-left: 2px;">{{ getStatusCount(status) }}</span></button>
                </div>
             </th>
             <th style="width: 130px;">Next Run</th>
@@ -159,10 +175,7 @@ function getStatusCount(status: string) {
                    <input type="text" v-model="filters.errorMessage" placeholder="Filter error..." class="filter-input" @input="applyFiltersSoon">
                    <button v-if="filters.errorMessage" class="filter-clear-btn" @click="filters.errorMessage = ''; applyFilters()" title="Clear">&times;</button>
                  </div>
-                 <label class="status-checkbox" style="display: flex; align-items: center; gap: 6px; margin: 0;">
-                    <input type="checkbox" v-model="filters.hasError" @change="applyFilters">
-                    <span class="status-badge status-warning" style="font-size: 11px; padding: 2px 8px; flex: 1; text-align: center;">has error ({{ stats.errorCount }})</span>
-                  </label>
+                 <button type="button" class="status-badge filter-toggle status-warning" :aria-pressed="filters.hasError" @click="toggleHasError">has error ({{ stats.errorCount }})</button>
               </div>
             </th>
             <th style="width: 60px; text-align: center;">Attempts</th>
@@ -250,13 +263,7 @@ function getStatusCount(status: string) {
     </div>
 
     <!-- Retry Confirmation Modal -->
-    <div v-if="retryConfirmation" class="modal-overlay" @click.self="retryConfirmation = null">
-      <div class="modal">
-        <div class="modal-header">
-          <h3>{{ retryConfirmation.retryAll ? 'Retry All Tasks' : 'Confirm Retry' }}</h3>
-          <button class="modal-close" @click="retryConfirmation = null">&times;</button>
-        </div>
-        <div class="modal-body">
+    <ModalDialog v-if="retryConfirmation" :title="retryConfirmation.retryAll ? 'Retry All Tasks' : 'Confirm Retry'" @close="retryConfirmation = null">
           <template v-if="retryConfirmation.retryAll">
             <p>No filter is selected. <strong>Every reactive task will run again, including the completed ones.</strong> This cannot be undone.</p>
             <p style="margin-top: 12px;">Tasks to retry: <strong>{{ retryConfirmation.total }}</strong></p>
@@ -274,40 +281,40 @@ function getStatusCount(status: string) {
             <p style="margin-top: 12px;">Matching tasks: <strong>{{ retryConfirmation.total }}</strong></p>
           </template>
           <div class="modal-actions" style="display:flex; justify-content: flex-end; gap: 12px; margin-top: 20px;">
-            <button class="btn btn-secondary" @click="retryConfirmation = null">Cancel</button>
+            <button class="btn btn-secondary" autofocus @click="retryConfirmation = null">Cancel</button>
             <button class="btn btn-danger" @click="confirmRetryTasks">{{ retryConfirmation.retryAll ? 'Retry all tasks' : 'Retry now' }}</button>
           </div>
-        </div>
-      </div>
-    </div>
+    </ModalDialog>
   </div>
 </template>
 
 <style scoped>
 .text-secondary { color: var(--text-secondary); }
 
-.status-checkbox {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  cursor: pointer;
-  user-select: none;
-}
-
-.status-checkbox input[type="checkbox"] {
-  display: none;
-}
-
-.status-checkbox .status-badge {
+.filter-toggle {
+  border: none;
+  font-family: inherit;
+  font-size: 11px;
+  padding: 2px 6px;
+  justify-content: center;
   cursor: pointer;
   opacity: 0.5;
   transition: opacity 0.15s;
 }
 
-.status-checkbox input[type="checkbox"]:checked + .status-badge {
+.filter-toggle:hover,
+.filter-toggle:focus-visible,
+.filter-toggle[aria-pressed="true"] {
   opacity: 1;
-  outline: 2px solid var(--primary-color);
-  outline-offset: 1px;
+}
+
+.filter-toggle[aria-pressed="true"] {
+  box-shadow: 0 0 0 2px var(--primary-color);
+}
+
+.filter-toggle:focus-visible {
+  outline-color: var(--text-primary);
+  outline-offset: 3px;
 }
 
 tbody tr:hover {

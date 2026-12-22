@@ -315,6 +315,8 @@ interface SentRequest {
         });
 
         it.each<[string, () => unknown, string, object]>([
+            ['a status', () => reactive().toggleStatus('failed'), '/reactive?task=ship&status=failed', { task: 'ship', status: 'failed' }],
+            ['the error flag', () => reactive().toggleHasError(), '/reactive?task=ship&hasError=true', { task: 'ship', hasError: 'true' }],
             [
                 'a text',
                 () => {

@@ -3,6 +3,7 @@ import { onMounted, onUnmounted, ref, computed } from 'vue'
 import { useRoute } from 'vue-router'
 import { refreshState, setAutoRefresh, setTimezone, setLocale, fetchInfo } from './store'
 import LiveTimeAgo from './components/LiveTimeAgo.vue'
+import ModalDialog from './components/ModalDialog.vue'
 
 function parseDate(d: Date | string | undefined): Date | null {
   if (!d) return null
@@ -188,16 +189,10 @@ const route = useRoute()
     </div>
 
     <!-- Settings Modal -->
-    <div v-if="showSettings" class="modal-overlay" @click.self="showSettings = false">
-      <div class="modal">
-        <div class="modal-header">
-          <h3>Settings</h3>
-          <button class="modal-close" @click="showSettings = false">&times;</button>
-        </div>
-        <div class="modal-body">
+    <ModalDialog v-if="showSettings" title="Settings" @close="showSettings = false">
           <label class="setting-row">
             <span>Timezone</span>
-            <select :value="refreshState.timezone.value" @change="handleTimezoneChange">
+            <select autofocus :value="refreshState.timezone.value" @change="handleTimezoneChange">
               <option value="local">Local Time</option>
               <option value="utc">UTC</option>
             </select>
@@ -212,9 +207,7 @@ const route = useRoute()
               <option value="sv-SE">Swedish (ISO) - YYYY-MM-DD, 24h</option>
             </select>
           </label>
-        </div>
-      </div>
-    </div>
+    </ModalDialog>
   </div>
 </template>
 
@@ -563,6 +556,11 @@ h1 {
 }
 
 /* Common Components Styles */
+:focus-visible {
+  outline: 2px solid var(--primary-color);
+  outline-offset: 2px;
+}
+
 .card {
   background: var(--card-bg);
   border: 1px solid var(--border-color);
@@ -658,6 +656,9 @@ tr:last-child td { border-bottom: none; }
 
 td.actions-cell { background-color: var(--card-bg); }
 
+/* The keyboard focus must not stop under the sticky cells. */
+.table-responsive { scroll-padding-right: 130px; }
+
 /* Delayed, so that a fast answer changes only the rows. */
 .load-bar {
   position: absolute;
@@ -737,25 +738,19 @@ td.actions-cell { background-color: var(--card-bg); }
   color: var(--text-primary);
 }
 
-.modal-overlay {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: rgba(0, 0, 0, 0.4);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 1000;
-}
-
 .modal {
   background: var(--card-bg);
   border-radius: 12px;
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
   min-width: 300px;
   max-width: 90%;
+  padding: 0;
+  border: none;
+  color: inherit;
+}
+
+.modal::backdrop {
+  background: rgba(0, 0, 0, 0.4);
 }
 
 .modal-header {
