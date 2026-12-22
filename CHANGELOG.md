@@ -1,3 +1,23 @@
+## [2.10.5](https://github.com/VaclavObornik/mongodash/compare/v2.10.4...v2.10.5) (2026-12-22)
+
+Dashboard retry fix ([#526](https://github.com/VaclavObornik/mongodash/pull/526)).
+
+- **"Retry Matching" in the dashboard could retry more tasks than it showed.**
+  The collection and "has error" filters were not sent, so completed tasks
+  could run again. With two or more statuses selected, nothing was retried. The
+  list and the retry now always select the same tasks, and the confirmation
+  shows how many.
+- **New "Retry All" button** when no filter is selected. The confirmation says
+  that completed tasks run again too.
+- **The dashboard API refuses a retry without a filter (`400`).** To retry
+  everything, send `{"all": true}`. `retryReactiveTasks({})` in code works as
+  before. Reload dashboard tabs that were open during the upgrade.
+- `hasError` and `errorMessage` now work together in `getReactiveTasks`,
+  `countReactiveTasks` and `retryReactiveTasks`. Before, `hasError` replaced
+  the message filter.
+- A dashboard link with a repeated `status` parameter no longer breaks the
+  view.
+
 ## [2.10.4](https://github.com/VaclavObornik/mongodash/compare/v2.10.3...v2.10.4) (2026-12-22)
 
 Dashboard fixes.
