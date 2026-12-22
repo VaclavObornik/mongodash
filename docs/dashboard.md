@@ -186,15 +186,15 @@ When a request is not valid, the dashboard API answers with a `4xx` status and a
 Two requests change something: `POST <mount path>/api/reactive/retry` and `POST <mount path>/api/cron/trigger`. A page on another site must not be able to send them for your logged-in user, so they have two rules:
 
 - The body is JSON and the request has the header `Content-Type: application/json`. Anything else gets a `415`.
-- A request that the browser marks as sent from another site (`Sec-Fetch-Site: cross-site`) gets a `403`, unless your application allows the origin of that page with CORS.
+- A request that the browser marks as sent from another site (`Sec-Fetch-Site: cross-site`) gets a `403`, unless your application allows the origin of that page with CORS. For that, the header `Access-Control-Allow-Origin` must be on `res` before you call `serveDashboard`.
 
 | Sender | Result |
 | --- | --- |
 | The dashboard itself, also behind a reverse proxy or under a sub-path | works |
 | A script or a server (`curl`, `fetch` in Node.js) with the JSON header | works |
 | Your own page on another subdomain or port of the same site | works if your application allows that origin with CORS |
-| A page on another site that your application allows with CORS | works |
-| Any other page on another site | `403` |
+| A page on another site that your application allows with CORS before it calls `serveDashboard` | works |
+| Any other page on another site, also when only a reverse proxy adds the CORS headers | `403` |
 | Anyone without the JSON header, such as an HTML form | `415`, or `403` from another site |
 
 ```bash
@@ -212,6 +212,12 @@ app.use('/dashboard', cors({ origin: 'https://admin.example.com', credentials: t
         next();
     }
 });
+```
+
+If a reverse proxy adds the CORS headers, `serveDashboard` cannot see them and refuses the two requests from another site. Set the header in your application too, before the dashboard. Then remove it from the proxy for this path, because browsers refuse an answer that has the header twice:
+
+```typescript
+res.setHeader('Access-Control-Allow-Origin', 'https://admin.example.com');
 ```
 
 Do not allow every origin, for example with `cors()` without options. Then a page on any site can send these requests.
