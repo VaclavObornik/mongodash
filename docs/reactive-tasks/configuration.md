@@ -27,11 +27,11 @@ you can use the following options:
 | `executionHistoryLimit` | `number` | Number of past execution entries to keep in `_tasks` doc. Default: `5`. |
 | `evolution` | `EvolutionConfig` | Configuration for handling task logic updates (versioning, reconciliation policies). See [Task Evolution](./evolution.md). |
 
-`reactiveTask` throws when a value would stop all the tasks, for example when the `filter` has a mistyped operator. An unknown option is ignored and reported through [`onError`](../error-handling.md#onerror).
+`reactiveTask` throws when a value would stop all the tasks, for example when the `filter` has a mistyped operator. An unknown option is ignored. [`onInfo`](../error-handling.md#oninfo) reports it once for each task, with the code `CODE_REACTIVE_TASK_UNKNOWN_OPTIONS`.
 
 ### Mistakes that are only reported
 
-Some mistakes break only the task that has them. Older versions accepted them without a word, so 2.x reports them through `onError` and keeps the behavior. **Version 3.0 will throw.**
+Some mistakes break only the task that has them. Older versions accepted them without a word, so 2.x reports them through [`onError`](../error-handling.md#onerror) and keeps the behavior. **Version 3.0 will throw.**
 
 | Mistake | What happens now |
 | :--- | :--- |

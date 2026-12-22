@@ -13,8 +13,7 @@ a planner flush that needed to be retried, etc. Errors of a function that
 you call are thrown from it directly (e.g. `init()` on a bad URI, or a
 failed `runCronTask()`); they are not routed through `onError`.
 
-`reactiveTask` also uses `onError` to report unknown options, such as a
-mistyped `fliter`. The task is registered without them. The same is true for
+`reactiveTask` also uses `onError` to report
 [mistakes that version 3.0 will refuse](./reactive-tasks/configuration.md#mistakes-that-are-only-reported).
 
 ```typescript
@@ -98,6 +97,7 @@ type OnInfo = (event: { message: string; code: string; [key: string]: unknown })
 | `CODE_REACTIVE_TASK_LEGACY_MIGRATION` | reactive | Task records from a version older than 2.3.1 were converted. |
 | `CODE_REACTIVE_TASK_CLEANUP` | reactive | Orphaned task records were deleted by the cleanup policy. |
 | `CODE_REACTIVE_TASK_INITIALIZED` | reactive | A reactive task was registered. |
+| `CODE_REACTIVE_TASK_UNKNOWN_OPTIONS` | reactive | A reactive task was registered with options that mongodash does not know, such as a mistyped `fliter`. They are ignored. |
 | `CODE_REACTIVE_TASK_PLANNER_STARTED` | reactive | Planner started (leader elected or restarted after an error). |
 | `CODE_REACTIVE_TASK_PLANNER_STOPPED` | reactive | Planner stopped (leader lost or shutdown). |
 | `CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR` | reactive | The change stream was interrupted. A single interruption heals on its own; a stream that keeps failing is also reported through `onError`, once per cause. |

@@ -76,16 +76,42 @@ export function validateTaskDefinition(taskDef: ReactiveTask<Document>, onMistak
     }
 }
 
-const unknownKeys = (options: object | undefined, known: object, prefix = ''): string[] =>
+/** Levenshtein distance: how many letters to add, remove or replace. */
+function countEdits(from: string, to: string): number {
+    let previous = Array.from({ length: to.length + 1 }, (_, index) => index);
+    for (let i = 1; i <= from.length; i++) {
+        const current = [i];
+        for (let j = 1; j <= to.length; j++) {
+            current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (from[i - 1] === to[j - 1] ? 0 : 1));
+        }
+        previous = current;
+    }
+    return previous[to.length];
+}
+
+function findSimilarKey(key: string, known: object): string | undefined {
+    const [closest] = Object.keys(known)
+        .map((name) => ({ name, edits: countEdits(key.toLowerCase(), name.toLowerCase()) }))
+        .sort((a, b) => a.edits - b.edits);
+    return closest.edits <= Math.min(2, key.length / 3) ? closest.name : undefined;
+}
+
+export interface UnknownOption {
+    name: string;
+    /** The known option that the name is most likely a typo of. */
+    similar?: string;
+}
+
+const findUnknownKeys = (options: object | undefined, known: object, prefix = ''): UnknownOption[] =>
     Object.entries(typeof options === 'object' ? (options ?? {}) : {})
         .filter(([key, value]) => value !== undefined && !Object.prototype.hasOwnProperty.call(known, key))
-        .map(([key]) => `${prefix}${key}`);
+        .map(([key]) => ({ name: `${prefix}${key}`, similar: findSimilarKey(key, known) }));
 
-/** Names of the options that nothing reads, most likely typos. */
-export function findUnknownOptions(taskDef: ReactiveTask<Document>): string[] {
+/** The options that nothing reads: typos, or fields that the app keeps there for itself. */
+export function findUnknownOptions(taskDef: ReactiveTask<Document>): UnknownOption[] {
     return [
-        ...unknownKeys(taskDef, TASK_OPTIONS),
-        ...unknownKeys(taskDef.retryPolicy, RETRY_POLICY_OPTIONS, 'retryPolicy.'),
-        ...unknownKeys(taskDef.cleanupPolicy, CLEANUP_POLICY_OPTIONS, 'cleanupPolicy.'),
+        ...findUnknownKeys(taskDef, TASK_OPTIONS),
+        ...findUnknownKeys(taskDef.retryPolicy, RETRY_POLICY_OPTIONS, 'retryPolicy.'),
+        ...findUnknownKeys(taskDef.cleanupPolicy, CLEANUP_POLICY_OPTIONS, 'cleanupPolicy.'),
     ];
 }

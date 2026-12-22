@@ -8,7 +8,15 @@ import { findMetaKeyCollision } from './metaDocumentKeys';
 import { OnMistake } from './queryToExpression';
 import { ReactiveTaskRepository } from './ReactiveTaskRepository';
 import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
-import { CODE_REACTIVE_TASK_INITIALIZED, EvolutionConfig, ReactiveTask, ReactiveTaskInternal, ReactiveTaskRecord, RetryPolicy } from './ReactiveTaskTypes';
+import {
+    CODE_REACTIVE_TASK_INITIALIZED,
+    CODE_REACTIVE_TASK_UNKNOWN_OPTIONS,
+    EvolutionConfig,
+    ReactiveTask,
+    ReactiveTaskInternal,
+    ReactiveTaskRecord,
+    RetryPolicy,
+} from './ReactiveTaskTypes';
 import { findUnknownOptions, validateTaskDefinition } from './validateTaskDefinition';
 import { findInvalidExpressionError, normalizeTaskFilter, translateWrongFilter } from './validateTaskFilter';
 const debug = _debug('mongodash:ReactiveTaskRegistry');
@@ -183,7 +191,13 @@ export class ReactiveTaskRegistry {
 
         const unknownOptions = findUnknownOptions(taskDef);
         if (unknownOptions.length > 0) {
-            this.onError(new Error(`Task '${taskDef.task}': unknown options are ignored: ${unknownOptions.join(', ')}. Check the spelling.`));
+            const names = unknownOptions.map(({ name, similar }) => (similar ? `${name} (did you mean '${similar}'?)` : name));
+            this.onInfo({
+                message: `Task '${taskDef.task}': unknown options are ignored: ${names.join(', ')}.`,
+                code: CODE_REACTIVE_TASK_UNKNOWN_OPTIONS,
+                task: taskDef.task,
+                options: unknownOptions.map(({ name }) => name),
+            });
         }
 
         // The task is already stored: an app can call startReactiveTasks() without awaiting its registrations.
