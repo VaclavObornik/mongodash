@@ -51,7 +51,8 @@ export function createContinuousLock<DocumentType extends { _id: string | Object
         // The server computes the value of a ttlIndexed lock, so there would be nothing to compare the next renewal with.
         throw new Error('expectedInitialValue cannot be used with ttlIndexed.');
     }
-    let expectedValue: unknown = options?.expectedInitialValue;
+    // A renewal that failed may still have been written, so its value stays here until the next successful one.
+    let ownValues: unknown[] = [options?.expectedInitialValue];
     let lockLostNotified = false;
 
     function scheduleLockProlong() {
@@ -64,9 +65,11 @@ export function createContinuousLock<DocumentType extends { _id: string | Object
                     const filter = {
                         ...options?.ownerFilter,
                         _id: documentId,
-                        ...(casEnabled && { [lockProperty]: expectedValue }),
+                        ...(casEnabled && { [lockProperty]: { $in: ownValues } }),
                     } as Filter<DocumentType>;
 
+                    const newValue = newFields[lockProperty as string];
+                    ownValues = [...ownValues, newValue];
                     const result = await collection.updateOne(filter, [{ $set: newFields }]);
 
                     if ((casEnabled || options?.ownerFilter) && result.matchedCount === 0) {
@@ -81,7 +84,7 @@ export function createContinuousLock<DocumentType extends { _id: string | Object
                         }
                         return;
                     }
-                    expectedValue = newFields[lockProperty as string];
+                    ownValues = [newValue];
                 } catch (err) {
                     onError(err as Error);
                 } finally {
