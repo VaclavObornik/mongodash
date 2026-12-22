@@ -118,6 +118,19 @@ export class LeaderElector {
         this.callbacks.onLoseLeader().catch((err) => this.onError(err as Error));
     }
 
+    /** Gives up the leadership and the lock, so that another instance can take over at once. */
+    public async resign(): Promise<void> {
+        await waitForInFlight(this.currentLoopPromise);
+        if (this._isLeader) {
+            this._isLeader = false;
+            await this.callbacks.onLoseLeader().catch((err) => this.onError(err as Error));
+        }
+        // A round in between may have made this instance the leader again.
+        if (!this._isLeader) {
+            await this.releaseLock();
+        }
+    }
+
     private async runLeaderElectionLoop(): Promise<void> {
         const loop = async () => {
             try {

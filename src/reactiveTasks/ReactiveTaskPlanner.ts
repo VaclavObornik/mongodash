@@ -50,6 +50,8 @@ export interface PlannerCallbacks {
     onFlushFailure?: () => void;
     /** Fired when the planner cannot go on without a new start. Callers should trigger a leader-election cycle. */
     onRequestRestart?: () => void;
+    /** Fired when the start failed. Callers should let another instance become the leader. */
+    onStartFailed?: () => void;
 }
 
 /** The server cannot continue from the saved resume token: ChangeStreamFatalError (token not found) and ChangeStreamHistoryLost. */
@@ -98,8 +100,8 @@ export class ReactiveTaskPlanner {
     private lastClusterTime: number | null = null;
 
     private currentRun: PlannerRun = { stopped: true };
-    /** The running reconciliation or cleanup; never rejects. */
-    private scan: Promise<void> | null = null;
+    /** The running start, reconciliation or cleanup; never rejects. */
+    private backgroundWork: Promise<void> | null = null;
 
     private ops: ReactiveTaskOps;
     private reconciler: ReactiveTaskReconciler;
@@ -126,7 +128,8 @@ export class ReactiveTaskPlanner {
         this.ops.setForceDebounce(debounceMs);
     }
 
-    public async start(): Promise<void> {
+    /** Returns at once, see {@link runInBackground}. */
+    public start(): void {
         const run: PlannerRun = { stopped: false };
         this.currentRun = run;
         this.onInfo({
@@ -134,60 +137,70 @@ export class ReactiveTaskPlanner {
             code: CODE_REACTIVE_TASK_PLANNER_STARTED,
         });
 
-        // 0. Heal records written by pre-2.3.1 versions before anything polls.
-        await this.migrateLegacyTaskRecords(run);
+        this.runInBackground(
+            run,
+            async () => {
+                // 0. Heal records written by pre-2.3.1 versions before anything polls.
+                await this.migrateLegacyTaskRecords(run);
 
-        // 1. Check for schema/logic evolution (Filter changes, Version upgrades)
-        await this.checkEvolutionStrategies(run);
+                // 1. Check for schema/logic evolution (Filter changes, Version upgrades)
+                await this.checkEvolutionStrategies(run);
 
-        await this.openStreamAndReconcile(run);
+                await this.openStreamAndScan(run);
+            },
+            () => this.callbacks.onStartFailed?.(),
+        );
     }
 
-    /** Resolves when no reconciliation or cleanup is running. */
-    public async waitForScan(): Promise<void> {
-        await this.scan;
+    /** Resolves when no start, reconciliation or cleanup is running. */
+    public async waitForBackgroundWork(): Promise<void> {
+        while (this.backgroundWork) {
+            await this.backgroundWork;
+        }
     }
 
-    private async openStreamAndReconcile(run: PlannerRun): Promise<void> {
+    private async openStreamAndScan(run: PlannerRun): Promise<void> {
         // The stream goes first, so that no change is missed between the scan and the stream.
         await this.startChangeStream(run);
 
-        this.startScan(async (isStopped) => {
-            try {
-                await this.reconciler.reconcile(isStopped);
-            } catch (error) {
-                if (!isStopped()) {
-                    this.callbacks.onRequestRestart?.();
-                }
-                throw error;
-            }
+        const isStopped = this.getIsStoppedTester();
+        if (isStopped()) return;
+        await this.reconciler.reconcile(isStopped);
+
+        // On its own: a failure here does not make the start fail.
+        this.runInBackground(run, async () => {
             if (isStopped()) return;
             await this.saveIdlePosition();
             await this.reconciler.performPeriodicCleanup(isStopped);
         });
     }
 
-    /** Runs outside the election round: the leader lock is not renewed during a round, and a scan can take longer than the lock lasts. */
-    private startScan(work: (isStopped: () => boolean) => Promise<void>): void {
-        const isStopped = this.getIsStoppedTester();
-        const scan = Promise.resolve(this.scan)
-            .then(() => (isStopped() ? undefined : work(isStopped)))
+    /**
+     * Runs one piece of work at a time, outside the election round: the leader lock
+     * is not renewed during a round, and this work can take longer than the lock lasts.
+     */
+    private runInBackground(run: PlannerRun, work: () => Promise<void>, onFailed?: () => void): void {
+        const current = Promise.resolve(this.backgroundWork)
+            .then(() => (run.stopped ? undefined : work()))
             .catch((error) => {
-                if (!(isStopped() && isClientClosedError(error))) {
+                if (!(run.stopped && isClientClosedError(error))) {
                     this.onError(error as Error);
+                }
+                if (!run.stopped) {
+                    onFailed?.();
                 }
             })
             .then(() => {
-                if (this.scan === scan) {
-                    this.scan = null;
+                if (this.backgroundWork === current) {
+                    this.backgroundWork = null;
                 }
             });
-        this.scan = scan;
+        this.backgroundWork = current;
     }
 
     public async stop(): Promise<void> {
         this.currentRun.stopped = true;
-        await Promise.all([this.stopChangeStream(), waitForInFlight(this.scan)]);
+        await Promise.all([this.stopChangeStream(), waitForInFlight(this.backgroundWork)]);
         this.onInfo({
             message: `Reactive task planner stopped.`,
             code: CODE_REACTIVE_TASK_PLANNER_STOPPED,
@@ -219,8 +232,9 @@ export class ReactiveTaskPlanner {
     public async onHeartbeat(): Promise<void> {
         await this.saveIdlePosition();
 
-        if (!this.scan) {
-            this.startScan((isStopped) => this.reconciler.performPeriodicCleanup(isStopped));
+        if (!this.backgroundWork) {
+            const isStopped = this.getIsStoppedTester();
+            this.runInBackground(this.currentRun, () => this.reconciler.performPeriodicCleanup(isStopped));
         }
     }
 
@@ -681,42 +695,32 @@ export class ReactiveTaskPlanner {
             return;
         }
 
-        const run = this.currentRun;
-        try {
-            if (!this.reportedFailureCauses.has(HISTORY_LOST)) {
-                this.reportedFailureCauses.add(HISTORY_LOST);
-                this.onError(
-                    new Error(`Critical error: Oplog history lost (ChangeStreamHistoryLost). Resetting Resume Token. Original error: ${error.message}`),
-                );
-            }
-
-            // Before the reset: the last flush saves a token, and a running scan saves its checkpoint.
-            await this.stopChangeStream();
-            await this.scan;
-            if (run.stopped) return;
-
-            // Opening a stream without a position also starts a complete scan.
-            await this.globalsCollection.updateOne(
-                { _id: this.metaDocId },
-                { $unset: { 'streamState.resumeToken': '', 'streamState.startOperationTime': '' } },
-            );
-
-            this.onInfo({
-                message: `Oplog lost, triggering reconciliation...`,
-                code: CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED,
-            });
-
-            await this.openStreamAndReconcile(run);
-            await this.scan;
-        } catch (recoveryError) {
-            if (!(run.stopped && isClientClosedError(recoveryError))) {
-                this.onError(recoveryError as Error);
-            }
-            if (run.stopped) return;
-            // Fall back to the normal restart path (leader re-election).
-            this.callbacks.onStreamError();
-            this.callbacks.onRequestRestart?.();
+        if (!this.reportedFailureCauses.has(HISTORY_LOST)) {
+            this.reportedFailureCauses.add(HISTORY_LOST);
+            this.onError(new Error(`Critical error: Oplog history lost (ChangeStreamHistoryLost). Resetting Resume Token. Original error: ${error.message}`));
         }
+
+        const run = this.currentRun;
+        // Before the reset: the last flush saves a token, and a running scan saves its checkpoint.
+        await this.stopChangeStream().catch((closeError) => this.onError(closeError as Error));
+        this.runInBackground(
+            run,
+            async () => {
+                // Opening a stream without a position also starts a complete scan.
+                await this.globalsCollection.updateOne(
+                    { _id: this.metaDocId },
+                    { $unset: { 'streamState.resumeToken': '', 'streamState.startOperationTime': '' } },
+                );
+                this.onInfo({
+                    message: `Oplog lost, triggering reconciliation...`,
+                    code: CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED,
+                });
+
+                await this.openStreamAndScan(run);
+            },
+            () => this.callbacks.onStartFailed?.(),
+        );
+        await this.waitForBackgroundWork();
     }
 
     /**

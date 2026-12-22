@@ -99,7 +99,7 @@ describe('Reactive Tasks - a stop during the start of the planner', () => {
         recording = true;
         step.release();
         await starting;
-        await scheduler.taskPlannerInstance.waitForScan();
+        await scheduler.taskPlannerInstance.waitForBackgroundWork();
 
         expect(commands).toEqual([]);
         expect(errors).toEqual([]);
@@ -118,7 +118,7 @@ describe('Reactive Tasks - a stop during the start of the planner', () => {
         await instance.mongodash.stopReactiveTasks();
         step.release();
         await starting;
-        await scheduler.taskPlannerInstance.waitForScan();
+        await scheduler.taskPlannerInstance.waitForBackgroundWork();
 
         expect((await globals.findOne({ lastReconciledAt: { $exists: true } })).lastCleanupAt).toBeUndefined();
         expect(errors).toEqual([]);
