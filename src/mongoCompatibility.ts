@@ -1,5 +1,5 @@
 import * as mongodb from 'mongodb';
-import { BulkWriteOptions, Document, FindOneAndUpdateOptions } from 'mongodb';
+import { BulkWriteOptions, ClientSession, Document, FindOneAndUpdateOptions } from 'mongodb';
 
 /**
  * Compatible options for findOneAndUpdate across MongoDB drivers v4, v5, v6, v7.
@@ -35,6 +35,11 @@ export type CompatibleBulkWriteOptions = BulkWriteOptions;
 /** Seconds since epoch. Older bson has no `Timestamp#t`, bson 8 has no `getHighBits()`. */
 export function getTimestampSeconds(timestamp: { t?: number; getHighBits?(): number }): number {
     return timestamp.t ?? timestamp.getHighBits!();
+}
+
+/** `inTransaction()` is false after a commit too. The state is not in the public types of newer drivers. */
+export function isTransactionAborted(session: ClientSession): boolean {
+    return (session as unknown as { transaction?: { state?: string } }).transaction?.state === 'TRANSACTION_ABORTED';
 }
 
 interface CompatibleEJSON {
