@@ -19,8 +19,8 @@ npm install mongodash
 
 Requirements:
 - MongoDB server 7, 8 or 9. Reactive tasks and `withTransaction` need a replica set or a sharded cluster.
-- MongoDB Node.js driver 4.1 or newer (tested with 4.1, 6.x and 7.x).
-- Node.js 20 or newer.
+- MongoDB Node.js driver 4.1 or newer (tested with 4.1, 6.x, 7.x and 8.x). Driver 8 needs mongodash 2.10.0 or newer.
+- Node.js 20 or newer. Driver 8 itself needs Node.js 22.24 or newer.
 
 Initialization
 ```typescript
@@ -188,4 +188,55 @@ app.get('/metrics', async (req, res) => {
     res.end(await registry.metrics());
 });
 ```
+
+<br>
+
+## Contributing
+
+### Running the test suite locally
+
+The test suite talks to a real MongoDB — a replica set is required for
+change-stream-backed features (reactive tasks, transactions). The quickest
+way to get one running is Docker:
+
+```bash
+docker run -d --name mongodash-test-mongo -p 27017:27017 \
+    mongo:7 --replSet rs0 --bind_ip_all
+
+# Wait a moment, then initiate the replica set:
+docker exec mongodash-test-mongo mongosh --quiet --eval \
+    "rs.initiate({_id:'rs0',members:[{_id:0,host:'127.0.0.1:27017'}]})"
+```
+
+Then run the suite:
+
+```bash
+npm test
+```
+
+By default the tests connect to `127.0.0.1:27017` and every Jest worker uses
+its own database. To use another replica set, set `MONGODB_URI`. All workers
+then share that one database, so run Jest serially:
+
+```bash
+MONGODB_URI='mongodb://127.0.0.1:27017/mongodashTesting?replicaSet=rs0' \
+    npm run test:simple -- --runInBand
+```
+
+### Useful scripts
+
+| Command | What it does |
+| :--- | :--- |
+| `npm test` | Full suite: lint, coverage, export checks. |
+| `npm run test:simple` | Jest only (fastest inner loop). |
+| `npm run test:watch` | Jest watch mode with coverage. |
+| `npm run test:lint` | ESLint. |
+| `npm run test:ts` | Type-check both `src/` and `test/`. |
+| `npm run docs:dev` | Run the VitePress docs on `localhost:5173`. |
+| `npm run test:stryker` | Mutation testing (slow — run before major releases). |
+
+### Reporting issues
+
+File issues at https://github.com/VaclavObornik/mongodash/issues. Include
+the Node version, MongoDB server version, and a minimal reproduction.
 
