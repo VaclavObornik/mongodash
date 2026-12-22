@@ -86,7 +86,9 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    `reactive_tasks_lock_lost_total`, emits `CODE_REACTIVE_TASK_LOCK_LOST`,
    skips further writes. Metrics are still recorded eagerly **before**
    the finalize write (so scrapes between handler return and CAS are
-   consistent).
+   consistent). `markCompleted({ session })` can be called again after the
+   driver repeated the transaction: the record then tells whether the first
+   completion was rolled back.
 
 5. **Planner `streamProgress`** — each change stream has its own object, and
    `flushFailed` is never reset. A later successful flush must not advance
@@ -429,7 +431,13 @@ Flaky CI jobs: `gh run rerun <run-id> --failed` is the friend.
 
 - **Task filter preprocessing**: `src/reactiveTasks/validateTaskFilter.ts`
   normalises user filters; `queryToExpression.ts` translates MongoDB
-  query operators (`$in`, `$eq`, etc.) into aggregation expressions.
+  query operators (`$in`, `$eq`, etc.) into aggregation expressions. The
+  server then parses the result (`findInvalidExpressionError`), so there is
+  no list of known operators to keep up to date. `prefixFilterKeys.ts` adapts
+  the expression for the change stream. An expression that fails at run time
+  stops the stream for all tasks.
+- **Task option checks**: `validateTaskDefinition.ts`. A new task option does
+  not compile until it is listed there.
 - **Watch projection compilation**: `src/reactiveTasks/compileWatchProjection.ts`
   turns `{ foo: 1, 'bar.baz': 1 }` into `$project`-friendly paths. Memoised
   via `WeakMap` keyed on the projection object — reuse the same projection
