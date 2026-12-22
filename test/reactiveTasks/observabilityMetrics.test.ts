@@ -1,5 +1,5 @@
 import { noop } from 'lodash';
-import { Document, MongoError } from 'mongodb';
+import { Document } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { getNewInstance, waitUntil } from '../testHelpers';
 import { getMetric, getMetricValue } from '../testHelpersReactive';
@@ -15,7 +15,7 @@ async function waitUntilLeader(scheduler: any): Promise<void> {
  *
  * Each test exercises a specific recording path end-to-end:
  *   leader_elections_total   – onBecomeLeader fires on startup
- *   stream_errors_total      – change-stream 'error' event is emitted
+ *   stream_errors_total      – the change stream closes unexpectedly
  *   flush_failures_total     – batch planning throws and flushTaskBatch catches it
  *   lock_lost_total          – CAS renewal detects nextRunAt was changed by another actor
  */
@@ -69,7 +69,7 @@ describe('Reactive Task Observability Metrics', () => {
         }
     }, 15000);
 
-    it('stream_errors_total increments when the change stream emits an error', async () => {
+    it('stream_errors_total increments when the change stream closes unexpectedly', async () => {
         await instance.initInstance({
             globalsCollection: GLOBAL_COLLECTION_NAME,
             onError: noop,
@@ -95,7 +95,7 @@ describe('Reactive Task Observability Metrics', () => {
             const stream = (planner as any).changeStream;
             expect(stream).not.toBeNull();
 
-            stream.emit('error', new MongoError('Simulated stream error'));
+            await stream.close();
 
             await waitForCounter('reactive_tasks_stream_errors_total');
         } finally {

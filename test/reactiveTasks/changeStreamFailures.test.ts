@@ -1,6 +1,9 @@
 import { ChangeStream, Collection } from 'mongodb';
+import { AddressInfo, connect, createServer, Server, Socket } from 'net';
 import { createSandbox } from 'sinon';
+import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
+const { getConnectionString } = require('../../tools/testingDatabase');
 
 jest.setTimeout(30_000);
 
@@ -22,17 +25,66 @@ function createGate() {
     return { reached, open, fail, pass };
 }
 
+/** Forwards to the testing MongoDB and can cut the connection that sends a given command. */
+class CuttingProxy {
+    private readonly target = new URL(getConnectionString());
+    private readonly sockets = new Set<Socket>();
+    private readonly server: Server;
+    private cutCommand: string | null = null;
+
+    constructor() {
+        this.server = createServer((client) => {
+            const upstream = connect(Number(this.target.port), this.target.hostname);
+            const close = () => {
+                client.destroy();
+                upstream.destroy();
+            };
+            for (const socket of [client, upstream]) {
+                this.sockets.add(socket);
+                socket.on('error', close).on('close', close);
+            }
+            client.on('data', (data) => {
+                if (this.cutCommand && data.includes(this.cutCommand)) {
+                    this.cutCommand = null;
+                    close();
+                    return;
+                }
+                upstream.write(data);
+            });
+            upstream.on('data', (data) => client.write(data));
+        });
+    }
+
+    async start(): Promise<string> {
+        await new Promise<void>((resolve) => this.server.listen(0, '127.0.0.1', resolve));
+        return `mongodb://127.0.0.1:${(this.server.address() as AddressInfo).port}${this.target.pathname}?directConnection=true`;
+    }
+
+    async cutNext(command: string): Promise<void> {
+        this.cutCommand = command;
+        await waitUntil(() => this.cutCommand === null, { intervalMs: 10, message: `a connection was cut by ${command}` });
+    }
+
+    stop(): void {
+        this.server.close();
+        this.sockets.forEach((socket) => socket.destroy());
+    }
+}
+
 describe('Reactive Tasks - failures of the change stream', () => {
     const sandbox = createSandbox();
     let instance: ReturnType<typeof getNewInstance>;
     let scheduler: any;
     let source: Collection<any>;
+    let globals: Collection<any>;
+    let proxy: CuttingProxy;
     let handled: Set<string>;
     let infos: { code: string; message: string }[];
     let errors: Error[];
     let streams: ChangeStream[];
 
     beforeEach(async () => {
+        proxy = new CuttingProxy();
         instance = getNewInstance();
         handled = new Set();
         infos = [];
@@ -40,6 +92,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
         streams = [];
         instance.setOnError((error) => errors.push(error));
         await instance.initInstance({
+            uri: await proxy.start(),
             runCronTasks: false,
             onInfo: (info: any) => infos.push(info),
         });
@@ -53,6 +106,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
             batchIntervalMs: 20,
         });
         source = instance.mongodash.getCollection(SOURCE);
+        globals = instance.mongodash.getCollection('_mongodash_globals');
         await instance.mongodash.reactiveTask({
             collection: SOURCE,
             task: 'streamFailuresTask',
@@ -74,10 +128,12 @@ describe('Reactive Tasks - failures of the change stream', () => {
     afterEach(async () => {
         await instance.cleanUpInstance();
         sandbox.restore();
+        proxy.stop();
     });
 
     const planner = () => scheduler.taskPlannerInstance;
     const openStreams = () => streams.filter((stream) => !stream.closed);
+    const readSavedToken = async () => (await globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))?.streamState?.resumeToken;
     const countMessage = (message: string) => infos.filter((info) => info.message === message).length;
 
     async function expectHandles(id: string) {
@@ -91,6 +147,45 @@ describe('Reactive Tasks - failures of the change stream', () => {
         await waitUntil(() => planner().isEmpty);
         infos = [];
     }
+
+    it('goes on after a dropped connection', async () => {
+        await startAndHandleOne();
+
+        await proxy.cutNext('getMore');
+        await expectHandles('after');
+
+        expect(countMessage('Change Stream error.')).toBeGreaterThanOrEqual(1);
+    });
+
+    it('restarts when the stream is over', async () => {
+        await startAndHandleOne();
+
+        await streams[0].close();
+        await expectHandles('after');
+
+        expect(streams).toHaveLength(2);
+        expect(countMessage('Change Stream error.')).toBe(1);
+    });
+
+    it('does not report an error for a normal stop', async () => {
+        await startAndHandleOne();
+
+        await instance.mongodash.stopReactiveTasks();
+
+        expect(countMessage('Change Stream error.')).toBe(0);
+        expect(countMessage('Change Stream closed.')).toBe(1);
+        expect(errors).toEqual([]);
+    });
+
+    it('keeps the saved resume token when the stream has none', async () => {
+        await startAndHandleOne();
+        await waitUntil(readSavedToken, { message: 'a token was saved' });
+
+        Object.defineProperty(streams[0], 'resumeToken', { get: () => undefined });
+        await planner().onHeartbeat();
+
+        expect(await readSavedToken()).toBeTruthy();
+    });
 
     it('keeps the new stream when the previous one closes late', async () => {
         await startAndHandleOne();

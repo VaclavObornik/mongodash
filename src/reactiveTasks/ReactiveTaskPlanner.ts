@@ -41,16 +41,12 @@ type FilteredChangeStreamDocument = Pick<
 >;
 
 export interface PlannerCallbacks {
+    /** Fired once per interruption of the change stream, also when the driver then resumes it by itself. */
     onStreamError: () => void;
     onTaskPlanned: (tasksCollectionName: string, debounceMs: number) => void;
-    /** Fired when a batch flush fails. Records the metric and should trigger a planner restart. */
+    /** Fired when a batch flush fails. */
     onFlushFailure?: () => void;
-    /**
-     * Fired when the planner needs to restart due to a flush failure (distinct from a
-     * real change-stream error). Callers should trigger a leader-election cycle here
-     * instead of reacting to `onStreamError`, so flush failures don't pollute the
-     * stream-error metric.
-     */
+    /** Fired when the planner cannot go on without a new start. Callers should trigger a leader-election cycle. */
     onRequestRestart?: () => void;
 }
 
@@ -179,8 +175,10 @@ export class ReactiveTaskPlanner {
         // Save resume token if stream is running and idle.
         // Skip if the previous flush failed: advancing the token would cause
         // the un-planned events to be lost forever on resume.
-        if (this.changeStream && this.isEmpty && !this.streamProgress.flushFailed) {
-            await this.saveResumeToken(this.changeStream.resumeToken, this.lastClusterTime ? new Date(this.lastClusterTime * 1000) : undefined);
+        // The token is missing before the first server reply, and in driver 4.1 also while it resumes the stream.
+        const token = this.changeStream?.resumeToken;
+        if (token && this.isEmpty && !this.streamProgress.flushFailed) {
+            await this.saveResumeToken(token, this.lastClusterTime ? new Date(this.lastClusterTime * 1000) : undefined);
         }
 
         // Periodic cleanup of orphaned tasks
@@ -248,29 +246,12 @@ export class ReactiveTaskPlanner {
             this.changeStream = stream;
             this.streamProgress = { lastToken: null, flushFailed: false };
 
-            stream.on('change', (change: FilteredChangeStreamDocument) => {
-                this.enqueueTaskChange(change);
-            });
             stream.on('resumeTokenChanged', () => {
                 if (this.isEmpty) {
                     this.lastClusterTime = Date.now() / 1000;
                 }
             });
-            stream.on('error', (error) => {
-                // handleStreamError is async and its 280-recovery path awaits DB
-                // writes that can reject. Without this catch the rejection would
-                // be unhandled and terminate the process on Node >=15.
-                this.handleStreamError(error as MongoError).catch((e) => this.onError(e as Error));
-            });
-            stream.on('close', () => {
-                this.onInfo({
-                    message: `Change Stream closed.`,
-                    code: CODE_REACTIVE_TASK_PLANNER_STOPPED,
-                });
-                if (this.changeStream === stream) {
-                    this.callbacks.onStreamError();
-                }
-            });
+            this.readChangeStream(stream).catch((error) => this.onError(error as Error));
         } catch (error) {
             this.onInfo({
                 message: `Failed to start Change Stream: ${(error as Error).message}`,
@@ -278,6 +259,36 @@ export class ReactiveTaskPlanner {
                 error: (error as Error).message,
             });
             this.callbacks.onStreamError();
+            this.callbacks.onRequestRestart?.();
+        }
+    }
+
+    /**
+     * Reads with next(), not with the 'change' and 'error' events. With events,
+     * closing a stream that is just failing loses its error, and some 4.x
+     * drivers throw the error as an uncaught exception.
+     */
+    private async readChangeStream(stream: ChangeStream): Promise<void> {
+        let errorReported = false;
+        const reportError = () => {
+            if (this.changeStream !== stream || errorReported) return;
+            errorReported = true;
+            this.callbacks.onStreamError();
+        };
+        // The driver closes the cursor also when it is about to resume the stream; only next() tells if that worked.
+        stream.on('close', reportError);
+
+        try {
+            while (this.changeStream === stream) {
+                const change = (await stream.next()) as FilteredChangeStreamDocument;
+                if (this.changeStream !== stream) return;
+                errorReported = false;
+                this.enqueueTaskChange(change);
+            }
+        } catch (error) {
+            if (this.changeStream !== stream) return;
+            reportError();
+            await this.handleStreamError(error as MongoError);
         }
     }
 
@@ -288,6 +299,10 @@ export class ReactiveTaskPlanner {
         if (stream) {
             debug(`[Scheduler ${this.instanceId}] Stopping Change Stream...`);
             await stream.close();
+            this.onInfo({
+                message: `Change Stream closed.`,
+                code: CODE_REACTIVE_TASK_PLANNER_STOPPED,
+            });
         }
         await this.flushTaskBatch();
     }
@@ -448,8 +463,6 @@ export class ReactiveTaskPlanner {
             this.onError(error as Error);
             progress.flushFailed = true;
             this.callbacks.onFlushFailure?.();
-            // Use onRequestRestart (not onStreamError) so flush failures don't
-            // pollute the stream-error metric.
             this.callbacks.onRequestRestart?.();
         } finally {
             this.isFlushing = false;
@@ -603,6 +616,7 @@ export class ReactiveTaskPlanner {
                 // Fall back to the normal restart path (leader re-election) so the
                 // planner recovers instead of being left with a half-reset stream.
                 this.callbacks.onStreamError();
+                this.callbacks.onRequestRestart?.();
             }
         } else {
             this.onInfo({
@@ -610,7 +624,7 @@ export class ReactiveTaskPlanner {
                 code: CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
                 error: error.message,
             });
-            this.callbacks.onStreamError();
+            this.callbacks.onRequestRestart?.();
         }
     }
 

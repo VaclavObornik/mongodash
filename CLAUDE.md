@@ -146,6 +146,13 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
     still do it. Due times (`runSince`, `nextRunAt` of a waiting task) stay
     on the client clock: a wrong clock there only shifts the start.
 
+11. **The planner reads the change stream with `next()`**, never with the
+   `change`/`error` events. With events the driver drops the error of a
+   stream that is closed while it fails (lost oplog history was never
+   noticed), and drivers 4.1 and 4.17 throw it as an uncaught exception.
+   A `close` event does not mean the end: the driver may be resuming the
+   stream. Only a rejected `next()` does.
+
 ## Public API surface
 
 Keep this list in sync when adding/removing exports:
