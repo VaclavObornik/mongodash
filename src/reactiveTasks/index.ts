@@ -429,12 +429,15 @@ export class ReactiveTaskScheduler {
     private async shutDown(run: SchedulerRun): Promise<void> {
         debug(`[Scheduler ${this.instanceId}] Stopping...`);
 
-        await Promise.all([
+        const workersDone = Promise.all([
             this.stopPromise, // still pending when this run was started during the previous stop
+            this.concurrentRunner!.stop(),
+        ]);
+        await Promise.all([
+            workersDone,
             this.leaderElector?.stop(),
             this.taskPlanner?.stop(),
-            this.concurrentRunner!.stop(),
-            this.metricsCollector?.stop(),
+            this.metricsCollector?.stop(workersDone),
             waitForInFlight(run.launching),
         ]);
 

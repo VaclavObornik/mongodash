@@ -5,7 +5,14 @@ import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
 import { LeaderElector } from './LeaderElector';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
-import { MetaDocument, REACTIVE_TASK_META_DOC_ID, ReactiveTaskSchedulerOptions, ReactiveTaskStatus, RegistryDocument } from './ReactiveTaskTypes';
+import {
+    isClientClosedError,
+    MetaDocument,
+    REACTIVE_TASK_META_DOC_ID,
+    ReactiveTaskSchedulerOptions,
+    ReactiveTaskStatus,
+    RegistryDocument,
+} from './ReactiveTaskTypes';
 import { waitForInFlight } from './waitForInFlight';
 
 // ============================================================================
@@ -140,6 +147,7 @@ export class MetricsCollector {
     private pushInterval?: NodeJS.Timeout;
     private pushInFlight: Promise<void> | null = null;
     private ticksDuringPush = 0;
+    private stopped = false;
     private queueMetricsPromise: Promise<void> | null = null;
 
     // ========================================================================
@@ -309,16 +317,29 @@ export class MetricsCollector {
         });
     }
 
-    public async stop(): Promise<void> {
-        if (this.pushInterval) {
-            clearInterval(this.pushInterval);
-            this.pushInterval = undefined;
+    /** @param workersDone Running handlers still record metrics, so the last push waits for them. */
+    public async stop(workersDone?: Promise<unknown>): Promise<void> {
+        const wasPushing = this.pushInterval !== undefined;
+        clearInterval(this.pushInterval);
+        this.pushInterval = undefined;
+
+        await workersDone;
+        if (wasPushing) {
+            await waitForInFlight(this.pushLastMetrics());
         }
+        this.stopped = true;
+
         // Extra safety: Clear registries to release references to Metric objects
         this.localPromRegistry?.clear();
         this.globalStatsRegistry?.clear();
+    }
 
-        await waitForInFlight(this.pushInFlight);
+    private async pushLastMetrics(): Promise<void> {
+        await this.pushInFlight;
+        const localMetrics = await this.getLocalMetricsAsJson();
+        if (localMetrics) {
+            await this.publishMetricsToGlobalRegistry(localMetrics, null);
+        }
     }
 
     // ========================================================================
@@ -530,6 +551,9 @@ export class MetricsCollector {
     }
 
     private async publishMetricsToGlobalRegistry(localMetrics: MetricsJson, globalStats: MetricsJson | null): Promise<void> {
+        // stop() gives up on a slow push, and the client may be closed by now.
+        if (this.stopped) return;
+
         try {
             const threshold = STALE_THRESHOLD_MULTIPLIER * this.options.pushIntervalMs;
 
@@ -569,7 +593,10 @@ export class MetricsCollector {
 
             await this.globalsCollection.updateOne({ _id: REGISTRY_DOC_ID }, pipeline, { upsert: true });
         } catch (e) {
-            this.onError(e as Error);
+            const closedWhileStopping = !this.pushInterval && isClientClosedError(e);
+            if (!this.stopped && !closedWhileStopping) {
+                this.onError(e as Error);
+            }
         }
     }
 

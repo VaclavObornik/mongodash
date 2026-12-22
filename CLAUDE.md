@@ -101,6 +101,7 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    the stop itself and must not touch the components of a newer run. A
    failed `start()` stops itself, so that the next `start()` begins again.
    A stopped `start()` resolves, even if its abandoned work fails later.
+   The metrics collector stops last: running handlers still record metrics.
 
 ## Public API surface
 

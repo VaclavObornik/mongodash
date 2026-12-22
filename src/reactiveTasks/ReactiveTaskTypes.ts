@@ -402,7 +402,7 @@ export const CODE_REACTIVE_TASK_DEFER_IGNORED = 'reactiveTaskDeferIgnored';
  * same condition as a MongoError with a "Topology is closed" message.
  */
 export function isClientClosedError(error: unknown): boolean {
-    return error instanceof Error && (error.name === 'MongoClientClosedError' || /topology is closed/i.test(error.message));
+    return error instanceof Error && (['MongoClientClosedError', 'MongoNotConnectedError'].includes(error.name) || /topology is closed/i.test(error.message));
 }
 
 export const CODE_REACTIVE_TASK_PLANNER_STARTED = 'reactiveTaskPlannerStarted';
