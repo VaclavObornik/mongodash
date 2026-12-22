@@ -159,14 +159,49 @@ otherwise.
 
 ## Driver compatibility
 
-- Supported drivers are 4.1 to 8.x; `test-matrix.json` drives the CI matrix
-  (`exclude` keeps driver 8 off Node 20, which it does not support).
+- Supported drivers are 4.1 to 8.x; see "CI matrix" below for what is tested.
 - Version differences live in `src/mongoCompatibility.ts`. Do not import
   `bson` directly and do not call `Long` methods on a `Timestamp`: bson 8
   rejects objects of another bson major and its `Timestamp` is not a `Long`.
 - Jest runs with `diagnostics: false`, so tests are not type-checked;
   `npm run test:ts` is. The source does not type-check against driver 4.1
   (runtime only is covered there).
+
+### CI matrix (`test-matrix.json`)
+
+Each entry in the `include` list is one CI job. The list is not a full cross
+product on purpose. In the CI history, a real break hit either every job or
+all jobs of one version (one driver line, or Node 20), never one exact pair.
+So each version must meet the partners that can break it, not every partner:
+
+- **Drivers that still get releases (6.x and newer)** run once with each Node
+  version they support (driver 8 does not support Node 20), and with the
+  oldest and the newest server.
+- **Drivers without new releases (5.x and the oldest supported one)** run once,
+  with the newest Node and server. Only something newer can break them. 5.x
+  also stands in for 4.9 to 4.17 at run time: they take the same paths in
+  `mongoCompatibility.ts`.
+- **The middle server (8)** runs with the two most used drivers. The drivers
+  do not treat servers 7, 8 and 9 differently.
+- **Node and the server** never talk to each other directly, so their pairs
+  carry no risk. Mix them, so that a Node 26 failure does not look like a
+  server 9 failure.
+
+When versions change:
+
+- New driver major: add its jobs by the first rule. Move a line to the second
+  rule when its releases stop.
+- New server or Node major: put it in the jobs that use the newest one now,
+  then check that the version it replaced still has at least two jobs.
+- New oldest driver: change the one `4.1` entry and run that job locally
+  first. `dashboardBuild.test.ts` type-checks part of `src/` against the
+  driver's types, so a driver can fail there although it works at run time.
+
+Required checks must point at the `engines-matrix` job, not at single matrix
+jobs: its name stays the same when the list changes.
+
+`npm run test:matrix -- --list` prints the jobs. The same command with
+`--node`, `--mongo` or `--driver` runs one of them locally in Docker.
 
 ## Testing conventions
 
