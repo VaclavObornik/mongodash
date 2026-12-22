@@ -58,7 +58,7 @@ await mongodash.init({
 
 ### How Fresh the Metrics Are
 
-This applies to the `'cluster'` mode. Each instance saves its metrics to the database every `pushIntervalMs`, and the instance that answers the scrape adds them up.
+This applies to the `'cluster'` mode. Each instance saves its metrics to the database every `pushIntervalMs`, and the instance that answers the scrape adds them up. If a save takes longer than the interval, the instance skips the next saves until it is done.
 
 - **Counters and durations**: The values of the other instances can be up to one `pushIntervalMs` old. A stopped instance stays in the sums for 20 intervals (20 minutes by default). Then its values are dropped and the sums go down. Prometheus reads this as a counter reset, so `rate()` can show a short spike.
 - **Queue depth, lag and last reconciliation**: The leader measures these. If the leader answers the scrape, the values are fresh. If another instance answers, you get the last values the leader saved.
