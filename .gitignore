@@ -17,3 +17,6 @@ docs/.vitepress/cache
 
 # Claude Code worktree scratch space
 .claude/worktrees
+
+# TypeScript incremental build cache
+dashboard/*.tsbuildinfo
