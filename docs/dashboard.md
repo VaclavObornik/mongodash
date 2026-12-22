@@ -26,12 +26,14 @@ The dashboard features a clean, responsive UI with two main sections:
 Displays a paginated list of all reactive tasks.
 - **Filters**: Filter tasks by Name, Status (e.g., `failed`, `pending`), Error Message, and **Source Document ID**.
     - **URL Sync**: All filters are automatically synchronized with the URL query parameters, making it easy to share specific views (e.g., "Show me all failed email tasks").
+    - **Error Message** is a plain text search. It ignores case and does not accept regular expressions.
 - **Source Doc ID Filter**: A smart search that accepts exact strings, ObjectIDs, or numbers to find tasks related to a specific source document.
 - **Bulk Actions**:
     - **Retry Matching**: A button to retry all tasks that match the current filters.
 
 ### 3. Cron Tasks View
 Displays a list of all registered cron tasks.
+- **Search**: Filter tasks by ID. This is a plain text search. It ignores case and does not accept regular expressions.
 - **Status**: Shows the next scheduled run time (relative time) and the last execution status.
 - **Actions**:
     - **Trigger Now**: A button to immediately execute a cron task, regardless of its schedule.
@@ -96,6 +98,10 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(3000);
 ```
+
+### API Errors
+
+When a request is not valid, the dashboard API answers with a `4xx` status and a message that says what is wrong. For any other error it answers `500` with the message `Internal server error`. The original error goes to your [`onError`](./error-handling.md#onerror) handler.
 
 ## Manual Triggering & Retries
 
