@@ -149,6 +149,17 @@ Needs both the `./testing` export block and the `typesVersions` fallback
 for Node10. Attw runs in `npm run test:exports` and will fail CI
 otherwise.
 
+## Driver compatibility
+
+- Supported drivers are 4.1 to 8.x; `test-matrix.json` drives the CI matrix
+  (`exclude` keeps driver 8 off Node 20, which it does not support).
+- Version differences live in `src/mongoCompatibility.ts`. Do not import
+  `bson` directly and do not call `Long` methods on a `Timestamp`: bson 8
+  rejects objects of another bson major and its `Timestamp` is not a `Long`.
+- Jest runs with `diagnostics: false`, so tests are not type-checked;
+  `npm run test:ts` is. The source does not type-check against driver 4.1
+  (runtime only is covered there).
+
 ## Testing conventions
 
 - `test/**/*.ts` is picked up by regex; `testHelpers.ts` /
@@ -213,13 +224,12 @@ and needs analysis.
 ## Release pipeline
 
 - Merge to `master` triggers `.github/workflows/release.yml`.
-- Uses `JS-DevTools/npm-publish@v1` — expects `NPM_TOKEN` secret.
+- Uses `JS-DevTools/npm-publish@v4` — expects `NPM_TOKEN` secret. It
+  publishes only when the `package.json` version is not on npm yet.
 - **Must be Automation token type** (not "Publish" or granular without
   bypass-2FA). Otherwise fails with `EOTP`.
 - If the npmjs profile is on "strict 2FA" mode, even Automation tokens
   fail — user has to switch to "Auth only" mode in npm settings.
-- `semantic-release` dependency is installed but not the actual release
-  mechanism; the workflow publishes directly.
 
 ## Review / CI workflow cheatsheet
 

@@ -1,3 +1,23 @@
+## [2.9.3](https://github.com/VaclavObornik/mongodash/compare/v2.9.2...v2.9.3) (2026-12-22)
+
+MongoDB driver 8 support.
+
+- **Reactive tasks did not run on `mongodb` 8.** Every change event threw
+  `TypeError: change.clusterTime.getHighBits is not a function`, because the
+  `Timestamp` of bson 8 no longer extends `Long`. The peer range is `>=4`, so a
+  fresh install already resolves to driver 8. Cron tasks, locks and
+  transactions were not affected. Drivers 4.1 to 7.x behave as before.
+- **`BSONVersionError` when the app has its own `bson` of another major.** The
+  planner used the top-level `bson` package to serialise document ids. It now
+  uses the copy that ships with the installed driver.
+- Driver 8 needs Node.js 22.24 or newer. Mongodash itself still runs on
+  Node.js 20 with drivers 4.1 to 7.x.
+- CI now tests Node.js 20, 24 and 26, MongoDB server 7, 8 and 9, and drivers
+  4.1, 6.x, 7.x and 8.x.
+- Dev toolchain: removed the unused `coveralls` and `semantic-release`
+  packages, replaced `npm-run-all` with `npm-run-all2`, and refreshed the rest.
+  `npm audit` is clean. Runtime dependencies and peer ranges are unchanged.
+
 ## [2.9.2](https://github.com/VaclavObornik/mongodash/compare/v2.9.1...v2.9.2) (2026-08-20)
 
 Security patch ([#486](https://github.com/VaclavObornik/mongodash/pull/486)).

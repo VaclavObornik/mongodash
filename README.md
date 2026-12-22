@@ -21,8 +21,8 @@ npm install mongodash
 
 Requirements:
 - MongoDB server 7, 8 or 9. Reactive tasks and `withTransaction` need a replica set or a sharded cluster.
-- MongoDB Node.js driver 4.1 or newer (tested with 4.1, 6.x and 7.x).
-- Node.js 20 or newer.
+- MongoDB Node.js driver 4.1 or newer (tested with 4.1, 6.x, 7.x and 8.x). Driver 8 needs mongodash 2.9.3 or newer.
+- Node.js 20 or newer. Driver 8 itself needs Node.js 22.24 or newer.
 
 Initialization
 ```typescript
@@ -213,11 +213,17 @@ docker exec mongodash-test-mongo mongosh --quiet --eval \
 Then run the suite:
 
 ```bash
-MONGODB_URI='mongodb://127.0.0.1:27017/mongodashTesting?replicaSet=rs0' \
-    npm test
+npm test
 ```
 
-Override `MONGODB_URI` to point at any replica set you already have.
+By default the tests connect to `127.0.0.1:27017` and every Jest worker uses
+its own database. To use another replica set, set `MONGODB_URI`. All workers
+then share that one database, so run Jest serially:
+
+```bash
+MONGODB_URI='mongodb://127.0.0.1:27017/mongodashTesting?replicaSet=rs0' \
+    npm run test:simple -- --runInBand
+```
 
 ### Useful scripts
 
