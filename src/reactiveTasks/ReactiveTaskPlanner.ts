@@ -375,10 +375,26 @@ export class ReactiveTaskPlanner {
         if (this.streamFailuresInARow === 1 || this.reportedFailureCauses.has(cause)) return;
         this.reportedFailureCauses.add(cause);
         this.onError(
-            Object.assign(new Error(`The change stream keeps failing, so reactive tasks do not see new changes. Original error: ${error.message}`), {
-                cause: error,
-            }),
+            Object.assign(
+                new Error(
+                    `The change stream keeps failing, so reactive tasks do not see new changes. Original error: ${error.message}` +
+                        this.describeSuspectedFilters(error.message),
+                ),
+                { cause: error },
+            ),
         );
+    }
+
+    /** The server names the operator that failed, but not the task. */
+    private describeSuspectedFilters(message: string): string {
+        // Such a message repeats the whole pipeline, with the operators of every task.
+        if (message.includes('$changeStream')) return '';
+        const operators = message.match(/\$[a-z]\w*/gi) ?? [];
+        const tasks = this.registry.getAllTasks().filter(({ filter }) => {
+            const text = stringify(filter ?? {});
+            return operators.some((operator) => text.includes(`"${operator}":`));
+        });
+        return tasks.length > 0 ? ` (used in the filter of: ${tasks.map(({ task }) => task).join(', ')})` : '';
     }
 
     private async stopChangeStream(): Promise<void> {

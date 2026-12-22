@@ -128,4 +128,43 @@ describe('Reactive Tasks - filters that need a field, on events without the docu
         expect(openedStreams()).toBe(1);
         expect(errors).toEqual([]);
     });
+
+    describe('when the stream fails on a filter', () => {
+        const STOPPED = 'The change stream keeps failing';
+
+        beforeEach(async () => {
+            await register('sourceDocumentDeleted');
+            await instance.mongodash.reactiveTask({
+                collection: 'streamFilterOther',
+                task: 'otherTask',
+                filter: { $eq: ['$status', 'active'] },
+                handler: async () => undefined,
+            });
+        });
+
+        it('names the task that uses the failed operator', async () => {
+            await instance.mongodash.startReactiveTasks();
+
+            await source.insertOne({ _id: 'without tags' });
+
+            await waitUntil(() => errors.length > 0, { timeoutMs: 15000, message: 'the failure was reported' });
+            expect(errors[0].message).toContain(STOPPED);
+            expect(errors[0].message).toContain('$size');
+            expect(errors[0].message).toContain('(used in the filter of: streamFilterTask)');
+        });
+
+        it('blames no task for a message with the whole pipeline', async () => {
+            const stream = instance.mongodash.getMongoClient().db().watch();
+            await stream.close();
+            const message =
+                'not authorized to execute command { pipeline: [ { $changeStream: {} }, { $match: { $expr: { $gt: [ { $size: "$tags" }, 0 ] } } } ] }';
+            sandbox.stub(Object.getPrototypeOf(stream), 'next').rejects(Object.assign(new Error(message), { code: 13 }));
+
+            await instance.mongodash.startReactiveTasks();
+
+            await waitUntil(() => errors.length > 0, { timeoutMs: 15000, message: 'the failure was reported' });
+            expect(errors[0].message).toContain(STOPPED);
+            expect(errors[0].message).not.toContain('used in the filter of');
+        });
+    });
 });
