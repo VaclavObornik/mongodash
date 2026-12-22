@@ -323,7 +323,8 @@ export class ReactiveTaskPlanner {
                 this.callbacks.onStreamError();
             }
             if (closesInARow === MAX_CLOSES_IN_A_ROW) {
-                this.handleStreamFailure(new Error('The change stream is interrupted every time it is resumed.'));
+                this.reportStreamFailure(new Error('The change stream is interrupted every time it is resumed.'));
+                this.callbacks.onRequestRestart?.();
             }
         });
         stream.on('resumeTokenChanged', () => {
@@ -357,14 +358,13 @@ export class ReactiveTaskPlanner {
         }
     }
 
-    private handleStreamFailure(error: Error): void {
+    private reportStreamFailure(error: Error): void {
         this.onInfo({
             message: `Change Stream error: ${error.message}`,
             code: CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
             error: error.message,
         });
         this.reportRepeatedFailure(error);
-        this.callbacks.onRequestRestart?.();
     }
 
     /** A single failure usually ends with the restart, so only a repeated one is an error. Each cause is reported once until the stream works again. */
@@ -706,8 +706,14 @@ export class ReactiveTaskPlanner {
     }
 
     private async handleStreamError(error: MongoError): Promise<void> {
+        const run = this.currentRun;
         if (!RESUME_POINT_LOST_CODES.includes(error.code) || !this.streamProgress.hasPosition) {
-            this.handleStreamFailure(error);
+            this.reportStreamFailure(error);
+            // The restart stops a running scan, which does not need the stream: when it never opens, the scan is all that works.
+            await waitForInFlight(this.backgroundWork);
+            if (!run.stopped) {
+                this.callbacks.onRequestRestart?.();
+            }
             return;
         }
 
@@ -716,7 +722,6 @@ export class ReactiveTaskPlanner {
             this.onError(new Error(`Critical error: Oplog history lost (ChangeStreamHistoryLost). Resetting Resume Token. Original error: ${error.message}`));
         }
 
-        const run = this.currentRun;
         // Before the reset: the last flush saves a token, and a running scan saves its checkpoint.
         await this.stopChangeStream().catch((closeError) => this.onError(closeError as Error));
         this.runInBackground(

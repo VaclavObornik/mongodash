@@ -205,6 +205,31 @@ describe('Reactive Tasks - failures of the change stream', () => {
             expect(errorMessages().slice(2)).toEqual([expect.stringContaining('$noSuchStage')]);
         });
 
+        it('still handles the documents that exist at the start', async () => {
+            await source.insertOne({ _id: 'existing' });
+            wrapNext = () => Promise.reject(new Error('not authorized'));
+
+            await instance.mongodash.startReactiveTasks();
+
+            await waitUntil(() => handled.has('existing'), { timeoutMs: 15000, message: 'the existing document was handled' });
+            await waitUntil(() => errors.length > 0, { timeoutMs: 15000, message: 'the failure was reported' });
+            expect(errorMessages()).toEqual([expect.stringContaining('not authorized')]);
+        });
+
+        it('does not wait long for a running scan before it restarts', async () => {
+            const gate = createGate();
+            const { ReactiveTaskReconciler } = require('../../src/reactiveTasks/ReactiveTaskReconciler');
+            sandbox.stub(ReactiveTaskReconciler.prototype, 'reconcile').callsFake(() => gate.pass());
+            wrapNext = () => Promise.reject(new Error('read failed'));
+
+            const starting = instance.mongodash.startReactiveTasks();
+            await gate.reached;
+            await waitUntil(() => countMessage('Reactive task planner started.') >= 2, { timeoutMs: 15000, message: 'the planner started again' });
+
+            gate.open();
+            await starting;
+        });
+
         it('stops resuming a stream that is interrupted every time', async () => {
             await startAndHandleOne();
 
