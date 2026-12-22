@@ -2,11 +2,15 @@ import { IncomingMessage, ServerResponse } from 'http';
 import { getNewInstance } from '../testHelpers';
 
 // Mock fs only
-jest.mock('fs', () => ({
-    existsSync: jest.fn(),
-    statSync: jest.fn(),
-    createReadStream: jest.fn(),
-}));
+jest.mock('fs', () => {
+    const existsSync = jest.fn();
+    const statSync = jest.fn();
+    const stat = async (file: string) => {
+        if (!existsSync(file)) throw new Error('ENOENT');
+        return statSync(file);
+    };
+    return { existsSync, statSync, promises: { stat }, createReadStream: jest.fn() };
+});
 
 describe('serveDashboard Integration Tests', () => {
     let instance: ReturnType<typeof getNewInstance>;
