@@ -4,6 +4,7 @@
 import { Collection, MongoError, ObjectId } from 'mongodb';
 import { createContinuousLock } from './createContinuousLock';
 import { getCollection } from './getCollection';
+import { onError } from './OnError';
 
 // const debug = _debug('mongodash:withLock');
 
@@ -133,20 +134,10 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
 
     const stopContinuousLock = createContinuousLock(collection, stringKey, expirationKey, expireIn);
 
-    const cleanUp = () => Promise.all([stopContinuousLock(), releaseLock()]);
-
-    let value: T;
-    let err: Error;
     try {
-        value = await callback();
-    } catch (error) {
-        err = error as Error;
+        return await callback();
+    } finally {
+        // The callback decides the outcome. A lock that could not be released expires on its own.
+        await Promise.all([stopContinuousLock(), releaseLock()]).catch(onError);
     }
-
-    await cleanUp();
-    if (err!) {
-        throw err;
-    }
-
-    return value!;
 }

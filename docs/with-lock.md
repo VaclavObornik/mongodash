@@ -35,6 +35,8 @@ The key is always converted to a string internally, so `100` and `"100"` are con
 
 The lock is acquired for an amount of time (see expireIn option). If the callback lasts too long, the lock is prolonged automatically.
 
+The result of `withLock` is always the result of the callback: its value, or the error it threw. If the lock cannot be released afterwards, the problem goes to [`onError`](./error-handling.md#onerror), and the lock ends on its own when it expires. Until then, nobody else can get it.
+
 ## Usable even in scalable (multi-instance) applications
 
 Usable even in scalable (multi-instance) applications thanks to lock registration in MongoDB.
