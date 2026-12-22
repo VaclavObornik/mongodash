@@ -7,7 +7,8 @@
             "es2020"
         ],
         "strict": true,
-        "sourceMap": true,
+        // The sources are not in the package, so maps in dist would point nowhere.
+        "sourceMap": false,
         "declaration": true,
         "allowSyntheticDefaultImports": true,
         // TS 6.0 flipped esModuleInterop's default; keep the legacy value so the
