@@ -1,4 +1,4 @@
-import { ObjectId } from 'mongodb';
+import { ObjectId, Timestamp } from 'mongodb';
 import { ReactiveTaskPlanner } from '../../src/reactiveTasks/ReactiveTaskPlanner';
 import { ReactiveTaskRegistry } from '../../src/reactiveTasks/ReactiveTaskRegistry';
 
@@ -64,7 +64,7 @@ describe('ReactiveTaskPlanner Adaptive Batching', () => {
             operationType: 'insert',
             ns: { db: 'test', coll: 'source' },
             documentKey: { _id: new ObjectId() },
-            clusterTime: { getHighBits: () => 123 },
+            clusterTime: new Timestamp({ t: 123, i: 1 }),
         };
     }
 

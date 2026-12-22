@@ -1,4 +1,3 @@
-import { EJSON } from 'bson';
 import * as _debug from 'debug';
 import {
     ChangeStream,
@@ -12,6 +11,7 @@ import {
 } from 'mongodb';
 import { getMongoClient } from '../getMongoClient';
 import { GlobalsCollection } from '../globalsCollection';
+import { EJSON, getTimestampSeconds } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { prefixFilterKeys } from '../prefixFilterKeys';
@@ -26,8 +26,8 @@ import {
     CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
     EvolutionConfig,
     MetaDocument,
-    ReactiveTaskInternal,
     REACTIVE_TASK_META_DOC_ID,
+    ReactiveTaskInternal,
 } from './ReactiveTaskTypes';
 import stringify = require('fast-json-stable-stringify');
 
@@ -353,9 +353,7 @@ export class ReactiveTaskPlanner {
         }
 
         if (change.clusterTime) {
-            // clusterTime is a BSON Timestamp.
-            // .getHighBits() returns the seconds since epoch.
-            this.lastClusterTime = change.clusterTime.getHighBits();
+            this.lastClusterTime = getTimestampSeconds(change.clusterTime);
         }
 
         // Key by collection + document id. Keying by _id alone collapses two
