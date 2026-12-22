@@ -3,7 +3,7 @@ import { onError } from './OnError';
 
 type StopContinuousLock = () => Promise<void>;
 
-export interface CreateContinuousLockOptions {
+export interface CreateContinuousLockOptions<DocumentType> {
     /**
      * Initial value of the lock property written by whoever acquired the lock.
      * When provided, every renewal becomes a compare-and-swap: the update only
@@ -14,8 +14,14 @@ export interface CreateContinuousLockOptions {
      */
     expectedInitialValue?: unknown;
     /**
-     * Invoked once when CAS detects we no longer own the lock. Only fires when
-     * `expectedInitialValue` is set. Renewals stop after this callback.
+     * Matches the document only while the caller owns the lock. When provided,
+     * renewals stop, and `onLockLost` is invoked, once it no longer matches.
+     */
+    ownerFilter?: Filter<DocumentType>;
+    /**
+     * Invoked once when a renewal finds that we no longer own the lock. Only
+     * fires with `expectedInitialValue` or `ownerFilter`. Renewals stop after
+     * this callback.
      */
     onLockLost?: () => void;
 }
@@ -25,7 +31,7 @@ export function createContinuousLock<DocumentType extends { _id: string | Object
     documentId: DocumentType['_id'],
     lockProperty: keyof DocumentType,
     lockTime: number,
-    options?: CreateContinuousLockOptions,
+    options?: CreateContinuousLockOptions<DocumentType>,
 ): StopContinuousLock {
     let taskInProgress = true;
     let prolongLockTimeoutId: ReturnType<typeof setTimeout> | null = null;
@@ -42,15 +48,17 @@ export function createContinuousLock<DocumentType extends { _id: string | Object
                 try {
                     if (!taskInProgress) return;
                     const newValue = new Date(Date.now() + lockTime);
-                    const filter: Filter<DocumentType> = (
-                        casEnabled ? { _id: documentId, [lockProperty]: expectedValue as never } : { _id: documentId }
-                    ) as Filter<DocumentType>;
+                    const filter = {
+                        ...options?.ownerFilter,
+                        _id: documentId,
+                        ...(casEnabled && { [lockProperty]: expectedValue }),
+                    } as Filter<DocumentType>;
 
                     const result = await collection.updateOne(filter, {
                         $set: { [lockProperty]: newValue },
                     } as UpdateFilter<DocumentType>);
 
-                    if (casEnabled && result.matchedCount === 0) {
+                    if ((casEnabled || options?.ownerFilter) && result.matchedCount === 0) {
                         taskInProgress = false;
                         if (!lockLostNotified) {
                             lockLostNotified = true;

@@ -70,9 +70,10 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
 
 3. **`createContinuousLock` CAS mode** uses `expectedInitialValue` +
    `onLockLost`. Worker passes `taskRecord.nextRunAt`; CAS detects
-   another worker stealing the visibility lock. **Without CAS the default
-   behavior is unchanged** — other callers (cronTasks, withLock) pass no
-   options and get the legacy unconditional-update semantics.
+   another worker stealing the visibility lock. Cron passes `ownerFilter`
+   instead (invariant 8). **Without these options the default behavior is
+   unchanged** — withLock passes none and gets the legacy
+   unconditional-update semantics.
 
 4. **`finalizeTask` CAS on `startedAt`** — returns `boolean` (`matchedCount > 0`).
    The worker treats `false` as a silent lock loss: bumps
@@ -103,6 +104,13 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    A stopped `start()` resolves, even if its abandoned work fails later.
    The metrics collector stops after the workers: running handlers still
    record metrics.
+
+8. **A cron run owns its task only while its entry is the first one in
+   `runLog`.** Every claim puts its entry first, so the renewal, the finish
+   and the revert filter by `runLog.0.startedAt` (`getOwnRunFilter`) and
+   change nothing once another instance took the task over. Instances with
+   2.10.5 add the entry too, so their takeover is noticed as well; a separate
+   token field would miss it.
 
 ## Public API surface
 
