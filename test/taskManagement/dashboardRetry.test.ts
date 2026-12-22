@@ -1,7 +1,7 @@
 import { createServer, Server } from 'http';
 import { AddressInfo } from 'net';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
-import { canMountDashboard, mountDashboard, vue } from '../testHelpersDashboard';
+import { canMountDashboard, mountDashboard } from '../testHelpersDashboard';
 
 const all = ['charge/p1', 'charge/p2', 'charge/p3', 'charge/p4', 'crm/o1', 'crm/o2', 'crm/o3', 'email/o1', 'email/o2', 'email/o3'];
 const failed = ['charge/p1', 'crm/o1', 'email/o1'];
@@ -267,7 +267,7 @@ describe('retry of reactive tasks from the dashboard', () => {
             };
             const dashboard = await mountDashboard({
                 url,
-                modules: { '../store': { refreshState: { trigger: vue.ref(0) } } },
+                modules: {},
                 globals: {
                     window: { location: { pathname: '/dashboard' } },
                     fetch: dashboardFetch,
