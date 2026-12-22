@@ -256,10 +256,10 @@ export class ReactiveTaskScheduler {
         try {
             await run.launching;
         } catch (error) {
-            // A stopped run is already torn down, and stop() could hit a newer one.
-            if (!run.stopped) {
-                await this.stop().catch((stopError) => onError(stopError as Error));
-            }
+            // A stopped run is already torn down: its abandoned work may fail late, and stop() could hit a newer run.
+            if (run.stopped) return;
+
+            await this.stop().catch((stopError) => onError(stopError as Error));
             throw error;
         } finally {
             run.launching = null;

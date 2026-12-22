@@ -422,6 +422,20 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             expect(errors).toEqual([]);
         });
 
+        it('does not reject a stopped start when its replica set check fails on the closed client', async () => {
+            const gate = createGate();
+            holdPoints['the replica set check'](gate);
+            const starting = instance.mongodash.startReactiveTasks();
+            await gate.reached;
+
+            await instance.mongodash.stopReactiveTasks();
+            await instance.mongodash.getMongoClient().close();
+            gate.open();
+
+            await expect(starting).resolves.toBeUndefined();
+            expect(errors).toEqual([]);
+        });
+
         it('leaves nothing running when the last step fails', async () => {
             sandbox.stub(scheduler.concurrentRunner, 'start').onFirstCall().throws(new Error('workers failed')).callThrough();
 
@@ -441,7 +455,7 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             await instance.mongodash.startReactiveTasks();
 
             gate.fail(new Error('late failure'));
-            await expect(starting).rejects.toThrow('late failure');
+            await expect(starting).resolves.toBeUndefined();
 
             await expectRunningOnce();
             await expectHandles('after the late failure');
