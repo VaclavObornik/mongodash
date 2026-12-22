@@ -13,6 +13,14 @@ type Page = { limit: number; skip: number; sortField: keyof ReactiveTaskRecord; 
 /** `NaN` means 0, because `find()` reads it so and callers rely on it for a missing query parameter. */
 const toPageNumber = (value: number): number => Math.trunc(Math.min(Number(value), Number.MAX_SAFE_INTEGER)) || 0;
 
+/** The driver accepts these forms in a `find()`, but an aggregation takes only 1 and -1. */
+function toDirection(direction: unknown): 1 | -1 {
+    const name = String(direction).toLowerCase();
+    if (['1', 'asc', 'ascending'].includes(name)) return 1;
+    if (['-1', 'desc', 'descending'].includes(name)) return -1;
+    throw clientError(400, `Invalid sort direction: ${JSON.stringify(direction)}`);
+}
+
 /** Many records share one value, such as `nextRunAt: null`. MongoDB may order those differently for each page. */
 const withTieBreaker = (field: string, direction: 1 | -1): Record<string, 1 | -1> => (field === '_id' ? { _id: direction } : { [field]: direction, _id: 1 });
 
@@ -25,7 +33,7 @@ export class ReactiveTaskManager {
         const offset = toPageNumber(pagination.skip ?? 0);
         if (offset < 0) throw clientError(400, 'skip must not be negative');
         const sortField = pagination.sort?.field ?? 'nextRunAt';
-        const sort = withTieBreaker(sortField, pagination.sort?.direction ?? 1);
+        const sort = withTieBreaker(sortField, toDirection(pagination.sort?.direction ?? 1));
 
         const groups = await this.resolveCollectionsAndQueries(query, 'getTasks');
         const [items, ...totals] = await Promise.all([

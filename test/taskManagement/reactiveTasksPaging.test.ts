@@ -91,6 +91,30 @@ describe('paging of getReactiveTasks', () => {
             expect(total).toBe(count);
         });
 
+        it.each([
+            [1, 1],
+            ['1', 1],
+            ['asc', 1],
+            ['ASC', 1],
+            ['ascending', 1],
+            [undefined, 1],
+            [null, 1],
+            [-1, -1],
+            ['-1', -1],
+            ['desc', -1],
+            ['Desc', -1],
+            ['descending', -1],
+        ])('sorts by the direction %p', async (direction: any, expected) => {
+            const { items } = await list({ limit: 0, sort: { field: 'sourceDocId', direction } });
+            const ascending = ids(items).sort();
+            expect(items).toHaveLength(count);
+            expect(ids(items)).toEqual(expected === 1 ? ascending : ascending.reverse());
+        });
+
+        it.each(['down', 0, 2, true, {}])('refuses the sort direction %p', async (direction: any) => {
+            await expect(list({ sort: { field: 'sourceDocId', direction } })).rejects.toThrow(/invalid sort direction/i);
+        });
+
         it.each([{ skip: -1 }, { limit: 5, skip: -5 }])('refuses %p', async (pagination) => {
             await expect(list(pagination)).rejects.toThrow('skip must not be negative');
         });
