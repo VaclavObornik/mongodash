@@ -1,3 +1,42 @@
+## [2.10.8](https://github.com/VaclavObornik/mongodash/compare/v2.10.7...v2.10.8) (2026-12-22)
+
+Reactive task correctness fixes ([#530](https://github.com/VaclavObornik/mongodash/pull/530)).
+
+- **Reactive tasks skipped documents with a value that starts with `$`** (for
+  example a price `$10`) when the handler called `getDocument()`. The task was
+  marked as completed although the handler had not got its document. By default
+  all fields are watched. Tasks skipped earlier stay completed; to run them
+  again, use `retryReactiveTasks`.
+- **Reactive tasks with a dot in the name (`orders.sync`) were treated as new on
+  every planner start**: the collection was scanned again, and `reprocess_all`
+  / `reprocess_failed` ran finished tasks again. The stored state is now kept,
+  also across the upgrade. Until all instances are upgraded, old ones still
+  repeat the work. Task names that start with `$`, or that start or end with a
+  dot, now work, and so do `orders` and `orders.sync` in one app.
+- A handler error with a message that starts with `$` lost its text, or the
+  task ran again and again without ever being marked as `failed`.
+- A reactive task whose handler rejected without an error (for example
+  `Promise.reject()`) was marked as completed. It is now retried and then
+  marked as `failed`, like after any other error.
+- A task filter with `$literal` now also works for live changes.
+- When a reconciliation was interrupted and the task's `filter` or
+  `watchProjection` changed before the next start, earlier documents could be
+  missed. The scan now starts from the beginning. If the process stopped while
+  the changed setting was being stored, the scan could be lost; it now runs on
+  the next start. An interrupted reconciliation of a collection with a dot in
+  its name continues where it stopped.
+- `resetRetriesOnDataChange: false` now really keeps the attempt count when the
+  document changes.
+- `withTransaction` no longer throws after a successful commit when a
+  post-commit hook throws. The error goes to `onError` and the other hooks run.
+  Hooks no longer run when the callback aborted the transaction.
+- `withLock` returns the result of your callback even if the lock cannot be
+  released, and throws the original error when it cannot get the lock. The
+  cleanup error goes to `onError`. A callback that rejects with an empty value
+  now rejects `withLock`.
+- `processInBatches` closes its cursor when a batch fails or `shouldStop` ends
+  the work.
+
 ## [2.10.7](https://github.com/VaclavObornik/mongodash/compare/v2.10.6...v2.10.7) (2026-12-22)
 
 Retry filter fixes ([#528](https://github.com/VaclavObornik/mongodash/pull/528)).
