@@ -709,15 +709,16 @@ export class ReactiveTaskPlanner {
             if (logicChanged) needsUpdate = true;
         }
 
+        // Before the config is stored: after a crash in between, the next start still sees the change.
+        if (tasksToReconcile.length > 0) {
+            await this.reconciler.markAsUnreconciled(tasksToReconcile);
+        }
+
         if (needsUpdate) {
             debug.enabled && debug(`[DEBUG] Updating meta doc with: `, JSON.stringify(update, null, 2));
             await this.globalsCollection.updateOne({ _id: this.metaDocId }, update, { upsert: true });
         } else {
             debug(`[DEBUG] No updates needed for meta doc.`);
-        }
-
-        if (tasksToReconcile.length > 0) {
-            await this.reconciler.markAsUnreconciled(tasksToReconcile);
         }
     }
 
