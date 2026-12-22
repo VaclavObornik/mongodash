@@ -75,10 +75,12 @@ describe('Reactive Tasks Reconciliation', () => {
 
         // 2. Create CHECKPOINT saying we finished up to ID 24 (processed 0..24, so 25 docs)
         // We expect resuming to process 25..49 (25 docs)
+        const { operationTime } = await instance.mongodash.getMongoClient().db().command({ hello: 1 });
         await globalsCollection.updateOne(
             { _id: REACTIVE_TASK_META_DOC_ID as any },
             {
                 $set: {
+                    'streamState.startOperationTime': operationTime,
                     [`tasks.${taskName}`]: { triggerConfig: { filter: {}, watchProjection: {} }, handlerVersion: 1 },
                     [`reconciliationState.${collection.collectionName}`]: {
                         lastId: 24,

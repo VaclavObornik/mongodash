@@ -163,8 +163,14 @@ describe('Reactive tasks - names with special characters in the meta document', 
                 createdAt: new Date(),
                 updatedAt: new Date(),
             });
+            const { operationTime } = await db.command({ hello: 1 });
             await updateMetaDocument({
-                $set: { [`tasks.${task}.triggerConfig`]: stored, [`tasks.${task}.handlerVersion`]: handlerVersion, [`reconciliation.${task}`]: true },
+                $set: {
+                    [`tasks.${task}.triggerConfig`]: stored,
+                    [`tasks.${task}.handlerVersion`]: handlerVersion,
+                    [`reconciliation.${task}`]: true,
+                    'streamState.startOperationTime': operationTime,
+                },
             });
         }
 

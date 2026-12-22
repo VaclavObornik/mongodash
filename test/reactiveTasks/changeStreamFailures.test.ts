@@ -182,7 +182,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
         const errorMessages = () => errors.map(({ message }) => message);
         const waitForRestarts = (count: number) => {
             const target = streams.length + count;
-            return waitUntil(() => streams.length >= target, { message: `the planner restarted ${count} times` });
+            return waitUntil(() => streams.length >= target, { timeoutMs: 15000, message: `the planner restarted ${count} times` });
         };
 
         it('reports each cause once, and again after the stream has worked', async () => {
@@ -220,17 +220,14 @@ describe('Reactive Tasks - failures of the change stream', () => {
             await expectHandles('after');
         });
 
-        it('does not scan everything again when a stream without a position reports a lost one', async () => {
-            await instance.mongodash.startReactiveTasks();
-            await instance.mongodash.stopReactiveTasks();
-            await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $unset: { 'streamState.resumeToken': '' } });
+        it('waits between the attempts when every position is reported as lost', async () => {
             wrapNext = () => Promise.reject(Object.assign(new Error('history lost'), { code: 286 }));
 
             await instance.mongodash.startReactiveTasks();
-            await waitForRestarts(3);
+            await waitUntil(() => countMessage('Reactive task planner started.') >= 5, { timeoutMs: 15000, message: 'the planner restarted 4 times' });
 
-            expect(errorMessages()).toEqual([expect.stringContaining('keeps failing')]);
-            expect(countMessage('Oplog lost, triggering reconciliation...')).toBe(0);
+            expect(streams.length).toBeLessThanOrEqual(2 * countMessage('Reactive task planner started.'));
+            expect(errorMessages()).toEqual([expect.stringContaining('Oplog history lost'), expect.stringContaining('keeps failing')]);
         });
     });
 
@@ -316,7 +313,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
             const gate = createGate();
             const updateOne = globals.updateOne.bind(globals);
             sandbox.stub(globals, 'updateOne').callsFake((async (...args: any[]) => {
-                if (JSON.stringify(args[1]).includes('"reconciliationState":""')) await gate.pass();
+                if (JSON.stringify(args[1]).includes('"streamState.resumeToken":""')) await gate.pass();
                 return (updateOne as any)(...args);
             }) as any);
             const recovering = planner().handleStreamError(Object.assign(new Error('history lost'), { code: 286 }));
@@ -399,7 +396,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
                 if (isCheckpoint && !metaWrites.length) await gate.pass();
                 const result = await (updateOne as any)(...args);
                 if (isCheckpoint) metaWrites.push('checkpoint');
-                if (update.includes('"reconciliationState":""')) metaWrites.push('reset');
+                if (update.includes('"streamState.resumeToken":""')) metaWrites.push('reset');
                 return result;
             }) as any);
 

@@ -1,4 +1,4 @@
-import { Collection, Document, Filter, FindOptions, ObjectId, ResumeToken, WithId } from 'mongodb';
+import { Collection, Document, Filter, FindOptions, ObjectId, ResumeToken, Timestamp, WithId } from 'mongodb';
 import type { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 
 /**
@@ -97,8 +97,10 @@ export interface MetaDocument {
     /** The last `runId` given to a starting instance. */
     leaderRunCounter?: number;
     streamState?: {
-        resumeToken: ResumeToken;
+        resumeToken?: ResumeToken;
         lastClusterTime?: Date;
+        /** Where the first stream started. The first saved token removes it. */
+        startOperationTime?: Timestamp;
     };
     reconciliation?: {
         [taskName: string]: boolean; // true if reconciled
