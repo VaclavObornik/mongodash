@@ -1,5 +1,6 @@
 import { Collection, Document } from 'mongodb';
-import { findInvalidExpressionError, normalizeTaskFilter } from '../../src/reactiveTasks/validateTaskFilter';
+import { createSandbox } from 'sinon';
+import { ExpressionCheckUnavailableError, findInvalidExpressionError, normalizeTaskFilter } from '../../src/reactiveTasks/validateTaskFilter';
 import { getNewInstance, waitUntil } from '../testHelpers';
 import { createPlanningProbe } from '../testHelpersReactive';
 
@@ -30,6 +31,7 @@ describe('reactiveTasks - filter validation', () => {
             ['a wrong number of arguments', { $eq: ['$a'] }, /exactly 2 arguments/],
             ['an unknown variable', { $eq: ['$$unknown', 1] }, /unknown/],
             ['an invalid field path', { 'a..b': 1 }, /FieldPath/],
+            ['a path that is too long only in the change stream', { [Array(199).fill('a').join('.')]: 1 }, /FieldPath is too long/],
             ['an operator inside a compared value', { a: [{ $gt: 1 }] }, /\$gt/],
             ['a flag that MongoDB does not know', { name: /x/g }, /flag in regex options: g/],
             ['an invalid regular expression', { name: { $regex: '(' } }, /Invalid Regex/],
@@ -73,6 +75,46 @@ describe('reactiveTasks - filter validation', () => {
 
             await waitUntil(() => processed.length === 1, { message: 'the healthy task ran' });
             expect(await refused).toMatch(/\$eqq/);
+        });
+
+        describe('registered without a connection to the database', () => {
+            const sandbox = createSandbox();
+            afterEach(() => sandbox.restore());
+
+            const registerOffline = async (filter: Document, task: string, handler?: any) => {
+                const source = instance.mongodash.getCollection(`${task}Source`);
+                sandbox.stub(source, 'aggregate').throws(Object.assign(new Error('connection closed'), { name: 'MongoNetworkError' }));
+                await register(filter, task, handler);
+                sandbox.restore();
+            };
+
+            it('refuses the filter at the start and runs the other tasks', async () => {
+                const errors: string[] = [];
+                instance.setOnError((error) => errors.push(error.message));
+                const processed: unknown[] = [];
+                await registerOffline({ $eqq: ['$a', 1] }, 'broken');
+                await registerOffline({ a: 1 }, 'healthy', async ({ docId }: { docId: unknown }) => {
+                    processed.push(docId);
+                });
+
+                await instance.mongodash.startReactiveTasks();
+                await instance.mongodash.getCollection<any>('healthySource').insertOne({ _id: 'doc', a: 1 });
+
+                await waitUntil(() => processed.length === 1, { message: 'the healthy task ran' });
+                expect(errors).toEqual([expect.stringMatching(/Task 'broken'.*\$eqq/)]);
+                expect(instance.mongodash._scheduler.getRegistry().getTask('broken')).toBeUndefined();
+            });
+
+            it('reports a mistake that 2.x has always accepted at the start', async () => {
+                const errors: string[] = [];
+                instance.setOnError((error) => errors.push(error.message));
+                await registerOffline({ $not: [{ a: 1 }, { b: 1 }] }, 'mistaken');
+                expect(errors).toEqual([]);
+
+                await instance.mongodash.startReactiveTasks();
+                expect(errors).toEqual([expect.stringMatching(/Task 'mistaken'.*Version 3\.0 will refuse it/)]);
+                expect(instance.mongodash._scheduler.getRegistry().getTask('mistaken')).toBeDefined();
+            });
         });
 
         it.each<[string, Document]>([
@@ -160,11 +202,11 @@ describe('reactiveTasks - filter validation', () => {
             expect((await findInvalidExpressionError(collection, { $eqq: 1 }))?.message).toBe('Unrecognized expression');
         });
 
-        it('ignores a server that refuses everything', async () => {
+        it('throws when the server refuses everything', async () => {
             const collection = collectionWith(() => {
                 throw serverError('not authorized');
             });
-            expect(await findInvalidExpressionError(collection, { $eq: [1, 1] })).toBeNull();
+            await expect(findInvalidExpressionError(collection, { $eq: [1, 1] })).rejects.toThrow(ExpressionCheckUnavailableError);
         });
 
         it('ignores an error that does not repeat', async () => {
@@ -176,14 +218,15 @@ describe('reactiveTasks - filter validation', () => {
             expect(await findInvalidExpressionError(collection, { $eq: [1, 1] })).toBeNull();
         });
 
-        it('does not ask again when the server is not reachable', async () => {
+        it.each([1, 3])('throws when the connection is lost at query %i', async (lostAt) => {
             let calls = 0;
             const collection = collectionWith(() => {
                 calls += 1;
-                throw Object.assign(new Error('connect ECONNREFUSED'), { name: 'MongoServerSelectionError' });
+                if (calls === lostAt) throw Object.assign(new Error('connect ECONNREFUSED'), { name: 'MongoServerSelectionError' });
+                if (calls !== 2) throw serverError('interrupted');
             });
-            expect(await findInvalidExpressionError(collection, { $eq: [1, 1] })).toBeNull();
-            expect(calls).toBe(1);
+            await expect(findInvalidExpressionError(collection, { $eq: [1, 1] })).rejects.toThrow(ExpressionCheckUnavailableError);
+            expect(calls).toBe(lostAt);
         });
 
         it('returns an error of the driver that cannot serialize the value', async () => {

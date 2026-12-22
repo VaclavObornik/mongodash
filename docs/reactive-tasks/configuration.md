@@ -29,6 +29,8 @@ you can use the following options:
 
 `reactiveTask` throws when a value would stop all the tasks, for example when the `filter` has a mistyped operator. An unknown option is ignored. [`onInfo`](../error-handling.md#oninfo) reports it once for each task, with the code `CODE_REACTIVE_TASK_UNKNOWN_OPTIONS`.
 
+MongoDB checks the `filter` and the `watchProjection` during the registration. If the database is not reachable at that moment, `startReactiveTasks()` runs the check. A task that fails it there is left out, the error goes to `onError`, and the other tasks start.
+
 ### Mistakes that are only reported
 
 Some mistakes break only the task that has them. Older versions accepted them without a word, so 2.x reports them through [`onError`](../error-handling.md#onerror) and keeps the behavior. **Version 3.0 will throw.**
