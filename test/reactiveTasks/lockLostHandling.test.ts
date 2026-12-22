@@ -1,6 +1,6 @@
 import { ObjectId } from 'mongodb';
 import { CODE_REACTIVE_TASK_LOCK_LOST } from '../../src';
-import { getNewInstance, wait } from '../testHelpers';
+import { getNewInstance, waitUntil } from '../testHelpers';
 
 /**
  * Covers the worker's reaction to losing its task lock mid-handler, added in
@@ -41,39 +41,34 @@ describe('ReactiveTaskWorker - lock lost handling', () => {
         const docId = new ObjectId();
 
         let inHandler = false;
-        let handlerReleased = false;
+        let releaseHandler!: () => void;
+        const handlerGate = new Promise<void>((resolve) => (releaseHandler = resolve));
         await instance.mongodash.reactiveTask({
             collection: COLLECTION,
             task: 'slow-task',
+            debounce: 0,
             handler: async () => {
                 inHandler = true;
-                // Busy-wait until the test tampers with the lock and gives us the go-ahead.
-                while (!handlerReleased) await wait(20);
+                await handlerGate;
             },
         });
 
         await source.insertOne({ _id: docId as never });
         await instance.mongodash.startReactiveTasks();
 
-        // Wait for the worker to claim the task.
-        for (let i = 0; i < 50 && !inHandler; i += 1) await wait(50);
-        expect(inHandler).toBe(true);
+        await waitUntil(() => inHandler, { message: 'the worker claimed the task' });
 
         // Simulate another worker stealing the lock by rewriting nextRunAt.
         // The original worker's CAS-based renewal should then fail.
         await tasks.updateOne({ sourceDocId: docId as never }, { $set: { nextRunAt: new Date(Date.now() + 60000) } });
 
-        // Wait long enough for the next renewal tick (lockTime/5 = 200ms).
-        await wait(400);
+        await waitUntil(() => onInfoCalls.some((c) => c.code === CODE_REACTIVE_TASK_LOCK_LOST), { message: 'the renewal detected the steal' });
 
-        // Release the handler - it has been running for a while now.
-        handlerReleased = true;
-
-        // Give the worker a chance to run through its post-handler branch.
-        await wait(300);
-
-        const lockLostEvents = onInfoCalls.filter((c) => c.code === CODE_REACTIVE_TASK_LOCK_LOST);
-        expect(lockLostEvents.length).toBeGreaterThanOrEqual(1);
+        releaseHandler();
+        await waitUntil(() => instance.mongodash._scheduler.concurrentRunnerInstance!.activeWorkers === 0, {
+            intervalMs: 10,
+            message: 'the worker went through its post-handler branch',
+        });
 
         const taskRecord = await tasks.findOne({ sourceDocId: docId as never });
         // The status must NOT be flipped to completed by the original worker,

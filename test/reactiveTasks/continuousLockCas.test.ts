@@ -1,6 +1,6 @@
 import { Collection, ObjectId } from 'mongodb';
 import { createContinuousLock } from '../../src/createContinuousLock';
-import { getNewInstance, wait, waitUntil } from '../testHelpers';
+import { getNewInstance, waitUntil } from '../testHelpers';
 
 /**
  * Covers the opt-in CAS mode of createContinuousLock added in Iter 2.
@@ -25,22 +25,26 @@ describe('createContinuousLock - CAS mode', () => {
         await instance.cleanUpInstance();
     });
 
-    it('keeps renewing when nobody else touches the lock (CAS succeeds)', async () => {
+    const getLockUntil = async (id: ObjectId) => (await collection.findOne({ _id: id }))!.lockUntil!.getTime();
+
+    async function waitForTwoRenewals(lockTime: number): Promise<void> {
         const id = new ObjectId();
-        const initial = new Date(Date.now() + 100);
+        const initial = new Date(Date.now() + lockTime);
         await collection.insertOne({ _id: id, lockUntil: initial });
 
-        const stop = createContinuousLock(collection, id, 'lockUntil', 100, {
+        const stop = createContinuousLock(collection, id, 'lockUntil', lockTime, {
             expectedInitialValue: initial,
         });
 
-        const getLockUntil = async () => (await collection.findOne({ _id: id }))!.lockUntil!.getTime();
-
-        await waitUntil(async () => (await getLockUntil()) > initial.getTime(), { message: 'the first renewal' });
-        const afterFirstRenewal = await getLockUntil();
-        await waitUntil(async () => (await getLockUntil()) > afterFirstRenewal, { message: 'the second renewal' });
+        await waitUntil(async () => (await getLockUntil(id)) > initial.getTime(), { message: 'the first renewal' });
+        const afterFirstRenewal = await getLockUntil(id);
+        await waitUntil(async () => (await getLockUntil(id)) > afterFirstRenewal, { message: 'the second renewal' });
 
         await stop();
+    }
+
+    it('keeps renewing when nobody else touches the lock (CAS succeeds)', async () => {
+        await waitForTwoRenewals(100);
     });
 
     it('stops renewing and fires onLockLost when a third party overwrites the lock', async () => {
@@ -67,8 +71,8 @@ describe('createContinuousLock - CAS mode', () => {
         expect(after?.lockUntil?.getTime()).toBe(stolenAt.getTime());
         expect(lockLost).toBe(1);
 
-        // onLockLost should not fire again even after waiting further.
-        await wait(150);
+        // onLockLost should not fire again, while another lock with the same period is renewed twice.
+        await waitForTwoRenewals(200);
         expect(lockLost).toBe(1);
 
         await stop();
@@ -87,8 +91,9 @@ describe('createContinuousLock - CAS mode', () => {
 
         // Even if someone else rewrites the lock, the non-CAS path keeps
         // renewing unconditionally.
-        await collection.updateOne({ _id: id }, { $set: { lockUntil: new Date(Date.now() + 1_000_000) } });
-        await wait(150);
+        const rewritten = Date.now() + 1_000_000;
+        await collection.updateOne({ _id: id }, { $set: { lockUntil: new Date(rewritten) } });
+        await waitUntil(async () => (await getLockUntil(id)) < rewritten, { message: 'a renewal overwrote the foreign value' });
 
         expect(lockLost).toBe(0);
         await stop();
