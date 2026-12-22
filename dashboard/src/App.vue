@@ -74,6 +74,22 @@ const reactiveTasksByCollection = computed(() => {
 
 const route = useRoute()
 
+const SIDEBAR_KEY = 'mongodash_sidebar_open'
+const isSidebarOpen = ref(wasSidebarOpen())
+
+function wasSidebarOpen() {
+  try {
+    return sessionStorage.getItem(SIDEBAR_KEY) === 'true'
+  } catch {
+    return false
+  }
+}
+
+function toggleSidebar() {
+  isSidebarOpen.value = !isSidebarOpen.value
+  sessionStorage.setItem(SIDEBAR_KEY, String(isSidebarOpen.value))
+}
+
 const isCronTaskSelected = computed(() => refreshState.cronTasks.value.some(task => task.id === route.query.filter))
 const isReactiveTaskSelected = computed(() =>
   refreshState.reactiveTasks.value.some(task => task.name === route.query.task || task.collection === route.query.collection)
@@ -116,7 +132,10 @@ const isReactiveTaskSelected = computed(() =>
     </header>
     <NoticeArea />
     <div class="layout">
-      <aside class="sidebar">
+      <button type="button" class="sidebar-toggle" aria-controls="sidebar" :aria-expanded="isSidebarOpen" @click="toggleSidebar">
+        {{ isSidebarOpen ? 'Hide the tasks' : 'Show the tasks' }}
+      </button>
+      <aside id="sidebar" class="sidebar" :class="{ open: isSidebarOpen }">
         <div class="sidebar-section">
           <router-link
             to="/cron"
@@ -270,6 +289,36 @@ body {
 .main-content {
   flex: 1;
   min-width: 0;
+}
+
+.sidebar-toggle { display: none; }
+
+@media (max-width: 767px) {
+  .layout {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 16px;
+  }
+
+  .sidebar-toggle {
+    display: block;
+    padding: 8px 16px;
+    font: inherit;
+    font-size: 14px;
+    color: var(--text-secondary);
+    background: var(--card-bg);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    cursor: pointer;
+  }
+
+  .sidebar {
+    position: static;
+    width: auto;
+    max-height: none;
+  }
+
+  .sidebar:not(.open) { display: none; }
 }
 
 header { margin-bottom: 24px; }
