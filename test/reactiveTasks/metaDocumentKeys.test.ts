@@ -6,6 +6,8 @@ import { getConnectionString } from '../../tools/testingDatabase';
 import { getNewInstance, waitUntil } from '../testHelpers';
 import { createPlanningProbe, GlobalsRegistryDoc } from '../testHelpersReactive';
 
+jest.setTimeout(60_000);
+
 const GLOBALS_COLLECTION = '_mongodash_globals';
 const META_DOC_ID = '_mongodash_planner_meta';
 
@@ -132,7 +134,6 @@ describe('Reactive tasks - names with special characters in the meta document', 
             expect((await deploy([{ task, evolution: reprocessAll(3) }])).runs).toEqual([]);
             expect(errors).toEqual([]);
         },
-        60000,
     );
 
     it('keeps the state of tasks whose names are prefixes of each other apart', async () => {
@@ -145,7 +146,7 @@ describe('Reactive tasks - names with special characters in the meta document', 
         definition[1].evolution = reprocessAll(3);
         expect((await deploy(definition)).runs).toEqual(['orders.sync:d1']);
         expect(errors).toEqual([]);
-    }, 60000);
+    });
 
     describe('documents written by 2.10.5', () => {
         const triggerConfig = { filter: {}, watchProjection: {} };
