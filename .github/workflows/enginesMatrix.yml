@@ -20,6 +20,7 @@ jobs:
         run: echo "matrix=$(jq -c . test-matrix.json)" >> "$GITHUB_OUTPUT"
 
   engines-matix-tests:
+    name: Node ${{ matrix.node-version }}, MongoDB ${{ matrix.mongodb-version }}, driver ${{ matrix.mongodb-driver-version }}
     needs: setup-matrix
     runs-on: ubuntu-latest
     strategy:

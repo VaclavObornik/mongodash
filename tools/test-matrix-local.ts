@@ -15,15 +15,6 @@ interface Combination {
     'mongodb-driver-version': string;
 }
 
-type TestMatrix = Record<keyof Combination, string[]> & { exclude?: Partial<Combination>[] };
-
-interface TestOptions {
-    nodeVersion: string;
-    mongoVersion: string;
-    driverVersion: string;
-    all: boolean;
-}
-
 // --- Helpers ---
 const exec = util.promisify(child_process.exec);
 const spawn = (cmd: string, args: string[], opts?: child_process.SpawnOptions) => {
@@ -41,55 +32,17 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // --- Main Logic ---
 
-async function loadMatrix(): Promise<TestMatrix> {
+async function loadCombinations(): Promise<Combination[]> {
     const content = await fs.promises.readFile(CONFIG_FILE, 'utf-8');
-    return JSON.parse(content);
+    return JSON.parse(content).include;
 }
 
-function parseArgs(matrix: TestMatrix): TestOptions {
-    const args = process.argv.slice(2);
-    const options: TestOptions = {
-        nodeVersion: matrix['node-version'][0], // Default to first (usually latest)
-        mongoVersion: matrix['mongodb-version'][0], // Default to first
-        driverVersion: matrix['mongodb-driver-version'][0], // Default to first
-        all: false,
-    };
-
-    for (let i = 0; i < args.length; i++) {
-        switch (args[i]) {
-            case '--node':
-                options.nodeVersion = args[++i];
-                break;
-            case '--mongo':
-                options.mongoVersion = args[++i];
-                break;
-            case '--driver':
-                options.driverVersion = args[++i];
-                break;
-            case '--all':
-                options.all = true;
-                break;
-            case '--help':
-                console.log('Usage: ts-node tools/test-matrix-local.ts [options]');
-                console.log('Options:');
-                console.log(`  --node <ver>    Node.js version (choices: ${matrix['node-version'].join(', ')}) [default: ${options.nodeVersion}]`);
-                console.log(`  --mongo <ver>   MongoDB version (choices: ${matrix['mongodb-version'].join(', ')}) [default: ${options.mongoVersion}]`);
-                console.log(`  --driver <ver>  Driver version  (choices: ${matrix['mongodb-driver-version'].join(', ')}) [default: ${options.driverVersion}]`);
-                console.log('  --all           Run all combinations locally (sanity check)');
-                process.exit(0);
-        }
-    }
-    return options;
+function describe(combination: Combination): string {
+    return `Node ${combination['node-version']}, MongoDB ${combination['mongodb-version']}, driver ${combination['mongodb-driver-version']}`;
 }
 
-/** Same semantics as GitHub's `matrix.exclude`: a rule matches when all the keys it lists match. */
-function isExcluded(matrix: TestMatrix, options: TestOptions): boolean {
-    const combination: Combination = {
-        'node-version': options.nodeVersion,
-        'mongodb-version': options.mongoVersion,
-        'mongodb-driver-version': options.driverVersion,
-    };
-    return (matrix.exclude ?? []).some((rule) => (Object.keys(rule) as (keyof Combination)[]).every((key) => rule[key] === combination[key]));
+function describeAll(combinations: Combination[]): string {
+    return combinations.map((combination) => `  ${describe(combination)}`).join('\n');
 }
 
 async function cleanupContainers() {
@@ -105,8 +58,9 @@ async function cleanupContainers() {
     }
 }
 
-async function runTest(options: TestOptions) {
-    console.log(`\n>>> Running test with: Node ${options.nodeVersion}, Mongo ${options.mongoVersion}, Driver ${options.driverVersion}`);
+async function runTest(combination: Combination) {
+    const { 'node-version': nodeVersion, 'mongodb-version': mongoVersion, 'mongodb-driver-version': driverVersion } = combination;
+    console.log(`\n>>> Running test with: ${describe(combination)}`);
 
     try {
         await cleanupContainers();
@@ -116,10 +70,10 @@ async function runTest(options: TestOptions) {
         await exec(`docker network create ${NETWORK_NAME}`);
 
         // 2. Start MongoDB
-        console.log(`Starting MongoDB ${options.mongoVersion}...`);
+        console.log(`Starting MongoDB ${mongoVersion}...`);
         // Use mongo:version tag. For 4.x/5.x/6.x/7.x usually just number works or number.0
         // Matrix has "7", "8".
-        const mongoImage = `mongo:${options.mongoVersion}`;
+        const mongoImage = `mongo:${mongoVersion}`;
         await exec(`docker run -d --name ${MONGO_CONTAINER_NAME} --network ${NETWORK_NAME} ${mongoImage} mongod --replSet rs0`);
 
         // Wait for Mongo to be ready
@@ -164,7 +118,7 @@ async function runTest(options: TestOptions) {
         await sleep(2000); // Give it a moment to elect
 
         // 3. Run Node Tests
-        console.log(`Starting Node.js ${options.nodeVersion} test runner...`);
+        console.log(`Starting Node.js ${nodeVersion} test runner...`);
         const projectRoot = path.resolve(__dirname, '..');
 
         // We mount the project root.
@@ -180,7 +134,7 @@ async function runTest(options: TestOptions) {
             'echo ">>> Inside Container Setup"',
             'npm install -g npm@11', // Same npm as CI; newer majors do not support every Node.js version in the matrix
             'npm ci',
-            `npm install mongodb@${options.driverVersion}`,
+            `npm install mongodb@${driverVersion}`,
             // package.json test:simple runs jest directly (ts-jest)
             'echo ">>> Running Tests"',
             // We need to point to the mongo container.
@@ -202,47 +156,62 @@ async function runTest(options: TestOptions) {
             '-w',
             '/app',
             // '-e', 'CI=true', // Maybe?
-            `node:${options.nodeVersion}`,
+            `node:${nodeVersion}`,
             '/bin/sh',
             '-c',
             testScript,
         ]);
 
         console.log('✅ Test run passed!');
-    } catch (err) {
-        console.error('❌ Test run failed:', err);
-        throw err;
     } finally {
         await cleanupContainers();
     }
 }
 
 async function main() {
-    try {
-        const matrix = await loadMatrix();
-        const options = parseArgs(matrix);
+    const { values } = util.parseArgs({
+        options: {
+            node: { type: 'string' },
+            mongo: { type: 'string' },
+            driver: { type: 'string' },
+            all: { type: 'boolean' },
+            list: { type: 'boolean' },
+            help: { type: 'boolean' },
+        },
+    });
 
-        if (options.all) {
-            console.log('Running ALL matrix combinations...');
-            for (const n of matrix['node-version']) {
-                for (const m of matrix['mongodb-version']) {
-                    for (const d of matrix['mongodb-driver-version']) {
-                        const combination = { nodeVersion: n, mongoVersion: m, driverVersion: d, all: false };
-                        if (!isExcluded(matrix, combination)) {
-                            await runTest(combination);
-                        }
-                    }
-                }
-            }
-        } else if (isExcluded(matrix, options)) {
-            console.error(`Node ${options.nodeVersion}, Mongo ${options.mongoVersion}, Driver ${options.driverVersion} is excluded in test-matrix.json.`);
-            process.exit(1);
-        } else {
-            await runTest(options);
-        }
-    } catch {
-        process.exit(1);
+    if (values.help) {
+        console.log('Usage: npm run test:matrix -- [options]');
+        console.log('Runs the first combination in test-matrix.json that matches the given versions.');
+        console.log('  --node <ver>    Node.js version');
+        console.log('  --mongo <ver>   MongoDB server version');
+        console.log('  --driver <ver>  MongoDB driver version, as written in test-matrix.json');
+        console.log('  --all           Run every matching combination, not only the first one');
+        console.log('  --list          Print the matching combinations and run nothing');
+        return;
+    }
+
+    const combinations = await loadCombinations();
+    const matching = combinations.filter(
+        (combination) =>
+            (values.node ?? combination['node-version']) === combination['node-version'] &&
+            (values.mongo ?? combination['mongodb-version']) === combination['mongodb-version'] &&
+            (values.driver ?? combination['mongodb-driver-version']) === combination['mongodb-driver-version'],
+    );
+
+    if (matching.length === 0) {
+        throw new Error(`No combination in test-matrix.json matches these versions. Available:\n${describeAll(combinations)}`);
+    }
+    if (values.list) {
+        console.log(describeAll(matching));
+        return;
+    }
+    for (const combination of values.all ? matching : matching.slice(0, 1)) {
+        await runTest(combination);
     }
 }
 
-main();
+main().catch((err: Error) => {
+    console.error(`❌ ${err.message}`);
+    process.exit(1);
+});
