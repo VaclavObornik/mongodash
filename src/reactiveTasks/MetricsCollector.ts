@@ -519,10 +519,13 @@ export class MetricsCollector {
             // blob after stepping down.
             const stillLeader = this.leaderElector.isLeader;
 
+            // Instance ids and task names (in metric labels) may start with "$", which means a field path here.
+            const instanceId = { $literal: this.instanceId };
+
             // Leader cleans up stale instances; followers only update self
             const keepCondition = stillLeader
-                ? { $and: [{ $ne: ['$$inst.id', this.instanceId] }, { $lt: [{ $subtract: ['$$NOW', '$$inst.lastSeen'] }, threshold] }] }
-                : { $ne: ['$$inst.id', this.instanceId] };
+                ? { $and: [{ $ne: ['$$inst.id', instanceId] }, { $lt: [{ $subtract: ['$$NOW', '$$inst.lastSeen'] }, threshold] }] }
+                : { $ne: ['$$inst.id', instanceId] };
 
             const pipeline: Document[] = [
                 {
@@ -530,7 +533,7 @@ export class MetricsCollector {
                         instances: {
                             $concatArrays: [
                                 { $filter: { input: { $ifNull: ['$instances', []] }, as: 'inst', cond: keepCondition } },
-                                [{ id: this.instanceId, lastSeen: '$$NOW', metrics: localMetrics }],
+                                [{ id: instanceId, lastSeen: '$$NOW', metrics: { $literal: localMetrics } }],
                             ],
                         },
                     },
@@ -539,7 +542,7 @@ export class MetricsCollector {
             if (globalStats && stillLeader) {
                 pipeline.push({
                     $set: {
-                        globalStats: { updatedAt: '$$NOW', leaderId: this.instanceId, metrics: globalStats },
+                        globalStats: { updatedAt: '$$NOW', leaderId: instanceId, metrics: { $literal: globalStats } },
                     },
                 });
             }

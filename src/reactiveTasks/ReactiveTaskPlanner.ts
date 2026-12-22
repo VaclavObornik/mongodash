@@ -16,6 +16,7 @@ import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { prefixFilterKeys } from '../prefixFilterKeys';
+import { buildUnescapedStateMigration, toMetaKey } from './metaDocumentKeys';
 import { ReactiveTaskOps } from './ReactiveTaskOps';
 import { ReactiveTaskReconciler } from './ReactiveTaskReconciler';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
@@ -670,8 +671,19 @@ export class ReactiveTaskPlanner {
         }
     }
 
+    /** Every task is moved in its own update: paths of names like `a.b` and `a.b.c` would conflict in one. */
+    private async loadMetaDocumentWithEscapedKeys(): Promise<MetaDocument | null> {
+        const load = async () => (await this.globalsCollection.findOne({ _id: this.metaDocId })) as MetaDocument | null;
+        const metaDoc = await load();
+        const migrations = this.registry.getAllTasks().flatMap(({ task }) => buildUnescapedStateMigration(metaDoc, task) ?? []);
+        for (const migration of migrations) {
+            await this.globalsCollection.updateOne({ _id: this.metaDocId }, migration);
+        }
+        return migrations.length > 0 ? load() : metaDoc;
+    }
+
     private async checkEvolutionStrategies(): Promise<void> {
-        const metaDoc = (await this.globalsCollection.findOne({ _id: this.metaDocId })) as MetaDocument | null;
+        const metaDoc = await this.loadMetaDocumentWithEscapedKeys();
         const storedTasks = metaDoc?.tasks || {};
         const update: Document = {};
         const tasksToReconcile: string[] = [];
@@ -688,7 +700,7 @@ export class ReactiveTaskPlanner {
             };
             const evolution = { ...defaultEvolution, ...(taskDef.evolution || {}) };
 
-            const storedState = storedTasks[taskName];
+            const storedState = storedTasks[toMetaKey(taskName)];
 
             const triggerChanged = this.checkTriggerEvolution(taskName, taskDef, evolution, storedState, update, tasksToReconcile);
             if (triggerChanged) needsUpdate = true;
@@ -736,7 +748,7 @@ export class ReactiveTaskPlanner {
             }
 
             if (!update.$set) update.$set = {};
-            update.$set[`tasks.${taskName}.triggerConfig`] = currentTriggerConfig;
+            update.$set[`tasks.${toMetaKey(taskName)}.triggerConfig`] = currentTriggerConfig;
             return true;
         }
         return false;
@@ -766,7 +778,7 @@ export class ReactiveTaskPlanner {
             }
 
             if (!update.$set) update.$set = {};
-            update.$set[`tasks.${taskName}.handlerVersion`] = currentVersion;
+            update.$set[`tasks.${toMetaKey(taskName)}.handlerVersion`] = currentVersion;
             return true;
         } else if (currentVersion < storedVersion) {
             debug(
@@ -775,7 +787,7 @@ export class ReactiveTaskPlanner {
         } else if (!storedState && currentVersion === 1) {
             // Safe Adoption
             if (!update.$set) update.$set = {};
-            update.$set[`tasks.${taskName}.handlerVersion`] = currentVersion;
+            update.$set[`tasks.${toMetaKey(taskName)}.handlerVersion`] = currentVersion;
             return true;
         }
         return false;

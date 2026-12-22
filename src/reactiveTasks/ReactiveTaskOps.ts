@@ -146,7 +146,7 @@ export class ReactiveTaskOps {
                     tasks: {
                         $filter: {
                             input: tasks.map((task) => ({
-                                task: task.task,
+                                task: { $literal: task.task },
                                 matches: task.filter || true,
                                 watchedValues: compileWatchProjection(task.watchProjection),
                                 debounceMs: this.forceDebounceMs !== undefined ? this.forceDebounceMs : task.debounceMs,
