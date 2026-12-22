@@ -93,7 +93,7 @@ describe('tasks selected by retryReactiveTasks, getReactiveTasks and countReacti
     });
 
     describe.each(['task', 'status', 'errorMessage', 'hasError', '_id', 'sourceDocFilter'])('with a blank %s', (field) => {
-        it.each(['', null, undefined])('lists and counts everything but refuses the retry (%j)', async (value) => {
+        it.each(['', null])('lists and counts everything but refuses the retry (%j)', async (value) => {
             await expectListed({ [field]: value }, everything);
             await expectRefused({ [field]: value }, `Empty field: ${field}.`);
             if (field !== 'task') {
@@ -103,10 +103,32 @@ describe('tasks selected by retryReactiveTasks, getReactiveTasks and countReacti
         });
     });
 
-    it.each(['collection', 'sourceDocId'])('refuses a dashboard retry with an undefined %s', async (field) => {
-        const controller = new mongodash.OperationalTaskController(mongodash._scheduler);
-        await expect(controller.retryReactiveTasks({ task: 'charge', [field]: undefined })).rejects.toThrow(`Empty field: ${field}.`);
-        expect(await allCompleted()).toBe(true);
+    describe('with an undefined field', () => {
+        const retryFromDashboard = (filter: object) => new mongodash.OperationalTaskController(mongodash._scheduler).retryReactiveTasks(filter);
+
+        it.each(['task', 'status', 'errorMessage', 'hasError', 'sourceDocFilter'])('selects as if %s was left out', async (field) => {
+            await expectSelected({ [field]: undefined }, everything);
+            runs = [];
+            if (field !== 'task') await expectSelected({ task: 'charge', [field]: undefined }, charges);
+        });
+
+        it.each(['task', 'collection', 'status', 'errorMessage', 'hasError'])('retries from the dashboard as if %s was left out', async (field) => {
+            const filter = field === 'task' ? { collection: 'orders' } : { task: 'charge' };
+            expect(await retryFromDashboard({ ...filter, [field]: undefined })).toEqual({ modifiedCount: charges.length });
+            await finished();
+            expect(runs.sort()).toEqual([...charges].sort());
+        });
+
+        it('lists and counts everything for an undefined record id but refuses the retry', async () => {
+            await expectListed({ task: 'charge', _id: undefined }, charges);
+            await expectRefused({ task: 'charge', _id: undefined }, 'Empty field: _id.');
+            await expectRefused({ _id: undefined }, 'Empty field: _id.');
+        });
+
+        it.each(['_id', 'sourceDocId'])('refuses the retry from the dashboard when %s is undefined', async (field) => {
+            await expect(retryFromDashboard({ task: 'charge', [field]: undefined })).rejects.toThrow(`Empty field: ${field}.`);
+            expect(await allCompleted()).toBe(true);
+        });
     });
 
     it('lists and counts everything for a null source document id but refuses the retry', async () => {
