@@ -1,4 +1,5 @@
-import { Document, FindOneAndUpdateOptions, BulkWriteOptions } from 'mongodb';
+import * as mongodb from 'mongodb';
+import { BulkWriteOptions, Document, FindOneAndUpdateOptions } from 'mongodb';
 
 /**
  * Compatible options for findOneAndUpdate across MongoDB drivers v4, v5, v6, v7.
@@ -30,3 +31,18 @@ export interface CompatibleModifyResult<T extends Document = Document> {
  * Ensures strict typing.
  */
 export type CompatibleBulkWriteOptions = BulkWriteOptions;
+
+/** Seconds since epoch. `Timestamp#t` is missing in drivers v4 and v5, `getHighBits()` in v8. */
+export function getTimestampSeconds(timestamp: { t?: number; getHighBits?(): number }): number {
+    return timestamp.t ?? timestamp.getHighBits!();
+}
+
+interface CompatibleEJSON {
+    stringify(value: unknown, options?: { relaxed?: boolean }): string;
+}
+
+/**
+ * EJSON from the driver's own bson copy: bson rejects values created by another major version.
+ * Early v4 drivers do not re-export BSON.
+ */
+export const EJSON: CompatibleEJSON = (mongodb as { BSON?: { EJSON: CompatibleEJSON } }).BSON?.EJSON ?? require('bson').EJSON;
