@@ -1,5 +1,6 @@
 {
     "node-version": [
+        "26",
         "24",
         "20"
     ],
@@ -9,8 +10,15 @@
         "9"
     ],
     "mongodb-driver-version": [
+        "8.x",
         "7.x",
         "6.x",
         "4.1"
+    ],
+    "exclude": [
+        {
+            "node-version": "20",
+            "mongodb-driver-version": "8.x"
+        }
     ]
 }

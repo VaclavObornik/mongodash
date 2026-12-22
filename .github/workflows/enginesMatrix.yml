@@ -15,10 +15,9 @@ jobs:
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
       - id: set-matrix
-        run: |
-          echo "::set-output name=matrix::$(cat test-matrix.json | jq -c .)"
+        run: echo "matrix=$(jq -c . test-matrix.json)" >> "$GITHUB_OUTPUT"
 
   engines-matix-tests:
     needs: setup-matrix
@@ -30,15 +29,15 @@ jobs:
       MONGODB_VERSION: ${{ matrix.mongodb-version }}
     steps:
 
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
 
       - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v2
+        uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
 
       - name: Start MongoDB
-        uses: supercharge/mongodb-github-action@1.12.0
+        uses: supercharge/mongodb-github-action@1.12.1
         with:
           mongodb-version: ${{ matrix.mongodb-version }}
           mongodb-replica-set: rs0
