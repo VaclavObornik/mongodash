@@ -43,6 +43,32 @@ describe('getErrorText', () => {
         expect(getErrorText(throwing('detail'))).toBe('{ detail: [Getter] }');
     });
 
+    class HttpFailure {
+        constructor(
+            public status: number,
+            public error: Error,
+        ) {}
+    }
+    const error = new TypeError('boom');
+
+    it.each([
+        ['in an object', { status: 500, error, last: true }, '{ status: 500, error: [TypeError: boom], last: true }'],
+        ['in an array', { errors: [error, error] }, '{ errors: [ [TypeError: boom], [TypeError: boom] ] }'],
+        ['in an instance of a class', new HttpFailure(500, error), 'HttpFailure { status: 500, error: [TypeError: boom] }'],
+        ['without a message', Object.assign(new TypeError('text'), { message: null }), '[TypeError]'],
+        ['as the message', { message: error }, '[TypeError: boom]'],
+    ])('prints an error %s without its stack', (_, reason, text) => {
+        expect(getErrorText(reason)).toBe(text);
+    });
+
+    it.each([
+        ['a map', new Map([['error', error]])],
+        ['a deep object', { a: { b: { c: { d: { e: error } } } } }],
+        ['a custom format', { [inspect.custom]: () => error }],
+    ])('never shows a stack, also in %s', (_, reason) => {
+        expect(getErrorText(reason)).not.toMatch(/\n|\.ts|\s+at /);
+    });
+
     it('stays on one line', () => {
         const long = { first: 'a'.repeat(60), second: 'b'.repeat(60), nested: { third: 'c'.repeat(60), list: [1, 2, 3, 4, 5, 6, 7, 8] } };
 
