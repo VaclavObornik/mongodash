@@ -1,4 +1,4 @@
-import { Collection, Document, Filter, FindOptions, ObjectId, ResumeToken, WithId } from 'mongodb';
+import { Collection, Condition, Document, Filter, FindOptions, ObjectId, ResumeToken, WithId } from 'mongodb';
 import type { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 
 /**
@@ -12,8 +12,22 @@ export interface UntypedDocumentFilter extends Document {
     $nor?: UntypedDocumentFilter[];
 }
 
-/** Like the driver's `Filter`, but the `_id` can have any type when `T` does not say which one it has. */
-export type DocumentFilter<T> = Filter<T> | (unknown extends T ? UntypedDocumentFilter : unknown extends T['_id' & keyof T] ? UntypedDocumentFilter : never);
+/** Checks the fields of `T`, except the `_id`. Not inside `$and`, `$or` and `$nor`: a recursive type crashes TypeScript 5.0. */
+export type AnyIdDocumentFilter<T> = UntypedDocumentFilter & { [K in keyof T as Exclude<K, '_id'>]?: Condition<T[K]> };
+
+/**
+ * Like the driver's `Filter`, but the `_id` can have any type when `T` does not say which one it has.
+ * `Filter<T>` has to stay outside of the condition. Otherwise it is not assignable in a generic function.
+ */
+export type DocumentFilter<T> =
+    | Filter<T>
+    | (unknown extends T
+          ? UntypedDocumentFilter
+          : unknown extends T['_id' & keyof T]
+            ? Document extends T
+                ? UntypedDocumentFilter
+                : AnyIdDocumentFilter<T>
+            : never);
 
 /**
  * Represents the status of a task in the database.
