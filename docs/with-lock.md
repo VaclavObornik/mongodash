@@ -42,6 +42,20 @@ The result of `withLock` is always the result of the callback: its value, or the
 Usable even in scalable (multi-instance) applications thanks to lock registration in MongoDB.
 Mongodash will ensure only one execution process step into the callback.
 
+## Clocks
+
+The clock of the MongoDB server decides when a lock expires. The clocks of your application servers do not have to agree. This is true for `withLock`, for cron tasks and for the leader of reactive tasks.
+
+The members of your replica set must have synchronised clocks, because another member decides after a failover. Database servers normally have them. If the clock of the new primary is ahead by more than the time below, a second caller can get a lock that is still held:
+
+| Lock | Largest safe difference |
+| :--- | :--- |
+| `withLock` | 12 seconds by default, four fifths of `expireIn` in general |
+| Leader of reactive tasks | 20 seconds |
+| Cron task | 4 minutes |
+
+Older versions of mongodash compare the clocks of the application servers. If you upgrade one instance after another, those clocks matter until all instances are upgraded.
+
 ## Options
 
 (Documentation for options was not fully retrievable. Common options likely include `expireIn`.)

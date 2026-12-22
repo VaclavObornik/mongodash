@@ -9,7 +9,7 @@ The system uses a **Leader-Worker** architecture to balance efficiency and scala
 -   **Responsibility**: It listens to the MongoDB Change Stream, calculates the necessary tasks (based on `watchProjection`), and persists them into the `_tasks` collection. To minimize memory usage, it only fetches the document `_id` from the Change Stream event.
     > [!NOTE]
     > **Database Resolution**: The Change Stream is established on the database of the **first registered reactive task**.
--   **Resilience**: Leadership is maintained via a distributed lock with a heartbeat. If the leader crashes, another instance automatically takes over (Failover).
+-   **Resilience**: Leadership is maintained via a distributed lock with a heartbeat. If the leader crashes, another instance automatically takes over (Failover). The members of the replica set must have synchronised clocks, see [Clocks](../with-lock.md#clocks).
 
 ### The Workers (Executors)
 -   **Role**: *Every* instance (including the leader) runs a set of **Worker** threads (managed by the event loop).
