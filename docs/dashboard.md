@@ -79,6 +79,10 @@ app.use(async (ctx, next) => {
     if (!ctx.path.startsWith('/dashboard')) return next();
 
     await requireAdmin(ctx, async () => {
+        // A body parser keeps the body only in ctx.request, so pass it on
+        const { body } = ctx.request as { body?: unknown };
+        Object.assign(ctx.req, { body });
+
         // Koa's ctx.req and ctx.res are the native Node.js objects
         const handled = await serveDashboard(ctx.req, ctx.res);
         if (handled) {
@@ -92,8 +96,6 @@ app.use(async (ctx, next) => {
 
 app.listen(3000);
 ```
-
-Put the dashboard before a body parser such as `koa-bodyparser`. The dashboard reads the request body itself.
 
 ### Native HTTP
 ```typescript
@@ -120,6 +122,10 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(3000);
 ```
+
+### Body Parsers
+
+A body parser can run before the dashboard, but it is not needed. The dashboard uses the parsed body from `req.body`, where `express.json()` puts it. If your framework keeps the body somewhere else, copy it to `req.body` of the native request, as in the Koa example. If the body was read and `req.body` is missing, the dashboard answers `500`, and your [`onError`](./error-handling.md#onerror) handler gets an error that says so.
 
 ### Bundled Applications
 
@@ -209,6 +215,8 @@ app.use('/dashboard', cors({ origin: 'https://admin.example.com', credentials: t
 ```
 
 Do not allow every origin, for example with `cors()` without options. Then a page on any site can send these requests.
+
+These rules do not replace the login check of your application. Only the login check protects a dashboard in a private network against DNS rebinding, where a page on another site makes the browser treat your server as its own.
 
 ### Retry Requests
 
