@@ -12,7 +12,7 @@ interface SentRequest {
     let requests: SentRequest[];
     let pendingRequests: number;
     let answer: (request: SentRequest) => unknown;
-    let alert: jest.Mock;
+    let timers: Array<{ callback: () => void; delay: number }>;
     let dashboard: Awaited<ReturnType<typeof mountDashboard>>;
 
     const reactive = () => dashboard.views['ReactiveView.vue'];
@@ -31,6 +31,7 @@ interface SentRequest {
     };
     const refresh = () => act(() => dashboard.store.refreshState.trigger.value++);
     const goTo = (url: string) => act(() => dashboard.router.push(url));
+    const shownNotices = () => dashboard.notices.value.map(({ kind, text }: any) => [kind, text]);
     const currentUrl = () => dashboard.router.currentRoute.value.fullPath;
 
     const emptyInfo = { databaseName: 'db', reactiveTasks: [], cronTasks: [] };
@@ -43,7 +44,7 @@ interface SentRequest {
     const open = async (url: string) => {
         requests = [];
         pendingRequests = 0;
-        alert = jest.fn();
+        timers = [];
         const fetch = async (target: string, { method = 'GET', body }: { method?: string; body?: string }) => {
             const { pathname, searchParams } = new URL(target, 'http://localhost');
             const request = { method, path: pathname.replace('/dashboard/api', ''), query: Object.fromEntries(searchParams), body: body && JSON.parse(body) };
@@ -63,9 +64,8 @@ interface SentRequest {
             globals: {
                 window: { location: { pathname: '/dashboard' } },
                 fetch,
-                alert,
                 console: { ...console, error: jest.fn() },
-                setTimeout: () => undefined,
+                setTimeout: (callback: () => void, delay: number) => timers.push({ callback, delay }),
                 setInterval: () => undefined,
             },
         });
@@ -126,7 +126,7 @@ interface SentRequest {
         expect(lastSent('POST', '/cron/trigger').body).toEqual({ taskId: 'nightly' });
         expect(cron().items.value).toMatchObject([{ status: 'scheduled' }]);
         expect(dashboard.store.refreshState.cronTasks.value).toMatchObject([{ status: 'scheduled' }]);
-        expect(alert).not.toHaveBeenCalled();
+        expect(shownNotices()).toEqual([]);
     });
 
     it('never replaces newer counts of the sidebar with an older answer', async () => {
@@ -146,7 +146,24 @@ interface SentRequest {
         await open('/cron');
         answer = () => Promise.reject(new Error('No task with id "gone" is registered.'));
         await cron().triggerTask('gone');
-        expect(alert.mock.calls).toEqual([['Failed to trigger task: API Error 503: No task with id "gone" is registered.']]);
+        expect(shownNotices()).toEqual([['error', 'Failed to trigger the task gone: API Error 503: No task with id "gone" is registered.']]);
+    });
+
+    it('removes a success notice after a while and keeps an error until it is dismissed', async () => {
+        await open('/reactive?task=ship');
+        answer = ({ method, path, query }) => (method === 'POST' ? { modifiedCount: 1 } : path === '/info' ? emptyInfo : page(1, query));
+        await reactive().openRetryModal();
+        await act(() => reactive().confirmRetryTasks());
+        expect(shownNotices()).toEqual([['success', 'Retry triggered for 1 task']]);
+
+        answer = () => Promise.reject(new Error('down'));
+        await reactive().retrySingle('ship', '1');
+        await reactive().retrySingle('ship', '1');
+        const error = ['error', 'Failed to trigger retry: API Error 503: down'];
+        expect(shownNotices()).toEqual([['success', 'Retry triggered for 1 task'], error]);
+
+        timers.forEach(({ callback }) => callback());
+        expect(shownNotices()).toEqual([error]);
     });
 
     describe.each([
@@ -167,7 +184,7 @@ interface SentRequest {
             await refresh();
             expect(view().loadError.value).toBe('API Error 503: Service Unavailable');
             expect(view().items.value).toHaveLength(3);
-            expect(alert).not.toHaveBeenCalled();
+            expect(shownNotices()).toEqual([]);
 
             answer = working;
             await refresh();

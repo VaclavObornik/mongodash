@@ -3,6 +3,7 @@ import { ref, onMounted, onUnmounted } from 'vue'
 import { api } from '../api'
 import { refreshState, refreshAll, formatDateTime } from '../store'
 import { queryText, useList } from '../useList'
+import { showError } from '../notices'
 import type { CronTaskRecord, GetCronTasksResponse } from '@shared/types'
 import LiveTimeAgo from '../components/LiveTimeAgo.vue'
 
@@ -25,8 +26,7 @@ async function triggerTask(id: string) {
     await api.cron.trigger({ taskId: id })
     refreshAll()
   } catch (err) {
-    console.error(err)
-    alert(`Failed to trigger task: ${(err as Error).message}`)
+    showError(`Failed to trigger the task ${id}`, err)
   }
 }
 

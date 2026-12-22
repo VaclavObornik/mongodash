@@ -69,5 +69,6 @@ export async function mountDashboard(options: { url: string; modules: Record<str
     app.mount(createNode());
 
     const store = load(path.join(srcDir, 'store.ts'));
-    return { router, views, store, unmount: () => app.unmount() as void };
+    const { notices } = load(path.join(srcDir, 'notices.ts'));
+    return { router, views, store, notices, unmount: () => app.unmount() as void };
 }
