@@ -207,11 +207,15 @@ green. Behaviour files are resilient to internal timing changes;
 regression file failures are a signal the change hit a known invariant
 and needs analysis.
 
-### Known flakes (as of 2.7.0)
+### Timing in tests and CI
 
-- `test/withLock.ts` timing assertions on 500ms — slow CI tips over.
-- **Docker Hub rate limits** occasionally fail `supercharge/mongodb-
-  github-action` with "toomanyrequests". Not a code bug, just rerun.
+- Hosted runners sometimes stall a database write for hundreds of
+  milliseconds. Tests must wait for the condition they need (`waitUntil`),
+  not for a fixed time, and must not assert an order that depends on how
+  long a write took. Under fake timers, wait for pending queries before
+  advancing the clock.
+- CI starts MongoDB with the local `.github/actions/start-mongodb` action.
+  It retries and prints the mongod log when the server does not start.
 
 ## Git / commit conventions
 
