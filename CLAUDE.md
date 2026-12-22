@@ -111,8 +111,6 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    A stopped `start()` resolves, even if its abandoned work fails later.
    The metrics collector stops after the workers: running handlers still
    record metrics.
-   The same holds for `ReactiveTaskPlanner`: a step of its start checks
-   `run.stopped` after every await, a scan checks `shouldStop()`.
 
 8. **A cron run owns its task only while its entry is the first one in
    `runLog`.** Every claim puts its entry first, so the renewal, the finish
@@ -161,12 +159,15 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    ends. Do not read the stream anywhere else and do not queue flushes per
    event: a backlog after a bulk write is otherwise loaded into memory.
 
-13. **Long scans run outside the election round.** The leader lock is not
-   renewed while a round runs, so the reconciliation and the periodic
-   cleanup go through `ReactiveTaskPlanner.startScan`. Only one scan runs at
-   a time, `stop()` waits for it (bounded), and the scheduler's `start()`
-   waits for the first one, because users rely on it. The legacy migration
-   and `onHandlerVersionChange` updates still run inside the round.
+13. **Long work of the planner runs outside the election round.** The leader
+   lock is not renewed while a round runs. So the whole start (legacy
+   migration, handler version updates, opening the stream, reconciliation)
+   and the periodic cleanup go through `ReactiveTaskPlanner.runInBackground`.
+   Every step checks `run.stopped` after each await, a scan `shouldStop()`.
+   One piece runs at a time, `stop()` waits for it (bounded), and the
+   scheduler's `start()` waits for the first one, because users rely on it.
+   A failed start must release the lock (`LeaderElector.resign`): an
+   instance that cannot start its planner must not keep the leadership.
 
 14. **A finished scan is worth nothing without a stream position.** The first
    stream stores `streamState.startOperationTime` before it opens and before

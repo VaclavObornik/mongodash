@@ -45,6 +45,7 @@ describe('Reactive Tasks - leadership during a long scan', () => {
             collection: SOURCE,
             task: 'leaderDuringScanTask',
             debounce: 0,
+            evolution: { handlerVersion: 2, onHandlerVersionChange: 'reprocess_all' },
             handler: async ({ docId }) => {
                 handled.push(String(docId));
             },
@@ -106,6 +107,62 @@ describe('Reactive Tasks - leadership during a long scan', () => {
         await starting;
         await waitUntil(() => handled.includes('existing'), { message: 'the existing document was handled' });
         expect(errors).toEqual([]);
+    });
+
+    it.each(['migrateLegacyScheduledFields', 'resetTasksForUpgrade'])('stays the only leader during a long %s', async (method) => {
+        const leader = await createInstance();
+        const followers = [await createInstance(true), await createInstance(true)];
+        await leader.source.insertOne({ _id: 'existing' });
+        const gate = createGate();
+        const [{ repository }] = leader.scheduler.getRegistry().getAllEntries();
+        const original = repository[method].bind(repository);
+        sandbox.stub(repository, method).callsFake(async (...args: unknown[]) => {
+            await gate.pass();
+            return original(...args);
+        });
+
+        const starting = leader.start();
+        await gate.reached;
+        await Promise.all(followers.map(({ start }) => start()));
+        await waitUntilLockOutlivesItsTtl(followers[0].globals);
+
+        expect([leader, ...followers].map(({ scheduler }) => scheduler.leaderElector.isLeader)).toEqual([true, false, false]);
+
+        gate.open();
+        await starting;
+        await waitUntil(() => handled.includes('existing'), { message: 'the existing document was handled' });
+        expect([leader, ...followers].map(({ watch }) => watch.callCount)).toEqual([1, 0, 0]);
+        expect(errors).toEqual([]);
+    });
+
+    it('lets another instance take over when it cannot start the planner', async () => {
+        const failing = await createInstance();
+        const healthy = await createInstance(true);
+        const [{ repository }] = failing.scheduler.getRegistry().getAllEntries();
+        sandbox.stub(repository, 'resetTasksForUpgrade').rejects(new Error('cannot start'));
+
+        await failing.start();
+        await healthy.source.insertOne({ _id: 'existing' });
+        await healthy.start();
+
+        await waitUntil(() => healthy.scheduler.leaderElector.isLeader, { timeoutMs: 15000, message: 'the healthy instance became the leader' });
+        await waitUntil(() => handled.includes('existing'), { message: 'the existing document was handled' });
+        expect(new Set(errors.map(({ message }) => message))).toEqual(new Set(['cannot start']));
+    });
+
+    it('only reports a failed cleanup', async () => {
+        const { scheduler, start, watch, source } = await createInstance();
+        const { ReactiveTaskReconciler } = require('../../src/reactiveTasks/ReactiveTaskReconciler');
+        sandbox.stub(ReactiveTaskReconciler.prototype, 'performPeriodicCleanup').onFirstCall().rejects(new Error('cleanup failed')).callThrough();
+
+        await start();
+        await waitUntil(() => errors.length > 0);
+        await source.insertOne({ _id: 'after' });
+        await waitUntil(() => handled.includes('after'));
+
+        expect(errors.map(({ message }) => message)).toEqual(['cleanup failed']);
+        expect(scheduler.leaderElector.isLeader).toBe(true);
+        expect(watch.callCount).toBe(1);
     });
 
     it('renews the lock while it cleans up, and does not clean up twice at once', async () => {

@@ -324,6 +324,9 @@ export class ReactiveTaskScheduler {
                 onRequestRestart: () => {
                     this.leaderElector?.forceLoseLeader();
                 },
+                onStartFailed: () => {
+                    this.leaderElector?.resign().catch((error) => onError(error as Error));
+                },
             },
             {
                 batchSize: this.internalOptions.batchSize,
@@ -354,7 +357,7 @@ export class ReactiveTaskScheduler {
                     // Counted on acquisition, not after a successful start: the
                     // metric measures how often this instance took leadership,
                     // and its whole purpose is to expose flapping. A start that
-                    // throws releases the lock and hands over - counting only
+                    // fails releases the lock and hands over - counting only
                     // successful starts would hide exactly that churn.
                     this.metricsCollector?.recordLeaderElection();
                     const tasks = this.registry.getAllTasks();
@@ -363,7 +366,7 @@ export class ReactiveTaskScheduler {
                         return;
                     }
                     debug(`[Scheduler ${this.instanceId}] Became leader, starting planner.`);
-                    await taskPlanner.start();
+                    taskPlanner.start();
                 },
                 onLoseLeader: async () => {
                     debug(`[Scheduler ${this.instanceId}] Lost leader, stopping planner.`);
@@ -398,7 +401,7 @@ export class ReactiveTaskScheduler {
         // Start Leader Election
         await this.leaderElector.start();
         // The first reconciliation is part of the start.
-        await taskPlanner.waitForScan();
+        await taskPlanner.waitForBackgroundWork();
         if (run.stopped) return;
 
         // Start Metrics Collector
