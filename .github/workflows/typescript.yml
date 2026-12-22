@@ -10,7 +10,7 @@ name: Test Typescript
 
 jobs:
 
-  lint:
+  typescript:
     runs-on: ubuntu-latest
     steps:
 
