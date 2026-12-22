@@ -400,36 +400,35 @@ describe('reactiveTasks', () => {
             // Second run (recovery): finish successfully
         });
 
-        // Register the task
-        await mongodash.reactiveTask({
-            collection,
-            task: 'recoveryTask',
-            handler,
-            debounce: 0,
-        });
+        try {
+            // Register the task
+            await mongodash.reactiveTask({
+                collection,
+                task: 'recoveryTask',
+                handler,
+                debounce: 0,
+            });
 
-        // 4. Start the system
-        // This will pick up the task, run handler (attempt 1), and HANG.
-        // Because lock is not prolonged, it will expire in 1000ms + margin.
-        await mongodash.startReactiveTasks();
+            // 4. Start the system
+            // This will pick up the task, run handler (attempt 1), and HANG.
+            // Because lock is not prolonged, it will expire in 1000ms + margin.
+            await mongodash.startReactiveTasks();
 
-        // Insert a document to trigger the task
-        await collection.insertOne({ _id: 'doc1', data: 'test' });
+            // Insert a document to trigger the task
+            await collection.insertOne({ _id: 'doc1', data: 'test' });
 
-        // Wait for 1st attempt to start
-        await waitForNextCall(5000);
+            // Wait for 1st attempt to start
+            await waitForNextCall(5000);
 
-        // 5. Wait for the 2nd attempt, made by one of the next polls (at most 10s apart)
-        await waitForNextCall(12000);
-        expect(attempts).toBe(2);
-
-        // Cleanup
-        if (releaseTask) releaseTask(); // Unblock the first zombie run
-        await mongodash.stopReactiveTasks();
-        await mongodash.getMongoClient().close();
-
-        // Restore mocks
-        jest.dontMock('../../src/createContinuousLock');
+            // 5. Wait for the 2nd attempt, made by one of the next polls (at most 10s apart)
+            await waitForNextCall(12000);
+            expect(attempts).toBe(2);
+        } finally {
+            jest.dontMock('../../src/createContinuousLock');
+            releaseTask(); // Unblock the first zombie run
+            await mongodash.stopReactiveTasks();
+            await mongodash.getMongoClient().close();
+        }
     }, 20000);
 
     it('should handle leader election with multiple instances', async () => {

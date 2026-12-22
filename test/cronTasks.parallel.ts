@@ -95,12 +95,16 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
                 }),
             );
 
-            await Promise.all(trackers.map((t) => mongodash.cronTask(nextTaskId(), runOnceIn(0), t.handler)));
+            try {
+                await Promise.all(trackers.map((t) => mongodash.cronTask(nextTaskId(), runOnceIn(0), t.handler)));
 
-            await waitUntil(() => trackers.every((t) => t.callTimes.length >= 1), {
-                timeoutMs: 15000,
-                message: `all ${TASK_COUNT} tasks completed`,
-            }).finally(secondTaskStarted);
+                await waitUntil(() => trackers.every((t) => t.callTimes.length >= 1), {
+                    timeoutMs: 15000,
+                    message: `all ${TASK_COUNT} tasks completed`,
+                });
+            } finally {
+                secondTaskStarted();
+            }
         });
     });
 
