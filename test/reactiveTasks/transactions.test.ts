@@ -1,7 +1,7 @@
 import { ObjectId } from 'mongodb';
-import { CODE_REACTIVE_TASK_DEFER_IGNORED } from '../../src';
-import { waitUntil } from '../../src/testing';
-import { getNewInstance, wait } from '../testHelpers';
+import { CODE_REACTIVE_TASK_DEFER_IGNORED, CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION } from '../../src';
+import { getNewInstance, waitUntil } from '../testHelpers';
+import { createPlanningProbe } from '../testHelpersReactive';
 
 describe('Reactive Task Transactions', () => {
     let instance: ReturnType<typeof getNewInstance>;
@@ -30,6 +30,7 @@ describe('Reactive Task Transactions', () => {
         await instance.mongodash.reactiveTask({
             collection: SOURCE_COLLECTION,
             task: 'publish-course',
+            debounce: 0,
             watchProjection: { _id: 1 }, // Watch only ID (never changes) to prevent 'title' updates from re-triggering task
             handler: async (context: any) => {
                 // Type 'any' to avoid strict type import issues in test setup for now
@@ -50,13 +51,13 @@ describe('Reactive Task Transactions', () => {
                 processed = true;
             },
         });
+        const { waitUntilSettled } = await createPlanningProbe(instance.mongodash);
 
         await instance.mongodash.startReactiveTasks();
 
-        // Wait for processing
-        await wait(2000);
-
-        expect(processed).toBe(true);
+        await waitUntil(() => processed);
+        // The handler's own update of the source document must not start another run.
+        await waitUntilSettled();
 
         // Verify Source Doc Update
         const updatedCourse = await collection.findOne({ _id: courseId });
@@ -80,17 +81,16 @@ describe('Reactive Task Transactions', () => {
         await instance.mongodash.reactiveTask({
             collection: SOURCE_COLLECTION,
             task: 'simple-task',
+            debounce: 0,
             handler: async () => {
                 // Do nothing special
             },
         });
 
         await instance.mongodash.startReactiveTasks();
-        await wait(1500);
 
         const tasksCollection = instance.mongodash.getCollection(`${SOURCE_COLLECTION}_tasks`);
-        const task = await tasksCollection.findOne({ task: 'simple-task', sourceDocId: courseId });
-        expect(task?.status).toBe('completed');
+        await waitUntil(() => tasksCollection.findOne({ task: 'simple-task', sourceDocId: courseId, status: 'completed' }));
     });
 
     it('should retry task if transaction aborts (rollback)', async () => {
@@ -108,6 +108,7 @@ describe('Reactive Task Transactions', () => {
         await instance.mongodash.reactiveTask({
             collection: SOURCE_COLLECTION,
             task: 'failing-transaction',
+            debounce: 0,
             retryPolicy: { maxAttempts: 2, type: 'linear', interval: '100ms' },
             handler: async (context: any) => {
                 const { docId, markCompleted } = context;
@@ -136,19 +137,16 @@ describe('Reactive Task Transactions', () => {
         });
 
         await instance.mongodash.startReactiveTasks();
-        await wait(2500); // Wait for retries
 
-        expect(attempts).toBeGreaterThanOrEqual(2);
+        // Verify Task is FAILED (because retry policy exhausted)
+        const tasksCollection = instance.mongodash.getCollection(`${SOURCE_COLLECTION}_tasks`);
+        const task = await waitUntil(() => tasksCollection.findOne({ task: 'failing-transaction', sourceDocId: courseId, status: 'failed' }));
+        expect(task.lastError).toContain('Transaction Explosion');
+        expect(attempts).toBe(2);
 
         // Verify Source Doc is NOT changed (rollback)
         const course = await collection.findOne({ _id: courseId });
         expect(course?.title).toBe('Rolling Back'); // Should be original value
-
-        // Verify Task is FAILED (because retry policy exhausted)
-        const tasksCollection = instance.mongodash.getCollection(`${SOURCE_COLLECTION}_tasks`);
-        const task = await tasksCollection.findOne({ task: 'failing-transaction', sourceDocId: courseId });
-        expect(task?.status).toBe('failed');
-        expect(task?.lastError).toContain('Transaction Explosion');
     });
 
     it('should support idempotent calls to markCompleted', async () => {
@@ -162,6 +160,7 @@ describe('Reactive Task Transactions', () => {
         await instance.mongodash.reactiveTask({
             collection: SOURCE_COLLECTION,
             task: 'idempotent-check',
+            debounce: 0,
             handler: async (context: any) => {
                 const { markCompleted } = context;
                 await markCompleted();
@@ -193,7 +192,7 @@ describe('Reactive Task Transactions', () => {
                 const doc = await tasksCollection.findOne({ task: 'idempotent-check', sourceDocId: courseId });
                 return doc?.status === 'failed' || (doc?.status === 'completed' && handlerCompletions > 0);
             },
-            { timeoutMs: 15000, pollIntervalMs: 100 },
+            { timeoutMs: 15000 },
         );
 
         // Actually exercise the "idempotent" assertion.
@@ -221,6 +220,7 @@ describe('Reactive Task Transactions', () => {
         await instance.mongodash.reactiveTask({
             collection: SOURCE_COLLECTION,
             task: 'defer-after-complete',
+            debounce: 0,
             handler: async (context: any) => {
                 const client = instance.mongodash.getMongoClient();
                 const session = client.startSession();
@@ -239,7 +239,7 @@ describe('Reactive Task Transactions', () => {
 
         // The DEFER_IGNORED branch runs after the handler returned, i.e. after
         // the transaction committed - exactly where the sample must be flushed.
-        await waitUntil(() => infoCodes.includes(CODE_REACTIVE_TASK_DEFER_IGNORED), { timeoutMs: 15000, pollIntervalMs: 100 });
+        await waitUntil(() => infoCodes.includes(CODE_REACTIVE_TASK_DEFER_IGNORED), { timeoutMs: 15000 });
 
         const task = await instance.mongodash.getCollection(`${SOURCE_COLLECTION}_tasks`).findOne({ task: 'defer-after-complete', sourceDocId: courseId });
         expect(task?.status).toBe('completed');
@@ -276,6 +276,7 @@ describe('Reactive Task Transactions', () => {
         await instance.mongodash.reactiveTask({
             collection: SOURCE_COLLECTION,
             task: 'throw-after-complete',
+            debounce: 0,
             retryPolicy: { maxAttempts: 3, type: 'linear', interval: '100ms' },
             handler: async (context: any) => {
                 attempts++;
@@ -283,20 +284,13 @@ describe('Reactive Task Transactions', () => {
                 throw new Error('best-effort side effect failed');
             },
         });
+        const { waitUntilSettled } = await createPlanningProbe(instance.mongodash);
 
         await instance.mongodash.startReactiveTasks();
 
         const tasksCollection = instance.mongodash.getCollection(`${SOURCE_COLLECTION}_tasks`);
-        await waitUntil(
-            async () => {
-                const doc = await tasksCollection.findOne({ task: 'throw-after-complete', sourceDocId: courseId });
-                return doc?.status === 'completed' || doc?.status === 'failed';
-            },
-            { timeoutMs: 15000, pollIntervalMs: 100 },
-        );
-
-        // Give any (wrong) retry a chance to fire.
-        await wait(1000);
+        await waitUntil(() => infoCodes.includes(CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION) || attempts > 1);
+        await waitUntilSettled();
 
         const task = await tasksCollection.findOne({ task: 'throw-after-complete', sourceDocId: courseId });
         expect(task?.status).toBe('completed');
