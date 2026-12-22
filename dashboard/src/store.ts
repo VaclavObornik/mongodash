@@ -70,9 +70,16 @@ export const refreshState = {
     timezoneSuffix,
 };
 
+let lastInfoRequested = 0;
+let lastInfoShown = 0;
+
 export async function fetchInfo() {
+    const current = ++lastInfoRequested;
     try {
         const info = await api.info();
+        // Answers can come in another order than the requests.
+        if (current < lastInfoShown) return;
+        lastInfoShown = current;
         refreshState.databaseName.value = info.databaseName;
         refreshState.reactiveTasks.value = info.reactiveTasks || [];
         refreshState.cronTasks.value = info.cronTasks || [];
