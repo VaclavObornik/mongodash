@@ -41,16 +41,22 @@ Displays a list of all registered cron tasks.
 
 ## Integration
 
-You can mount the dashboard on any route in your application. The `serveDashboard` function handles both API requests and static asset serving.
+> [!WARNING]
+> **`serveDashboard` has no login of its own.** Anyone who can open its URL can read your task data and error messages, retry every reactive task and run every cron task. Always put it behind the login check of your application, as in the examples below.
+
+You can mount the dashboard on any route in your application. The `serveDashboard` function handles both API requests and static asset serving. It returns `true` when it has answered the request.
+
+In the examples, `./auth` is your own code. The page sends no token, so your check must work with something that the browser sends itself: a session cookie, HTTP Basic auth or a client certificate. A proxy in front of your application can do the check too. With TypeScript older than 6, the default imports need `esModuleInterop`.
 
 ### Express
 ```typescript
-import * as express from 'express';
+import express from 'express';
 import { serveDashboard } from 'mongodash';
+import { requireAdmin } from './auth';
 
 const app = express();
 
-app.use('/dashboard', async (req, res, next) => {
+app.use('/dashboard', requireAdmin, async (req, res, next) => {
     // Check if mongodash handled the request
     const handled = await serveDashboard(req, res);
     if (!handled) {
@@ -63,32 +69,47 @@ app.listen(3000);
 
 ### Koa
 ```typescript
-import * as Koa from 'koa';
+import Koa from 'koa';
 import { serveDashboard } from 'mongodash';
+import { requireAdmin } from './auth';
 
 const app = new Koa();
 
 app.use(async (ctx, next) => {
-    // Koa's ctx.req and ctx.res are the native Node.js objects
-    // serveDashboard is mounted at root or check ctx.path manually if needed
-    if (ctx.path.startsWith('/dashboard')) {
+    if (!ctx.path.startsWith('/dashboard')) return next();
+
+    await requireAdmin(ctx, async () => {
+        // Koa's ctx.req and ctx.res are the native Node.js objects
         const handled = await serveDashboard(ctx.req, ctx.res);
-        if (handled) return;
-    }
-    await next();
+        if (handled) {
+            // Without this, Koa sends its own response instead
+            ctx.respond = false;
+        } else {
+            await next();
+        }
+    });
 });
 
 app.listen(3000);
 ```
 
+Put the dashboard before a body parser such as `koa-bodyparser`. The dashboard reads the request body itself.
+
 ### Native HTTP
 ```typescript
 import * as http from 'http';
 import { serveDashboard } from 'mongodash';
+import { isAdmin } from './auth';
 
 const server = http.createServer(async (req, res) => {
     // Mount at /dashboard
     if (req.url?.startsWith('/dashboard')) {
+        if (!(await isAdmin(req))) {
+            res.statusCode = 401;
+            res.end('Unauthorized');
+            return;
+        }
+
         const handled = await serveDashboard(req, res);
         if (handled) return;
     }
