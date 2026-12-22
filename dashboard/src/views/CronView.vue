@@ -3,9 +3,12 @@ import { ref, onMounted, onUnmounted } from 'vue'
 import { api } from '../api'
 import { refreshState, refreshAll, formatDateTime } from '../store'
 import { queryText, useList } from '../useList'
+import { useDetail } from '../useDetail'
 import { showError } from '../notices'
 import type { CronTaskRecord, GetCronTasksResponse } from '@shared/types'
+import CronTaskDetail from '../components/CronTaskDetail.vue'
 import LiveTimeAgo from '../components/LiveTimeAgo.vue'
+import ModalDialog from '../components/ModalDialog.vue'
 
 const filter = ref('')
 const now = ref(Date.now())
@@ -19,7 +22,11 @@ const list = useList<GetCronTasksResponse>({
   writeFilters: () => ({ filter: filter.value }),
   request: (range, filters) => api.cron.list({ ...range, ...filters })
 })
-const { items, page, maxPage, paginationInfo, loading, loadError, isStale, goToPage, applyFilters, applyFiltersSoon } = list
+const { items, page, maxPage, paginationInfo, loading, loadError, isStale, goToPage, applyFilters, applyFiltersSoon, selected, select, linkTo } = list
+
+const { detail, detailLoading, detailError, openFromRow } = useDetail<CronTaskRecord>(list, async (id) =>
+  (await api.cron.list({ filter: id, limit: 500 })).items.find(task => task._id === id)
+)
 
 async function triggerTask(id: string) {
   try {
@@ -85,9 +92,9 @@ onUnmounted(() => {
           <tr v-if="items.length === 0">
             <td colspan="5" style="text-align: center; color: var(--text-secondary);">{{ loading ? 'Loading…' : loadError ? 'No data' : 'No tasks found' }}</td>
           </tr>
-          <tr v-for="item in items" :key="item._id">
+          <tr v-for="item in items" :key="item._id" class="clickable" @click="openFromRow($event, item._id)">
             <td>
-              <strong>{{ item._id }}</strong>
+              <router-link class="detail-link" :to="linkTo(item._id)" replace title="Open the details"><strong>{{ item._id }}</strong></router-link>
               <span v-if="!item.isRegistered" title="Not registered on this instance"> ⚠️</span>
             </td>
             <td>
@@ -139,6 +146,12 @@ onUnmounted(() => {
         <button class="btn btn-secondary" @click="goToPage(page + 1)" :disabled="page >= maxPage">Next</button>
       </div>
     </div>
+
+    <ModalDialog v-if="selected" title="Cron Task Details" @close="select('')">
+      <CronTaskDetail v-if="detail" :record="detail" />
+      <p v-else-if="detailLoading">Loading…</p>
+      <p v-else>{{ detailError || 'This cron task does not exist.' }}</p>
+    </ModalDialog>
   </div>
 </template>
 

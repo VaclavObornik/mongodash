@@ -703,6 +703,59 @@ td code {
 
 tr:last-child td { border-bottom: none; }
 
+.clickable { cursor: pointer; }
+
+.detail-link {
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+
+.task-detail {
+  width: min(680px, 80vw);
+  font-size: 14px;
+}
+
+.task-detail dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 8px 20px;
+  margin: 0;
+}
+
+.task-detail dt,
+.task-detail small { color: var(--text-secondary); }
+
+.task-detail dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.task-detail h4 { margin: 24px 0 8px; }
+
+.task-detail ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.task-detail li {
+  padding: 8px 0;
+  border-top: 1px solid var(--border-color);
+}
+
+.task-detail li .status-badge { margin-right: 8px; }
+
+.task-detail pre {
+  margin: 4px 0 0;
+  padding: 12px;
+  font-size: 12px;
+  color: #b91c1c;
+  background: #fef2f2;
+  border-radius: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .actions-cell {
   position: sticky;
   right: 0;
@@ -711,6 +764,11 @@ tr:last-child td { border-bottom: none; }
 }
 
 td.actions-cell { background-color: var(--card-bg); }
+
+.clickable:hover { background-color: rgba(59, 130, 246, 0.04); }
+
+/* The sticky cell covers the scrolled ones, so it needs the same color without transparency. */
+.clickable:hover .actions-cell { background-color: #f7fafe; }
 
 /* The keyboard focus must not stop under the sticky cells. Their own buttons are always in view and must not scroll the table. */
 .table-responsive { scroll-padding-right: 130px; }
