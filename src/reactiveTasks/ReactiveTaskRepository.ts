@@ -1,5 +1,5 @@
 import { Collection, Document, Filter, UpdateFilter } from 'mongodb';
-import { CompatibleBulkWriteOptions, CompatibleFindOneAndUpdateOptions, CompatibleModifyResult, isWriteRefused } from '../mongoCompatibility';
+import { CompatibleBulkWriteOptions, CompatibleFindOneAndUpdateOptions, CompatibleModifyResult, isDocumentRefused } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { processInBatches } from '../processInBatches';
@@ -253,7 +253,7 @@ export class ReactiveTaskRepository<T extends Document> {
             const result = await this.tasksCollection.updateOne(finalizeFilter, [{ $set: updateSet }, { $set: { executionHistory } }], options || {});
             return result.matchedCount > 0;
         } catch (writeError) {
-            if (options?.session || !isWriteRefused(writeError)) {
+            if (options?.session || !isDocumentRefused(writeError)) {
                 throw writeError;
             }
             this.onError(writeError as Error);
