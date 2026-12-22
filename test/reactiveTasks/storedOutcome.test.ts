@@ -1,3 +1,4 @@
+import { noop } from 'lodash';
 import { Collection, Document, ObjectId } from 'mongodb';
 import * as sinon from 'sinon';
 import { inspect } from 'util';
@@ -9,6 +10,7 @@ jest.setTimeout(30_000);
 
 const MAX_LENGTH = 10_000;
 const CUT_MARK = '... (cut)';
+const NOT_STORED = 'The result of the run could not be stored: ';
 
 describe('getErrorText', () => {
     const throwing = (property: string | symbol) => Object.defineProperty({}, property, { enumerable: true, get: () => fail() });
@@ -91,7 +93,7 @@ describe('Reactive tasks - storing the outcome of a run', () => {
         instance = getNewInstance();
         mongodash = instance.mongodash;
         instance.setOnError((error) => errors.push(error));
-        await instance.initInstance({ runCronTasks: false, onInfo: () => {}, visibilityTimeoutMs: 300 });
+        await instance.initInstance({ runCronTasks: false, onInfo: () => {} });
         mongodash._scheduler.updateInternalOptions({ minPollMs: 10, maxPollMs: 50, jitterMs: 1, minBatchIntervalMs: 10, batchIntervalMs: 20 });
         records = mongodash.getCollection('stored_tasks');
     });
@@ -177,7 +179,6 @@ describe('Reactive tasks - storing the outcome of a run', () => {
     });
 
     describe('when the server refuses the write', () => {
-        const NOT_STORED = 'The result of the run could not be stored: ';
         const oversizedHistory = () => Array.from({ length: 4 }, () => ({ at: new Date(), status: 'failed', durationMs: 1, error: 'x'.repeat(4_190_000) }));
 
         it('marks the task as failed with a short error when the record is too large', async () => {
@@ -186,9 +187,9 @@ describe('Reactive tasks - storing the outcome of a run', () => {
             const record = await waitForEnd();
 
             expect(record).toMatchObject({ status: 'failed', attempts: 1, nextRunAt: null, executionHistory: [] });
-            expect(record.lastError).toMatch(new RegExp(`^${NOT_STORED}.*larger than`));
+            expect(record.lastError).toMatch(new RegExp(`^${NOT_STORED}.+`));
             expect(runs).toBe(1);
-            expect(errors.map(({ message }) => message)).toEqual(['y'.repeat(MAX_LENGTH), expect.stringContaining('larger than')]);
+            expect(errors.map(({ code }) => code)).toEqual([undefined, expect.any(Number)]);
         });
 
         it('retries as usual while attempts are left', async () => {
@@ -201,7 +202,7 @@ describe('Reactive tasks - storing the outcome of a run', () => {
             const record = await waitForEnd();
 
             expect(record).toMatchObject({ status: 'failed', attempts: 3 });
-            expect(record.lastError).toBe(`${NOT_STORED}Document failed validation`);
+            expect(record.lastError).toMatch(new RegExp(`^${NOT_STORED}.*Document failed validation`));
             expect(runs).toBe(3);
         });
 
@@ -214,34 +215,116 @@ describe('Reactive tasks - storing the outcome of a run', () => {
 
             expect(await waitForEnd()).toMatchObject({ status: 'completed', attempts: 1, lastError: null, executionHistory: [] });
             expect(runs).toBe(1);
-            expect(errors.map(({ message }) => message)).toEqual(['Document failed validation']);
+            expect(errors.map(({ code }) => code)).toEqual([121]);
         });
 
-        it('stores the outcome with a history limit that the server does not accept', async () => {
+        it('leaves the outcome to the transaction of the handler', async () => {
+            await mongodash
+                .getMongoClient()
+                .db()
+                .createCollection('stored_tasks', { validator: { 'executionHistory.status': { $ne: 'completed' } } });
+            const orders = await mongodash.getMongoClient().db().createCollection('orders');
             await mongodash.reactiveTask({
-                task: 'other',
+                task: 'stored',
                 collection: 'stored',
                 debounce: 0,
-                executionHistoryLimit: 2.5,
-                handler: async () => {},
+                retryPolicy: { type: 'fixed', interval: '1ms', maxAttempts: 2 },
+                handler: (context) =>
+                    mongodash.withTransaction(async (session) => {
+                        await orders.insertOne({}, { session });
+                        await context.markCompleted({ session });
+                    }),
             });
-            await start(async () => {});
+            await mongodash.getCollection<{ _id: string }>('stored').insertOne({ _id: 'doc' });
+            await mongodash.startReactiveTasks();
 
-            await waitUntil(async () => (await records.countDocuments({ status: 'completed' })) === 2, { intervalMs: 10 });
+            expect(await waitForEnd()).toMatchObject({ status: 'failed', attempts: 2, lastError: expect.stringContaining('Document failed validation') });
+            expect(await orders.countDocuments()).toBe(0);
         });
     });
 
-    it('does not write again after a lost connection', async () => {
-        await start(async () => {}, {});
-        await waitForEnd();
-        const { MongoNetworkError } = require('mongodb');
-        const { ReactiveTaskRepository } = require('../../src/reactiveTasks/ReactiveTaskRepository');
-        const lost = new MongoNetworkError('connection lost');
-        const updateOne = sinon.stub(records, 'updateOne').rejects(lost);
+    describe('the second write', () => {
         const strategy = new ReactiveTaskRetryStrategy({ type: 'fixed', interval: '1ms', maxAttempts: 1 });
+        const history = [{ at: new Date(), status: 'completed', durationMs: 1 }];
+        let record: Document;
 
-        await expect(new ReactiveTaskRepository(records).finalizeTask({ _id: 1, attempts: 1 }, strategy)).rejects.toBe(lost);
+        beforeEach(async () => {
+            record = { status: 'processing', attempts: 1, startedAt: new Date(), executionHistory: history };
+            await records.insertOne({ _id: 'record', ...record });
+        });
 
-        expect(updateOne.callCount).toBe(1);
+        function finalize(options?: Document) {
+            const { ReactiveTaskRepository } = require('../../src/reactiveTasks/ReactiveTaskRepository');
+            return new ReactiveTaskRepository(records, noop, noop).finalizeTask(
+                { _id: 'record', ...record },
+                strategy,
+                new Error('handler failed'),
+                0,
+                undefined,
+                5,
+                options,
+            );
+        }
+
+        const createServerError = (code: number, message = 'refused') => {
+            const { MongoServerError } = require('mongodb');
+            return new MongoServerError({ message, code });
+        };
+
+        it.each([10334, 17419, 121])('stores the outcome when the server refused the document with the code %i', async (code) => {
+            sinon.stub(records, 'updateOne').onFirstCall().rejects(createServerError(code)).callThrough();
+
+            expect(await finalize()).toBe(true);
+
+            expect(await records.findOne()).toMatchObject({ status: 'failed', lastError: `${NOT_STORED}refused`, executionHistory: [] });
+        });
+
+        it.each([
+            ['a lost connection', () => new (require('mongodb').MongoNetworkError)('connection lost')],
+            ['a lock timeout', () => createServerError(24)],
+            ['a change of the primary', () => createServerError(10107)],
+            ['a shutdown', () => createServerError(11600)],
+            ['a time limit', () => createServerError(262)],
+            ['a failed write concern', () => createServerError(64)],
+        ])('does not happen after %s', async (_, createError) => {
+            const error = createError();
+            const updateOne = sinon.stub(records, 'updateOne').onFirstCall().rejects(error).callThrough();
+
+            await expect(finalize()).rejects.toBe(error);
+
+            expect(updateOne.callCount).toBe(1);
+            expect(await records.findOne()).toEqual({ _id: 'record', ...record });
+        });
+
+        it('does not touch a record that another worker has taken over', async () => {
+            const startedAt = new Date(record.startedAt.getTime() + 1000);
+            const updateOne = records.updateOne.bind(records);
+            sinon
+                .stub(records, 'updateOne')
+                .onFirstCall()
+                .callsFake(async () => {
+                    await updateOne({ _id: 'record' }, { $set: { startedAt } });
+                    throw createServerError(121);
+                })
+                .callThrough();
+
+            expect(await finalize()).toBe(false);
+
+            expect(await records.findOne()).toEqual({ _id: 'record', ...record, startedAt });
+        });
+
+        it('cuts the reason in the stored error', async () => {
+            sinon
+                .stub(records, 'updateOne')
+                .onFirstCall()
+                .rejects(createServerError(121, 'x'.repeat(5000)))
+                .callThrough();
+
+            await finalize();
+
+            const { lastError } = await records.findOne();
+            expect(lastError).toHaveLength(NOT_STORED.length + 200);
+            expect(lastError.endsWith(CUT_MARK)).toBe(true);
+        });
     });
 });

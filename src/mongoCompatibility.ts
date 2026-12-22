@@ -46,10 +46,12 @@ export function isTransactionAborted(transaction: unknown): boolean {
     return (transaction as { state?: string } | undefined)?.state === 'TRANSACTION_ABORTED';
 }
 
-/** The server answered and refused the write, so nothing was changed. After a lost connection or an election this is not known. */
-export function isWriteRefused(error: unknown): boolean {
-    const { code, name } = error as MongoError;
-    return typeof code === 'number' && name !== 'MongoWriteConcernError' && !(error as MongoError).hasErrorLabel?.('RetryableWriteError');
+/** Too large (`BSONObjectTooLarge`, and the older code of an update), and a failed validation of the collection. */
+const REFUSED_DOCUMENT_CODES: unknown[] = [10334, 17419, 121];
+
+/** True when the server will never accept this document. Other errors can go away with a later attempt. */
+export function isDocumentRefused(error: unknown): boolean {
+    return REFUSED_DOCUMENT_CODES.includes((error as MongoError).code);
 }
 
 interface CompatibleEJSON {
