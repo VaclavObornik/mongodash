@@ -1,6 +1,7 @@
 // import * as _debug from 'debug';
 import { CronExpressionOptions } from 'cron-parser';
 import { Collection, Document, Filter } from 'mongodb';
+import { clientError } from './clientError';
 import { ConcurrentRunner, PollContext } from './ConcurrentRunner';
 import { createContinuousLock } from './createContinuousLock';
 import { getCollection } from './getCollection';
@@ -561,9 +562,13 @@ export function startCronTasks(): void {
 }
 
 export async function scheduleCronTaskImmediately(taskId: TaskId): Promise<void> {
+    // An object would act as a query operator. Numbers pass: untyped callers may have registered numeric ids.
+    if (typeof taskId !== 'string' && typeof taskId !== 'number') {
+        throw clientError(400, 'taskId must be a string');
+    }
     const { matchedCount } = await state.collection.updateOne({ _id: taskId }, { $set: { runImmediately: true } });
     if (!matchedCount) {
-        throw new Error(`No task with id "${taskId}" is registered.`);
+        throw clientError(404, `No task with id "${taskId}" is registered.`);
     }
     if (state.runCronTasks && state.tasks.has(taskId)) {
         ensureStarted();
