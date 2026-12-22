@@ -236,12 +236,29 @@ and needs analysis.
 ## Release pipeline
 
 - Merge to `master` triggers `.github/workflows/release.yml`.
-- Uses `JS-DevTools/npm-publish@v4` — expects `NPM_TOKEN` secret. It
-  publishes only when the `package.json` version is not on npm yet.
-- **Must be Automation token type** (not "Publish" or granular without
-  bypass-2FA). Otherwise fails with `EOTP`.
-- If the npmjs profile is on "strict 2FA" mode, even Automation tokens
-  fail — user has to switch to "Auth only" mode in npm settings.
+- The `build` job tests and builds. If the `package.json` version is not
+  on npm yet, it packs the tarball and the `publish` job publishes it.
+  Otherwise the run passes without publishing.
+- Publishing uses npm
+  [trusted publishing](https://docs.npmjs.com/trusted-publishers/) (OIDC),
+  with plain `npm publish` and no token. It needs `id-token: write` (only
+  the `publish` job has it), a GitHub-hosted runner, Node >= 22.14 and
+  npm >= 11.5.1. npm adds provenance on its own.
+- The npmjs.com side: the package's Settings → Trusted publishing lists
+  this repository and the workflow file name `release.yml`, with
+  `npm publish` ticked under "Allowed actions". Without that tick the
+  workflow can only stage a version, which then waits for a manual 2FA
+  approval. Renaming the workflow file or the repository breaks
+  publishing (`ENEEDAUTH`) until the entry is created again. A new entry
+  expires when no release goes through it within 2 days.
+- `NPM_TOKEN` is only a fallback: npm uses it when the OIDC exchange
+  fails. npm removes direct publishing with tokens in January 2027; after
+  that the secret and its line in the workflow can go.
+- After a publish the job creates the tag `v<version>` on the released
+  commit and a GitHub release with that version's `CHANGELOG.md` section.
+  The compare links in `CHANGELOG.md` need these tags.
+- Release runs do not overlap (`concurrency: release`), so two quick
+  merges cannot both try to publish the same version.
 
 ## Review / CI workflow cheatsheet
 

@@ -8,9 +8,21 @@ on:
 env:
   NODE_VERION: 24.x
 
+permissions:
+  contents: read
+
+# Two runs for the same version would both try to publish it; the later one waits and then finds it on npm.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  publish-release:
+  build:
     runs-on: ubuntu-latest
+
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      publish: ${{ steps.check.outputs.publish }}
 
     steps:
     - name: Checkout code
@@ -24,6 +36,7 @@ jobs:
       with:
         node-version: ${{ env.NODE_VERION }}
         registry-url: https://registry.npmjs.org
+        package-manager-cache: false
 
     - name: Start MongoDB
       uses: ./.github/actions/start-mongodb
@@ -36,11 +49,72 @@ jobs:
         npm run test:prod
         npm run build --if-present
 
+    - name: Check whether the version is on NPM
+      id: check
+      run: |
+        name=$(node -p "require('./package.json').name")
+        version=$(node -p "require('./package.json').version")
+        published=$(npm view "$name" versions --json)
+        if node -e 'process.exit([].concat(JSON.parse(process.argv[1])).includes(process.argv[2]) ? 0 : 1)' "$published" "$version"; then
+          echo "::notice::$name@$version is already on npm, nothing to publish"
+          echo "publish=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
+    - name: Pack the release
+      if: steps.check.outputs.publish == 'true'
+      env:
+        VERSION: ${{ steps.check.outputs.version }}
+      run: |
+        mkdir release
+        npm pack --ignore-scripts --pack-destination release
+        awk -v v="[$VERSION]" '/^##? \[/ { inside = index($2, v) == 1; next } inside' CHANGELOG.md > release/notes.md
+
+    - name: Upload the release
+      if: steps.check.outputs.publish == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: release
+        path: release
+        if-no-files-found: error
+
+  # A separate job, so that only the publish steps can get an OIDC token or write to the repository.
+  publish:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: write
+
+    steps:
+    - name: Use Node.js ${{ env.NODE_VERION }}
+      uses: actions/setup-node@v7
+      with:
+        node-version: ${{ env.NODE_VERION }}
+        registry-url: https://registry.npmjs.org
+        package-manager-cache: false
+
+    - name: Download the release
+      uses: actions/download-artifact@v8
+      with:
+        name: release
+        path: release
 
     - name: Publish to NPM
-      uses: JS-DevTools/npm-publish@v4
-      with:
-        token: ${{ secrets.NPM_TOKEN }}
+      run: npm publish ./release/*.tgz
+      env:
+        # npm tries trusted publishing (OIDC) first; the token is used only when that fails.
+        NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+    - name: Tag the commit and create the GitHub release
+      run: gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file release/notes.md
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ needs.build.outputs.version }}
 
 #    - name: Set up registry for GitHub
 #      uses: actions/setup-node@v1
