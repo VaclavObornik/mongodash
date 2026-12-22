@@ -1,3 +1,12 @@
+## [2.10.2](https://github.com/VaclavObornik/mongodash/compare/v2.10.1...v2.10.2) (2026-12-22)
+
+Release pipeline change ([#520](https://github.com/VaclavObornik/mongodash/pull/520)). The code is the same as in 2.10.1.
+
+- Releases are now published from GitHub Actions with npm trusted publishing
+  (OIDC) instead of a long-lived token, and npm attaches a provenance
+  statement to each version.
+- Every release gets a `v<version>` git tag and a GitHub release again.
+
 ## [2.10.1](https://github.com/VaclavObornik/mongodash/compare/v2.10.0...v2.10.1) (2026-12-22)
 
 Cron scheduling fix ([#507](https://github.com/VaclavObornik/mongodash/pull/507)).
