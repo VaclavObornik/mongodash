@@ -8,7 +8,7 @@ import { findMetaKeyCollision } from './metaDocumentKeys';
 import { ReactiveTaskRepository } from './ReactiveTaskRepository';
 import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 import { CODE_REACTIVE_TASK_INITIALIZED, EvolutionConfig, ReactiveTask, ReactiveTaskInternal, ReactiveTaskRecord } from './ReactiveTaskTypes';
-import { normalizeTaskFilter } from './validateTaskFilter';
+import { findInvalidExpressionError, normalizeTaskFilter } from './validateTaskFilter';
 const debug = _debug('mongodash:ReactiveTaskRegistry');
 
 const { Duration } = require('@sapphire/duration');
@@ -34,6 +34,8 @@ export class ReactiveTaskRegistry {
     private tasksByIdentifiers = new Map<string, ReactiveTaskInternal<Document>>();
     private onInfo: OnInfo;
     private onError: OnError;
+    private expressionChecks: Promise<void>[] = [];
+
     constructor(onInfo: OnInfo = defaultOnInfo, onError: OnError = defaultOnError) {
         this.onInfo = onInfo;
         this.onError = onError;
@@ -44,6 +46,11 @@ export class ReactiveTaskRegistry {
         this.onError = onError;
     }
 
+    /** Settles when no registered task can be refused any more. Matters for registrations that nobody awaited. */
+    public async waitForExpressionChecks(): Promise<void> {
+        await Promise.allSettled(this.expressionChecks);
+    }
+
     public async addTask(taskDef: ReactiveTask<Document>): Promise<void> {
         if (this.tasksByIdentifiers.has(taskDef.task)) {
             throw new Error(`Task with name '${taskDef.task}' already exists.`);
@@ -51,8 +58,9 @@ export class ReactiveTaskRegistry {
         this.refuseCollidingName('Task', taskDef.task, [...this.tasksByIdentifiers.keys()]);
 
         const normalizedFilter = normalizeTaskFilter(taskDef.filter, taskDef.task);
+        let watchExpression: Document | string;
         try {
-            compileWatchProjection(taskDef.watchProjection);
+            watchExpression = compileWatchProjection(taskDef.watchProjection);
         } catch (e: unknown) {
             throw new Error(`Task '${taskDef.task}': ${(e as Error).message}`);
         }
@@ -104,7 +112,6 @@ export class ReactiveTaskRegistry {
 
         const collectionsMapEntry = this.map.get(sourceCollectionName)!;
 
-        // Determine Retry Policy with defaults
         let retryPolicy = taskDef.retryPolicy;
 
         if (!retryPolicy) {
@@ -161,7 +168,10 @@ export class ReactiveTaskRegistry {
         collectionsMapEntry.tasks.set(taskDef.task, internalTask);
         this.tasksByIdentifiers.set(taskDef.task, internalTask);
 
-        await internalTask.initPromise;
+        // The task is already stored: an app can call startReactiveTasks() without awaiting its registrations.
+        const expressionCheck = this.refuseInvalidExpressions(internalTask, collectionsMapEntry, watchExpression);
+        this.expressionChecks.push(expressionCheck);
+        await Promise.all([expressionCheck, internalTask.initPromise]);
 
         this.onInfo({
             message: `Initialized ${taskDef.task}`,
@@ -204,6 +214,26 @@ export class ReactiveTaskRegistry {
         if (other !== undefined) {
             throw new Error(`${kind} name '${name}' cannot be used together with '${other}': both would be stored under the same key. Rename one of them.`);
         }
+    }
+
+    private async refuseInvalidExpressions(task: ReactiveTaskInternal<Document>, entry: TaskMapEntry, watchExpression: Document | string): Promise<void> {
+        const [filterError, projectionError] = await Promise.all([
+            task.filter ? findInvalidExpressionError(entry.sourceCollection, task.filter) : null,
+            task.watchProjection ? findInvalidExpressionError(entry.sourceCollection, watchExpression) : null,
+        ]);
+        const error = filterError ?? projectionError;
+        if (!error) {
+            return;
+        }
+
+        entry.tasks.delete(task.task);
+        this.tasksByIdentifiers.delete(task.task);
+        if (entry.tasks.size === 0) {
+            this.map.delete(entry.sourceCollection.collectionName);
+            this.map.delete(entry.tasksCollection.collectionName);
+        }
+        const reason = error.message.split(' :: caused by :: ').pop();
+        throw new Error(`Task '${task.task}': MongoDB cannot run the ${filterError ? 'filter' : 'watchProjection'}: ${reason}`);
     }
 
     private validateEvolutionConfig(taskName: string, config: EvolutionConfig) {

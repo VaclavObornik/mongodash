@@ -280,6 +280,7 @@ export class ReactiveTaskScheduler {
         // Reading initPromise creates the indexes again when the registration failed to.
         if (run.stopped) return;
 
+        await this.registry.waitForExpressionChecks();
         await Promise.all(this.registry.getAllEntries().map(({ repository }) => repository.initPromise));
         if (run.stopped) return;
 
