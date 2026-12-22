@@ -5,6 +5,7 @@ import { ConcurrentRunner } from '../ConcurrentRunner';
 import { getMongoClient } from '../getMongoClient';
 import { GlobalsCollection } from '../globalsCollection';
 import { initPromise } from '../initPromise';
+import { omitUndefined } from '../omitUndefined';
 import { createIntervalFunction } from '../parseInterval';
 import { LeaderElector } from './LeaderElector';
 import { MetricsCollector } from './MetricsCollector';
@@ -179,7 +180,7 @@ export class ReactiveTaskScheduler {
      * Updates internal options (for testing purposes).
      */
     public updateInternalOptions(options: Partial<typeof this.internalOptions>): void {
-        this.internalOptions = { ...this.internalOptions, ...options };
+        this.internalOptions = { ...this.internalOptions, ...omitUndefined(options) };
         // If runner exists, update its config
         if (this.concurrentRunner) {
             this.concurrentRunner.updateAllSources({
