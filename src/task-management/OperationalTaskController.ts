@@ -2,6 +2,7 @@ import { ReactiveTaskScheduler } from '../reactiveTasks/index';
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore
 import { Document, ObjectId } from 'mongodb';
+import { clientError } from '../clientError';
 import { CronTaskQuery, getCronTasksList, scheduleCronTaskImmediately } from '../cronTasks';
 import { getMongoClient } from '../getMongoClient';
 import { onInfo } from '../OnInfo';
@@ -19,6 +20,17 @@ const toFiniteInt = (value: unknown): number => {
 /** Note `toFiniteInt(x) || DEFAULT` also maps 0, '' and NaN to the default - and MongoDB reads `limit: 0` as unlimited. */
 const clampLimit = (value: unknown): number => Math.min(Math.max(toFiniteInt(value) || DEFAULT_PAGE_LIMIT, 1), MAX_PAGE_LIMIT);
 const clampSkip = (value: unknown): number => Math.max(toFiniteInt(value), 0);
+
+/** The types do not hold for request data: an object from a JSON body would reach MongoDB as a query operator. */
+function requireString(name: string, value: unknown): string {
+    if (typeof value !== 'string') throw clientError(400, `${name} must be a string`);
+    return value;
+}
+const requireStringOrList = (name: string, value: unknown): string | string[] =>
+    Array.isArray(value) ? value.map((item) => requireString(name, item)) : requireString(name, value);
+
+/** Search boxes are plain text. The programmatic API reads the same values as regular expressions. */
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 export class OperationalTaskController {
     constructor(private scheduler: ReactiveTaskScheduler) {}
@@ -43,7 +55,7 @@ export class OperationalTaskController {
         const skip = clampSkip(params.skip);
 
         if (params.task) {
-            query.task = params.task;
+            query.task = requireStringOrList('task', params.task);
         } else if (params.collection) {
             // Map collection to task names that belong to it
             const allTasks = this.scheduler.getRegistry().getAllTasks();
@@ -64,11 +76,13 @@ export class OperationalTaskController {
         }
 
         if (params.status) {
-            query.status = params.status.split(',').map((s) => s.trim()) as ReactiveTaskStatus[];
+            query.status = requireString('status', params.status)
+                .split(',')
+                .map((s) => s.trim()) as ReactiveTaskStatus[];
         }
 
         if (params.errorMessage) {
-            query.errorMessage = params.errorMessage;
+            query.errorMessage = escapeRegExp(requireString('errorMessage', params.errorMessage));
         }
 
         if (params.hasError !== undefined) {
@@ -104,16 +118,16 @@ export class OperationalTaskController {
     public async retryReactiveTasks(body: { task?: string; status?: string; errorMessage?: string; _id?: string; sourceDocId?: string }) {
         const query: ReactiveTaskQuery<Document> = {};
         if (body.task) {
-            query.task = body.task;
+            query.task = requireStringOrList('task', body.task);
         }
         if (body.status) {
-            query.status = body.status as ReactiveTaskStatus;
+            query.status = requireStringOrList('status', body.status) as ReactiveTaskStatus | ReactiveTaskStatus[];
         }
         if (body.errorMessage) {
-            query.errorMessage = body.errorMessage;
+            query.errorMessage = escapeRegExp(requireString('errorMessage', body.errorMessage));
         }
         if (body._id) {
-            query._id = body._id;
+            query._id = requireStringOrList('_id', body._id);
         }
         if (body.sourceDocId) {
             query.sourceDocFilter = this.createSmartIdFilter(body.sourceDocId);
@@ -130,7 +144,7 @@ export class OperationalTaskController {
     }
 
     private createSmartIdFilter(sourceDocId: string) {
-        const input = sourceDocId.trim();
+        const input = requireString('sourceDocId', sourceDocId).trim();
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const candidates: any[] = [input];
 
@@ -150,7 +164,7 @@ export class OperationalTaskController {
 
     public async getCronTasks(params: CronTaskQuery) {
         return getCronTasksList({
-            filter: params.filter,
+            filter: params.filter ? escapeRegExp(requireString('filter', params.filter)) : undefined,
             limit: clampLimit(params.limit),
             skip: clampSkip(params.skip),
             sort: params.sort,
@@ -158,8 +172,8 @@ export class OperationalTaskController {
     }
 
     public async triggerCronTask(body: { taskId: string }) {
-        if (!body.taskId) throw new Error('taskId is required');
-        await scheduleCronTaskImmediately(body.taskId);
+        if (!body.taskId) throw clientError(400, 'taskId is required');
+        await scheduleCronTaskImmediately(requireString('taskId', body.taskId));
         onInfo({
             message: `Manual intervention via Dashboard: Triggered Cron Task '${body.taskId}'`,
             code: CODE_MANUAL_TRIGGER,
