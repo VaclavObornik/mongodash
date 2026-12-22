@@ -1,9 +1,9 @@
 import { Collection, Document, Filter, UpdateFilter } from 'mongodb';
-import { CompatibleBulkWriteOptions, CompatibleFindOneAndUpdateOptions, CompatibleModifyResult } from '../mongoCompatibility';
+import { CompatibleBulkWriteOptions, CompatibleFindOneAndUpdateOptions, CompatibleModifyResult, isWriteRefused } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { processInBatches } from '../processInBatches';
-import { getErrorText } from './getErrorText';
+import { cutText, getErrorText } from './getErrorText';
 import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 import {
     CleanupDeleteWhen,
@@ -13,6 +13,9 @@ import {
     ReactiveTaskStatsOptions,
     ReactiveTaskStatsResult,
 } from './ReactiveTaskTypes';
+
+/** Characters of all errors in one execution history. Together with the other fields it stays far below the 16 MB of a document. */
+const MAX_HISTORY_TEXT = 1_000_000;
 
 /**
  * Handles all database interactions for reactive tasks.
@@ -143,7 +146,16 @@ export class ReactiveTaskRepository<T extends Document> {
         const isError = !!error;
         const errorMessage = getErrorText(error);
         // A message may start with "$", which means a field path in the update below.
-        const lastError = { $literal: isError ? errorMessage : null };
+        const getLastErrorUpdate = (message: string) => {
+            const lastError = { $literal: isError ? message : null };
+            return {
+                $cond: {
+                    if: { $eq: ['$status', 'processing_dirty'] },
+                    then: keepsHistoryOnChange ? lastError : '$lastError',
+                    else: lastError,
+                },
+            };
+        };
 
         // Determine First Error At
         let firstErrorAt = taskRecord.firstErrorAt;
@@ -189,13 +201,7 @@ export class ReactiveTaskRepository<T extends Document> {
                     else: firstErrorAt,
                 },
             },
-            lastError: {
-                $cond: {
-                    if: { $eq: ['$status', 'processing_dirty'] },
-                    then: keepsHistoryOnChange ? lastError : '$lastError',
-                    else: lastError,
-                },
-            },
+            lastError: getLastErrorUpdate(errorMessage),
             lastFinalizedAt: new Date(),
         };
         if (keepsHistoryOnChange && !isError) {
@@ -207,7 +213,7 @@ export class ReactiveTaskRepository<T extends Document> {
             at: new Date(),
             status: isError ? 'failed' : 'completed',
             durationMs: durationMs,
-            ...(isError ? { error: errorMessage } : {}),
+            ...(isError ? { error: cutText(errorMessage, Math.floor(MAX_HISTORY_TEXT / executionHistoryLimit)) } : {}),
         };
 
         if (!isError) {
@@ -234,29 +240,30 @@ export class ReactiveTaskRepository<T extends Document> {
             ? ({ _id: taskRecord._id, startedAt: taskRecord.startedAt, status: { $in: activeStatuses } } as Filter<ReactiveTaskRecord<T>>)
             : ({ _id: taskRecord._id, status: { $in: activeStatuses } } as Filter<ReactiveTaskRecord<T>>);
 
-        const result = await this.tasksCollection.updateOne(
-            finalizeFilter,
-            [
+        const executionHistory = {
+            $slice: [
                 {
-                    $set: updateSet,
+                    $concatArrays: [{ $ifNull: ['$executionHistory', []] }, [{ $literal: historyEntry }]],
                 },
-                {
-                    $set: {
-                        executionHistory: {
-                            $slice: [
-                                {
-                                    $concatArrays: [{ $ifNull: ['$executionHistory', []] }, [{ $literal: historyEntry }]],
-                                },
-                                -executionHistoryLimit, // Keep last N
-                            ],
-                        },
-                    },
-                },
+                -executionHistoryLimit, // Keep last N
             ],
-            options || {},
-        );
+        };
 
-        return result.matchedCount > 0;
+        try {
+            const result = await this.tasksCollection.updateOne(finalizeFilter, [{ $set: updateSet }, { $set: { executionHistory } }], options || {});
+            return result.matchedCount > 0;
+        } catch (writeError) {
+            if (options?.session || !isWriteRefused(writeError)) {
+                throw writeError;
+            }
+            this.onError(writeError as Error);
+
+            // Without a stored outcome the task would run again after every visibility timeout, whatever maxAttempts says.
+            const reason = cutText(getErrorText(writeError), 200);
+            const lastError = getLastErrorUpdate(`The result of the run could not be stored: ${reason}`);
+            const result = await this.tasksCollection.updateOne(finalizeFilter, [{ $set: { ...updateSet, lastError, executionHistory: [] } }]);
+            return result.matchedCount > 0;
+        }
     }
 
     /**

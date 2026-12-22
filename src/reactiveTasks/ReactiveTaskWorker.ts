@@ -4,6 +4,7 @@ import { createContinuousLock } from '../createContinuousLock';
 import { onError } from '../OnError';
 import { onInfo } from '../OnInfo';
 import { compileWatchProjection } from './compileWatchProjection';
+import { getErrorText } from './getErrorText';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import {
     CODE_REACTIVE_TASK_DEFER_IGNORED,
@@ -270,7 +271,7 @@ export class ReactiveTaskWorker {
                 onError(err);
 
                 const duration = Date.now() - start;
-                const reason = err instanceof Error ? err.message : `${err}`;
+                const reason = getErrorText(err);
                 onInfo({
                     message: `Reactive task '${taskRecord.task}' failed in ${duration}ms.`,
                     taskId: taskRecord._id.toString(),
@@ -407,7 +408,7 @@ export class ReactiveTaskWorker {
                     message: `Reactive task '${taskRecord.task}' threw after markCompleted(); the task stays completed and is not retried.`,
                     taskId: taskRecord._id.toString(),
                     code: CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION,
-                    reason: error instanceof Error ? error.message : `${error}`,
+                    reason: getErrorText(error),
                 });
                 return;
             }
