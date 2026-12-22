@@ -128,10 +128,10 @@ export class ReactiveTaskWorker {
         }
     }
 
-    private async isStillProcessing(taskRecord: ReactiveTaskRecord<Document>, session: import('mongodb').ClientSession): Promise<boolean> {
+    private async isCompletedByThisRun(taskRecord: ReactiveTaskRecord<Document>, session: import('mongodb').ClientSession): Promise<boolean> {
         const { tasksCollection } = this.registry.getTask(taskRecord.task)!;
         const { _id, startedAt } = taskRecord;
-        const status: Filter<ReactiveTaskRecord<Document>>['status'] = { $in: ['processing', 'processing_dirty'] };
+        const status: Filter<ReactiveTaskRecord<Document>>['status'] = { $nin: ['processing', 'processing_dirty'] };
         return (await tasksCollection.findOne({ _id, startedAt, status }, { session })) !== null;
     }
 
@@ -237,9 +237,9 @@ export class ReactiveTaskWorker {
             },
             markCompleted: async (options?: { session?: import('mongodb').ClientSession }) => {
                 const session = options?.session;
-                // The driver repeats a transaction after a temporary error, and the first completion is rolled back then.
-                const isRolledBack = isManuallyFinalized && session !== undefined && (await this.isStillProcessing(taskRecord, session));
-                if (isManuallyFinalized && !isRolledBack) {
+                // The driver repeats a transaction after a temporary error. The first completion is
+                // rolled back then, and another worker may have taken the task meanwhile.
+                if (isManuallyFinalized && (!session || (await this.isCompletedByThisRun(taskRecord, session)))) {
                     return; // Idempotent
                 }
 
