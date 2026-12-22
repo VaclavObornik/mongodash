@@ -33,6 +33,12 @@ describe('reactiveTasks - filter validation', () => {
             ['an operator inside a compared value', { a: [{ $gt: 1 }] }, /\$gt/],
             ['a flag that MongoDB does not know', { name: /x/g }, /flag in regex options: g/],
             ['an invalid regular expression', { name: { $regex: '(' } }, /Invalid Regex/],
+            ['$in without an array', { a: { $in: 'x' } }, /'\$in' on field 'a': it must be an array/],
+            ['$nin without an array', { a: { $nin: null } }, /'\$nin' on field 'a': it must be an array/],
+            ['$type with a lone dollar sign', { a: { $type: '$' } }, /'\$type' on field 'a': '\$'/],
+            ['an unsupported operator of a field under $not', { $not: { tags: { $all: ['x'] } } }, /\$all/],
+            ['an unsupported operator of a field that an expression could have', { $and: [{ a: { $mod: [4, 1] } }] }, /\$mod/],
+            ['$nor without a list', { $nor: { a: 1 } }, /Value for '\$nor' must be an array/],
         ])('refuses %s', async (_name, filter, message) => {
             await expect(register(filter)).rejects.toThrow(message);
             expect(instance.mongodash._scheduler.getRegistry().getAllTasks()).toHaveLength(0);
@@ -112,24 +118,7 @@ describe('reactiveTasks - filter validation', () => {
         });
     });
 
-    describe('values that can never match', () => {
-        it.each<[string, Document]>([
-            ['$in without an array', { a: { $in: 'x' } }],
-            ['$nin without an array', { a: { $nin: null } }],
-            ['$in with regular expressions only', { a: { $in: [/x/, /y/] } }],
-            ['$ne with a regular expression', { a: { $ne: /x/ } }],
-            ['$gt with a regular expression', { a: { $gt: /x/ } }],
-            ['$type with a number', { a: { $type: 2 } }],
-            ['$type with "number"', { a: { $type: 'number' } }],
-            ['$type with a list', { a: { $type: ['int', 'long'] } }],
-            ['$size with a text', { a: { $size: '3' } }],
-            ['$size with a negative number', { a: { $size: -1 } }],
-            ['$or without a list', { $or: { a: 1 } }],
-            ['$not with two conditions', { $not: [{ a: 1 }, { b: 1 }] }],
-        ])('refuses %s', (_name, filter) => {
-            expect(() => normalizeTaskFilter(filter, 'tested')).toThrow(/Task 'tested'/);
-        });
-
+    describe('values that only look wrong', () => {
         it.each<[string, Document]>([
             ['$in with an empty list', { a: { $in: [] } }],
             ['$in with a value next to a regular expression', { a: { $in: [/x/, 'y'] } }],
@@ -139,7 +128,9 @@ describe('reactiveTasks - filter validation', () => {
             ['$type missing', { a: { $type: 'missing' } }],
             ['$lte with a variable', { a: { $lte: '$$NOW' } }],
         ])('accepts %s', (_name, filter) => {
-            expect(normalizeTaskFilter(filter, 'tested')).toBeDefined();
+            const mistakes: string[] = [];
+            expect(normalizeTaskFilter(filter, 'tested', (mistake) => mistakes.push(mistake))).toBeDefined();
+            expect(mistakes).toEqual([]);
         });
     });
 

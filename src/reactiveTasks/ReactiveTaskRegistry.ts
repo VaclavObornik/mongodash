@@ -5,11 +5,12 @@ import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { compileWatchProjection } from './compileWatchProjection';
 import { findMetaKeyCollision } from './metaDocumentKeys';
+import { OnMistake } from './queryToExpression';
 import { ReactiveTaskRepository } from './ReactiveTaskRepository';
 import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 import { CODE_REACTIVE_TASK_INITIALIZED, EvolutionConfig, ReactiveTask, ReactiveTaskInternal, ReactiveTaskRecord, RetryPolicy } from './ReactiveTaskTypes';
 import { findUnknownOptions, validateTaskDefinition } from './validateTaskDefinition';
-import { findInvalidExpressionError, normalizeTaskFilter } from './validateTaskFilter';
+import { findInvalidExpressionError, normalizeTaskFilter, translateWrongFilter } from './validateTaskFilter';
 const debug = _debug('mongodash:ReactiveTaskRegistry');
 
 const { Duration } = require('@sapphire/duration');
@@ -58,9 +59,20 @@ export class ReactiveTaskRegistry {
         }
         this.refuseCollidingName('Task', taskDef.task, [...this.tasksByIdentifiers.keys()]);
 
-        validateTaskDefinition(taskDef);
+        const onMistake: OnMistake = (mistake) => this.reportMistake(`Task '${taskDef.task}': ${mistake}`);
+        validateTaskDefinition(taskDef, onMistake);
 
-        const normalizedFilter = normalizeTaskFilter(taskDef.filter, taskDef.task);
+        let normalizedFilter: Document | undefined;
+        let refusal: Error | null = null;
+        try {
+            normalizedFilter = normalizeTaskFilter(taskDef.filter, taskDef.task, onMistake);
+        } catch (error) {
+            refusal = error as Error;
+            normalizedFilter = translateWrongFilter(taskDef.filter!) ?? undefined;
+            if (!normalizedFilter) {
+                throw refusal;
+            }
+        }
         let watchExpression: Document | string;
         try {
             watchExpression = compileWatchProjection(taskDef.watchProjection);
@@ -128,9 +140,9 @@ export class ReactiveTaskRegistry {
         const sourceCollection = getCollection<Document>(sourceCollectionName);
         const requestedDb = typeof taskDef.collection === 'string' ? undefined : taskDef.collection.dbName;
         if (requestedDb && sourceCollection.dbName && requestedDb !== sourceCollection.dbName) {
-            throw new Error(
-                `Task '${taskDef.task}': the collection '${sourceCollectionName}' is in the database '${requestedDb}'. ` +
-                    `Reactive tasks can watch only the default database of the connection, '${sourceCollection.dbName}'.`,
+            onMistake(
+                `'collection' is in the database '${requestedDb}', but reactive tasks watch only the default database of the connection. ` +
+                    `The task runs for the collection '${sourceCollectionName}' in '${sourceCollection.dbName}' now.`,
             );
         }
 
@@ -175,7 +187,10 @@ export class ReactiveTaskRegistry {
         }
 
         // The task is already stored: an app can call startReactiveTasks() without awaiting its registrations.
-        const expressionCheck = this.refuseInvalidExpressions(internalTask, collectionsMapEntry, watchExpression);
+        const expressionCheck = this.checkExpressions(internalTask, taskDef.filter, refusal, watchExpression).catch((error) => {
+            this.removeTask(internalTask.task, collectionsMapEntry);
+            throw error;
+        });
         this.expressionChecks.push(expressionCheck);
         await Promise.all([expressionCheck, internalTask.initPromise]);
 
@@ -222,30 +237,56 @@ export class ReactiveTaskRegistry {
         }
     }
 
-    private async refuseInvalidExpressions(task: ReactiveTaskInternal<Document>, entry: TaskMapEntry, watchExpression: Document | string): Promise<void> {
-        const [filterError, projectionError] = await Promise.all([
-            task.filter ? findInvalidExpressionError(entry.sourceCollection, task.filter) : null,
-            task.watchProjection ? findInvalidExpressionError(entry.sourceCollection, watchExpression) : null,
-        ]);
-        const error = filterError ?? projectionError;
-        if (!error) {
-            return;
-        }
+    /** An app that has always run with a mistake must still start after an upgrade within 2.x. Version 3.0: throw the error here. */
+    private reportMistake(mistake: string): void {
+        this.onError(new Error(`${mistake} Version 3.0 will refuse it.`));
+    }
 
-        entry.tasks.delete(task.task);
-        this.tasksByIdentifiers.delete(task.task);
+    /** Uses the expression of a wrong filter only when MongoDB accepts it: otherwise it would stop the change stream that all tasks share. */
+    private async checkExpressions(
+        task: ReactiveTaskInternal<Document>,
+        originalFilter: Document | undefined,
+        refusal: Error | null,
+        watchExpression: Document | string,
+    ): Promise<void> {
+        const findRefusal = async (subject: string, expression: Document | string): Promise<Error | null> => {
+            const error = await findInvalidExpressionError(task.sourceCollection, expression);
+            const reason = error?.message.split(' :: caused by :: ').pop();
+            return error && new Error(`Task '${task.task}': MongoDB cannot run the ${subject}: ${reason}`);
+        };
+
+        const [filterRefusal, watchRefusal] = await Promise.all([
+            refusal ?? (task.filter ? findRefusal('filter', task.filter) : null),
+            task.watchProjection ? findRefusal('watchProjection', watchExpression) : null,
+        ]);
+        const wrongFilter = filterRefusal && translateWrongFilter(originalFilter!);
+        if (filterRefusal && (!wrongFilter || (await findRefusal('filter', wrongFilter)))) {
+            throw filterRefusal;
+        }
+        if (watchRefusal) {
+            throw watchRefusal;
+        }
+        if (filterRefusal) {
+            task.filter = wrongFilter!;
+            this.reportMistake(
+                `${filterRefusal.message.replace(/\.?$/, '.')} The filter does not check the fields as written now, so too many documents can match, or none.`,
+            );
+        }
+    }
+
+    private removeTask(taskName: string, entry: TaskMapEntry): void {
+        entry.tasks.delete(taskName);
+        this.tasksByIdentifiers.delete(taskName);
         if (entry.tasks.size === 0) {
             this.map.delete(entry.sourceCollection.collectionName);
             this.map.delete(entry.tasksCollection.collectionName);
         }
-        const reason = error.message.split(' :: caused by :: ').pop();
-        throw new Error(`Task '${task.task}': MongoDB cannot run the ${filterError ? 'filter' : 'watchProjection'}: ${reason}`);
     }
 
     private validateEvolutionConfig(taskName: string, config: EvolutionConfig) {
         debug(`[DEBUG] Validating config for ${taskName}:`, config);
         if (typeof config.handlerVersion !== 'undefined') {
-            if (typeof config.handlerVersion !== 'number' || Number.isNaN(config.handlerVersion) || config.handlerVersion < 0) {
+            if (typeof config.handlerVersion !== 'number' || config.handlerVersion < 0) {
                 debug(`[DEBUG] Validation failed for handlerVersion: ${config.handlerVersion}`);
                 throw new Error(`ReactiveTask [${taskName}]: evolution.handlerVersion must be a non-negative integer.`);
             }

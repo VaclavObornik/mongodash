@@ -347,7 +347,10 @@ Flaky CI jobs: `gh run rerun <run-id> --failed` is the friend.
   the expression for the change stream. An expression that fails at run time
   stops the stream for all tasks.
 - **Task option checks**: `validateTaskDefinition.ts`. A new task option does
-  not compile until it is listed there.
+  not compile until it is listed there. A 2.x release refuses only what stops
+  all the tasks. Other mistakes go to `reportMistake` in
+  `ReactiveTaskRegistry.ts`: throw there in 3.0, then delete
+  `translateWrongFilter`.
 - **Watch projection compilation**: `src/reactiveTasks/compileWatchProjection.ts`
   turns `{ foo: 1, 'bar.baz': 1 }` into `$project`-friendly paths. Memoised
   via `WeakMap` keyed on the projection object — reuse the same projection
