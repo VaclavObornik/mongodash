@@ -1,0 +1,155 @@
+import { waitUntil } from '../../src/testing/waitUntil';
+import { canMountDashboard, mountDashboard, vue } from '../testHelpersDashboard';
+
+interface SentRequest {
+    method: string;
+    path: string;
+    query: Record<string, string>;
+    body?: unknown;
+}
+
+(canMountDashboard ? describe : describe.skip)('Dashboard views (scripts with the real router, store and API client, without a DOM)', () => {
+    let requests: SentRequest[];
+    let pendingRequests: number;
+    let answer: (request: SentRequest) => unknown;
+    let alert: jest.Mock;
+    let dashboard: Awaited<ReturnType<typeof mountDashboard>>;
+
+    const reactive = () => dashboard.views['ReactiveView.vue'];
+    const cron = () => dashboard.views['CronView.vue'];
+    const sent = (method: string, path: string) => requests.filter((request) => request.method === method && request.path === path);
+    const lastSent = (method: string, path: string) => sent(method, path).pop()!;
+
+    const settled = () =>
+        waitUntil(() => pendingRequests === 0 && Object.values(dashboard.views).every((view: any) => !view.loading.value), { pollIntervalMs: 5 });
+
+    const refresh = async () => {
+        dashboard.store.refreshState.trigger.value++;
+        await vue.nextTick();
+        await settled();
+    };
+
+    const emptyInfo = { databaseName: 'db', reactiveTasks: [], cronTasks: [] };
+    const page = (total: number, { limit = '20', skip = '0' }: Record<string, string>, statuses: unknown[] = []) => ({
+        items: Array.from({ length: Math.max(0, Math.min(Number(limit), total - Number(skip))) }, (_, i) => ({ _id: `${Number(skip) + i}`, task: 't' })),
+        total,
+        stats: { statuses, errorCount: 0 },
+    });
+
+    const open = async (url: string) => {
+        requests = [];
+        pendingRequests = 0;
+        alert = jest.fn();
+        const fetch = async (target: string, { method = 'GET', body }: { method?: string; body?: string }) => {
+            const { pathname, searchParams } = new URL(target, 'http://localhost');
+            const request = { method, path: pathname.replace('/dashboard/api', ''), query: Object.fromEntries(searchParams), body: body && JSON.parse(body) };
+            requests.push(request);
+            pendingRequests++;
+            try {
+                return new Response(JSON.stringify(await answer(request)));
+            } catch (error) {
+                return new Response((error as Error).message, { status: 503 });
+            } finally {
+                pendingRequests--;
+            }
+        };
+        dashboard = await mountDashboard({
+            url,
+            modules: {},
+            globals: {
+                window: { location: { pathname: '/dashboard' } },
+                fetch,
+                alert,
+                console: { ...console, error: jest.fn() },
+                setTimeout: () => undefined,
+                setInterval: () => undefined,
+            },
+        });
+        await waitUntil(() => (url.startsWith('/cron') ? cron() : reactive()), { pollIntervalMs: 5 });
+        await settled();
+    };
+
+    beforeEach(() => {
+        answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(3, query));
+    });
+
+    afterEach(() => dashboard.unmount());
+
+    it('says why a cron task was not triggered', async () => {
+        await open('/cron');
+        answer = () => Promise.reject(new Error('No task with id "gone" is registered.'));
+        await cron().triggerTask('gone');
+        expect(alert.mock.calls).toEqual([['Failed to trigger task: API Error 503: No task with id "gone" is registered.']]);
+    });
+
+    describe.each([
+        ['reactive tasks', '/reactive', reactive],
+        ['cron tasks', '/cron', cron],
+    ])('the table of %s', (_name, url, view) => {
+        const listPath = `${url}/list`;
+
+        it('loads once when it opens', async () => {
+            await open(url);
+            expect(sent('GET', listPath)).toHaveLength(1);
+        });
+
+        it('keeps the data and shows an error when a refresh fails, until the next success', async () => {
+            await open(url);
+            const working = answer;
+            answer = () => Promise.reject(new Error('Service Unavailable'));
+            await refresh();
+            expect(view().loadError.value).toBe('API Error 503: Service Unavailable');
+            expect(view().items.value).toHaveLength(3);
+            expect(alert).not.toHaveBeenCalled();
+
+            answer = working;
+            await refresh();
+            expect(view().loadError.value).toBe('');
+        });
+
+        it('never replaces a newer answer with an older one', async () => {
+            await open(url);
+            const answers: Array<(total: number) => void> = [];
+            answer = ({ query }) => new Promise((resolve) => answers.push((total) => resolve(page(total, query))));
+            const loads = [view().loadData(), view().loadData()];
+            answers[1](2);
+            await loads[1];
+            expect(view().loading.value).toBe(false);
+            answers[0](1);
+            await loads[0];
+            expect(view().total.value).toBe(2);
+        });
+
+        it('goes to the last page when the current one is gone', async () => {
+            let total = 41;
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(total, query));
+            await open(url);
+            view().nextPage();
+            await settled();
+            view().nextPage();
+            await settled();
+            expect(view().paginationInfo.value).toBe('Showing 41-41 of 41');
+
+            total = 40;
+            await refresh();
+            expect(view().paginationInfo.value).toBe('Showing 21-40 of 40');
+            expect(view().items.value).toHaveLength(20);
+
+            total = 0;
+            await refresh();
+            expect(view().paginationInfo.value).toBe('Showing 0-0 of 0');
+        });
+    });
+
+    it('starts from the first page when a filter changes', async () => {
+        answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(50, query));
+        await open('/reactive');
+        reactive().nextPage();
+        await settled();
+        requests = [];
+        reactive().filters.statuses = ['failed'];
+        reactive().applyFilters();
+        await settled();
+        expect(sent('GET', '/reactive/list').map(({ query }) => query.skip)).not.toContain('20');
+    });
+});

@@ -1,15 +1,15 @@
 <script setup lang="ts">
-import { ref, reactive, onMounted, computed, watch } from 'vue'
+import { ref, reactive, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
 import { refreshState, formatDateTime } from '../store'
+import { useLoader } from '../useLoader'
 import type { ReactiveTaskRecord } from '@shared/types'
 import LiveTimeAgo from '../components/LiveTimeAgo.vue'
 
 // Use 'any' or default generic to avoid strict Document type issues in frontend
 const items = ref<ReactiveTaskRecord[]>([])
 const total = ref(0)
-const loading = ref(false)
 const flash = ref(false)
 const stats = ref<import('@shared/types').FacetStats>({ statuses: [], errorCount: 0 })
 
@@ -52,7 +52,7 @@ const paginationInfo = computed(() => {
   return `Showing ${start}-${end} of ${total.value}`
 })
 
-const maxPage = computed(() => Math.ceil(total.value / pagination.limit) - 1)
+const maxPage = computed(() => Math.max(Math.ceil(total.value / pagination.limit) - 1, 0))
 
 // keep-alive leaves this view running after navigation, when the URL belongs to another view
 const ownsUrl = () => route.name === 'reactive'
@@ -91,22 +91,13 @@ function updateUrlFromFilters() {
   }
 }
 
-// Watch for route changes (e.g., sidebar navigation)
-watch(() => route.query, () => {
-  if (!ownsUrl()) return
-  initFiltersFromUrl()
-  pagination.page = 0
-  loadData()
-}, { immediate: true })
-
-async function loadData() {
-  loading.value = true
-  try {
-    const res = await api.reactive.list({
-      limit: pagination.limit,
-      skip: pagination.page * pagination.limit,
-      ...activeFilter.value
-    })
+const { loading, loadError, load: loadData } = useLoader(
+  () => api.reactive.list({
+    limit: pagination.limit,
+    skip: pagination.page * pagination.limit,
+    ...activeFilter.value
+  }),
+  (res) => {
     items.value = res.items
     total.value = res.total
     if (res.stats) {
@@ -115,16 +106,28 @@ async function loadData() {
     // Update URL to reflect current filters
     updateUrlFromFilters()
 
-  } catch (err) {
-    console.error(err)
-    alert('Failed to load tasks')
-  } finally {
-    loading.value = false
     flash.value = true
     setTimeout(() => {
       flash.value = false
     }, 600)
+
+    if (pagination.page > maxPage.value) {
+      pagination.page = maxPage.value
+      loadData()
+    }
   }
+)
+
+// Watch for route changes (e.g., sidebar navigation)
+watch(() => route.query, () => {
+  if (!ownsUrl()) return
+  initFiltersFromUrl()
+  applyFilters()
+}, { immediate: true })
+
+function applyFilters() {
+  pagination.page = 0
+  loadData()
 }
 
 function copyToClipboard(text: string, event: Event) {
@@ -215,10 +218,6 @@ function getStatusCount(status: string) {
   const s = stats.value.statuses.find(x => x._id === status)
   return s ? s.count : 0
 }
-
-onMounted(() => {
-  loadData()
-})
 </script>
 
 <template>
@@ -227,8 +226,7 @@ onMounted(() => {
       <div class="loading-spinner"></div>
     </div>
 
-    <!-- Toolbar -->
-    <!-- Toolbar Removed -->
+    <div v-if="loadError" class="load-error" role="alert"><strong>Failed to load the tasks.</strong> {{ loadError }}</div>
 
     <!-- Table -->
     <div class="table-responsive">
@@ -240,14 +238,14 @@ onMounted(() => {
               Source Doc ID
               <div style="margin-top: 4px" class="filter-input-wrapper">
                  <input type="text" v-model="filters.sourceDocId" @input="debouncedLoad" placeholder="Search ID..." class="filter-input">
-                 <button v-if="filters.sourceDocId" class="filter-clear-btn" @click="filters.sourceDocId = ''; loadData()" title="Clear">&times;</button>
+                 <button v-if="filters.sourceDocId" class="filter-clear-btn" @click="filters.sourceDocId = ''; applyFilters()" title="Clear">&times;</button>
               </div>
             </th>
             <th style="width: 200px">
                Status
                <div style="margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px;">
                   <label v-for="status in statusOptions" :key="status" class="status-checkbox">
-                    <input type="checkbox" :value="status" v-model="filters.statuses" @change="loadData">
+                    <input type="checkbox" :value="status" v-model="filters.statuses" @change="applyFilters">
                     <span class="status-badge" :class="'status-' + status" style="font-size: 11px; padding: 2px 6px;">{{ status }} <span style="opacity:0.8; font-size: 0.9em; margin-left: 2px;">{{ getStatusCount(status) }}</span></span>
                   </label>
                </div>
@@ -258,10 +256,10 @@ onMounted(() => {
               <div style="margin-top: 4px; display: flex; flex-direction: column; gap: 6px;">
                  <div class="filter-input-wrapper">
                    <input type="text" v-model="filters.errorMessage" placeholder="Filter error..." class="filter-input" @input="debouncedLoad">
-                   <button v-if="filters.errorMessage" class="filter-clear-btn" @click="filters.errorMessage = ''; loadData()" title="Clear">&times;</button>
+                   <button v-if="filters.errorMessage" class="filter-clear-btn" @click="filters.errorMessage = ''; applyFilters()" title="Clear">&times;</button>
                  </div>
                  <label class="status-checkbox" style="display: flex; align-items: center; gap: 6px; margin: 0;">
-                    <input type="checkbox" v-model="filters.hasError" @change="loadData">
+                    <input type="checkbox" v-model="filters.hasError" @change="applyFilters">
                     <span class="status-badge status-warning" style="font-size: 11px; padding: 2px 8px; flex: 1; text-align: center;">has error ({{ stats.errorCount }})</span>
                   </label>
               </div>
@@ -279,7 +277,7 @@ onMounted(() => {
         </thead>
         <tbody :class="{ 'flash-active': flash }">
           <tr v-if="items.length === 0">
-            <td :colspan="filters.task ? 6 : 7" style="text-align: center; color: var(--text-secondary);">No tasks found</td>
+            <td :colspan="filters.task ? 6 : 7" style="text-align: center; color: var(--text-secondary);">{{ loading ? 'Loading…' : loadError ? 'No data' : 'No tasks found' }}</td>
           </tr>
           <tr v-for="item in items" :key="String(item._id)">
             <td v-if="!filters.task" style="word-break: break-all;">

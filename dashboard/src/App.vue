@@ -645,6 +645,14 @@ td code {
 
 tr:last-child td { border-bottom: none; }
 
+.load-error {
+  padding: 12px 16px;
+  background: #fef2f2;
+  color: #b91c1c;
+  border-bottom: 1px solid #fee2e2;
+  font-size: 14px;
+}
+
 .status-badge {
   display: inline-flex;
   align-items: center;

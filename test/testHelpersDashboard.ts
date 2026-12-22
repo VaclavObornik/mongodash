@@ -12,19 +12,22 @@ export const vue = dashboardRequire('vue');
 const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
 export const canMountDashboard = nodeMajor > 24 || (nodeMajor === 24 && nodeMinor >= 9);
 
-/** Runs the scripts of the dashboard views with the real router and without a DOM. Templates are not rendered. */
+/** Runs the scripts of the dashboard views with the real router and store and without a DOM. Templates are not rendered. */
 export async function mountDashboard(options: { url: string; modules: Record<string, unknown>; globals?: Record<string, unknown> }) {
     const { url, modules, globals = {} } = options;
     const vueRouter = dashboardRequire('vue-router');
     const { parse, compileScript } = dashboardRequire('vue/compiler-sfc');
     const views: Record<string, any> = {};
 
+    const loadedModules = new Map<string, any>();
     const load = (file: string): any => {
+        if (loadedModules.has(file)) return loadedModules.get(file);
         const isView = file.endsWith('.vue');
         const source = fs.readFileSync(file, 'utf8');
         const code = isView ? compileScript(parse(source).descriptor, { id: file, inlineTemplate: false }).content : source;
         const compilerOptions = { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true };
         const loaded: any = {};
+        loadedModules.set(file, loaded);
         const requireModule = (request: string) => {
             if (request in modules) return modules[request];
             if (request === 'vue') return vue;
@@ -64,5 +67,6 @@ export async function mountDashboard(options: { url: string; modules: Record<str
     await router.push(url);
     app.mount(createNode());
 
-    return { router, views, unmount: () => app.unmount() as void };
+    const store = modules['../store'] ?? load(path.join(srcDir, 'store.ts'));
+    return { router, views, store, unmount: () => app.unmount() as void };
 }
