@@ -32,6 +32,7 @@ import {
     REACTIVE_TASK_META_DOC_ID,
     ReactiveTaskInternal,
 } from './ReactiveTaskTypes';
+import { waitForInFlight } from './waitForInFlight';
 import stringify = require('fast-json-stable-stringify');
 
 const debug = _debug('mongodash:reactiveTasks:planner');
@@ -96,8 +97,8 @@ export class ReactiveTaskPlanner {
     private lastClusterTime: number | null = null;
 
     private currentRun: PlannerRun = { stopped: true };
-    /** Settles when no reconciliation is running; never rejects. */
-    private reconciliation: Promise<void> = Promise.resolve();
+    /** The running reconciliation or cleanup; never rejects. */
+    private scan: Promise<void> | null = null;
 
     private ops: ReactiveTaskOps;
     private reconciler: ReactiveTaskReconciler;
@@ -141,19 +142,51 @@ export class ReactiveTaskPlanner {
         await this.openStreamAndReconcile(run);
     }
 
+    /** Resolves when no reconciliation or cleanup is running. */
+    public async waitForScan(): Promise<void> {
+        await this.scan;
+    }
+
     private async openStreamAndReconcile(run: PlannerRun): Promise<void> {
         // The stream goes first, so that no change is missed between the scan and the stream.
         await this.startChangeStream(run);
 
+        this.startScan(async (isStopped) => {
+            try {
+                await this.reconciler.reconcile(isStopped);
+            } catch (error) {
+                if (!isStopped()) {
+                    this.callbacks.onRequestRestart?.();
+                }
+                throw error;
+            }
+            if (isStopped()) return;
+            await this.saveIdlePosition();
+            await this.reconciler.performPeriodicCleanup(isStopped);
+        });
+    }
+
+    /** Runs outside the election round: the leader lock is not renewed during a round, and a scan can take longer than the lock lasts. */
+    private startScan(work: (isStopped: () => boolean) => Promise<void>): void {
         const isStopped = this.getIsStoppedTester();
-        const scan = this.reconciliation.then(() => (isStopped() ? undefined : this.reconciler.reconcile(isStopped)));
-        this.reconciliation = scan.catch(() => undefined);
-        await scan;
+        const scan = Promise.resolve(this.scan)
+            .then(() => (isStopped() ? undefined : work(isStopped)))
+            .catch((error) => {
+                if (!(isStopped() && isClientClosedError(error))) {
+                    this.onError(error as Error);
+                }
+            })
+            .then(() => {
+                if (this.scan === scan) {
+                    this.scan = null;
+                }
+            });
+        this.scan = scan;
     }
 
     public async stop(): Promise<void> {
         this.currentRun.stopped = true;
-        await this.stopChangeStream();
+        await Promise.all([this.stopChangeStream(), waitForInFlight(this.scan)]);
         this.onInfo({
             message: `Reactive task planner stopped.`,
             code: CODE_REACTIVE_TASK_PLANNER_STOPPED,
@@ -179,6 +212,14 @@ export class ReactiveTaskPlanner {
     }
 
     public async onHeartbeat(): Promise<void> {
+        await this.saveIdlePosition();
+
+        if (!this.scan) {
+            this.startScan((isStopped) => this.reconciler.performPeriodicCleanup(isStopped));
+        }
+    }
+
+    private async saveIdlePosition(): Promise<void> {
         // Save resume token if stream is running and idle.
         // Skip if the previous flush failed: advancing the token would cause
         // the un-planned events to be lost forever on resume.
@@ -187,9 +228,6 @@ export class ReactiveTaskPlanner {
         if (token && this.isEmpty && !this.streamProgress.flushFailed) {
             await this.saveResumeToken(token, this.lastClusterTime ? new Date(this.lastClusterTime * 1000) : undefined);
         }
-
-        // Periodic cleanup of orphaned tasks
-        await this.reconciler.performPeriodicCleanup(this.getIsStoppedTester());
     }
 
     private async startChangeStream(run: PlannerRun): Promise<void> {
@@ -642,7 +680,7 @@ export class ReactiveTaskPlanner {
 
             // Before the reset: the last flush saves a token, and a running scan saves its checkpoint.
             await this.stopChangeStream();
-            await this.reconciliation;
+            await this.scan;
             if (run.stopped) return;
 
             // Also clear the in-progress reconciliation checkpoint: a stale
@@ -660,6 +698,7 @@ export class ReactiveTaskPlanner {
             });
 
             await this.openStreamAndReconcile(run);
+            await this.scan;
         } catch (recoveryError) {
             if (!(run.stopped && isClientClosedError(recoveryError))) {
                 this.onError(recoveryError as Error);

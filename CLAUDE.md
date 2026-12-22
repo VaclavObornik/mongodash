@@ -159,6 +159,13 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    ends. Do not read the stream anywhere else and do not queue flushes per
    event: a backlog after a bulk write is otherwise loaded into memory.
 
+13. **Long scans run outside the election round.** The leader lock is not
+   renewed while a round runs, so the reconciliation and the periodic
+   cleanup go through `ReactiveTaskPlanner.startScan`. Only one scan runs at
+   a time, `stop()` waits for it (bounded), and the scheduler's `start()`
+   waits for the first one, because users rely on it. The legacy migration
+   and `onHandlerVersionChange` updates still run inside the round.
+
 ## Public API surface
 
 Keep this list in sync when adding/removing exports:

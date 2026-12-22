@@ -41,16 +41,13 @@ Reconciliation respects your `filter` and `watchProjection`.
 
 ## Operational notes for very large collections
 
-The initial reconciliation runs inside the leader's work. Two things follow from
-that on collections with many millions of documents:
+The leader runs the reconciliation. Two things are good to know for collections
+with many millions of documents:
 
--   **Leader lock TTL vs. scan time.** The leader renews its lock only between
-    heartbeats. If the very first reconciliation on a fresh deploy takes longer
-    than `lockTtlMs` (default 30s), the lock can expire and a second instance may
-    briefly also become leader and start its own scan, multiplying database load
-    until the scans finish. It is self-correcting (each scan is idempotent and
-    resumable), but to avoid it on large first-time reconciles, raise `lockTtlMs`
-    so it comfortably exceeds the expected scan time.
+-   **Duration.** The leader keeps renewing its lock during the scan, so other
+    instances do not start their own scan, however long it takes.
+    `startReactiveTasks()` on the leader resolves when the scan has finished.
+    Until then, that instance does not run any tasks.
 -   **Cursor lifetime.** A single reconciliation batch that takes longer than the
     server's cursor idle timeout (default ~10 min) can end the scan cursor early;
     the collection is then finished on the next reconciliation (startup/restart).
