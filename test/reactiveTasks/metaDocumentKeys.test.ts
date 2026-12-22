@@ -1,7 +1,8 @@
-import { Collection, Document } from 'mongodb';
+import { Collection, Db, Document, MongoClient } from 'mongodb';
 import * as sinon from 'sinon';
 import { ReactiveTask } from '../../src';
 import { toMetaKey } from '../../src/reactiveTasks/metaDocumentKeys';
+import { getConnectionString } from '../../tools/testingDatabase';
 import { getNewInstance, waitUntil } from '../testHelpers';
 import { createPlanningProbe, GlobalsRegistryDoc } from '../testHelpersReactive';
 
@@ -31,17 +32,25 @@ describe('toMetaKey', () => {
 });
 
 describe('Reactive tasks - names with special characters in the meta document', () => {
-    let runs: string[];
+    let client: MongoClient;
+    let db: Db;
+    let globals: Collection<Document & { _id: string }>;
     let errors: Error[];
     let instances: ReturnType<typeof getNewInstance>[];
 
+    beforeAll(async () => {
+        client = new MongoClient(getConnectionString());
+        await client.connect();
+        db = client.db();
+        globals = db.collection(GLOBALS_COLLECTION);
+    });
+
+    afterAll(() => client.close());
+
     beforeEach(async () => {
-        runs = [];
         errors = [];
         instances = [];
-        const cleaner = getNewInstance();
-        await cleaner.initInstance({ runCronTasks: false });
-        await cleaner.cleanUpInstance();
+        await db.dropDatabase();
     });
 
     afterEach(async () => {
@@ -63,6 +72,7 @@ describe('Reactive tasks - names with special characters in the meta document', 
         instances.push(instance);
         instance.setOnError((error) => errors.push(error));
         const { mongodash } = instance;
+        const runs: string[] = [];
         await instance.initInstance({ globalsCollection: GLOBALS_COLLECTION, onInfo: () => {}, monitoring }, true);
         for (const definition of tasks) {
             await mongodash.reactiveTask({
@@ -87,30 +97,19 @@ describe('Reactive tasks - names with special characters in the meta document', 
             .getCalls()
             .map((call) => call.args[0] as Document[])
             .filter((pipeline) => pipeline.some((stage) => stage.$sort));
-        return { instance, mongodash, scans };
+        return { instance, runs, scans };
     }
 
     async function deploy(...args: Parameters<typeof boot>) {
-        runs = [];
-        const { instance, scans } = await boot(...args);
+        const { instance, runs, scans } = await boot(...args);
         await instance.cleanUpInstance();
-        return { runs: [...runs].sort(), scans };
-    }
-
-    async function withDatabase<T>(callback: (globals: Collection<Document & { _id: string }>, mongodash: any) => Promise<T>): Promise<T> {
-        const instance = getNewInstance();
-        await instance.initInstance({ runCronTasks: false }, true);
-        try {
-            return await callback(instance.mongodash.getCollection(GLOBALS_COLLECTION) as any, instance.mongodash);
-        } finally {
-            await instance.cleanUpInstance();
-        }
+        return { runs: runs.sort(), scans };
     }
 
     const insertDocuments = (count: number, collection = 'documents') =>
-        withDatabase((_, mongodash) => mongodash.getCollection(collection).insertMany(Array.from({ length: count }, (__, i) => ({ _id: `d${i + 1}` }))));
-    const readMetaDocument = () => withDatabase((globals) => globals.findOne({ _id: META_DOC_ID }));
-    const updateMetaDocument = (update: Document) => withDatabase((globals) => globals.updateOne({ _id: META_DOC_ID }, update, { upsert: true }));
+        db.collection<{ _id: string }>(collection).insertMany(Array.from({ length: count }, (_, i) => ({ _id: `d${i + 1}` })));
+    const readMetaDocument = () => globals.findOne({ _id: META_DOC_ID });
+    const updateMetaDocument = (update: Document) => globals.updateOne({ _id: META_DOC_ID }, update, { upsert: true });
 
     const reprocessAll = (handlerVersion: number) => ({ handlerVersion, onHandlerVersionChange: 'reprocess_all' as const });
 
@@ -153,18 +152,16 @@ describe('Reactive tasks - names with special characters in the meta document', 
 
         async function seedFinishedTask(task: string, handlerVersion: number, stored: Document = triggerConfig) {
             await insertDocuments(1);
-            await withDatabase((_, mongodash) =>
-                mongodash.getCollection('documents_tasks').insertOne({
-                    task,
-                    sourceDocId: 'd1',
-                    status: 'completed',
-                    attempts: 1,
-                    lastObservedValues: { _id: 'd1' },
-                    nextRunAt: null,
-                    createdAt: new Date(),
-                    updatedAt: new Date(),
-                }),
-            );
+            await db.collection('documents_tasks').insertOne({
+                task,
+                sourceDocId: 'd1',
+                status: 'completed',
+                attempts: 1,
+                lastObservedValues: { _id: 'd1' },
+                nextRunAt: null,
+                createdAt: new Date(),
+                updatedAt: new Date(),
+            });
             await updateMetaDocument({
                 $set: { [`tasks.${task}.triggerConfig`]: stored, [`tasks.${task}.handlerVersion`]: handlerVersion, [`reconciliation.${task}`]: true },
             });
@@ -282,11 +279,11 @@ describe('Reactive tasks - names with special characters in the meta document', 
 
     it('stores metrics of tasks and instances whose names start with "$"', async () => {
         await insertDocuments(1);
-        const { mongodash } = await boot([{ task: '$orders' }], { monitoring: { pushIntervalMs: 50 } });
-        const globals = mongodash.getCollection<GlobalsRegistryDoc>(GLOBALS_COLLECTION);
+        await boot([{ task: '$orders' }], { monitoring: { pushIntervalMs: 50 } });
+        const registries = db.collection<GlobalsRegistryDoc>(GLOBALS_COLLECTION);
 
         const labels = await waitUntil(async () => {
-            const registry = await globals.findOne({ _id: 'reactive_tasks_metrics_registry' });
+            const registry = await registries.findOne({ _id: 'reactive_tasks_metrics_registry' });
             const queueDepth = registry?.globalStats?.metrics.find(({ name }) => name === 'reactive_tasks_queue_depth');
             const duration = registry?.instances[0]?.metrics.find(({ name }) => name === 'reactive_tasks_duration_seconds');
             const names = [queueDepth, duration].map((metric) => new Set(metric?.values.map((value) => value.labels.task_name)));
