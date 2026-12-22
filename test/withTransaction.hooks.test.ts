@@ -122,6 +122,26 @@ describe('withTransaction - post-commit hook contract', () => {
         });
     });
 
+    it('runs only the hooks of the last attempt when the driver repeats the callback after a failed commit', async () => {
+        const { withTransaction, registerPostCommitHook, getMongoClient } = mongodash;
+        let attempts = 0;
+
+        await withTransaction(async (session: ClientSession) => {
+            attempts++;
+            await collection.insertOne({ attempt: attempts }, { session });
+            registerPostCommitHook(session, hook(`attempt ${attempts}`));
+            if (attempts === 1) {
+                await getMongoClient()
+                    .db('admin')
+                    .command({ killSessions: [session.id] });
+            }
+        });
+
+        expect(attempts).toBe(2);
+        expect(await collection.distinct('attempt')).toEqual([2]);
+        expect(hookCalls).toEqual(['attempt 2']);
+    });
+
     it('keeps the hooks of a nested transaction separate', async () => {
         const { withTransaction, registerPostCommitHook } = mongodash;
 
