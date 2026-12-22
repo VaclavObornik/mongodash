@@ -456,7 +456,9 @@ export interface ReactiveTaskQuery<T = unknown> {
 }
 
 export interface PaginationOptions {
+    /** Default 50. `0` means no limit. */
     limit?: number;
+    /** Default 0. A negative number is refused. */
     skip?: number;
     sort?: { field: keyof ReactiveTaskRecord; direction: 1 | -1 };
 }

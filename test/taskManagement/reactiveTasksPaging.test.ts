@@ -1,0 +1,114 @@
+import { getNewInstance, Instance } from '../testHelpers';
+
+const RECORDS_PER_TASK = 20;
+const WAITING_PER_TASK = 5;
+
+describe('paging of getReactiveTasks', () => {
+    let instance: Instance;
+    let mongodash: Instance['mongodash'];
+    let returnedRecords: number;
+
+    beforeAll(async () => {
+        instance = getNewInstance();
+        mongodash = instance.mongodash;
+        await instance.initInstance({ runCronTasks: false, onInfo: () => undefined, clientOptions: { monitorCommands: true } });
+
+        for (const name of ['a', 'b', 'c']) {
+            await mongodash.reactiveTask({ task: name, collection: name, filter: {}, handler: async () => undefined });
+            await mongodash.getCollection(`${name}_tasks`).insertMany(
+                Array.from({ length: RECORDS_PER_TASK }, (_, i) => {
+                    const waiting = i >= RECORDS_PER_TASK - WAITING_PER_TASK;
+                    return {
+                        task: name,
+                        sourceDocId: `${name}${i}`,
+                        status: waiting ? 'pending' : 'completed',
+                        nextRunAt: waiting ? new Date(i * 1000) : null,
+                    };
+                }),
+            );
+        }
+        mongodash.getMongoClient().on('commandSucceeded', ({ reply }: any) => {
+            returnedRecords += [...(reply?.cursor?.firstBatch ?? []), ...(reply?.cursor?.nextBatch ?? [])].filter((doc) => doc.sourceDocId).length;
+        });
+    });
+
+    beforeEach(() => {
+        returnedRecords = 0;
+    });
+
+    afterAll(() => instance.cleanUpInstance());
+
+    const ids = (items: { sourceDocId: unknown }[]) => items.map(({ sourceDocId }) => sourceDocId);
+
+    describe.each([
+        ['one collection', { task: 'a' }, RECORDS_PER_TASK],
+        ['several collections', {}, 3 * RECORDS_PER_TASK],
+    ])('with tasks in %s', (_name, query, count) => {
+        const list = (pagination: any) => mongodash.getReactiveTasks(query, pagination);
+
+        it.each([
+            ['nextRunAt', 1],
+            ['nextRunAt', -1],
+            ['status', 1],
+            ['task', -1],
+            ['_id', -1],
+        ] as const)('returns every record exactly once across the pages (by %s, %d)', async (field, direction) => {
+            const sort = { field, direction };
+            const paged = [];
+            for (let skip = 0; skip < count; skip += 7) {
+                paged.push(...(await list({ limit: 7, skip, sort })).items);
+            }
+            expect(ids(paged)).toEqual(ids((await list({ limit: 0, sort })).items));
+            expect(new Set(ids(paged)).size).toBe(count);
+        });
+
+        it.each([0, count - 5, 1_000_000_000])('reads only the requested page from the database (skip %d)', async (skip) => {
+            const { items, total } = await list({ limit: 10, skip });
+            expect(total).toBe(count);
+            expect(items).toHaveLength(Math.max(0, Math.min(10, count - skip)));
+            expect(returnedRecords).toBe(items.length);
+        });
+
+        it.each<[string, any, number]>([
+            ['no pagination', undefined, Math.min(50, count)],
+            ['limit 0', { limit: 0 }, count],
+            ['limit 0 with skip', { limit: 0, skip: 3 }, count - 3],
+            ['limit Infinity', { limit: Infinity }, count],
+            ['limit NaN', { limit: NaN }, count],
+            ['limit 2.9', { limit: 2.9 }, 2],
+            ['limit "5"', { limit: '5' }, 5],
+            ['limit -3', { limit: -3 }, 3],
+            ['limit -3 with skip', { limit: -3, skip: count - 2 }, 2],
+            ['limit -Infinity', { limit: -Infinity }, count],
+            ['skip NaN', { limit: 0, skip: NaN }, count],
+            ['skip 2.9', { limit: 0, skip: 2.9 }, count - 2],
+            ['skip "5"', { limit: 0, skip: '5' }, count - 5],
+            ['skip Infinity', { skip: Infinity }, 0],
+            ['null values', { limit: null, skip: null }, Math.min(50, count)],
+        ])('handles %s', async (_case, pagination, expected) => {
+            const { items, total } = await list(pagination);
+            expect(items).toHaveLength(expected);
+            expect(total).toBe(count);
+        });
+
+        it.each([{ skip: -1 }, { limit: 5, skip: -5 }])('refuses %p', async (pagination) => {
+            await expect(list(pagination)).rejects.toThrow('skip must not be negative');
+        });
+    });
+
+    it.each([1, -1] as const)('puts the records without a next run last when it merges several collections (direction %d)', async (direction) => {
+        const { items } = await mongodash.getReactiveTasks({}, { limit: 0, sort: { field: 'nextRunAt', direction } });
+        const times = items.map(({ nextRunAt }) => nextRunAt?.getTime() ?? null);
+        const waiting = times.slice(0, 3 * WAITING_PER_TASK);
+        expect(waiting).toEqual([...waiting].sort((x, y) => direction * (x! - y!)));
+        expect(waiting).not.toContain(null);
+        expect(new Set(times.slice(waiting.length))).toEqual(new Set([null]));
+    });
+
+    it('returns the records as they are stored', async () => {
+        const { items } = await mongodash.getReactiveTasks({ status: 'pending' }, { limit: 0 });
+        for (const item of items) {
+            expect(item).toEqual(await mongodash.getCollection(`${item.task}_tasks`).findOne({ _id: item._id as any }));
+        }
+    });
+});
