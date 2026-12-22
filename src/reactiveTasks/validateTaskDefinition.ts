@@ -1,4 +1,6 @@
 import { Document } from 'mongodb';
+import { inspect } from 'util';
+import { OnMistake } from './queryToExpression';
 import { CleanupDeleteWhen, CleanupPolicy, ReactiveTask, RetryPolicy } from './ReactiveTaskTypes';
 
 type KeyOfUnion<T> = T extends unknown ? keyof T : never;
@@ -31,52 +33,57 @@ const RETRY_POLICY_OPTIONS: Record<KeyOfUnion<RetryPolicy>, true> = {
 const CLEANUP_POLICY_OPTIONS: Record<keyof CleanupPolicy, true> = { deleteWhen: true, keepFor: true };
 const DELETE_WHEN: Record<CleanupDeleteWhen, true> = { sourceDocumentDeleted: true, sourceDocumentDeletedOrNoLongerMatching: true, never: true };
 
-const MAX_INT32 = 2 ** 31 - 1;
-
 /** The name is part of update paths in the meta document, where these segments are invalid or have a special meaning. */
 const isUsableTaskName = (name: string): boolean =>
     !name.startsWith('$') && !name.includes('\0') && name.split('.').every((segment) => segment !== '' && segment !== '$' && !segment.startsWith('$['));
 
-/** Refuses values that can never work. The values come from untyped code too, so nothing is taken for granted. */
-export function validateTaskDefinition(taskDef: ReactiveTask<Document>): void {
-    const { task, collection, handler, debounce, executionHistoryLimit, cleanupPolicy } = taskDef;
+/** Refuses values that stop all the tasks, and reports those that only break this one. The values come from untyped code too. */
+export function validateTaskDefinition(taskDef: ReactiveTask<Document>, onMistake: OnMistake): void {
+    const { task, collection, handler, debounce, executionHistoryLimit, cleanupPolicy, evolution } = taskDef;
 
     if (task === undefined || task === null || !isUsableTaskName(String(task))) {
         throw new Error(
             `Reactive task: invalid 'task' name: ${JSON.stringify(task)}. It must be a non-empty string that does not start with '$' and has no empty part between dots.`,
         );
     }
-    const refuse = (message: string): never => {
-        throw new Error(`Task '${task}': ${message}`);
-    };
 
-    if (!collection || (typeof collection !== 'string' && typeof collection !== 'object')) {
-        refuse(`'collection' must be a collection name or a Collection.`);
+    if (collection === '') {
+        onMistake(`'collection' is an empty name. The task never runs now.`);
+    } else if (!collection || (typeof collection !== 'string' && typeof collection !== 'object')) {
+        throw new Error(`Task '${task}': 'collection' must be a collection name or a Collection.`);
     }
     if (typeof handler !== 'function') {
-        refuse(`'handler' must be a function.`);
+        onMistake(`'handler' must be a function, got ${inspect(handler)}. Every run of the task fails now.`);
     }
     if (debounce !== undefined && typeof debounce !== 'string' && !(Number.isFinite(debounce) && debounce >= 0)) {
-        refuse(`'debounce' must be a non-negative number or a duration such as '5s'.`);
+        throw new Error(`Task '${task}': 'debounce' must be a non-negative number or a duration such as '5s'.`);
     }
-    // The limit is an argument of $slice, which fails for other numbers. The task would then never finish.
-    const historyLimit = Number(executionHistoryLimit ?? 0);
-    if (!Number.isInteger(historyLimit) || Math.abs(historyLimit) > MAX_INT32) {
-        refuse(`'executionHistoryLimit' must be an integer.`);
+
+    // The negative limit is an argument of $slice, which takes only 32-bit integers.
+    const sliceSize = -Number(executionHistoryLimit ?? 0);
+    if (sliceSize !== (sliceSize | 0)) {
+        onMistake(
+            `'executionHistoryLimit' must be an integer, got ${inspect(executionHistoryLimit)}. The task never finishes now, and its handler runs again and again.`,
+        );
     }
     if (cleanupPolicy !== undefined && cleanupPolicy !== null) {
-        if (typeof cleanupPolicy !== 'object') {
-            refuse(`'cleanupPolicy' must be an object.`);
-        }
         const { deleteWhen } = cleanupPolicy;
-        if (deleteWhen !== undefined && deleteWhen !== null && !Object.keys(DELETE_WHEN).includes(deleteWhen)) {
-            refuse(`'cleanupPolicy.deleteWhen' must be one of ${Object.keys(DELETE_WHEN).join(', ')}, got ${JSON.stringify(deleteWhen)}.`);
+        if (typeof cleanupPolicy !== 'object') {
+            onMistake(`'cleanupPolicy' must be an object, got ${inspect(cleanupPolicy)}. The default policy is used now.`);
+        } else if (deleteWhen !== undefined && deleteWhen !== null && !Object.keys(DELETE_WHEN).includes(deleteWhen)) {
+            onMistake(
+                `'cleanupPolicy.deleteWhen' must be one of ${Object.keys(DELETE_WHEN).join(', ')}, got ${inspect(deleteWhen)}. ` +
+                    `The default 'sourceDocumentDeleted' is used now.`,
+            );
         }
+    }
+    if (Number.isNaN(evolution?.handlerVersion)) {
+        onMistake(`'evolution.handlerVersion' must be a non-negative integer, got NaN. It is ignored now, so 'onHandlerVersionChange' does nothing.`);
     }
 }
 
 const unknownKeys = (options: object | undefined, known: object, prefix = ''): string[] =>
-    Object.entries(options ?? {})
+    Object.entries(typeof options === 'object' ? (options ?? {}) : {})
         .filter(([key, value]) => value !== undefined && !Object.prototype.hasOwnProperty.call(known, key))
         .map(([key]) => `${prefix}${key}`);
 

@@ -14,7 +14,8 @@ you call are thrown from it directly (e.g. `init()` on a bad URI, or a
 failed `runCronTask()`); they are not routed through `onError`.
 
 `reactiveTask` also uses `onError` to report unknown options, such as a
-mistyped `fliter`. The task is registered without them.
+mistyped `fliter`. The task is registered without them. The same is true for
+[mistakes that version 3.0 will refuse](./reactive-tasks/configuration.md#mistakes-that-are-only-reported).
 
 ```typescript
 import { init, OnError } from 'mongodash';

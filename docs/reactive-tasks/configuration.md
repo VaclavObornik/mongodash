@@ -27,7 +27,25 @@ you can use the following options:
 | `executionHistoryLimit` | `number` | Number of past execution entries to keep in `_tasks` doc. Default: `5`. |
 | `evolution` | `EvolutionConfig` | Configuration for handling task logic updates (versioning, reconciliation policies). See [Task Evolution](./evolution.md). |
 
-`reactiveTask` throws when a value can never work, for example when the `filter` has a mistyped operator. An unknown option is ignored and reported through [`onError`](../error-handling.md#onerror).
+`reactiveTask` throws when a value would stop all the tasks, for example when the `filter` has a mistyped operator. An unknown option is ignored and reported through [`onError`](../error-handling.md#onerror).
+
+### Mistakes that are only reported
+
+Some mistakes break only the task that has them. Older versions accepted them without a word, so 2.x reports them through `onError` and keeps the behavior. **Version 3.0 will throw.**
+
+| Mistake | What happens now |
+| :--- | :--- |
+| `$in` or `$gt` with a regular expression, for example `{ status: { $in: [/^act/] } }` | The condition never matches. |
+| `$nin`, `$ne` or `$lt` with a regular expression | The condition matches every document. |
+| `$type` with anything else than one type name, for example `'number'`, `2` or a list | The condition never matches. |
+| `$size` with anything else than a non-negative integer | The condition never matches. |
+| `$and` or `$or` without a list, `$not` with a list that does not have exactly one item | The filter does not check the fields as written. Mostly, every document matches. |
+| `cleanupPolicy` that is not an object, unknown `cleanupPolicy.deleteWhen` | The default is used. |
+| `evolution.handlerVersion: NaN` | It is ignored. |
+| `executionHistoryLimit` that is not an integer | The task never finishes, and its handler runs again and again. |
+| `handler` that is not a function | Every run fails. |
+| `collection` from another database | The task runs for the collection of the same name in the default database. |
+| `collection` with an empty name | The task never runs. |
 
 ## Advanced Initialization
 

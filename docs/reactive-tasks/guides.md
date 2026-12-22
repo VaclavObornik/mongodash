@@ -64,7 +64,8 @@ const arrayOf = (path: string) => ({ $cond: [{ $isArray: path }, path, []] });
 | `{ 'items.0.sku': 'A' }` | the first item | **never** | `{ $eq: [{ $arrayElemAt: [arrayOf('$items.sku'), 0] }, 'A'] }` |
 | `{ name: { $in: [/^a/, 'b'] } }` | the pattern and the value | only the value `'b'` | `{ $or: [{ name: /^a/ }, { name: 'b' }] }` |
 | `{ currency: '$usd' }`, some [strings that start with `$`](#strings-that-start-with-a-dollar-sign) | the text `$usd` | the value of the **field** `usd` | `{ currency: { $eq: { $literal: '$usd' } } }` |
-| `{ n: { $type: 2 } }`, `'number'`, a list of types | the type | refused at registration | `{ n: { $type: 'string' } }`, `{ $isNumber: '$n' }`, `$or` |
+| `{ n: { $type: 2 } }`, `'number'`, a list of types | the type | **never** ([reported](./configuration.md#mistakes-that-are-only-reported)) | `{ n: { $type: 'string' } }`, `{ $isNumber: '$n' }`, `$or` |
+| `{ name: { $nin: [/^a/] } }` | all other names | every document ([reported](./configuration.md#mistakes-that-are-only-reported)) | `{ $nor: [{ name: /^a/ }] }` |
 
 ### Strings that start with a dollar sign
 
