@@ -1,5 +1,13 @@
 import { ObjectId } from 'mongodb';
-import { getNewInstance, wait, waitUntil } from '../testHelpers';
+import { getNewInstance, waitUntil } from '../testHelpers';
+
+async function runTaskOfNewDocument(API: ReturnType<typeof getNewInstance>['mongodash'], collectionName: string, handlerCalls: string[]): Promise<void> {
+    const _id = new ObjectId();
+    await API.getCollection(collectionName).insertOne({ _id } as never);
+    // Workers claim the lowest nextRunAt first, so every claimable older record is claimed before this one.
+    await waitUntil(() => handlerCalls.includes(String(_id)), { message: 'the task of the new document should run' });
+    await waitUntil(() => API._scheduler.concurrentRunnerInstance!.activeWorkers === 0, { intervalMs: 10 });
+}
 
 /**
  * Backward compatibility with records written before 2.3.1, which stored the
@@ -51,6 +59,7 @@ describe('legacy (pre-2.3.1) task record migration', () => {
         await API.reactiveTask({
             task: taskName,
             collection: sourceCollectionName,
+            debounce: 0,
             handler: async (context) => {
                 handlerCalls.push(String(context.docId));
             },
@@ -88,13 +97,10 @@ describe('legacy (pre-2.3.1) task record migration', () => {
     const read = async (id: ObjectId) => (await API.getCollection(tasksCollectionName).findOne({ _id: id } as never)) as unknown as Record<string, unknown>;
 
     it('never re-executes historical completed/failed records', async () => {
-        // Anchor on the positive signal first (slow CI runners may need a
-        // while), then give the workers a bounded window to (wrongly) claim
-        // the terminal records.
         await waitUntil(() => handlerCalls.includes(String(srcPending)) && handlerCalls.includes(String(srcProcessing)), {
             timeoutMs: 20000,
         });
-        await new Promise((resolve) => setTimeout(resolve, 800));
+        await runTaskOfNewDocument(API, sourceCollectionName, handlerCalls);
 
         const completed = await read(completedId);
         expect(completed.nextRunAt).toBeNull(); // stays out of the polling index
@@ -167,7 +173,6 @@ describe('legacy (pre-2.3.1) task record migration', () => {
         } as never);
 
         await API.startReactiveTasks();
-        await new Promise((resolve) => setTimeout(resolve, 300));
 
         const late = await read(lateId);
         expect(late.nextRunAt).toBeUndefined(); // untouched: no second scan
@@ -217,6 +222,7 @@ describe('claim guard for terminal records with a dated nextRunAt', () => {
         await API.reactiveTask({
             task: taskName,
             collection: sourceCollectionName,
+            debounce: 0,
             handler: async (context) => {
                 handlerCalls.push(String(context.docId));
             },
@@ -253,9 +259,7 @@ describe('claim guard for terminal records with a dated nextRunAt', () => {
         // The healthy pending record proves the workers ARE polling.
         await waitUntil(() => handlerCalls.includes(String(srcPending)), { timeoutMs: 10000, message: 'pending record should be processed' });
 
-        // Negative assertion: give the workers ample time to (wrongly) claim
-        // the terminal records too.
-        await wait(800);
+        await runTaskOfNewDocument(API, sourceCollectionName, handlerCalls);
 
         const read = async (id: ObjectId) => (await API.getCollection(tasksCollectionName).findOne({ _id: id } as never)) as unknown as Record<string, unknown>;
 
