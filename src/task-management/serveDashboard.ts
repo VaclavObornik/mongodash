@@ -1,11 +1,11 @@
 import * as fs from 'fs';
 import { IncomingMessage, ServerResponse } from 'http';
 import * as path from 'path';
-import { parse as parseUrl } from 'url';
 import { clientError } from '../clientError';
 import { onError } from '../OnError';
 import { ReactiveTaskScheduler, _scheduler as defaultScheduler } from '../reactiveTasks/index';
 import { OperationalTaskController } from './OperationalTaskController';
+import { parseRequestUrl } from './parseRequestUrl';
 
 const mimeTypes: Record<string, string> = {
     '.html': 'text/html',
@@ -41,8 +41,7 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
         dashboardPath = getResolvedDashboardPath();
     }
 
-    const parsedUrl = parseUrl(req.url || '', true);
-    const pathname = parsedUrl.pathname || '/';
+    const { pathname, query } = parseRequestUrl(req.url || '');
     const method = (req.method || 'GET').toUpperCase();
 
     // 1. Handle API Requests
@@ -54,7 +53,7 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
         try {
             if (method === 'GET' && apiPath === '/api/reactive/list') {
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                const result = await controller.getReactiveTasks(parsedUrl.query as Record<string, any>);
+                const result = await controller.getReactiveTasks(query as Record<string, any>);
                 return sendJson(res, result);
             }
 
@@ -66,7 +65,7 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
 
             if (method === 'GET' && apiPath === '/api/cron/list') {
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                const result = await controller.getCronTasks(parsedUrl.query as Record<string, any>);
+                const result = await controller.getCronTasks(query as Record<string, any>);
                 return sendJson(res, result);
             }
 
@@ -100,7 +99,7 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
 
         const pathParts = pathname.split('/').filter(Boolean);
         const root = path.resolve(dashboardPath);
-        // Reject path-traversal attempts outright: `parseUrl` does not normalize
+        // Reject path-traversal attempts outright: `parseRequestUrl` does not normalize
         // `..` segments, so without this a request like
         // `/dashboard/../../../../etc/passwd` would escape the dashboard root and
         // disclose arbitrary process-readable files.
