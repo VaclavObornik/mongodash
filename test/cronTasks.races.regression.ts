@@ -10,6 +10,11 @@ import { getNewInstance, wait, waitUntil } from './testHelpers';
 
 const debug = _debug('mongodash:cronTests:regression');
 
+// Longer than the limits of the waits below, so that a failure names what it waited for.
+jest.setTimeout(15_000);
+
+const realNow = Date.now; // taken before the fake timers replace it
+
 /**
  * Implementation-aware regression tests for the cron scheduler.
  *
@@ -193,8 +198,31 @@ describe('cronTasks - regressions / internal invariants', () => {
         await wait(100);
     }
 
+    /** Limited in real time by default: the fake clock also moves while a round waits for the database. */
+    async function repeatUntil(
+        condition: () => boolean,
+        message: string,
+        { round = triggerNextRound, now = realNow, limitMs = 5000 }: { round?: () => Promise<void>; now?: () => number; limitMs?: number } = {},
+    ): Promise<void> {
+        const startedAt = now();
+        while (!condition()) {
+            if (now() - startedAt >= limitMs) throw new Error(`Gave up after ${limitMs} ms, waiting until ${message}`);
+            await round();
+        }
+    }
+
     function isFinished(taskId: string) {
         return finishTaskStub.calledWith(sinon.match({ _id: taskId }));
+    }
+
+    async function triggerNextTimer() {
+        sandbox.clock.next();
+        await wait(50);
+    }
+
+    /** For a query-aware tick: the handlers there take 2 * lockTaskTime. */
+    function inFakeTime(tick: (ms: number) => Promise<void>) {
+        return { round: () => tick(100), now: () => Date.now(), limitMs: 3 * lockTaskTime };
     }
 
     function createQueryAwareTick() {
@@ -368,9 +396,7 @@ describe('cronTasks - regressions / internal invariants', () => {
         await cronTask(task3.taskId, getRunOnceInterval(), task3.task);
         prolongLockStub.resetHistory();
 
-        while (![taskId, task2.taskId, task3.taskId].every(isFinished)) {
-            await tick(100);
-        }
+        await repeatUntil(() => [taskId, task2.taskId, task3.taskId].every(isFinished), 'all three runs are recorded', inFakeTime(tick));
 
         assert(prolongLockStub.callCount > 0, 'prolongLock must fire during a long-running handler');
         assert(lockTimes.length >= 20, `enough lock observations (${lockTimes.length})`);
@@ -402,9 +428,7 @@ describe('cronTasks - regressions / internal invariants', () => {
 
         await cronTask(taskId, getRunOnceInterval(), task);
 
-        while (!isFinished(taskId)) {
-            await triggerNextRound();
-        }
+        await repeatUntil(() => isFinished(taskId), 'the run is recorded');
 
         prolongLockStub.resetHistory();
         await sandbox.clock.tickAsync(lockTaskTime);
@@ -421,10 +445,7 @@ describe('cronTasks - regressions / internal invariants', () => {
         findNextTaskStub.resetHistory();
         await cronTask(taskId, distantFutureInterval, task);
 
-        while (findNextTaskStub.notCalled) {
-            sandbox.clock.next();
-            await wait(50);
-        }
+        await repeatUntil(() => findNextTaskStub.called, 'the scheduler looks for a task', { round: triggerNextTimer });
 
         const optionArguments = findNextTaskStub.firstCall.args[2];
         assert(!isEmpty(optionArguments.projection));
@@ -441,10 +462,7 @@ describe('cronTasks - regressions / internal invariants', () => {
         findNextRunSinceStub.resetHistory();
         await cronTask(taskId, getRunOnceInterval(), task);
 
-        while (findNextRunSinceStub.notCalled) {
-            sandbox.clock.next();
-            await wait(50);
-        }
+        await repeatUntil(() => findNextRunSinceStub.called, 'the scheduler asks when the next task is due', { round: triggerNextTimer });
 
         const optionArguments = findNextRunSinceStub.firstCall.args[1];
         assert.deepStrictEqual(optionArguments.projection, { runSince: 1 });
@@ -490,9 +508,7 @@ describe('cronTasks - regressions / internal invariants', () => {
         shouldCancel = true;
         await task1.setRunImmediately();
 
-        while (lockedDocuments.length === 0) {
-            await triggerNextRound();
-        }
+        await repeatUntil(() => lockedDocuments.length > 0, 'task1 is locked again');
         const [documentBeforeProcessing] = lockedDocuments;
         assert.strictEqual(documentBeforeProcessing.runLog.length, 2);
         assert(documentBeforeProcessing.runLog[0].startedAt);
@@ -502,7 +518,7 @@ describe('cronTasks - regressions / internal invariants', () => {
         const documentAfterCancellation = await task1.getDocument();
         assert.deepStrictEqual(documentAfterCancellation, { ...originalDocument, runImmediately: true });
         assert.strictEqual(task1.callTimes.length, 1, 'task must not run a second time');
-    }, 15000);
+    }, 20000);
 
     describe('database fault tolerance', () => {
         /** DB fault regression: findOneAndUpdate rejection must surface via onError and not break the loop. */
@@ -515,9 +531,7 @@ describe('cronTasks - regressions / internal invariants', () => {
 
             await cronTask(taskId, getRunOnceInterval(new Date(Date.now() + 1000)), task);
 
-            while (task.callCount === 0) {
-                await triggerNextRound();
-            }
+            await repeatUntil(() => task.called, 'the task runs after the failed query');
 
             assert(findNextTaskStub.callCount >= 2, 'loop must not break');
             assert.strictEqual(onError.callCount, 1);
@@ -537,9 +551,7 @@ describe('cronTasks - regressions / internal invariants', () => {
             await assert.rejects(() => runCronTask(taskId), pick(someMongoError, 'name', 'message'));
             assert(onError.notCalled);
 
-            while (findNextTaskStub.callCount < 2) {
-                await triggerNextRound(); // the loop must not break
-            }
+            await repeatUntil(() => findNextTaskStub.callCount >= 2, 'the loop goes on after the failed query');
         });
 
         /** DB fault regression: failure of the finish-task updateOne must surface via onError, loop continues. */
@@ -554,9 +566,7 @@ describe('cronTasks - regressions / internal invariants', () => {
             const someMongoError = new Error('Some MongoError AAA');
             onNextCall(finishTaskStub).rejects(someMongoError);
 
-            while (task1.task.callCount === 0 || task2.task.callCount === 0) {
-                await triggerNextRound();
-            }
+            await repeatUntil(() => task1.task.called && task2.task.called, 'both tasks run despite the failed query');
 
             assert(finishTaskStub.callCount >= 2);
             assert.strictEqual(onError.callCount, 1);
@@ -576,9 +586,7 @@ describe('cronTasks - regressions / internal invariants', () => {
             const someMongoError = new Error('Some MongoError BBB');
             onNextCall(findNextRunSinceStub).rejects(someMongoError);
 
-            while (task1.task.callCount === 0 || task2.task.callCount === 0) {
-                await triggerNextRound();
-            }
+            await repeatUntil(() => task1.task.called && task2.task.called, 'both tasks run despite the failed query');
 
             assert.strictEqual(onError.callCount, 1);
             assert.deepStrictEqual(onError.firstCall.args, [someMongoError]);
@@ -606,15 +614,13 @@ describe('cronTasks - regressions / internal invariants', () => {
 
             await cronTask(taskId, getRunOnceInterval(), task);
 
-            while (callTimes.length === 0) {
-                await tick(100);
-            }
+            await repeatUntil(() => callTimes.length > 0, 'the handler ends', inFakeTime(tick));
 
             assert(prolongLockStub.callCount > 2, 'prolong fired multiple times despite one rejection');
             assert.strictEqual(onError.callCount, 1);
             assert.deepStrictEqual(onError.firstCall.args, [someMongoError]);
             assert(onError.calledAfter(task), 'onError must fire after the handler entered');
-        });
+        }, 30000);
     });
 });
 
