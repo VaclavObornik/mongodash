@@ -81,7 +81,9 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
 
     const collection = await getLockerCollection();
 
-    const releaseLock = () => collection.deleteOne({ _id: stringKey, lockId });
+    const releaseLock = async () => {
+        await collection.deleteOne({ _id: stringKey, lockId });
+    };
 
     let lastAcquireDuration = 0;
     const acquireLock = async () => {
@@ -95,7 +97,7 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
             if ([11000, 11001].includes(<number>(err as MongoError).code)) {
                 throw new LockAlreadyAcquiredError(key);
             }
-            await releaseLock(); // the lock could be possible acquired
+            await releaseLock().catch(onError); // the lock could be possible acquired
             throw err;
         } finally {
             lastAcquireDuration = Date.now() - now.getTime();
