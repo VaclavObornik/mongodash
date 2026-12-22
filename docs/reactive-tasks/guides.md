@@ -63,10 +63,28 @@ const arrayOf = (path: string) => ({ $cond: [{ $isArray: path }, path, []] });
 | `{ 'items.sku': 'A' }`, where `items` is an array of objects | when one item matches | **never** | `{ $in: ['A', arrayOf('$items.sku')] }` |
 | `{ 'items.0.sku': 'A' }` | the first item | **never** | `{ $eq: [{ $arrayElemAt: [arrayOf('$items.sku'), 0] }, 'A'] }` |
 | `{ name: { $in: [/^a/, 'b'] } }` | the pattern and the value | only the value `'b'` | `{ $or: [{ name: /^a/ }, { name: 'b' }] }` |
-| `{ currency: '$usd' }`, a string that starts with `$` | the text `$usd` | the value of the **field** `usd` | `{ currency: { $eq: { $literal: '$usd' } } }` |
+| `{ currency: '$usd' }`, some [strings that start with `$`](#strings-that-start-with-a-dollar-sign) | the text `$usd` | the value of the **field** `usd` | `{ currency: { $eq: { $literal: '$usd' } } }` |
 | `{ n: { $type: 2 } }`, `'number'`, a list of types | the type | refused at registration | `{ n: { $type: 'string' } }`, `{ $isNumber: '$n' }`, `$or` |
 
-The row about `$usd` is also useful: `{ dueAt: { $lte: '$$NOW' } }` compares with the current time, and `{ amount: { $gt: '$limit' } }` compares two fields.
+### Strings that start with a dollar sign
+
+In a filter written as a query, a string that starts with `$` can mean a field, a variable or plain text:
+
+| String | Examples | Meaning |
+| :--- | :--- | :--- |
+| `$` and a valid field path | `'$limit'`, `'$price.usd'`, but also `'$100'` and `'$5.00'` | The value of this **field** in the same document. `{ amount: { $gt: '$limit' } }` compares two fields. |
+| `$$` and a letter | `'$$NOW'`, `'$$ROOT.limit'` | A **variable** of MongoDB. `{ dueAt: { $lte: '$$NOW' } }` compares with the current time. An unknown variable is refused. |
+| Anything else | `'$'`, `'$$'`, `'$$$'`, `'$5.'` | **Text**, as in `find()`. |
+
+The rule is the same inside `$in`, `$nin`, lists and objects.
+
+Use `$literal` for text that looks like a field or a variable. Use it always when the text does not come from your code, for example from a configuration:
+
+```typescript
+filter: { currency: { $in: ['$', { $literal: '$usd' }] } }
+```
+
+A regular expression such as `/^\$usd/` is always a pattern.
 
 ### Expressions must not fail
 

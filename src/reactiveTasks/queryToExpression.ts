@@ -1,4 +1,5 @@
 import { Document, ObjectId } from 'mongodb';
+import { isPlainObject } from '../prefixFilterKeys';
 
 /**
  * Converts a standard MongoDB query object into an Aggregation Expression.
@@ -106,12 +107,31 @@ const TYPE_NAMES = [
 
 const BSON_NUMBERS = ['Int32', 'Long', 'Double', 'Decimal128'];
 
+const FIELD_PATH = /^\$[^$.\0][^.\0]*(\.[^$.\0][^.\0]*)*$/;
+/** Also an unknown one: the server then refuses it, so a typo in `'$$NOW'` does not turn into text. */
+const VARIABLE = /^\$\$[a-z\u0080-\uffff]/i;
+
 /** `'$otherField'`, `'$$NOW'` or `{ $operator: ... }`: the value is known only when the filter runs. */
 function isComputed(value: unknown): boolean {
     if (typeof value === 'string') {
-        return value.startsWith('$');
+        return FIELD_PATH.test(value) || VARIABLE.test(value);
     }
     return typeof value === 'object' && value !== null && Object.keys(value).some((key) => key.startsWith('$'));
+}
+
+/** Text such as `'$'` or `'$$$'` is no path or variable, and the server would refuse the whole filter because of it. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function quoteText(value: any): any {
+    if (isComputed(value)) {
+        return value;
+    }
+    if (typeof value === 'string') {
+        return value.startsWith('$') ? { $literal: value } : value;
+    }
+    if (Array.isArray(value)) {
+        return value.map(quoteText);
+    }
+    return isPlainObject(value) ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, quoteText(item)])) : value;
 }
 
 /** Refuses values that never match, or that fail on every document and so stop the shared change stream. */
@@ -177,7 +197,7 @@ function parseFieldCondition(field: string, value: any): Document | null {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (value as any)._bsontype === 'ObjectId' // Handling different ObjectId implementations
     ) {
-        return { $eq: [ifNullFieldPath, value] };
+        return { $eq: [ifNullFieldPath, quoteText(value)] };
     }
 
     const valueKeys = Object.keys(value);
@@ -188,8 +208,8 @@ function parseFieldCondition(field: string, value: any): Document | null {
     if (isOperatorObject) {
         const fieldConditions: Document[] = [];
         for (const op of valueKeys) {
-            const opVal = value[op];
-            checkOperand(field, op, opVal);
+            checkOperand(field, op, value[op]);
+            const opVal = quoteText(value[op]);
 
             switch (op) {
                 case '$eq':
@@ -264,6 +284,6 @@ function parseFieldCondition(field: string, value: any): Document | null {
         }
         return { $and: fieldConditions };
     } else {
-        return { $eq: [ifNullFieldPath, value] };
+        return { $eq: [ifNullFieldPath, quoteText(value)] };
     }
 }
