@@ -27,7 +27,11 @@ const debouncedLoad = debounce(loadData, 500)
 
 const pagination = ref({ page: 0, limit: 20 })
 
+// keep-alive leaves this view running after navigation, when the URL belongs to another view
+const ownsUrl = () => route.name === 'cron'
+
 function updateUrlFromFilter() {
+  if (!ownsUrl()) return
   const query: Record<string, string> = {}
   if (filter.value) query.filter = filter.value
   // Only update if different to avoid loop
@@ -36,8 +40,9 @@ function updateUrlFromFilter() {
   }
 }
 
-watch(() => route.query.filter, (newFilter) => {
-  filter.value = (newFilter as string) || ''
+watch([() => route.name, () => route.query.filter], () => {
+  if (!ownsUrl()) return
+  filter.value = (route.query.filter as string) || ''
   pagination.value.page = 0
   loadData()
 }, { immediate: true })

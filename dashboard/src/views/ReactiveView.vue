@@ -46,6 +46,9 @@ const paginationInfo = computed(() => {
 
 const maxPage = computed(() => Math.ceil(total.value / pagination.limit) - 1)
 
+// keep-alive leaves this view running after navigation, when the URL belongs to another view
+const ownsUrl = () => route.name === 'reactive'
+
 // Initialize filters from URL query params
 function initFiltersFromUrl() {
   filters.task = (route.query.task as string) || ''
@@ -58,6 +61,7 @@ function initFiltersFromUrl() {
 
 // Update URL when filters change
 function updateUrlFromFilters() {
+  if (!ownsUrl()) return
   const query: Record<string, string> = {}
   if (filters.task) query.task = filters.task
   if (filters.collection) query.collection = filters.collection
@@ -81,6 +85,7 @@ function updateUrlFromFilters() {
 
 // Watch for route changes (e.g., sidebar navigation)
 watch(() => route.query, () => {
+  if (!ownsUrl()) return
   initFiltersFromUrl()
   pagination.page = 0
   loadData()
