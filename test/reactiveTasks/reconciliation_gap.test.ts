@@ -3,9 +3,7 @@ import { init } from '../../src/index';
 import { ReactiveTaskPlanner } from '../../src/reactiveTasks/ReactiveTaskPlanner';
 import { ReactiveTaskRegistry } from '../../src/reactiveTasks/ReactiveTaskRegistry';
 import { getConnectionString } from '../../tools/testingDatabase';
-
-// Helper to delay
-const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+import { wait, waitUntil } from '../testHelpers';
 
 describe('ReactiveTaskPlanner - Reconciliation Gap Race Condition', () => {
     let client: MongoClient;
@@ -83,7 +81,7 @@ describe('ReactiveTaskPlanner - Reconciliation Gap Race Condition', () => {
             for (let i = 0; i < concurrentCount / chunkSize; i++) {
                 const docs = Array.from({ length: chunkSize }).map(() => ({ created: new Date(), type: 'concurrent' }));
                 await sourceColl.insertMany(docs);
-                await delay(10); // small delay to span across the reconciliation time
+                await wait(10); // small delay to span across the reconciliation time
             }
         };
 
@@ -93,25 +91,13 @@ describe('ReactiveTaskPlanner - Reconciliation Gap Race Condition', () => {
         console.log('Planner started and inserts finished. Waiting for tasks to settle...');
 
         // 5. Wait for tasks to populate
-        // We need to wait until tasksCount == sourceCount.
-        // Give it some time.
         const totalDocs = initialCount + concurrentCount;
-        let tasksCount = 0;
-        let attempts = 0;
-        while (attempts < 50) {
-            // Wait up to 25 seconds
-            tasksCount = await tasksColl.countDocuments();
-            if (tasksCount >= totalDocs) break;
-            await delay(500);
-            attempts++;
-        }
-
-        console.log(`Final Counts - Source: ${totalDocs} | Tasks: ${tasksCount}`);
+        await waitUntil(async () => (await tasksColl.countDocuments()) >= totalDocs, { timeoutMs: 25000, message: `${totalDocs} tasks planned` });
 
         await planner.stop();
 
         // 6. Assertions
-        expect(tasksCount).toEqual(totalDocs);
+        expect(await tasksColl.countDocuments()).toEqual(totalDocs);
 
         // Optional: Check specific gap-prone IDs?
         // If counts match, we are good.

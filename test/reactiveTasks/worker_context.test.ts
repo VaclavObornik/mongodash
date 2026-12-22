@@ -1,6 +1,6 @@
 import { Document, ObjectId } from 'mongodb';
 import * as sinon from 'sinon';
-import { createReusableWaitableStub, getNewInstance, wait, waitUntil } from '../testHelpers';
+import { createReusableWaitableStub, getNewInstance, waitUntil } from '../testHelpers';
 
 describe('Reactive Task Worker Context', () => {
     let instance: ReturnType<typeof getNewInstance>;
@@ -130,19 +130,13 @@ describe('Reactive Task Worker Context', () => {
         await collection.insertOne({ _id: new ObjectId(), version: 1, data: 'foo' } as Document);
 
         await waitForNextCall(2000);
-        await wait(500);
 
         // Verify task status is 'completed' (skipped)
         // We use waitUntil because the update inside the handler might trigger another planning
         // that could set the status back to pending temporarily if processing_dirty was reached.
         const tasksCol = instance.mongodash.getCollection(`${taskId}_tasks`);
-        await waitUntil(
-            async () => {
-                const task = await tasksCol.findOne({});
-                return task?.status === 'completed';
-            },
-            { timeoutMs: 5000, message: 'Task should eventually be completed (skipped)' },
-        );
+        const task = await waitUntil(() => tasksCol.findOne({ status: 'completed' }), { message: 'Task should eventually be completed (skipped)' });
+        expect(task.executionHistory.map((run: Document) => run.status)).not.toContain('failed');
     });
 
     it('should handle complex watch projections (dotted paths)', async () => {
@@ -243,10 +237,8 @@ describe('Reactive Task Worker Context', () => {
         // Wait for handler to accept call (and fail)
         await waitForNextCall(2000);
 
-        // Wait a bit for async error handling
-        await wait(200);
-
         // Verify onError was called with the exact error object
+        await waitUntil(() => errorSpy.called, { message: 'onError was called' });
         sinon.assert.calledWith(errorSpy, errorToThrow);
         const loggedError = errorSpy.firstCall.args[0];
         expect(loggedError).toBe(errorToThrow);

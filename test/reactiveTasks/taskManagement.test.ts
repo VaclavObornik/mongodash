@@ -1,6 +1,5 @@
 import { ObjectId } from 'mongodb';
-import { setTimeout } from 'timers/promises';
-import { getNewInstance } from '../testHelpers';
+import { getNewInstance, waitUntil } from '../testHelpers';
 
 describe('Reactive Task Management', function () {
     let instance: ReturnType<typeof getNewInstance>;
@@ -52,20 +51,14 @@ describe('Reactive Task Management', function () {
     });
 
     describe('A. Standard Lifecycle (DLQ)', () => {
+        const waitForFailedTask = () =>
+            waitUntil(async () => (await API.getReactiveTasks({ task: taskName, status: 'failed' })).items.length > 0, { message: 'a failed task is listed' });
+
         it('should list failed tasks', async () => {
             const db = API.getMongoClient().db();
             await db.collection(sourceCollectionName).insertOne({ shouldFail: true });
 
-            let failed = false;
-            for (let i = 0; i < 40; i++) {
-                const tasks = await API.getReactiveTasks({ task: taskName, status: 'failed' });
-                if (tasks.items.length > 0) {
-                    failed = true;
-                    break;
-                }
-                await setTimeout(100);
-            }
-            expect(failed).toBe(true);
+            await waitForFailedTask();
 
             const count = await API.countReactiveTasks({ task: taskName, status: 'failed' });
             expect(count).toBe(1);
@@ -75,11 +68,7 @@ describe('Reactive Task Management', function () {
             const db = API.getMongoClient().db();
             const { insertedId } = await db.collection(sourceCollectionName).insertOne({ shouldFail: true });
 
-            for (let i = 0; i < 40; i++) {
-                const tasks = await API.getReactiveTasks({ task: taskName, status: 'failed' });
-                if (tasks.items.length > 0) break;
-                await setTimeout(100);
-            }
+            await waitForFailedTask();
             await API.stopReactiveTasks();
 
             const res = await API.retryReactiveTasks({ task: taskName, status: 'failed' });
