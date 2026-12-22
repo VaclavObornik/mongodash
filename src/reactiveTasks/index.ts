@@ -170,7 +170,7 @@ export class ReactiveTaskScheduler {
             this.internalOptions.visibilityTimeoutMs = options.visibilityTimeoutMs;
         }
 
-        this.options = { ...this.options, ...options };
+        this.options = { ...this.options, ...omitUndefined(options) };
         this.concurrentRunner = new ConcurrentRunner({ concurrency: this.options.reactiveTaskConcurrency }, onError);
         this.registry.setCallbacks(onInfo, onError);
         debug(`[Scheduler ${this.instanceId}] Configured.`);

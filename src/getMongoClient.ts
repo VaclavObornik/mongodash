@@ -33,16 +33,17 @@ export async function init(options: InitOptions): Promise<void> {
         await previous.close().catch(() => undefined);
     }
 
-    if ('mongoClient' in options) {
-        if ('clientOptions' in options) {
+    const { mongoClient, uri, clientOptions } = options as Partial<ReadyClientOptions & UriOptions>;
+    if (mongoClient !== undefined) {
+        if (clientOptions !== undefined) {
             throw new Error('It is not possible use clientOptions with ready mongoClient instance.');
         }
-        if ('uri' in options) {
+        if (uri !== undefined) {
             throw new Error('It is not possible use uri with ready mongoClient instance.');
         }
-        mongoClientInstance = options.mongoClient;
-    } else if ('uri' in options) {
-        const client = new MongoClient(options.uri, options.clientOptions);
+        mongoClientInstance = mongoClient;
+    } else if (uri !== undefined) {
+        const client = new MongoClient(uri, clientOptions);
         try {
             await client.connect();
         } catch (err) {

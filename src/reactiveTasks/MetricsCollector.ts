@@ -1,6 +1,7 @@
 import type { Document } from 'mongodb';
 import type { Counter, Gauge, Histogram, MetricObjectWithValues, MetricValue, Registry } from 'prom-client';
 import { GlobalsCollection } from '../globalsCollection';
+import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
 import { LeaderElector } from './LeaderElector';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
@@ -156,8 +157,9 @@ export class MetricsCollector {
         this.registry = registry;
         this.globalsCollection = globalsCollection;
         this.leaderElector = leaderElector;
-        this.options = { ...DEFAULT_OPTIONS, ...options };
-        this.enabled = this.options.enabled;
+        this.options = { ...DEFAULT_OPTIONS, ...omitUndefined(options ?? {}) };
+        // `enabled: undefined` means off, not the default: an unset config value must not start database writes.
+        this.enabled = Boolean({ ...DEFAULT_OPTIONS, ...options }.enabled);
         this.onError = onError;
 
         if (this.enabled) {
