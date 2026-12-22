@@ -24,7 +24,7 @@ The dashboard features a clean, responsive UI with two main sections:
 
 ### 2. Reactive Tasks View
 Displays a paginated list of all reactive tasks.
-- **Filters**: Filter tasks by Name, Status (e.g., `failed`, `pending`), Error Message, and **Source Document ID**.
+- **Filters**: Filter tasks by Name, Status (e.g., `failed`, `pending`), Error Message, and **Source Document ID**. The status `processing` includes the tasks that will run again after the current run.
     - **URL Sync**: All filters are automatically synchronized with the URL query parameters, making it easy to share specific views (e.g., "Show me all failed email tasks").
     - **Error Message** is a plain text search. It ignores case and does not accept regular expressions.
 - **Source Doc ID Filter**: A smart search that accepts exact strings, ObjectIDs, or numbers to find tasks related to a specific source document.
