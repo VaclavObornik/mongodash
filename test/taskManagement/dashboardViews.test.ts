@@ -23,11 +23,15 @@ interface SentRequest {
     const settled = () =>
         waitUntil(() => pendingRequests === 0 && Object.values(dashboard.views).every((view: any) => !view.loading.value), { pollIntervalMs: 5 });
 
-    const refresh = async () => {
-        dashboard.store.refreshState.trigger.value++;
-        await vue.nextTick();
+    /** A change reaches the server through the router and the watchers, which run in promise callbacks. */
+    const act = async (change: () => unknown) => {
+        await change();
+        await new Promise((resolve) => setImmediate(resolve));
         await settled();
     };
+    const refresh = () => act(() => dashboard.store.refreshState.trigger.value++);
+    const goTo = (url: string) => act(() => dashboard.router.push(url));
+    const currentUrl = () => dashboard.router.currentRoute.value.fullPath;
 
     const emptyInfo = { databaseName: 'db', reactiveTasks: [], cronTasks: [] };
     const page = (total: number, { limit = '20', skip = '0' }: Record<string, string>, statuses: unknown[] = []) => ({
@@ -174,57 +178,57 @@ interface SentRequest {
             await open(url);
             const answers: Array<(total: number) => void> = [];
             answer = ({ query }) => new Promise((resolve) => answers.push((total) => resolve(page(total, query))));
-            const loads = [view().loadData(), view().loadData()];
+            const loads = [view().list.load(), view().list.load()];
             answers[1](2);
             await loads[1];
             expect(view().loading.value).toBe(false);
             answers[0](1);
             await loads[0];
-            expect(view().total.value).toBe(2);
+            expect(view().list.total.value).toBe(2);
         });
 
         it('ignores an older answer while a newer request is pending', async () => {
             await open(url);
             const answers: Array<(total: number) => void> = [];
             answer = ({ query }) => new Promise((resolve) => answers.push((total) => resolve(page(total, query))));
-            const loads = [view().loadData(), view().loadData()];
+            const loads = [view().list.load(), view().list.load()];
             answers[0](1);
             await loads[0];
-            expect(view().total.value).toBe(3);
+            expect(view().list.total.value).toBe(3);
             expect(view().loading.value).toBe(true);
             answers[1](2);
             await loads[1];
-            expect(view().total.value).toBe(2);
+            expect(view().list.total.value).toBe(2);
         });
 
         it('ignores the failure of an older request', async () => {
             await open(url);
             const answers: Array<{ resolve: (value: unknown) => void; reject: (error: Error) => void }> = [];
             answer = () => new Promise((resolve, reject) => answers.push({ resolve, reject }));
-            const loads = [view().loadData(), view().loadData()];
+            const loads = [view().list.load(), view().list.load()];
             answers[1].resolve(page(2, {}));
             await loads[1];
             answers[0].reject(new Error('Service Unavailable'));
             await loads[0];
             expect(view().loadError.value).toBe('');
-            expect(view().total.value).toBe(2);
+            expect(view().list.total.value).toBe(2);
         });
 
         it('loads once more when a refresh is asked for during a request, so the answer is newer than the action', async () => {
             await open(url);
             const answers: Array<(total: number) => void> = [];
             answer = ({ path, query }) => (path === '/info' ? emptyInfo : new Promise((resolve) => answers.push((total) => resolve(page(total, query)))));
-            const load = view().loadData();
+            const load = view().list.load();
             void dashboard.store.refreshAll();
             await vue.nextTick();
             expect(answers).toHaveLength(1);
             answers[0](1);
             await waitUntil(() => answers.length === 2, { pollIntervalMs: 5 });
-            expect(view().total.value).toBe(1);
+            expect(view().list.total.value).toBe(1);
             expect(view().loading.value).toBe(true);
             answers[1](2);
             await load;
-            expect(view().total.value).toBe(2);
+            expect(view().list.total.value).toBe(2);
             expect(view().loading.value).toBe(false);
         });
 
@@ -239,7 +243,7 @@ interface SentRequest {
                 await vue.nextTick();
                 answers[total - 1](total);
                 await waitUntil(() => !view().loading.value, { pollIntervalMs: 5 });
-                expect(view().total.value).toBe(total);
+                expect(view().list.total.value).toBe(total);
             }
             expect(answers).toHaveLength(2);
         });
@@ -248,32 +252,89 @@ interface SentRequest {
             let total = 41;
             answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(total, query));
             await open(url);
-            view().nextPage();
-            await settled();
-            view().nextPage();
-            await settled();
+            await act(() => view().goToPage(1));
+            await act(() => view().goToPage(2));
             expect(view().paginationInfo.value).toBe('Showing 41-41 of 41');
+            expect(currentUrl()).toBe(`${url}?page=3`);
 
             total = 40;
             await refresh();
             expect(view().paginationInfo.value).toBe('Showing 21-40 of 40');
             expect(view().items.value).toHaveLength(20);
+            expect(currentUrl()).toBe(`${url}?page=2`);
 
             total = 0;
             await refresh();
             expect(view().paginationInfo.value).toBe('Showing 0-0 of 0');
+            expect(currentUrl()).toBe(url);
+        });
+
+        it.each([
+            ['2', 'Showing 21-40 of 41', '?page=2'],
+            ['3', 'Showing 41-41 of 41', '?page=3'],
+            ['4', 'Showing 41-41 of 41', '?page=3'],
+            ['1e9', 'Showing 41-41 of 41', '?page=3'],
+            ['1', 'Showing 1-20 of 41', ''],
+            ['0', 'Showing 1-20 of 41', ''],
+            ['-1', 'Showing 1-20 of 41', ''],
+            ['1.5', 'Showing 1-20 of 41', ''],
+            ['x', 'Showing 1-20 of 41', ''],
+            ['', 'Showing 1-20 of 41', ''],
+        ])('opens the page %j of the URL', async (pageInUrl, shown, query) => {
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
+            await open(`${url}?page=${pageInUrl}`);
+            await act(() => undefined);
+            expect(view().paginationInfo.value).toBe(shown);
+            expect(currentUrl()).toBe(url + query);
+        });
+
+        it('keeps the old rows until the last page arrives', async () => {
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
+            await open(url);
+            const rows: number[] = [];
+            const stop = vue.watch(view().items, (items: unknown[]) => rows.push(items.length), { flush: 'sync' });
+            await goTo(`${url}?page=99`);
+            stop();
+            expect(rows).toEqual([1]);
+        });
+
+        it('loads again when the user comes back to the same page', async () => {
+            await open(`${url}?page=1`);
+            await goTo(url === '/cron' ? '/reactive' : '/cron');
+            requests = [];
+            await goTo(url);
+            expect(sent('GET', listPath)).toHaveLength(1);
         });
     });
 
-    it('starts from the first page when a filter changes', async () => {
-        answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(50, query));
-        await open('/reactive');
-        reactive().nextPage();
-        await settled();
-        requests = [];
-        reactive().filters.statuses = ['failed'];
-        reactive().applyFilters();
-        await settled();
-        expect(sent('GET', '/reactive/list').map(({ query }) => query.skip)).not.toContain('20');
+    describe('a filter change', () => {
+        beforeEach(async () => {
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(50, query));
+            await open('/reactive?page=2&task=ship');
+            requests = [];
+        });
+
+        it.each<[string, () => unknown, string, object]>([
+            [
+                'a text',
+                () => {
+                    reactive().filters.errorMessage = 'smtp';
+                    reactive().applyFilters();
+                },
+                '/reactive?task=ship&errorMessage=smtp',
+                { task: 'ship', errorMessage: 'smtp' },
+            ],
+        ])('by %s loads the first page once', async (_name, change, url, filter) => {
+            await act(change);
+            expect(requests).toEqual([{ method: 'GET', path: '/reactive/list', query: { limit: '20', skip: '0', ...filter }, body: undefined }]);
+            expect(currentUrl()).toBe(url);
+        });
+
+        it('that changes nothing loads nothing', async () => {
+            await open('/reactive?task=ship');
+            requests = [];
+            await act(() => reactive().applyFilters());
+            expect(requests).toEqual([]);
+        });
     });
 });

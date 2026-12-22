@@ -343,7 +343,7 @@ describe('retry of reactive tasks from the dashboard', () => {
             await open('/reactive');
             view.filters.errorMessage = 'timeout';
             await view.openRetryModal();
-            expect(view.total.value).toBe(10);
+            expect(view.list.total.value).toBe(10);
             expect(view.retryConfirmation.value).toEqual({ filter: { errorMessage: 'timeout' }, retryAll: false, total: 2 });
 
             view.filters.errorMessage = '';

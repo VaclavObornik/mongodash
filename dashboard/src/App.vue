@@ -71,6 +71,7 @@ const reactiveTasksByCollection = computed(() => {
 })
 
 const route = useRoute()
+
 </script>
 
 <template>
@@ -568,6 +569,7 @@ h1 {
   border-radius: 8px;
   box-shadow: 0 1px 3px rgba(0,0,0,0.05);
   overflow: hidden;
+  position: relative;
   margin-bottom: 24px;
 }
 
@@ -655,6 +657,23 @@ tr:last-child td { border-bottom: none; }
 }
 
 td.actions-cell { background-color: var(--card-bg); }
+
+/* Delayed, so that a fast answer changes only the rows. */
+.load-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: linear-gradient(90deg, transparent, var(--primary-color), transparent) 0 0 / 50% 100% no-repeat;
+  opacity: 0;
+  animation: load-bar 1.2s linear 0.4s infinite;
+}
+
+@keyframes load-bar {
+  from { background-position: -100% 0; opacity: 1; }
+  to { background-position: 200% 0; opacity: 1; }
+}
 
 .load-error {
   padding: 12px 16px;

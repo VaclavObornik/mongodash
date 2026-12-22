@@ -1,21 +1,12 @@
 <script setup lang="ts">
-import { ref, reactive, computed, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { ref, reactive, computed } from 'vue'
 import { api } from '../api'
 import { refreshState, refreshAll, formatDateTime } from '../store'
-import { useLoader } from '../useLoader'
-import type { ReactiveTaskRecord } from '@shared/types'
+import { queryText, useList } from '../useList'
+import type { FacetStats, GetReactiveTasksResponse, ReactiveTaskRecord } from '@shared/types'
 import LiveTimeAgo from '../components/LiveTimeAgo.vue'
 
-// Use 'any' or default generic to avoid strict Document type issues in frontend
-const items = ref<ReactiveTaskRecord[]>([])
-const total = ref(0)
-const flash = ref(false)
-const stats = ref<import('@shared/types').FacetStats>({ statuses: [], errorCount: 0 })
-
-
-const route = useRoute()
-const router = useRouter()
+const stats = ref<FacetStats>({ statuses: [], errorCount: 0 })
 
 const filters = reactive({
   task: '',
@@ -24,11 +15,6 @@ const filters = reactive({
   errorMessage: '',
   hasError: false,
   sourceDocId: ''
-})
-
-const pagination = reactive({
-  page: 0,
-  limit: 20
 })
 
 // `processing_dirty` runs now too, so it is a part of "processing" in the filter and in the counts
@@ -55,90 +41,30 @@ const activeFilter = computed(() => ({
 
 const hasActiveFilters = computed<boolean>(() => Object.values(activeFilter.value).some(value => value !== undefined))
 
-const paginationInfo = computed(() => {
-  if (total.value === 0) return 'Showing 0-0 of 0'
-  const start = pagination.page * pagination.limit + 1
-  const end = Math.min((pagination.page + 1) * pagination.limit, total.value)
-  return `Showing ${start}-${end} of ${total.value}`
-})
-
-const maxPage = computed(() => Math.max(Math.ceil(total.value / pagination.limit) - 1, 0))
-
-// keep-alive leaves this view running after navigation, when the URL belongs to another view
-const ownsUrl = () => route.name === 'reactive'
-
-// Initialize filters from URL query params
-function initFiltersFromUrl() {
-  filters.task = (route.query.task as string) || ''
-  filters.collection = (route.query.collection as string) || ''
-  filters.statuses = toShownStatuses([route.query.status].flat().join(','))
-  filters.sourceDocId = (route.query.sourceDocId as string) || ''
-  filters.errorMessage = (route.query.errorMessage as string) || ''
-  filters.hasError = route.query.hasError === 'true'
-}
-
-// Update URL when filters change
-function updateUrlFromFilters() {
-  if (!ownsUrl()) return
-  const query: Record<string, string> = {}
-  if (filters.task) query.task = filters.task
-  if (filters.collection) query.collection = filters.collection
-  if (filters.statuses.length > 0) query.status = filters.statuses.join(',')
-  if (filters.sourceDocId) query.sourceDocId = filters.sourceDocId
-  if (filters.errorMessage) query.errorMessage = filters.errorMessage
-  if (filters.hasError) query.hasError = 'true'
-  // Only update if different to avoid loop
-  const currentQuery = route.query
-  const needsUpdate =
-    query.task !== (currentQuery.task || '') ||
-    query.collection !== (currentQuery.collection || '') ||
-    query.status !== (currentQuery.status || '') ||
-    query.sourceDocId !== (currentQuery.sourceDocId || '') ||
-    query.errorMessage !== (currentQuery.errorMessage || '') ||
-    (query.hasError || '') !== (currentQuery.hasError || '')
-  if (needsUpdate) {
-    router.replace({ query })
-  }
-}
-
-const { loading, loadError, load: loadData } = useLoader(
-  () => api.reactive.list({
-    limit: pagination.limit,
-    skip: pagination.page * pagination.limit,
-    ...activeFilter.value
+const list = useList<GetReactiveTasksResponse>({
+  routeName: 'reactive',
+  readFilters: (query) => {
+    filters.task = queryText(query.task)
+    filters.collection = queryText(query.collection)
+    filters.statuses = toShownStatuses([query.status].flat().join(','))
+    filters.sourceDocId = queryText(query.sourceDocId)
+    filters.errorMessage = queryText(query.errorMessage)
+    filters.hasError = queryText(query.hasError) === 'true'
+  },
+  writeFilters: () => ({
+    task: filters.task,
+    collection: filters.collection,
+    status: filters.statuses.join(','),
+    sourceDocId: filters.sourceDocId,
+    errorMessage: filters.errorMessage,
+    hasError: filters.hasError ? 'true' : ''
   }),
-  (res) => {
-    items.value = res.items
-    total.value = res.total
-    if (res.stats) {
-       stats.value = res.stats
-    }
-    // Update URL to reflect current filters
-    updateUrlFromFilters()
-
-    flash.value = true
-    setTimeout(() => {
-      flash.value = false
-    }, 600)
-
-    if (pagination.page > maxPage.value) {
-      pagination.page = maxPage.value
-      loadData()
-    }
+  request: (range) => api.reactive.list({ ...range, ...activeFilter.value }),
+  onLoaded: (response) => {
+    stats.value = response.stats
   }
-)
-
-// Watch for route changes (e.g., sidebar navigation)
-watch(() => route.query, () => {
-  if (!ownsUrl()) return
-  initFiltersFromUrl()
-  applyFilters()
-}, { immediate: true })
-
-function applyFilters() {
-  pagination.page = 0
-  loadData()
-}
+})
+const { items, page, maxPage, paginationInfo, loading, loadError, goToPage, applyFilters, applyFiltersSoon } = list
 
 // Browsers offer the clipboard only over HTTPS and on localhost
 const canCopy = Boolean(navigator.clipboard)
@@ -192,55 +118,14 @@ async function retrySingle(task: string, id: string) {
     }
 }
 
-function prevPage() {
-  if (pagination.page > 0) {
-    pagination.page--
-    loadData()
-  }
-}
-
-function nextPage() {
-  if (pagination.page < maxPage.value) {
-    pagination.page++
-    loadData()
-  }
-}
-
-
-function debounce(fn: Function, delay: number) {
-  let timeout: ReturnType<typeof setTimeout>
-  return (...args: any[]) => {
-    clearTimeout(timeout)
-    timeout = setTimeout(() => fn(...args), delay)
-  }
-}
-
-const debouncedLoad = debounce(() => loadData(), 500)
-
-watch(filters, () => {
-  pagination.page = 0
-  debouncedLoad()
-})
-
-
-watch(() => refreshState.trigger.value, () => {
-    loadData('refresh')
-})
-
-watch(() => refreshState.backgroundTrigger.value, () => {
-    loadData('background')
-})
-
 function getStatusCount(status: string) {
   return stats.value.statuses.filter(x => toShownStatus(x._id) === status).reduce((sum, x) => sum + x.count, 0)
 }
 </script>
 
 <template>
-  <div class="card" style="position: relative; min-height: 400px;">
-    <div v-if="loading" class="loading-overlay">
-      <div class="loading-spinner"></div>
-    </div>
+  <div class="card" style="min-height: 400px;">
+    <div v-if="loading" class="load-bar"></div>
 
     <div v-if="loadError" class="load-error" role="alert"><strong>Failed to load the tasks.</strong> {{ loadError }}</div>
 
@@ -253,7 +138,7 @@ function getStatusCount(status: string) {
             <th style="width: 120px; min-width: 100px;">
               Source Doc ID
               <div style="margin-top: 4px" class="filter-input-wrapper">
-                 <input type="text" v-model="filters.sourceDocId" @input="debouncedLoad" placeholder="Search ID..." class="filter-input">
+                 <input type="text" v-model="filters.sourceDocId" @input="applyFiltersSoon" placeholder="Search ID..." class="filter-input">
                  <button v-if="filters.sourceDocId" class="filter-clear-btn" @click="filters.sourceDocId = ''; applyFilters()" title="Clear">&times;</button>
               </div>
             </th>
@@ -271,7 +156,7 @@ function getStatusCount(status: string) {
               Last Run Status
               <div style="margin-top: 4px; display: flex; flex-direction: column; gap: 6px;">
                  <div class="filter-input-wrapper">
-                   <input type="text" v-model="filters.errorMessage" placeholder="Filter error..." class="filter-input" @input="debouncedLoad">
+                   <input type="text" v-model="filters.errorMessage" placeholder="Filter error..." class="filter-input" @input="applyFiltersSoon">
                    <button v-if="filters.errorMessage" class="filter-clear-btn" @click="filters.errorMessage = ''; applyFilters()" title="Clear">&times;</button>
                  </div>
                  <label class="status-checkbox" style="display: flex; align-items: center; gap: 6px; margin: 0;">
@@ -284,14 +169,14 @@ function getStatusCount(status: string) {
             <th class="actions-cell" style="text-align: left; width: 100px;">
                Actions
                <div style="margin-top: 4px; display: flex; justify-content: flex-start;">
-                 <button class="btn btn-danger btn-action" @click="openRetryModal" :disabled="loading">
+                 <button class="btn btn-danger btn-action" @click="openRetryModal">
                    {{ hasActiveFilters ? 'Retry Matching' : 'Retry All' }}
                  </button>
                </div>
             </th>
           </tr>
         </thead>
-        <tbody :class="{ 'flash-active': flash }">
+        <tbody>
           <tr v-if="items.length === 0">
             <td :colspan="filters.task ? 6 : 7" style="text-align: center; color: var(--text-secondary);">{{ loading ? 'Loading…' : loadError ? 'No data' : 'No tasks found' }}</td>
           </tr>
@@ -359,8 +244,8 @@ function getStatusCount(status: string) {
     <div class="pagination">
       <span>{{ paginationInfo }}</span>
       <div style="display:flex; gap: 8px;">
-        <button class="btn btn-secondary" @click="prevPage" :disabled="pagination.page === 0 || loading">Previous</button>
-        <button class="btn btn-secondary" @click="nextPage" :disabled="pagination.page >= maxPage || loading">Next</button>
+        <button class="btn btn-secondary" @click="goToPage(page - 1)" :disabled="page === 0">Previous</button>
+        <button class="btn btn-secondary" @click="goToPage(page + 1)" :disabled="page >= maxPage">Next</button>
       </div>
     </div>
 
@@ -401,12 +286,6 @@ function getStatusCount(status: string) {
 <style scoped>
 .text-secondary { color: var(--text-secondary); }
 
-.status-filter {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-
 .status-checkbox {
   display: flex;
   align-items: center;
@@ -419,11 +298,6 @@ function getStatusCount(status: string) {
   display: none;
 }
 
-.status-checkbox input[type="checkbox"]:checked + .status-badge {
-  outline: 2px solid var(--primary-color);
-  outline-offset: 1px;
-}
-
 .status-checkbox .status-badge {
   cursor: pointer;
   opacity: 0.5;
@@ -432,12 +306,8 @@ function getStatusCount(status: string) {
 
 .status-checkbox input[type="checkbox"]:checked + .status-badge {
   opacity: 1;
-}
-
-.filter-separator {
-  color: var(--border-color);
-  font-weight: 300;
-  margin: 0 4px;
+  outline: 2px solid var(--primary-color);
+  outline-offset: 1px;
 }
 
 tbody tr:hover {
@@ -447,52 +317,6 @@ tbody tr:hover {
 /* The sticky cell covers the scrolled ones, so it needs the same colors without transparency. */
 tbody tr:hover .actions-cell {
   background-color: #f7fafe;
-}
-
-.loading-overlay {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: rgba(255, 255, 255, 0.6);
-  z-index: 999;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  backdrop-filter: blur(1px);
-  border-radius: 8px;
-}
-
-.loading-spinner {
-  width: 30px;
-  height: 30px;
-  border: 3px solid var(--border-color);
-  border-top-color: var(--primary-color);
-  border-radius: 50%;
-  animation: spin 1s linear infinite;
-}
-
-@keyframes spin {
-  to { transform: rotate(360deg); }
-}
-
-.flash-active {
-  animation: flash-highlight 0.5s ease-out;
-}
-
-.flash-active .actions-cell {
-  animation: flash-highlight-opaque 0.5s ease-out;
-}
-
-@keyframes flash-highlight-opaque {
-  0% { background-color: #ebf2fe; }
-  100% { background-color: var(--card-bg); }
-}
-
-@keyframes flash-highlight {
-  0% { background-color: rgba(59, 130, 246, 0.1); }
-  100% { background-color: transparent; }
 }
 
 .table-responsive {

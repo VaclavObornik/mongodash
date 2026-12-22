@@ -1,83 +1,24 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { ref, onMounted, onUnmounted } from 'vue'
 import { api } from '../api'
 import { refreshState, refreshAll, formatDateTime } from '../store'
-import { useLoader } from '../useLoader'
-import type { CronTaskRecord } from '@shared/types'
+import { queryText, useList } from '../useList'
+import type { CronTaskRecord, GetCronTasksResponse } from '@shared/types'
 import LiveTimeAgo from '../components/LiveTimeAgo.vue'
 
-const items = ref<CronTaskRecord[]>([])
-const total = ref(0)
 const filter = ref('')
 const now = ref(Date.now())
 let nowIntervalId: ReturnType<typeof setInterval> | null = null
 
-function debounce(fn: Function, delay: number) {
-  let timeout: ReturnType<typeof setTimeout>
-  return (...args: any[]) => {
-    clearTimeout(timeout)
-    timeout = setTimeout(() => fn(...args), delay)
-  }
-}
-
-const route = useRoute()
-const router = useRouter()
-
-const pagination = ref({ page: 0, limit: 20 })
-
-// keep-alive leaves this view running after navigation, when the URL belongs to another view
-const ownsUrl = () => route.name === 'cron'
-
-function updateUrlFromFilter() {
-  if (!ownsUrl()) return
-  const query: Record<string, string> = {}
-  if (filter.value) query.filter = filter.value
-  // Only update if different to avoid loop
-  if ((filter.value || '') !== (route.query.filter || '')) {
-    router.replace({ query })
-  }
-}
-
-const paginationInfo = computed(() => {
-  if (total.value === 0) return 'Showing 0-0 of 0'
-  const start = pagination.value.page * pagination.value.limit + 1
-  const end = Math.min((pagination.value.page + 1) * pagination.value.limit, total.value)
-  return `Showing ${start}-${end} of ${total.value}`
+const list = useList<GetCronTasksResponse>({
+  routeName: 'cron',
+  readFilters: (query) => {
+    filter.value = queryText(query.filter)
+  },
+  writeFilters: () => ({ filter: filter.value }),
+  request: (range) => api.cron.list({ ...range, filter: filter.value || undefined })
 })
-const maxPage = computed(() => Math.max(Math.ceil(total.value / pagination.value.limit) - 1, 0))
-
-const { loading, loadError, load: loadData } = useLoader(
-  () => api.cron.list({
-    limit: pagination.value.limit,
-    skip: pagination.value.page * pagination.value.limit,
-    filter: filter.value || undefined
-  }),
-  (res) => {
-    items.value = res.items
-    total.value = res.total
-    // Update URL to reflect current filter
-    updateUrlFromFilter()
-
-    if (pagination.value.page > maxPage.value) {
-      pagination.value.page = maxPage.value
-      loadData()
-    }
-  }
-)
-
-function applyFilter() {
-  pagination.value.page = 0
-  loadData()
-}
-
-const debouncedApplyFilter = debounce(applyFilter, 500)
-
-watch([() => route.name, () => route.query.filter], () => {
-  if (!ownsUrl()) return
-  filter.value = (route.query.filter as string) || ''
-  applyFilter()
-}, { immediate: true })
+const { items, page, maxPage, paginationInfo, loading, loadError, goToPage, applyFilters, applyFiltersSoon } = list
 
 async function triggerTask(id: string) {
   try {
@@ -109,28 +50,6 @@ function getCountdownProgress(nextRunAt: string | Date) {
   return ((10000 - timeLeft) / 10000) * 100 // 0-100% in last 10 seconds
 }
 
-function prevPage() {
-  if (pagination.value.page > 0) {
-    pagination.value.page--
-    loadData()
-  }
-}
-
-function nextPage() {
-  if (pagination.value.page < maxPage.value) {
-    pagination.value.page++
-    loadData()
-  }
-}
-
-watch(() => refreshState.trigger.value, () => {
-    loadData('refresh')
-})
-
-watch(() => refreshState.backgroundTrigger.value, () => {
-    loadData('background')
-})
-
 onMounted(() => {
   nowIntervalId = setInterval(() => { now.value = Date.now() }, 100)
 })
@@ -142,6 +61,7 @@ onUnmounted(() => {
 
 <template>
   <div class="card">
+    <div v-if="loading" class="load-bar"></div>
     <div v-if="loadError" class="load-error" role="alert"><strong>Failed to load the cron tasks.</strong> {{ loadError }}</div>
 
     <div class="table-responsive">
@@ -151,8 +71,8 @@ onUnmounted(() => {
             <th style="min-width: 140px; padding: 8px 4px;">
               Task ID
               <div style="margin-top: 4px" class="filter-input-wrapper">
-                 <input type="text" v-model="filter" placeholder="Search ID..." class="filter-input" @input="debouncedApplyFilter">
-                 <button v-if="filter" class="filter-clear-btn" @click="filter = ''; applyFilter()" title="Clear">&times;</button>
+                 <input type="text" v-model="filter" placeholder="Search ID..." class="filter-input" @input="applyFiltersSoon">
+                 <button v-if="filter" class="filter-clear-btn" @click="filter = ''; applyFilters()" title="Clear">&times;</button>
               </div>
             </th>
             <th style="min-width: 100px;">Status</th>
@@ -214,8 +134,8 @@ onUnmounted(() => {
     <div class="pagination">
       <span>{{ paginationInfo }}</span>
       <div style="display:flex; gap: 8px;">
-        <button class="btn btn-secondary" @click="prevPage" :disabled="pagination.page === 0 || loading">Previous</button>
-        <button class="btn btn-secondary" @click="nextPage" :disabled="pagination.page >= maxPage || loading">Next</button>
+        <button class="btn btn-secondary" @click="goToPage(page - 1)" :disabled="page === 0">Previous</button>
+        <button class="btn btn-secondary" @click="goToPage(page + 1)" :disabled="page >= maxPage">Next</button>
       </div>
     </div>
   </div>
