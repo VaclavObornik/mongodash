@@ -3,6 +3,7 @@ import { Collection, Document } from 'mongodb';
 import { getCollection } from '../getCollection';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
+import { prefixFilterKeys } from '../prefixFilterKeys';
 import { compileWatchProjection } from './compileWatchProjection';
 import { findMetaKeyCollision } from './metaDocumentKeys';
 import { OnMistake } from './queryToExpression';
@@ -18,7 +19,7 @@ import {
     RetryPolicy,
 } from './ReactiveTaskTypes';
 import { findUnknownOptions, validateTaskDefinition } from './validateTaskDefinition';
-import { findInvalidExpressionError, normalizeTaskFilter, translateWrongFilter } from './validateTaskFilter';
+import { ExpressionCheckUnavailableError, findInvalidExpressionError, normalizeTaskFilter, translateWrongFilter } from './validateTaskFilter';
 const debug = _debug('mongodash:ReactiveTaskRegistry');
 
 const { Duration } = require('@sapphire/duration');
@@ -45,6 +46,8 @@ export class ReactiveTaskRegistry {
     private onInfo: OnInfo;
     private onError: OnError;
     private expressionChecks: Promise<void>[] = [];
+    /** Checks that could not ask the database, by the name of the task. */
+    private skippedChecks = new Map<string, () => Promise<void>>();
 
     constructor(onInfo: OnInfo = defaultOnInfo, onError: OnError = defaultOnError) {
         this.onInfo = onInfo;
@@ -56,9 +59,12 @@ export class ReactiveTaskRegistry {
         this.onError = onError;
     }
 
-    /** Settles when no registered task can be refused any more. Matters for registrations that nobody awaited. */
-    public async waitForExpressionChecks(): Promise<void> {
+    /** Matters for registrations that nobody awaited, or that ran without a connection to the database. */
+    public async finishExpressionChecks(): Promise<void> {
         await Promise.allSettled(this.expressionChecks);
+        const skippedChecks = Array.from(this.skippedChecks.values());
+        this.skippedChecks.clear();
+        await Promise.all(skippedChecks.map((check) => check().catch(this.onError)));
     }
 
     public async addTask(taskDef: ReactiveTask<Document>): Promise<void> {
@@ -201,10 +207,16 @@ export class ReactiveTaskRegistry {
         }
 
         // The task is already stored: an app can call startReactiveTasks() without awaiting its registrations.
-        const expressionCheck = this.checkExpressions(internalTask, taskDef.filter, refusal, watchExpression).catch((error) => {
-            this.removeTask(internalTask.task, collectionsMapEntry);
-            throw error;
-        });
+        const check = (): Promise<void> =>
+            this.checkExpressions(internalTask, taskDef.filter, refusal, watchExpression).catch((error) => {
+                if (error instanceof ExpressionCheckUnavailableError) {
+                    this.skippedChecks.set(internalTask.task, check);
+                    return;
+                }
+                this.removeTask(internalTask.task, collectionsMapEntry);
+                throw error;
+            });
+        const expressionCheck = check();
         this.expressionChecks.push(expressionCheck);
         await Promise.all([expressionCheck, internalTask.initPromise]);
 
@@ -263,18 +275,21 @@ export class ReactiveTaskRegistry {
         refusal: Error | null,
         watchExpression: Document | string,
     ): Promise<void> {
-        const findRefusal = async (subject: string, expression: Document | string): Promise<Error | null> => {
+        const findRefusal = async (subject: string, expression: unknown): Promise<Error | null> => {
             const error = await findInvalidExpressionError(task.sourceCollection, expression);
             const reason = error?.message.split(' :: caused by :: ').pop();
             return error && new Error(`Task '${task.task}': MongoDB cannot run the ${subject}: ${reason}`);
         };
 
+        // The change stream reads the same filter one level deeper.
+        const findFilterRefusal = (filter: Document) => findRefusal('filter', [filter, prefixFilterKeys({ $expr: filter }, 'fullDocument').$expr]);
+
         const [filterRefusal, watchRefusal] = await Promise.all([
-            refusal ?? (task.filter ? findRefusal('filter', task.filter) : null),
+            refusal ?? (task.filter ? findFilterRefusal(task.filter) : null),
             task.watchProjection ? findRefusal('watchProjection', watchExpression) : null,
         ]);
         const wrongFilter = filterRefusal && translateWrongFilter(originalFilter!);
-        if (filterRefusal && (!wrongFilter || (await findRefusal('filter', wrongFilter)))) {
+        if (filterRefusal && (!wrongFilter || (await findFilterRefusal(wrongFilter)))) {
             throw filterRefusal;
         }
         if (watchRefusal) {

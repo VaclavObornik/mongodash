@@ -126,11 +126,14 @@ export function translateWrongFilter(filter: Document): Document | null {
     }
 }
 
+export class ExpressionCheckUnavailableError extends Error {}
+
 /**
  * Lets the server parse an expression without reading any document. One invalid
  * filter would stop the change stream that all tasks share.
  *
- * @returns The error of the server, or null when it accepts the expression or when the check could not be done.
+ * @returns The error of the server, or null when it accepts the expression.
+ * @throws ExpressionCheckUnavailableError when the server could not be asked.
  */
 export async function findInvalidExpressionError(collection: Collection<Document>, expression: unknown): Promise<Error | null> {
     const parse = async (parsed: unknown): Promise<Error | null> => {
@@ -138,16 +141,21 @@ export async function findInvalidExpressionError(collection: Collection<Document
             await collection.aggregate([{ $match: { _id: { $in: [] } } }, { $project: { parsed: [parsed] } }]).toArray();
             return null;
         } catch (error) {
+            const isServerError = !(error as Error).name.startsWith('Mongo') || typeof (error as { code?: unknown }).code === 'number';
+            if (!isServerError) {
+                throw new ExpressionCheckUnavailableError((error as Error).message);
+            }
             return error as Error;
         }
     };
-    const isConnectionError = (error: Error): boolean => error.name.startsWith('Mongo') && typeof (error as { code?: unknown }).code !== 'number';
 
-    const error = await parse(expression);
-    if (!error || isConnectionError(error)) {
+    if (!(await parse(expression))) {
         return null;
     }
     // Tells a wrong expression from a temporary error, such as a change of the primary.
-    const canParseOthers = (await parse(true)) === null;
-    return canParseOthers ? parse(expression) : null;
+    const otherError = await parse(true);
+    if (otherError) {
+        throw new ExpressionCheckUnavailableError(otherError.message);
+    }
+    return parse(expression);
 }
