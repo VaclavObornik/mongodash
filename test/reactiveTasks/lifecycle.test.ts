@@ -357,6 +357,27 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
         });
     });
 
+    it('waits for a metrics push in flight', async () => {
+        const gate = createGate();
+        const events: string[] = [];
+        holdFirst(
+            globals,
+            'updateOne',
+            gate,
+            (filter) => filter._id === 'reactive_tasks_metrics_registry',
+            () => events.push('push finished'),
+        );
+        await instance.mongodash.startReactiveTasks();
+        await gate.reached;
+
+        const stopping = instance.mongodash.stopReactiveTasks().then(() => events.push('stop resolved'));
+        await waitUntil(async () => (await getState()).lockOwner === null, { intervalMs: 10 });
+        gate.open();
+        await stopping;
+
+        expect(events).toEqual(['push finished', 'stop resolved']);
+    });
+
     it('keeps the lock of another leader when a follower stops', async () => {
         const lock = { instanceId: 'another instance', expiresAt: new Date(Date.now() + 60000) };
         await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { lock } }, { upsert: true });
