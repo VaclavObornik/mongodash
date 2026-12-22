@@ -378,7 +378,7 @@ describe('serveDashboard Integration Tests', () => {
             const handled = await promise;
 
             expect(handled).toBe(true);
-            expect(res.statusCode).toBe(500);
+            expect(res.statusCode).toBe(400);
             const response = JSON.parse(endSpy.mock.calls[0][0]);
             expect(response.error).toBe('Invalid JSON body');
         });
@@ -426,7 +426,10 @@ describe('serveDashboard Integration Tests', () => {
             const errorHandler = on.mock.calls.find((c) => c[0] === 'error')?.[1];
             const endHandler = on.mock.calls.find((c) => c[0] === 'end')?.[1];
             expect(errorHandler).toBeDefined();
-            errorHandler(new Error('socket read failure'));
+            const failure = new Error('socket read failure');
+            const onError = jest.fn();
+            instance.setOnError(onError);
+            errorHandler(failure);
             // Later events on the already-settled request must be no-ops.
             errorHandler(new Error('second failure'));
             endHandler();
@@ -436,7 +439,8 @@ describe('serveDashboard Integration Tests', () => {
             expect(res.statusCode).toBe(500);
             expect(endSpy).toHaveBeenCalledTimes(1);
             const response = JSON.parse(endSpy.mock.calls[0][0]);
-            expect(response.error).toBe('socket read failure');
+            expect(response.error).toBe('Internal server error');
+            expect(onError.mock.calls).toEqual([[failure]]);
         });
     });
 
