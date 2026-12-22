@@ -4,6 +4,7 @@
 // If TransactionOptions is unused, I should remove it.
 import { ClientSession } from 'mongodb';
 import { getMongoClient } from './getMongoClient';
+import { isTransactionAborted } from './mongoCompatibility';
 import { onError } from './OnError';
 
 export type PostCommitHook = () => void | Promise<void>;
@@ -39,12 +40,15 @@ export async function withTransaction<T>(callback: (session: ClientSession) => P
             // the same hooks and they fire once per attempt after commit.
             postCommitHooks.set(clientSession, []);
             returnValue = await callback(clientSession);
+            if (isTransactionAborted(clientSession)) {
+                postCommitHooks.set(clientSession, []);
+            }
         });
 
         const hooks = postCommitHooks.get(clientSession)!;
 
         if (hooks.length > 0) {
-            const results = await Promise.allSettled(hooks.map((hook) => hook()));
+            const results = await Promise.allSettled(hooks.map(async (hook) => hook()));
             results.forEach((result) => {
                 if (result.status === 'rejected') {
                     onError(result.reason);

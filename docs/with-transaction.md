@@ -63,3 +63,11 @@ await withTransaction(async (session) => {
     });
 });
 ```
+
+When a hook fails:
+
+- The transaction is already committed, so `withTransaction` still returns the value from the callback. It does not throw.
+- The error goes to [`onError`](./error-handling.md#onerror). It does not matter whether the hook throws or returns a rejected promise.
+- The other hooks still run.
+
+Hooks do not run when the transaction is aborted. This includes a callback that calls `session.abortTransaction()` itself and then returns.
