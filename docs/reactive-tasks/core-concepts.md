@@ -8,11 +8,11 @@ The system uses a **Leader-Worker** architecture to balance efficiency and scala
 -   **Role**: A single instance is elected as the **Leader**.
 -   **Responsibility**: It listens to the MongoDB Change Stream, calculates the necessary tasks (based on `watchProjection`), and persists them into the `_tasks` collection. To minimize memory usage, it only fetches the document `_id` from the Change Stream event.
     > [!NOTE]
-    > **Database Resolution**: The Change Stream is established on the database of the **first registered reactive task**.
--   **Resilience**: Leadership is maintained via a distributed lock with a heartbeat. If the leader crashes, another instance automatically takes over (Failover). One wrong clock cannot make two leaders, see [Clocks](../with-lock.md#clocks).
+    > **One database**: All reactive tasks watch the default database of the connection. A task on a collection of another database is refused.
+-   **Resilience**: Leadership is maintained via a distributed lock with a heartbeat. If the leader crashes, another instance automatically takes over (Failover) within about 40 seconds. After a clean `stopReactiveTasks()` it takes at most about 10 seconds. One wrong clock cannot make two leaders, see [Clocks](../with-lock.md#clocks).
 
 ### The Workers (Executors)
--   **Role**: *Every* instance (including the leader) runs a set of **Worker** threads (managed by the event loop).
+-   **Role**: *Every* instance (including the leader) runs a set of **Workers**. They are loops in the same process, not threads.
 -   **Responsibility**: Workers poll the `_tasks` collection for `pending` jobs, lock them, and execute the `handler`.
 -   **Adaptive Polling**: Workers use an **adaptive polling** mechanism.
     -   **Idle**: If no tasks are found, the polling frequency automatically lowers (saves CPU/IO).
@@ -28,10 +28,10 @@ To ensure reliability and efficiency, the system needs to determine *when* to tr
 1.  **State Persistence**: For every source document, a corresponding "task document" is stored in the `[collection]_tasks` collection.
 2.  **Snapshotting**: This task document holds a snapshot of the source document's fields (specifically, the result of `watchProjection`).
 3.  **Diffing**: When an event occurs (or during [reconciliation](./reconciliation.md)), the system compares the current state of the document against the stored snapshot (`lastObservedValues`).
-4.  **No-Op**: If the watched fields haven't changed, **no task is triggered**. This guarantees reliability and prevents redundant processing.
+4.  **No-Op**: If the watched fields haven't changed, **no task is triggered**. This prevents redundant processing.
 
 **Storage Implications:**
--   **Task Persistence**: The task document remains in the `_tasks` collection as long as the source document exists. It is only removed when the source document is deleted.
+-   **Task Persistence**: By default, the task document stays in the `_tasks` collection as long as the source document exists. The [Cleanup Policy](./policy-cleanup.md) decides when it is removed.
 -   **Optimization**: If `watchProjection` is **not defined**, the system copies the **entire source document** into the task document.
 -   **Recommendation**: For collections with **large documents** or **large datasets**, always define `watchProjection`. This significantly reduces storage usage and improves performance by copying only the necessary data subset.
 -   **Tip**: If you want to trigger the task on *any* change but avoid storing the full document, watch a versioning field like `updatedAt`, `lastModifiedAt`, or `_version`.
@@ -51,8 +51,8 @@ Every task record in the `_tasks` collection follows a specific lifecycle:
 | :--- | :--- |
 | `pending` | Task is waiting to be processed by a worker. This is the initial state after scheduling or a re-trigger. |
 | `processing` | Task is currently locked and being worked on by an active worker instance. |
-| `processing_dirty` | **Concurrency Guard.** New data was detected while the worker was already processing the previous state. The task will be reset to `pending` immediately after the current run finishes to ensure no updates are missed. |
-| `completed` | Task was processed successfully or it was not matching the filter during the last attempt. |
+| `processing_dirty` | **Concurrency Guard.** New data was detected while the worker was already processing the previous state. The task returns to `pending` when the current run finishes, so that no update is missed. |
+| `completed` | The handler finished, or `getDocument()` found out that the document has changed, is gone or no longer matches the filter. |
 | `failed` | Task permanently failed after exceeding all [retries](./policy-retry.md) or the `maxDuration` window. |
 
 
@@ -65,7 +65,7 @@ Each reactive task is stored as a document in the `[collection]_tasks` collectio
 
 -   `task`: The task name.
 -   `sourceDocId`: The `_id` of the source document.
--   `status`: Current state (`pending`, `processing`, `completed`, `failed`).
+-   `status`: Current state (`pending`, `processing`, `processing_dirty`, `completed`, `failed`).
 -   `nextRunAt`: **Core Scheduling Field**.
     -   For `pending` tasks: The time when the task is eligible to run (includes delays/backoff).
     -   For `processing` tasks: The time when the processing lock expires (visibility timeout).
@@ -80,7 +80,7 @@ Each reactive task is stored as a document in the `[collection]_tasks` collectio
 > indefinitely; enough hung handlers can stall all reactive-task polling on that
 > instance. **Always set your own timeouts** on external calls inside handlers.
 -   `dueAt` (formerly `initialScheduledAt`): The **Original Scheduled Time**.
-    -   This value is static and represents when the task *should* have run primarily.
-    -   It is used for calculating **Lag** metrics (SLA monitoring) and does not change during retries or backoffs.
--   `attempts`: Number of execution attempts (including the first one).
+    -   It says when the task should have run for the latest change of the document.
+    -   It is used for calculating **Lag** metrics (SLA monitoring). Retries and deferrals do not change it, a new change of the document does.
+-   `attempts`: Number of started runs since the last change of the document (including the first one). `deferCurrent()` sets it back to `0`.
 -   `lastError`: The error message from the last failure (if any).

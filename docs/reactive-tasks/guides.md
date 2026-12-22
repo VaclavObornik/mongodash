@@ -6,8 +6,9 @@ It is important to understand the relationship between `filter` and `watchProjec
 
 ### 1. `filter` (The Gatekeeper)
 Decides **IF** the task should exist at all.
--   **Enters Filter**: If a document changes to match the filter (e.g., `status` changes from `'pending'` -> `'paid'`), the task is **created and runs immediately**, regardless of `watchProjection`.
--   **Leaves Filter**: If a document changes to no longer match (e.g., `'paid'` -> `'cancelled'`), the task is **removed/cleaned up** (depending on your [Cleanup Policy](./policy-cleanup.md)).
+-   **Enters the filter for the first time**: If a document changes to match the filter (e.g., `status` changes from `'pending'` -> `'paid'`), the task is created and runs after its `debounce`, regardless of `watchProjection`.
+-   **Leaves the filter**: Nothing runs and, by default, the task record stays. See the [Cleanup Policy](./policy-cleanup.md) for other options.
+-   **Enters the filter again**: The task runs only when the result of the `watchProjection` differs from the last time the document matched. For example, with `filter: { status: 'paid' }` and `watchProjection: { status: 1 }`, the change `'paid'` -> `'cancelled'` -> `'paid'` runs the task only once, because the last value it saw was `'paid'` too. If every return must run the task, watch a field that changes every time, such as `paidAt`.
 
 ### 2. `watchProjection` (The Trigger)
 Decides **WHEN** to re-run the task *if it already exists*.
@@ -26,15 +27,59 @@ Decides **WHEN** to re-run the task *if it already exists*.
 > [!TIP]
 > **Best Practice**: If you use a field in `filter` (like `status: 'paid'`), you implicitly don't need to put it in `watchProjection` unless the value can change while remaining valid (e.g., `amount > 100`). However, adding it is harmless and can improve clarity and storage efficiency.
 
+## Filter syntax
+
+You can write a `filter` in two ways:
+
+-   **As a query**, like in `find()`: `{ status: 'paid', amount: { $gt: 100 } }`
+-   **As an [aggregation expression](https://www.mongodb.com/docs/manual/reference/operator/aggregation/)**: `{ $eq: ['$status', 'paid'] }`
+
+`$and`, `$or`, `$nor` and `$not` can combine both: `{ $and: [{ status: 'paid' }, { $gt: ['$amount', '$limit'] }] }`.
+
+Mongodash translates a query to an aggregation expression. These query operators are supported:
+
+-   for a field: `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`, `$exists`, `$type`, `$size`, `$regex` with `$options`, and a regular expression as the value
+-   at the top level: `$and`, `$or`, `$nor`, `$not`, `$expr`
+
+`reactiveTask` refuses all other query operators, for example `$elemMatch`, `$all`, `$mod`, `$not` inside a field, `$text` or `$where`. Write such a condition as an aggregation expression. It also refuses an expression that MongoDB cannot run.
+
+### How it differs from `find()`
+
+A query in a `filter` does **not** always match the same documents as the same query in `find()`. The examples for arrays use this small helper:
+
+```typescript
+// a field that is not an array counts as an empty array
+const arrayOf = (path: string) => ({ $cond: [{ $isArray: path }, path, []] });
+```
+
+| Filter | `find()` matches | The task matches | Write this instead |
+| :--- | :--- | :--- | :--- |
+| `{ n: { $lt: 5 } }`, `$lte` | numbers only | also documents where `n` is **missing** or `null` | `{ $and: [{ $isNumber: '$n' }, { n: { $lt: 5 } }] }` |
+| `{ n: { $gt: 5 } }`, `$gte` | numbers only | also strings, objects, arrays, booleans and dates | `{ $and: [{ $isNumber: '$n' }, { n: { $gt: 5 } }] }` |
+| `{ at: { $lt: date } }`, `$lte` | dates only | also a **missing** field, `null`, numbers, strings and most other types | `{ at: { $type: 'date', $lt: date } }` |
+| `{ s: { $gt: 'a' } }` and other comparisons of strings | strings only | also other types, as above | `{ s: { $type: 'string', $gt: 'a' } }` |
+| `{ roles: 'admin' }`, where `roles` is an array. The same is true for `$in`, comparisons, regular expressions and `$type`. | when one element matches | only when the **whole array** is equal | `{ $in: ['admin', arrayOf('$roles')] }` |
+| `{ roles: { $ne: 'admin' } }`, where `roles` is an array, and `$nin` | arrays without this element | every array | `{ $not: [{ $in: ['admin', arrayOf('$roles')] }] }` |
+| `{ 'items.sku': 'A' }`, where `items` is an array of objects | when one item matches | **never** | `{ $in: ['A', arrayOf('$items.sku')] }` |
+| `{ 'items.0.sku': 'A' }` | the first item | **never** | `{ $eq: [{ $arrayElemAt: [arrayOf('$items.sku'), 0] }, 'A'] }` |
+| `{ name: { $in: [/^a/, 'b'] } }` | the pattern and the value | only the value `'b'` | `{ $or: [{ name: /^a/ }, { name: 'b' }] }` |
+| `{ currency: '$usd' }`, a string that starts with `$` | the text `$usd` | the value of the **field** `usd` | `{ currency: { $eq: { $literal: '$usd' } } }` |
+| `{ n: { $type: 2 } }`, `'number'`, a list of types | the type | refused at registration | `{ n: { $type: 'string' } }`, `{ $isNumber: '$n' }`, `$or` |
+
+The row about `$usd` is also useful: `{ dueAt: { $lte: '$$NOW' } }` compares with the current time, and `{ amount: { $gt: '$limit' } }` compares two fields.
+
+### Expressions must not fail
+
 > [!CAUTION]
-> **Simple filters on array fields use whole-value equality.** A simple-query
-> filter such as `{ roles: 'admin' }` (or `{ roles: { $in: ['admin'] } }`) is
-> translated to an aggregation expression that compares the **whole field
-> value**. On a scalar field this matches MongoDB's query language exactly, but
-> on an **array** field it does **not** match by element membership the way
-> `db.find({ roles: 'admin' })` would. If your field is an array, match it
-> explicitly with an aggregation expression, e.g.
-> `filter: { $expr: { $in: ['admin', { $ifNull: ['$roles', []] }] } }`.
+> **An expression that fails for one document stops all reactive tasks**, because they share one change stream. For example, `{ $gt: [{ $size: '$tags' }, 0] }` fails when `tags` is not an array.
+
+This also happens when a document is **deleted**, even if every document has the field: there is no document any more, so all fields are missing. Always write expressions that work without the field and with a value of another type:
+
+```typescript
+filter: { $gt: [{ $size: arrayOf('$tags') }, 0] }
+```
+
+A filter written as a query with plain values is safe: `{ tags: { $size: 1 } }` does not match a document without `tags`, and it does not fail.
 
 > [!CAUTION]
 > **An expression must accept a document without the field.** An expression
@@ -44,30 +89,40 @@ Decides **WHEN** to re-run the task *if it already exists*.
 
 ## Execution Model & Guarantees
 
-The system follows a **Reactive (State-Based)** execution model. It prioritizes **Eventual Consistency** over strict event logging.
+The system follows a **Reactive (State-Based)** execution model. It works with the current state of a document, not with a log of its changes.
 
-### 1. State-Based Consistency (vs. Event-Based)
+### State-based consistency (vs. event-based)
 
-Unlike an Event Bus (e.g., Kafka) that processes every single state transition log, this library guarantees that the **current state** of the document will consistently match your task logic.
+*   **States can be skipped**: If a document changes multiple times rapidly (e.g., `pending` -> `paid` -> `refunded` in milliseconds), the task may never see `paid`.
+*   **The check runs inside `getDocument()`**: The worker calls your `handler` for every planned task, also when the document has changed or was deleted in the meantime. Only `context.getDocument()` compares the document with the task `filter` and with the watched fields. If something does not match, it throws, and the task ends as skipped. A handler that does not call `getDocument()` runs for an outdated state too.
 
-*   **Transient States are Skipped**: If a document changes state multiple times rapidly (e.g., `pending` -> `paid` -> `refunded` in milliseconds), the system may skip processing the intermediate `paid` state if it is no longer valid by the time the worker picks it up.
-*   **Late Binding Check**: This is enforced via a runtime check (`getDocument`). If the fetched document no longer matches the task filter or the watched fields have changed since triggering, the task for the "stale" version is skipped. This is a feature (Optimistic Concurrency) to prevent processing obsolete data.
+### Delivery guarantees
 
-### 2. At-Least-Once Guarantee (Final State)
+**At least once for the last state.** When a document stops changing and matches the `filter`, the task runs at least once for that state. The exception is a state with the same watched values as the last run: there is nothing new to process.
 
-The system guarantees that the **final, stable state** of a document will strictly be processed **at least once**.
-If a worker crashes, loses network, or restarts *before* successfully completing a task (and releasing the lock), the task remains `pending`. Another worker will pick it up and retry execution.
+| Situation | What happens |
+| :--- | :--- |
+| The document changes while the handler runs | The handler runs once more after it finishes. More changes during one run lead to one more run, with the last state. |
+| The handler throws | It runs again according to the [Retry Policy](./policy-retry.md) (5 attempts by default). After the last attempt, the task is `failed` and does not run until the document changes or you [retry it](./policy-retry.md#retrying-a-failed-task-by-hand). |
+| The process dies while the handler runs | Another worker runs the whole handler again when the lock expires, 1 minute later by default (`visibilityTimeoutMs`). |
+| The process dies after the handler finished, but before the result was saved | The same: the handler runs again. |
+| The leader dies | Another instance becomes the leader in about 40 seconds. New changes are planned after that. Tasks that are already planned continue to run meanwhile. |
+| No instance runs | The changes wait in the oplog of MongoDB and are processed after the next start. If the oplog does not reach back so far, a [reconciliation](./reconciliation.md) finds the documents that need a run. |
 
-### 3. Idempotency Requirement
+**Order.** For one task and one document, the runs do not overlap as long as the worker can renew its lock, and a later run never sees an older state. There is no order between different documents, and no order between different tasks on the same document.
+
+**Not exactly once.** The same state can be processed more than once.
+
+### Idempotency requirement
 
 Because of the "At-Least-Once" guarantee, **your `handler` must be idempotent**.
 This means it should be safe to run the same handler multiple times for the same document without producing incorrect side effects (like sending duplicate emails or charging a card twice).
 
 #### Common Re-execution Scenarios
 
-1.  **Transient Failures ([Retries](./policy-retry.md))**: If a worker crashes or loses network connectivity during execution (before marking the task `completed`), the lock will expire. Another worker will pick up the task and retry it.
+1.  **Failures ([Retries](./policy-retry.md))**: The handler throws, or the process dies during a run (see the table above).
 2.  **[Reconciliation](./reconciliation.md) Recovery**: If task records are deleted (e.g. manual cleanup) but source documents remain, once a reconciliation runs, it recreates them as `pending`.
-3.  **Filter Re-matching**: If a document is no longer matching the task filter, the task is deleted because the **[sourceDocumentDeletedOrNoLongerMatching](./policy-cleanup.md)** cleanup policy is used and then the document is changed back again to match the task filter, the task will be recreated as `pending`.
+3.  **Filter Re-matching**: If the record of a task was deleted by the **[sourceDocumentDeletedOrNoLongerMatching](./policy-cleanup.md)** cleanup policy and the document changes back to match the filter, the task is created again as `pending`.
 4.  **Explicit Reprocessing**: You might trigger re-execution manually (via `retryReactiveTasks`) or through [Task Evolution policies](./evolution.md) (`reprocess_all`).
 
 #### Designing Idempotent Handlers
@@ -88,19 +143,21 @@ handler: async (context) => {
     await sendEmail(order.userId, "Order Received");
     
     // 4. Mark as done (using atomic update)
-    await db.collection('orders').updateOne(
+    await getCollection('orders').updateOne(
         { _id: order._id }, 
         { $set: { emailSent: true } }
     );
 }
 ```
 
+This makes a second e-mail unlikely, not impossible: the process can die between steps 3 and 4. If the other system supports it, send it a key that is the same for every attempt, for example the id of the order.
+
 
 ## The Handler Context
 
 ### `getDocument` & Safety Checks
 
-Critically, the library performs a **runtime check** when you call `await context.getDocument()` inside your handler.
+The library performs a **runtime check** when you call `await context.getDocument()` inside your handler. Without this call there is no check.
 
 1.  **Lock Task**: The worker locks the task.
 2.  **Fetch & Verify**: When you call `await context.getDocument()`, it performs an atomic fetch that ensures:
@@ -108,11 +165,11 @@ Critically, the library performs a **runtime check** when you call `await contex
     *   **Data Consistency**: The watched fields (`watchProjection`) have NOT changed since the task was triggered (Optimistic Locking).
     *   **Existence**: The document still exists.
 
-    If any of these conditions fail, `getDocument` throws a `TaskConditionFailedError`. The worker catches this error effectively **skipping** the task and marking it as 'completed'.
+    If any of these conditions fail, `getDocument` throws a `TaskConditionFailedError`. If you let the error leave your handler, the worker **skips** the task and marks it as `completed`. It is not a failure, and there is no retry.
 
 **Why is this important?**
 *   **Race Conditions**: Imagine a "Back-In-Stock" task triggered when `inventory > 0`. If the item sells out immediately (`inventory` returns to `0`) *while* the task is waiting in the queue, this check prevents sending a false notification.
-*   **Optimistic Concurrency**: If the data changed significantly (e.g. `status` changed from `paid` to `refunded`) between trigger and execution, the task is skipped to effectively "cancel" the stale operation. A new task for the new state (`refunded`) will likely be in the queue anyway.
+*   **Optimistic Concurrency**: If the data changed significantly (e.g. `status` changed from `paid` to `refunded`) between trigger and execution, the task is skipped to effectively "cancel" the stale operation. If the new state matches the filter, the task runs again for it.
 
 #### Advanced Usage: Options & Transactions
 
@@ -127,9 +184,9 @@ const user = await context.getDocument({
 });
 ```
 
-**2. Transactions (`session`) & Exactly-Once Processing**
+**2. Transactions (`session`)**
 
-To ensure atomic updates across multiple collections and achieve **Exactly-Once Processing**, you can use MongoDB transactions.
+With a MongoDB transaction, your database writes and the completion of the task are saved together, or not at all. So the **writes in the transaction** take effect exactly once. This does not cover anything outside the transaction, such as an e-mail or a call to another service.
 
 **a) Snapshot Isolation**
 Pass a `session` to `getDocument` to ensure the document fetch is part of your transaction snapshot.
@@ -139,26 +196,23 @@ By default, the library updates the task status to `completed` *after* your hand
 To prevent this, use `markCompleted({ session })` to include the task status update within your business transaction.
 
 ```typescript
+import { getCollection, withTransaction } from 'mongodash';
+
 handler: async ({ docId, markCompleted, getDocument }) => {
-    const session = client.startSession();
-    try {
-        await session.withTransaction(async () => {
-             // 1. Consistent Read (Optional but recommended)
-             const doc = await getDocument({ session });
+    await withTransaction(async (session) => {
+        // 1. Consistent Read (Optional but recommended)
+        const doc = await getDocument({ session });
 
-             // 2. Business Logic (Updates, etc.)
-             await otherCollection.updateOne(
-                 { _id: docId }, 
-                 { $set: { processed: true } }, 
-                 { session }
-             );
+        // 2. Business Logic (Updates, etc.)
+        await getCollection('invoices').updateOne(
+            { orderId: docId }, 
+            { $set: { total: doc.total } }, 
+            { session, upsert: true }
+        );
 
-             // 3. Exactly-Once: Commit task status with the transaction
-             await markCompleted({ session });
-        });
-    } finally {
-        await session.endSession();
-    }
+        // 3. Commit the task status with the transaction
+        await markCompleted({ session });
+    });
 }
 ```
 When `markCompleted` is called, the library skips its automatic finalization.
@@ -173,7 +227,7 @@ import { withLock } from 'mongodash';
 
 handler: async (context) => {
     // Use watchedValues to get the ID for locking
-    const accountId = context.watchedValues.accountId;
+    const accountId = context.watchedValues?.accountId;
 
     // Lock a shared resource
     await withLock(`account-update-${accountId}`, async () => {
@@ -206,13 +260,13 @@ await reactiveTask({
         const doc = await context.getDocument();
         try {
             await sendWebhook(doc);
-        } catch (err) {
+        } catch (err: any) {
             if (err.status === 429) {
-                const retryAfter = err.headers['retry-after'] || 30; // seconds
+                const retryAfter = Number(err.headers['retry-after']) || 30; // seconds
                 
                 // Defer THIS task only. 
                 // It resets status to 'pending' and schedules it for future.
-                // It does NOT increment attempt count (it's not a failure).
+                // It is not a failure: the attempt count goes back to 0.
                 context.deferCurrent(retryAfter * 1000); 
                 return;
             }
@@ -221,6 +275,9 @@ await reactiveTask({
     }
 });
 ```
+
+> [!WARNING]
+> A task that defers itself on every run never fails, because the retry limit never applies. Count the deferrals yourself if you need a limit.
 
 #### 2. Throttling (`throttleAll`)
 
@@ -252,7 +309,7 @@ await reactiveTask({
         try {
             const doc = await context.getDocument();
             await crmApi.update(doc);
-        } catch (err) {
+        } catch (err: any) {
             // If service is unavailable (503) or circuit breaker is open
             if (err.status === 503 || err.isCircuitBreakerOpen) {
                 console.warn('CRM is down, pausing tasks for 1 minute.');
@@ -270,6 +327,16 @@ await reactiveTask({
 });
 ```
 
+## Starting and stopping
+
+-   **Register first, start then.** Call `reactiveTask` for all tasks, and then `startReactiveTasks()` once. A registration while the tasks are running throws. After `stopReactiveTasks()` you can register more tasks and start again.
+-   **`startReactiveTasks()` can take long** on the instance that becomes the leader. It resolves after the first [reconciliation](./reconciliation.md), which reads the whole collections of new tasks. The workers of this instance start after that. Do not make a health check with a short limit wait for it.
+-   **A second start does nothing** while the tasks are running. A start during a stop waits for the stop to finish.
+-   **After a failed start**, for example when the database is down, call `startReactiveTasks()` again.
+-   **`stopReactiveTasks()` waits for the running handlers**, without a time limit. It does not interrupt them, and no new ones start. If you call it more than once, all calls wait for the same shutdown.
+-   **You can stop at any time**, also while the start is still running.
+-   A clean stop releases the leadership, so another instance takes over at its next check, at most about 10 seconds later.
+
 ## Graceful Shutdown
 
 When shutting down your application, call `stopReactiveTasks()` in your termination signal handlers to ensure in-progress tasks complete and resources are released cleanly.
@@ -279,7 +346,7 @@ It waits until the running handlers have finished and their outcomes are stored,
 **Recommended Pattern:**
 
 ```typescript
-import { stopReactiveTasks } from 'mongodash';
+import { getMongoClient, stopReactiveTasks } from 'mongodash';
 
 const gracefulShutdown = async (signal: string) => {
   console.log(`${signal} received, shutting down...`);
@@ -292,8 +359,8 @@ const gracefulShutdown = async (signal: string) => {
   
   try {
     await stopReactiveTasks();  // Stop tasks BEFORE closing DB
-    await server.close();        // Close your HTTP server
-    await db.disconnect();       // Close database connection
+    server.close();              // Close your HTTP server
+    await getMongoClient().close(); // Close database connection
     
     clearTimeout(timeout);
     process.exit(0);
@@ -311,12 +378,12 @@ process.on('SIGINT', () => gracefulShutdown('SIGINT'));   // Ctrl+C
 > Always call `stopReactiveTasks()` **before** closing database connections, as the stop process needs to communicate with MongoDB.
 
 > [!NOTE]
-> **Self-Healing Design**: While graceful shutdown is recommended best practice, the system is designed to be resilient. If your application crashes or is forcefully terminated, task locks will automatically expire after a timeout (default: 1 minute), allowing other instances to pick up and process the unfinished tasks. Similarly, leadership locks expire, ensuring another instance takes over. This guarantees eventual task processing even in failure scenarios.
+> **Self-Healing Design**: While graceful shutdown is recommended best practice, the system is designed to be resilient. If your application crashes or is forcefully terminated, task locks will automatically expire after a timeout (default: 1 minute), allowing other instances to pick up and process the unfinished tasks. Similarly, leadership locks expire, ensuring another instance takes over. See the [delivery guarantees](#delivery-guarantees).
 
 ## Testing
 
 Testing asynchronous, event-driven workflows can be challenging. Mongodash provides dedicated test utilities to make this easier.
 
-Use \`waitUntilReactiveTasksIdle\` to robustly wait for all side-effects (including retries and cascading tasks) to finish before making assertions.
+Use `waitUntilReactiveTasksIdle` to wait for all side-effects (including retries and cascading tasks) to finish before making assertions.
 
 See **[Testing Reactive Tasks](./testing.md)** for detailed usage and examples.

@@ -5,9 +5,9 @@
 Ensure `mongodash` is initialized with a global `uri` or `mongoClient`.
 
 ```typescript
-import mongodash from 'mongodash';
+import { init } from 'mongodash';
 
-await mongodash.init({
+await init({
     uri: 'mongodb://localhost:27017/my-app'
 });
 ```
@@ -45,7 +45,7 @@ For a full list of options, see [Configuration](./configuration.md).
 
 ## 3. Start the System
 
-After registering all tasks, start the scheduler. This will assume leadership (if possible) and start processing.
+After registering all tasks, start the scheduler. See the [rules for starting and stopping](./guides.md#starting-and-stopping).
 
 ```typescript
 import { startReactiveTasks } from 'mongodash';
