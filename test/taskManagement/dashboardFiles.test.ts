@@ -3,6 +3,7 @@ import { createServer, IncomingHttpHeaders, request, Server } from 'http';
 import { AddressInfo, connect, Socket } from 'net';
 import * as os from 'os';
 import * as path from 'path';
+import { Readable } from 'stream';
 import * as ts from 'typescript';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
 
@@ -193,11 +194,11 @@ describe('dashboard files', () => {
     });
 
     describe('without the dashboardPath option', () => {
-        const load = (directoryName: string | undefined): Instance['mongodash']['serveDashboard'] => {
+        const load = (directoryName: string | undefined, replaced: Record<string, unknown> = {}): Instance['mongodash']['serveDashboard'] => {
             const file = path.resolve(__dirname, '../../src/task-management/serveDashboard.ts');
             const { outputText } = ts.transpileModule(fs.readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS } });
             const loaded = { exports: {} as Record<string, any> };
-            const requireFromSource = (id: string) => require(id.startsWith('.') ? path.resolve(path.dirname(file), id) : id);
+            const requireFromSource = (id: string) => replaced[id] ?? require(id.startsWith('.') ? path.resolve(path.dirname(file), id) : id);
             const globals = { module: loaded, exports: loaded.exports, require: requireFromSource, ...(directoryName && { __dirname: directoryName }) };
             new Function(...Object.keys(globals), outputText)(...Object.values(globals));
             return loaded.exports.serveDashboard;
@@ -225,6 +226,19 @@ describe('dashboard files', () => {
             expect(await send('/dashboard')).toMatchObject({ status: 200, body: SHIPPED_PAGE });
             expect(await send('/dashboard/favicon.ico')).toMatchObject({ status: 200, body: 'shipped icon' });
             expect(onError).not.toHaveBeenCalled();
+        });
+
+        it('serves no file of another drive on Windows', async () => {
+            const files = { 'C:\\app\\dashboard\\favicon.ico': 'icon', 'D:\\secret.txt': 'secret' } as Record<string, string>;
+            const windowsFs = {
+                promises: { stat: async (name: string) => ({ isFile: () => name in files }) },
+                createReadStream: (name: string) => Readable.from([files[name]]),
+            };
+            serveDashboard = load('C:\\', { fs: windowsFs, path: path.win32 });
+            dashboardPath = 'C:\\app\\dashboard';
+
+            expect(await send('/dashboard/favicon.ico')).toMatchObject({ status: 200, body: 'icon' });
+            expect(await send('/dashboard/D:/secret.txt')).toMatchObject({ status: 404, body: 'not handled' });
         });
 
         it.each([
