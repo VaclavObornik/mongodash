@@ -1,3 +1,4 @@
+import { omitUndefined } from './omitUndefined';
 import { defaultOnError, OnError } from './OnError';
 
 // Note: this file uses require() for the `debug` import on purpose - the
@@ -150,7 +151,7 @@ export class ConcurrentRunner {
 
     public updateAllSources(options: Partial<SourceOptions>): void {
         for (const state of this.sources.values()) {
-            state.options = { ...state.options, ...options };
+            state.options = { ...state.options, ...omitUndefined(options) };
             // If we are lowering the minPollMs, we should probably also lower the current backoff
             // to respect the new settings immediately.
             if (options.minPollMs !== undefined && state.currentBackoff > options.minPollMs) {

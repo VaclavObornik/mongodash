@@ -1,3 +1,4 @@
+import { omitUndefined } from '../omitUndefined';
 import { _scheduler } from '../reactiveTasks';
 
 export interface ConfigureForTestingOptions {
@@ -31,7 +32,7 @@ export function configureForTesting(options: ConfigureForTestingOptions = {}): v
         debounce: 10,
         minPollMs: 10,
         minBatchIntervalMs: 10,
-        ...options,
+        ...omitUndefined(options),
     };
 
     // Update internal scheduler options (affecting polling and batching)

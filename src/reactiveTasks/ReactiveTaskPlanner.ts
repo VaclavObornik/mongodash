@@ -12,6 +12,7 @@ import {
 import { getMongoClient } from '../getMongoClient';
 import { GlobalsCollection } from '../globalsCollection';
 import { EJSON, getTimestampSeconds } from '../mongoCompatibility';
+import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { prefixFilterKeys } from '../prefixFilterKeys';
@@ -90,7 +91,7 @@ export class ReactiveTaskPlanner {
     }
 
     public updateOptions(options: Partial<typeof this.internalOptions>): void {
-        this.internalOptions = { ...this.internalOptions, ...options };
+        this.internalOptions = { ...this.internalOptions, ...omitUndefined(options) };
         // If batch interval changes, we might want to reset timers, but it's fine for now (next batch will pick it up)
     }
 
