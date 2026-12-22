@@ -94,9 +94,10 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
         let lock: LockDocument | null | undefined;
         try {
             // $expr is not allowed in the filter of an upsert, so the update itself keeps a lock that is still valid.
+            // A document without an expiration is not a lock: the upsert then fails with a duplicate key.
             const newLock = { _id: '$_id', lockId, ...lockExpirationFields(expirationKey, expireIn, { ttlIndexed: true }) };
             const result = await collection.findOneAndUpdate(
-                { _id: stringKey },
+                { _id: stringKey, [expirationKey]: { $type: 'date' } },
                 [{ $replaceWith: { $cond: [isLockExpired(expirationKey), newLock, '$$ROOT'] } }],
                 { upsert: true, returnDocument: 'after', includeResultMetadata: true } as CompatibleFindOneAndUpdateOptions,
             );
