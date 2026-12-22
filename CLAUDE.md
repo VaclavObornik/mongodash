@@ -78,7 +78,8 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    withLock (`lockId`) pass `ownerFilter` instead. **Without these options
    the default behavior is unchanged**: legacy unconditional-update
    semantics. Every mode also writes the server time (invariant 10); CAS
-   still compares the plain field.
+   still compares the plain field. A failed renewal may have been written,
+   so CAS accepts its value too.
 
 4. **`finalizeTask` CAS on `startedAt`** — returns `boolean` (`matchedCount > 0`).
    The worker treats `false` as a silent lock loss: bumps
