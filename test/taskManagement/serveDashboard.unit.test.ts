@@ -40,6 +40,7 @@ describe('serveDashboard Integration Tests', () => {
         req = {
             url: '/',
             method: 'GET',
+            headers: { 'content-type': 'application/json' },
             on: jest.fn(),
         };
 

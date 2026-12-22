@@ -59,6 +59,7 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
             }
 
             if (method === 'POST' && apiPath === '/api/reactive/retry') {
+                refuseForgedRequest(req, res);
                 const body = await getBody(req);
                 requireKnownFields(body);
                 requireFilterOrAll(scheduler, body);
@@ -73,6 +74,7 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
             }
 
             if (method === 'POST' && apiPath === '/api/cron/trigger') {
+                refuseForgedRequest(req, res);
                 const body = await getBody(req);
                 const result = await controller.triggerCronTask(body as { taskId: string });
                 return sendJson(res, result);
@@ -133,6 +135,26 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
     }
 
     return false;
+}
+
+/** The CORS middleware of the application has already set the header when it runs before the dashboard. */
+function isOriginAllowed(req: IncomingMessage, res: ServerResponse): boolean {
+    const allowed = res.getHeader('Access-Control-Allow-Origin');
+    return allowed === '*' || (allowed !== undefined && allowed === req.headers.origin);
+}
+
+/**
+ * A page on another site can send a POST with the user's cookies or VPN access, but a JSON one only if the application
+ * answers the CORS preflight. `Origin` is not compared with `Host`, because a reverse proxy may change `Host`.
+ */
+function refuseForgedRequest(req: IncomingMessage, res: ServerResponse): void {
+    if (req.headers['sec-fetch-site'] === 'cross-site' && !isOriginAllowed(req, res)) {
+        throw clientError(403, 'Requests from another site are not allowed');
+    }
+    const mediaType = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (mediaType !== 'application/json') {
+        throw clientError(415, 'Send the body as JSON with the header "Content-Type: application/json"');
+    }
 }
 
 const retryFields: Record<keyof RetryReactiveTasksRequest, true> = {

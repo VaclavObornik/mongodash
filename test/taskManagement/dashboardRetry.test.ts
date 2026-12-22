@@ -77,7 +77,10 @@ describe('retry of reactive tasks from the dashboard', () => {
     };
 
     async function call(path: string, body?: unknown): Promise<{ status: number; body: any }> {
-        const response = await fetch(`${origin}/dashboard/api${path}`, body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) });
+        const response = await fetch(
+            `${origin}/dashboard/api${path}`,
+            body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+        );
         return { status: response.status, body: await response.json() };
     }
 
