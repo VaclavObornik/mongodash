@@ -27,6 +27,11 @@ export interface WorkerCallbacks {
 
 const debug = _debug('mongodash:reactiveTasks:worker');
 
+/** A rejection without an error must still count as a failure: an empty value means "no error" further on. */
+function toFailure(reason: unknown): Error {
+    return (reason || new Error('The handler rejected without an error.')) as Error;
+}
+
 /**
  * Responsible for executing reactive tasks.
  *
@@ -245,7 +250,8 @@ export class ReactiveTaskWorker {
                     code: CODE_REACTIVE_TASK_FINISHED,
                     duration,
                 });
-            } catch (err) {
+            } catch (rejection) {
+                const err = toFailure(rejection);
                 if (err instanceof TaskConditionFailedError) {
                     const duration = Date.now() - start;
                     debug(
@@ -261,7 +267,7 @@ export class ReactiveTaskWorker {
                     return;
                 }
 
-                onError(err as Error);
+                onError(err);
 
                 const duration = Date.now() - start;
                 const reason = err instanceof Error ? err.message : `${err}`;
@@ -341,7 +347,8 @@ export class ReactiveTaskWorker {
                 this.metricsCollector?.recordTaskExecution(taskRecord.task, 'success', pendingSuccessSample);
                 pendingSuccessSample = null;
             }
-        } catch (error) {
+        } catch (rejection) {
+            const error = toFailure(rejection);
             // Logging is already done in processTheTask via onInfo
             await stopLock();
             const duration = Date.now() - start;
@@ -368,7 +375,7 @@ export class ReactiveTaskWorker {
             const finalized = await entry.repository.finalizeTask(
                 taskRecord,
                 taskDef.retryStrategy,
-                error as Error,
+                error,
                 taskDef.debounceMs,
                 { durationMs: duration },
                 taskDef.executionHistoryLimit,
