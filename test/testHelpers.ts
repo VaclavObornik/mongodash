@@ -98,19 +98,21 @@ export async function wait(milliseconds: number): Promise<void> {
 export async function waitUntil<T>(
     predicate: () => T | Promise<T>,
     options: { timeoutMs?: number; intervalMs?: number; message?: string } = {},
-): Promise<NonNullable<T>> {
+): Promise<Exclude<T, false | null | undefined>> {
     const { timeoutMs = 5000, intervalMs = 100, message = 'Condition not met' } = options;
     const startTime = Date.now();
 
-    while (Date.now() - startTime < timeoutMs) {
+    for (;;) {
         const result = await predicate();
         if (result) {
-            return result as NonNullable<T>;
+            return result as Exclude<T, false | null | undefined>;
+        }
+        // Checked after the predicate, so a pause of the whole process cannot skip the last check.
+        if (Date.now() - startTime >= timeoutMs) {
+            throw new Error(`waitUntil timeout (${timeoutMs}ms): ${message}`);
         }
         await wait(intervalMs);
     }
-
-    throw new Error(`waitUntil timeout (${timeoutMs}ms): ${message}`);
 }
 
 export type Instance = ReturnType<typeof getNewInstance>;

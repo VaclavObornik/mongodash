@@ -1,6 +1,8 @@
 import { find } from 'lodash';
-import { Document } from 'mongodb';
+import { Document, ObjectId } from 'mongodb';
 import { MetricObjectWithValues, MetricValue } from 'prom-client';
+import * as Mongodash from '../src';
+import { waitUntil } from './testHelpers';
 
 /**
  * Interface for the Globals Registry Document used in monitoring tests.
@@ -17,6 +19,34 @@ export interface GlobalsRegistryDoc extends Document {
         leaderId: string;
         metrics: MetricObjectWithValues<MetricValue<string>>[];
     };
+}
+
+/**
+ * Lets a test prove that a change did NOT cause something, without waiting for a fixed time.
+ * Create the probe before `startReactiveTasks()`. It registers one more task, on its own collection.
+ */
+export async function createPlanningProbe(mongodash: typeof Mongodash) {
+    const source = mongodash.getCollection<{ _id: ObjectId }>('planningProbe');
+    const tasks = mongodash.getCollection('planningProbe_tasks');
+    await mongodash.reactiveTask({ collection: source, task: 'planningProbe', debounce: 0, handler: async () => {} });
+    const { waitUntilReactiveTasksIdle } = require('../src/testing');
+
+    /** Resolves when the planner has processed every change made before the call. */
+    async function waitUntilPlanned(): Promise<void> {
+        const _id = new ObjectId();
+        await source.insertOne({ _id });
+        // The change stream is ordered, so all earlier changes are in the same or in an earlier flush.
+        await waitUntil(() => tasks.findOne({ sourceDocId: _id }), { message: 'the probe was planned' });
+        await waitUntil(() => mongodash._scheduler.taskPlannerInstance!.isEmpty, { intervalMs: 10, message: 'the flush is over' });
+    }
+
+    /** As `waitUntilPlanned()`, and also no planned task is waiting or running any more. */
+    async function waitUntilSettled(): Promise<void> {
+        await waitUntilPlanned();
+        await waitUntilReactiveTasksIdle({ stabilityDurationMs: 0 });
+    }
+
+    return { waitUntilPlanned, waitUntilSettled };
 }
 
 /**

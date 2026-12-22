@@ -12,7 +12,8 @@ import {
     CODE_REACTIVE_TASK_STARTED,
     REACTIVE_TASK_META_DOC_ID,
 } from '../../src/reactiveTasks/ReactiveTaskTypes';
-import { createReusableWaitableStub, getNewInstance } from '../testHelpers';
+import { createReusableWaitableStub, getNewInstance, waitUntil } from '../testHelpers';
+import { createPlanningProbe } from '../testHelpersReactive';
 
 const debug = _debug('mongodash:reactiveTasks');
 
@@ -77,11 +78,7 @@ describe('reactiveTasks', () => {
         await instance.initInstance();
         const collection = instance.mongodash.getCollection('filteredTasks');
 
-        const {
-            stub: handler,
-            waitForNextCall,
-            expectNoCall,
-        } = createReusableWaitableStub(async (context: any) => {
+        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (context: any) => {
             const doc = await context.getDocument();
             debug('Processing task ', JSON.stringify(doc, null, 2));
         });
@@ -93,14 +90,14 @@ describe('reactiveTasks', () => {
             handler,
             debounce: 0,
         });
+        const { waitUntilSettled } = await createPlanningProbe(instance.mongodash);
         await instance.mongodash.startReactiveTasks();
 
         try {
             // 1. Insert document that DOES NOT match filter
             await collection.insertOne({ _id: 1, status: 'inactive', data: 'ignore me' } as Document);
 
-            // Wait a bit to ensure no task is generated
-            await expectNoCall(500);
+            await waitUntilSettled();
             sinon.assert.notCalled(handler);
 
             // 2. Update document to MATCH filter
@@ -115,8 +112,7 @@ describe('reactiveTasks', () => {
             // 3. Update document to NOT MATCH filter again
             await collection.updateOne({ _id: 1 } as Document, { $set: { status: 'inactive' } });
 
-            // Wait a bit to ensure no task is generated
-            await expectNoCall(500);
+            await waitUntilSettled();
             // Handler count should remain 1
             sinon.assert.calledOnce(handler);
         } finally {
@@ -206,12 +202,9 @@ describe('reactiveTasks', () => {
             onInfo: noop,
         });
         const collection = instance.mongodash.getCollection('debounceTasks');
+        const tasksCollection = instance.mongodash.getCollection('debounceTasks_tasks');
 
-        const {
-            stub: handler,
-            waitForNextCall,
-            expectNoCall,
-        } = createReusableWaitableStub(async (context: any) => {
+        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (context: any) => {
             const doc = await context.getDocument();
             debug('Processing task ', JSON.stringify(doc, null, 2));
         });
@@ -220,28 +213,35 @@ describe('reactiveTasks', () => {
             collection,
             task: 'debounceTask',
             handler,
-            // debounce is set globally in initInstance, or we can override here if supported
-            // But wait, debounce IS supported in reactiveTask options!
-            // So we don't strictly need it in initInstance, but we need initInstance anyway.
-            debounce: 500,
+            debounce: 60000,
         });
+        const { waitUntilPlanned, waitUntilSettled } = await createPlanningProbe(instance.mongodash);
         await instance.mongodash.startReactiveTasks();
 
         try {
-            // 1. Trigger multiple updates quickly
-            await collection.insertOne({ _id: 'doc1', data: 'v1' } as Document);
-            await collection.updateOne({ _id: 'doc1' } as Document, { $set: { data: 'v2' } });
-            await collection.updateOne({ _id: 'doc1' } as Document, { $set: { data: 'v3' } });
+            // 1. Every change postpones the run
+            let postponedTo = 0;
+            for (const data of ['v1', 'v2', 'v3']) {
+                await collection.updateOne({ _id: 'doc1' } as Document, { $set: { data } }, { upsert: true });
+                await waitUntilPlanned();
 
-            // 2. Wait for processing (should be only one call with latest data)
+                const task = await tasksCollection.findOne({ sourceDocId: 'doc1' });
+                expect(task!.nextRunAt.getTime()).toBeGreaterThan(postponedTo);
+                postponedTo = task!.nextRunAt.getTime();
+            }
+            expect(postponedTo).toBeGreaterThan(Date.now());
+            sinon.assert.notCalled(handler);
+
+            // 2. Let the debounce expire (should be only one call with latest data)
+            await tasksCollection.updateOne({ sourceDocId: 'doc1' }, { $set: { nextRunAt: new Date() } });
+            instance.mongodash._scheduler.concurrentRunnerInstance!.speedUp('debounceTasks_tasks');
+
             const [context] = await waitForNextCall(2000);
             const doc = await context.getDocument();
-
             expect(doc.data).toBe('v3');
-            sinon.assert.calledOnce(handler);
 
-            // Ensure no more calls happen
-            await expectNoCall(500);
+            await waitUntilSettled();
+            sinon.assert.calledOnce(handler);
         } finally {
             await instance.mongodash.stopReactiveTasks();
         }
@@ -289,15 +289,9 @@ describe('reactiveTasks', () => {
             expect(attempts).toBe(3);
             sinon.assert.calledThrice(handler);
 
-            // Verify task status in DB
-            // We need to wait a bit for the update to happen after handler returns
-            await new Promise((resolve) => setTimeout(resolve, 500));
-
-            // Access internal tasks collection to verify
+            // Verify task status in DB (it is written after the handler returns)
             const tasksCollection = instance.mongodash.getCollection('retryTasks_tasks');
-            const taskRecord = await tasksCollection.findOne({ sourceDocId: 'doc1' });
-            if (!taskRecord) throw new Error('Task document not found');
-            expect(taskRecord.status).toBe('completed');
+            const taskRecord = await waitUntil(() => tasksCollection.findOne({ sourceDocId: 'doc1', status: 'completed' }));
             expect(taskRecord.attempts).toBe(3);
         } finally {
             await instance.mongodash.stopReactiveTasks();
@@ -341,14 +335,8 @@ describe('reactiveTasks', () => {
 
             expect(attempts).toBe(3);
 
-            // Wait for final update
-            await new Promise((resolve) => setTimeout(resolve, 500));
-
             const tasksCollection = instance.mongodash.getCollection('dlqTasks_tasks');
-            const taskRecord = await tasksCollection.findOne({ sourceDocId: 'doc1' });
-            if (!taskRecord) throw new Error('Task document not found');
-
-            expect(taskRecord.status).toBe('failed');
+            const taskRecord = await waitUntil(() => tasksCollection.findOne({ sourceDocId: 'doc1', status: 'failed' }));
             expect(taskRecord.attempts).toBe(3);
             expect(taskRecord.lastError).toBe('Permanent failure');
         } finally {
@@ -401,9 +389,6 @@ describe('reactiveTasks', () => {
                 // But we want to simulate a "stuck" task where the lock is lost/expired.
                 // We manually expire the lock in the DB *after* the task has started.
 
-                // Wait a tiny bit to ensure the initial lock write by the worker has happened
-                await new Promise((r) => setTimeout(r, 100));
-
                 // Force expire the lock in the DB
                 await mongodash
                     .getCollection('recoveryTasks_tasks')
@@ -433,18 +418,10 @@ describe('reactiveTasks', () => {
 
         // Wait for 1st attempt to start
         await waitForNextCall(5000);
-        expect(attempts).toBeGreaterThanOrEqual(1);
 
-        // 5. Wait for recovery
-        // Wait significantly longer than visibilityTimeoutMs + max poll interval
-        await new Promise((resolve) => setTimeout(resolve, 8000));
-
-        // Wait for the 2nd attempt
-        await waitForNextCall(5000);
-
-        expect(attempts).toBeGreaterThanOrEqual(2);
-
-        expect(attempts).toBeGreaterThanOrEqual(2);
+        // 5. Wait for the 2nd attempt, made by one of the next polls (at most 10s apart)
+        await waitForNextCall(12000);
+        expect(attempts).toBe(2);
 
         // Cleanup
         if (releaseTask) releaseTask(); // Unblock the first zombie run
@@ -495,10 +472,8 @@ describe('reactiveTasks', () => {
                 handler: async (_context: any) => noop(),
             });
 
+            (instance2.mongodash._scheduler as any).updateInternalOptions({ lockHeartbeatMs: 200 });
             await instance2.mongodash.startReactiveTasks();
-
-            // Wait for election to settle
-            await new Promise((resolve) => setTimeout(resolve, 1000));
 
             // Verify that only one is leader (we can check logs or internal state if exposed,
             // but here we can check the lock document in DB)
@@ -514,30 +489,14 @@ describe('reactiveTasks', () => {
             await instance.mongodash.stopReactiveTasks();
 
             // At this point, the leader should have gracefully released the lock.
-            // Instance 2 polls periodically (default interval might be 1000ms-5000ms?)
             // We verify eventually instance2 takes over.
-
-            // Wait for instance2 to pick it up
-            // We poll until we see a new leader
-            let newLeaderInstanceId: string | undefined;
-            for (let i = 0; i < 10; i++) {
-                await new Promise((resolve) => setTimeout(resolve, 1000));
-                const currentMeta = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
-                if (currentMeta?.lock?.instanceId && currentMeta.lock.instanceId !== leaderInstanceId) {
-                    newLeaderInstanceId = currentMeta.lock.instanceId;
-                    break;
-                }
-            }
-
-            if (!newLeaderInstanceId) {
-                const finalMeta = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
-                console.error('Final meta doc:', JSON.stringify(finalMeta, null, 2));
-                throw new Error('Timeout waiting for new leader election');
-            }
-
-            console.log('New Leader ID:', newLeaderInstanceId);
-            expect(newLeaderInstanceId).toBeDefined();
-            expect(newLeaderInstanceId).not.toBe(leaderInstanceId);
+            await waitUntil(
+                async () => {
+                    const currentMeta = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
+                    return currentMeta?.lock?.instanceId && currentMeta.lock.instanceId !== leaderInstanceId;
+                },
+                { message: 'the second instance became the leader' },
+            );
         } finally {
             // Cleanup instance2
             await instance2.cleanUpInstance();
@@ -652,19 +611,22 @@ describe('reactiveTasks', () => {
 
         await instance.mongodash.startReactiveTasks();
 
+        const getInfoCalls = (code: string) => onInfoStub.getCalls().filter((call) => call.args[0].code === code);
+        const waitForInfoCalls = async (code: string) => {
+            await waitUntil(() => getInfoCalls(code).length > 0, { message: `onInfo called with ${code}` });
+            return getInfoCalls(code);
+        };
+
         try {
             // 1. Successful task
             await collection.insertOne({ _id: 'successDoc' } as Document);
             await waitForNextCall(2000);
-            await new Promise((resolve) => setTimeout(resolve, 100));
 
             // Check logs for success
             // onInfo should be called with started and finished
-            const startedCalls = onInfoStub.getCalls().filter((call) => call.args[0].code === CODE_REACTIVE_TASK_STARTED);
-            const finishedCalls = onInfoStub.getCalls().filter((call) => call.args[0].code === CODE_REACTIVE_TASK_FINISHED);
-
+            const finishedCalls = await waitForInfoCalls(CODE_REACTIVE_TASK_FINISHED);
+            const startedCalls = getInfoCalls(CODE_REACTIVE_TASK_STARTED);
             expect(startedCalls.length).toBeGreaterThanOrEqual(1);
-            expect(finishedCalls.length).toBeGreaterThanOrEqual(1);
 
             expect(startedCalls[0].args[0].taskId).toBeDefined();
             expect(finishedCalls[0].args[0].taskId).toBeDefined();
@@ -677,14 +639,9 @@ describe('reactiveTasks', () => {
             // Wait for handler to be called (it throws)
             await waitForNextCall(2000);
 
-            // Wait a bit for logging to happen in catch block
-            await new Promise((resolve) => setTimeout(resolve, 100));
-
-            const startedCallsFail = onInfoStub.getCalls().filter((call) => call.args[0].code === CODE_REACTIVE_TASK_STARTED);
-            const failedCalls = onInfoStub.getCalls().filter((call) => call.args[0].code === CODE_REACTIVE_TASK_FAILED);
-
+            const failedCalls = await waitForInfoCalls(CODE_REACTIVE_TASK_FAILED);
+            const startedCallsFail = getInfoCalls(CODE_REACTIVE_TASK_STARTED);
             expect(startedCallsFail.length).toBeGreaterThanOrEqual(1);
-            expect(failedCalls.length).toBeGreaterThanOrEqual(1);
 
             expect(failedCalls[0].args[0].taskId).toBeDefined();
             expect(failedCalls[0].args[0].reason).toBe('Task failed intentionally');

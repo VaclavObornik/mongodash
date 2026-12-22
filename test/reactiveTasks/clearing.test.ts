@@ -1,6 +1,7 @@
 import { noop } from 'lodash';
 import { Collection, Document } from 'mongodb';
-import { getNewInstance, wait } from '../testHelpers';
+import { getNewInstance, waitUntil } from '../testHelpers';
+import { createPlanningProbe } from '../testHelpersReactive';
 
 describe('Reactive Tasks Clearing', () => {
     let instance: ReturnType<typeof getNewInstance>;
@@ -21,6 +22,39 @@ describe('Reactive Tasks Clearing', () => {
         await instance.cleanUpInstance();
     });
 
+    const findTask = (task: string, sourceDocId: string) => tasksCollection.findOne({ task, sourceDocId });
+
+    async function runPeriodicCleanup(): Promise<void> {
+        const reconciler = (instance.mongodash as any)._scheduler.taskPlanner.reconciler;
+        reconciler.nextCleanupTime = 0;
+        reconciler.internalOptions.getNextCleanupDate = () => new Date(0);
+        await reconciler.performPeriodicCleanup(() => false);
+    }
+
+    async function cleanUpUntilDeleted(task: string, sourceDocId: string): Promise<void> {
+        await waitUntil(
+            async () => {
+                await runPeriodicCleanup();
+                return !(await findTask(task, sourceDocId));
+            },
+            { message: `the cleanup deleted the record of ${task}` },
+        );
+    }
+
+    /** Adds a task on the same collection that loses its record in the first possible cleanup. */
+    async function registerQuicklyClearedTask(): Promise<string> {
+        const task = 'quicklyClearedTask';
+        await instance.mongodash.reactiveTask({
+            task,
+            collection: sourceCollection,
+            filter: { active: true },
+            cleanupPolicy: { deleteWhen: 'sourceDocumentDeletedOrNoLongerMatching', keepFor: '100ms' },
+            debounce: 10000,
+            handler: async () => {},
+        });
+        return task;
+    }
+
     it('should clear tasks that no longer match the filter after grace period', async () => {
         const taskName = 'clearingTask';
 
@@ -33,44 +67,17 @@ describe('Reactive Tasks Clearing', () => {
                 keepFor: '100ms',
             },
             debounce: 10000, // Stay pending
-            handler: async () => {
-                // noop
-            },
+            handler: async () => {},
         });
 
         await instance.mongodash.startReactiveTasks();
 
-        // 1. Insert matching document
         await sourceCollection.insertOne({ _id: 'doc1' as any, active: true });
+        await waitUntil(() => findTask(taskName, 'doc1'));
 
-        // Wait for task to be created
-        let task;
-        for (let i = 0; i < 20; i++) {
-            task = await tasksCollection.findOne({ sourceDocId: 'doc1' as any });
-            if (task) break;
-            await new Promise((resolve) => setTimeout(resolve, 100));
-        }
-        expect(task).toBeDefined();
-
-        // 2. Update document to NO LONGER match filter
         await sourceCollection.updateOne({ _id: 'doc1' as any }, { $set: { active: false } });
 
-        // 3. Wait > 100ms (grace period)
-        await new Promise((resolve) => setTimeout(resolve, 500));
-
-        // 4. Manually trigger periodic cleanup
-        const scheduler = (instance.mongodash as any)._scheduler;
-        const planner = (scheduler as any).taskPlanner;
-        const reconciler = (planner as any).reconciler;
-
-        // Force reset the nextCleanupTime to ensure it runs
-        (reconciler as any).nextCleanupTime = 0;
-        (reconciler as any).internalOptions.getNextCleanupDate = () => new Date(0);
-        await reconciler.performPeriodicCleanup(() => false);
-
-        // 5. Verify task is deleted
-        task = await tasksCollection.findOne({ sourceDocId: 'doc1' as any });
-        expect(task).toBeNull();
+        await cleanUpUntilDeleted(taskName, 'doc1');
     });
 
     it('should NOT clear tasks if grace period has not passed', async () => {
@@ -82,44 +89,22 @@ describe('Reactive Tasks Clearing', () => {
             filter: { active: true },
             cleanupPolicy: {
                 deleteWhen: 'sourceDocumentDeletedOrNoLongerMatching',
-                keepFor: '10s', // Long grace period
+                keepFor: '1h',
             },
-            handler: async () => {
-                // noop
-            },
+            handler: async () => {},
         });
+        const clearedTask = await registerQuicklyClearedTask();
 
         await instance.mongodash.startReactiveTasks();
 
-        // 1. Insert matching document
         await sourceCollection.insertOne({ _id: 'doc2' as any, active: true });
+        await waitUntil(() => findTask(taskName, 'doc2'));
 
-        // Wait for task to be created
-        let task;
-        for (let i = 0; i < 20; i++) {
-            task = await tasksCollection.findOne({ sourceDocId: 'doc2' as any });
-            if (task) break;
-            await new Promise((resolve) => setTimeout(resolve, 100));
-        }
-        expect(task).not.toBeNull();
-
-        // 2. Update document to NO LONGER match filter
         await sourceCollection.updateOne({ _id: 'doc2' as any }, { $set: { active: false } });
 
-        // 3. Wait > grace period
-        await wait(500);
+        await cleanUpUntilDeleted(clearedTask, 'doc2');
 
-        // 3. Trigger periodic cleanup
-        const scheduler = (instance.mongodash as any)._scheduler;
-        const planner = (scheduler as any).taskPlanner;
-        const reconciler = (planner as any).reconciler;
-        (reconciler as any).nextCleanupTime = 0;
-        (reconciler as any).internalOptions.getNextCleanupDate = () => new Date(0);
-        await reconciler.performPeriodicCleanup(() => false);
-
-        // 4. Verify task is STILL THERE (grace period not reached)
-        task = await tasksCollection.findOne({ sourceDocId: 'doc2' as any });
-        expect(task).not.toBeNull();
+        expect(await findTask(taskName, 'doc2')).not.toBeNull();
     }, 10000);
 
     it('should clear tasks when document fails filter due to $$NOW', async () => {
@@ -135,40 +120,17 @@ describe('Reactive Tasks Clearing', () => {
                 keepFor: '100ms',
             },
             debounce: 10000, // Stay pending
-            handler: async () => {
-                // noop
-            },
+            handler: async () => {},
         });
 
         await instance.mongodash.startReactiveTasks();
 
-        // 1. Insert document that expires VERY SOON (500ms from now)
-        const expiresAt = new Date(Date.now() + 500);
+        // The document has to be planned before it expires.
+        const expiresAt = new Date(Date.now() + 3000);
         await sourceCollection.insertOne({ _id: 'doc3' as any, expiresAt });
+        await waitUntil(() => findTask(taskName, 'doc3'));
 
-        // Wait for task to be created
-        let task;
-        for (let i = 0; i < 20; i++) {
-            task = await tasksCollection.findOne({ sourceDocId: 'doc3' as any });
-            if (task) break;
-            await new Promise((resolve) => setTimeout(resolve, 100));
-        }
-        expect(task).toBeDefined();
-
-        // 2. Wait for document to expire AND grace period
-        await new Promise((resolve) => setTimeout(resolve, 3000));
-
-        // 3. Trigger periodic cleanup
-        const scheduler = (instance.mongodash as any)._scheduler;
-        const planner = (scheduler as any).taskPlanner;
-        const reconciler = (planner as any).reconciler;
-        (reconciler as any).nextCleanupTime = 0;
-        (reconciler as any).internalOptions.getNextCleanupDate = () => new Date(0);
-        await reconciler.performPeriodicCleanup(() => false);
-
-        // 4. Verify task is deleted
-        task = await tasksCollection.findOne({ sourceDocId: 'doc3' as any });
-        expect(task).toBeNull();
+        await cleanUpUntilDeleted(taskName, 'doc3');
     }, 10000);
 
     describe('deleteWhen strategies', () => {
@@ -189,32 +151,12 @@ describe('Reactive Tasks Clearing', () => {
 
             await instance.mongodash.startReactiveTasks();
 
-            // Insert and wait for task
             await sourceCollection.insertOne({ _id: 'srcDel1' as any, active: true });
-            let task;
-            for (let i = 0; i < 20; i++) {
-                task = await tasksCollection.findOne({ sourceDocId: 'srcDel1' as any });
-                if (task) break;
-                await new Promise((r) => setTimeout(r, 100));
-            }
-            expect(task).toBeDefined();
+            await waitUntil(() => findTask(taskName, 'srcDel1'));
 
-            // Delete source document
             await sourceCollection.deleteOne({ _id: 'srcDel1' as any });
 
-            // Wait for grace period
-            await new Promise((r) => setTimeout(r, 200));
-
-            // Trigger cleanup
-            const scheduler = (instance.mongodash as any)._scheduler;
-            const reconciler = (scheduler as any).taskPlanner.reconciler;
-            (reconciler as any).nextCleanupTime = 0;
-            (reconciler as any).internalOptions.getNextCleanupDate = () => new Date(0);
-            await reconciler.performPeriodicCleanup(() => false);
-
-            // Should be deleted
-            task = await tasksCollection.findOne({ sourceDocId: 'srcDel1' as any });
-            expect(task).toBeNull();
+            await cleanUpUntilDeleted(taskName, 'srcDel1');
         });
 
         it('should NOT delete task when filter no longer matches with sourceDocumentDeleted strategy', async () => {
@@ -231,35 +173,19 @@ describe('Reactive Tasks Clearing', () => {
                 debounce: 10000,
                 handler: async () => {},
             });
+            const clearedTask = await registerQuicklyClearedTask();
 
             await instance.mongodash.startReactiveTasks();
 
-            // Insert and wait for task
             await sourceCollection.insertOne({ _id: 'noFiltDel1' as any, active: true });
-            let task;
-            for (let i = 0; i < 20; i++) {
-                task = await tasksCollection.findOne({ sourceDocId: 'noFiltDel1' as any });
-                if (task) break;
-                await new Promise((r) => setTimeout(r, 100));
-            }
-            expect(task).toBeDefined();
+            await waitUntil(() => findTask(taskName, 'noFiltDel1'));
 
-            // Update to no longer match filter
             await sourceCollection.updateOne({ _id: 'noFiltDel1' as any }, { $set: { active: false } });
 
-            // Wait for grace period
-            await new Promise((r) => setTimeout(r, 200));
-
-            // Trigger cleanup
-            const scheduler = (instance.mongodash as any)._scheduler;
-            const reconciler = (scheduler as any).taskPlanner.reconciler;
-            (reconciler as any).nextCleanupTime = 0;
-            (reconciler as any).internalOptions.getNextCleanupDate = () => new Date(0);
-            await reconciler.performPeriodicCleanup(() => false);
+            await cleanUpUntilDeleted(clearedTask, 'noFiltDel1');
 
             // Should still exist (only deletes when source is deleted)
-            task = await tasksCollection.findOne({ sourceDocId: 'noFiltDel1' as any });
-            expect(task).not.toBeNull();
+            expect(await findTask(taskName, 'noFiltDel1')).not.toBeNull();
         });
 
         it('should never delete task with never strategy', async () => {
@@ -275,35 +201,19 @@ describe('Reactive Tasks Clearing', () => {
                 debounce: 10000,
                 handler: async () => {},
             });
+            const clearedTask = await registerQuicklyClearedTask();
 
             await instance.mongodash.startReactiveTasks();
 
-            // Insert and wait for task
             await sourceCollection.insertOne({ _id: 'neverDel1' as any, active: true });
-            let task;
-            for (let i = 0; i < 20; i++) {
-                task = await tasksCollection.findOne({ sourceDocId: 'neverDel1' as any });
-                if (task) break;
-                await new Promise((r) => setTimeout(r, 100));
-            }
-            expect(task).toBeDefined();
+            await waitUntil(() => findTask(taskName, 'neverDel1'));
 
-            // Delete source document
             await sourceCollection.deleteOne({ _id: 'neverDel1' as any });
 
-            // Wait
-            await new Promise((r) => setTimeout(r, 200));
-
-            // Trigger cleanup
-            const scheduler = (instance.mongodash as any)._scheduler;
-            const reconciler = (scheduler as any).taskPlanner.reconciler;
-            (reconciler as any).nextCleanupTime = 0;
-            (reconciler as any).internalOptions.getNextCleanupDate = () => new Date(0);
-            await reconciler.performPeriodicCleanup(() => false);
+            await cleanUpUntilDeleted(clearedTask, 'neverDel1');
 
             // Should still exist with 'never' strategy
-            task = await tasksCollection.findOne({ sourceDocId: 'neverDel1' as any });
-            expect(task).not.toBeNull();
+            expect(await findTask(taskName, 'neverDel1')).not.toBeNull();
         });
     });
 
@@ -317,40 +227,26 @@ describe('Reactive Tasks Clearing', () => {
                 filter: { active: true },
                 cleanupPolicy: {
                     deleteWhen: 'sourceDocumentDeletedOrNoLongerMatching',
-                    keepFor: '10s', // Long grace period to prevent test flakiness
+                    keepFor: '1h',
                 },
                 debounce: 10000,
                 handler: async () => {},
             });
+            const clearedTask = await registerQuicklyClearedTask();
 
             await instance.mongodash.startReactiveTasks();
 
-            // Insert and wait for task
             await sourceCollection.insertOne({ _id: 'graceUp1' as any, active: true });
-            let task;
-            for (let i = 0; i < 20; i++) {
-                task = await tasksCollection.findOne({ sourceDocId: 'graceUp1' as any });
-                if (task) break;
-                await new Promise((r) => setTimeout(r, 100));
-            }
-            expect(task).toBeDefined();
+            await waitUntil(() => findTask(taskName, 'graceUp1'));
 
-            // Update to no longer match
+            // An old creation date must not count: the grace period starts with the last update.
+            await tasksCollection.updateOne({ task: taskName }, { $set: { createdAt: new Date(0) } });
             await sourceCollection.updateOne({ _id: 'graceUp1' as any }, { $set: { active: false } });
 
-            // Wait less than grace period (500ms < 2s)
-            await new Promise((r) => setTimeout(r, 500));
-
-            // Trigger cleanup
-            const scheduler = (instance.mongodash as any)._scheduler;
-            const reconciler = (scheduler as any).taskPlanner.reconciler;
-            (reconciler as any).nextCleanupTime = 0;
-            (reconciler as any).internalOptions.getNextCleanupDate = () => new Date(0);
-            await reconciler.performPeriodicCleanup(() => false);
+            await cleanUpUntilDeleted(clearedTask, 'graceUp1');
 
             // Should still exist (within grace period)
-            task = await tasksCollection.findOne({ sourceDocId: 'graceUp1' as any });
-            expect(task).not.toBeNull();
+            expect(await findTask(taskName, 'graceUp1')).not.toBeNull();
         });
     });
 
@@ -366,32 +262,21 @@ describe('Reactive Tasks Clearing', () => {
                 debounce: 10000,
                 handler: async () => {},
             });
+            const clearedTask = await registerQuicklyClearedTask();
 
             await instance.mongodash.startReactiveTasks();
 
-            // Insert and wait for task
             await sourceCollection.insertOne({ _id: 'defBeh1' as any, active: true });
-            let task;
-            for (let i = 0; i < 20; i++) {
-                task = await tasksCollection.findOne({ sourceDocId: 'defBeh1' as any });
-                if (task) break;
-                await new Promise((r) => setTimeout(r, 100));
-            }
-            expect(task).toBeDefined();
+            await waitUntil(() => findTask(taskName, 'defBeh1'));
 
-            // Update to no longer match filter
+            // Older than the default grace period, so only the strategy can keep the record.
+            await tasksCollection.updateOne({ task: taskName }, { $set: { createdAt: new Date(0), updatedAt: new Date(0) } });
             await sourceCollection.updateOne({ _id: 'defBeh1' as any }, { $set: { active: false } });
 
-            // Trigger cleanup with 0 interval (should still be within 24h default grace period)
-            const scheduler = (instance.mongodash as any)._scheduler;
-            const reconciler = (scheduler as any).taskPlanner.reconciler;
-            (reconciler as any).nextCleanupTime = 0;
-            (reconciler as any).internalOptions.getNextCleanupDate = () => new Date(0);
-            await reconciler.performPeriodicCleanup(() => false);
+            await cleanUpUntilDeleted(clearedTask, 'defBeh1');
 
             // Task should still exist - filter mismatch doesn't trigger cleanup with default sourceDocumentDeleted
-            task = await tasksCollection.findOne({ sourceDocId: 'defBeh1' as any });
-            expect(task).not.toBeNull();
+            expect(await findTask(taskName, 'defBeh1')).not.toBeNull();
         });
     });
 
@@ -404,33 +289,21 @@ describe('Reactive Tasks Clearing', () => {
                 collection: sourceCollection,
                 cleanupPolicy: {
                     deleteWhen: 'sourceDocumentDeleted',
-                    keepFor: '10s', // 10s grace period
+                    keepFor: '1h',
                 },
                 handler: async () => {},
             });
+            const { waitUntilPlanned } = await createPlanningProbe(instance.mongodash);
 
             await instance.mongodash.startReactiveTasks();
 
-            // 1. Create source doc and wait for completion
             await sourceCollection.insertOne({ _id: 'docReal2' as any });
-            let task;
-            for (let i = 0; i < 20; i++) {
-                task = await tasksCollection.findOne({ sourceDocId: 'docReal2' as any, status: 'completed' });
-                if (task) break;
-                await new Promise((r) => setTimeout(r, 100));
-            }
-            expect(task).toBeDefined();
+            await waitUntil(async () => (await findTask(taskName, 'docReal2'))?.status === 'completed');
 
-            // 2. Delete source doc
             await sourceCollection.deleteOne({ _id: 'docReal2' as any });
+            await waitUntilPlanned();
 
-            // Wait a bit
-            await new Promise((r) => setTimeout(r, 1000));
-
-            // 3. Verify task STILL EXISTS (within grace period)
-            task = await tasksCollection.findOne({ sourceDocId: 'docReal2' as any });
-            expect(task).not.toBeNull();
-            expect(task?.status).toBe('completed');
+            expect((await findTask(taskName, 'docReal2'))?.status).toBe('completed');
         }, 20000);
 
         it('should protect tasks with "never" strategy from instant deletion', async () => {
@@ -445,28 +318,17 @@ describe('Reactive Tasks Clearing', () => {
                 debounce: 10000,
                 handler: async () => {},
             });
+            const { waitUntilPlanned } = await createPlanningProbe(instance.mongodash);
 
             await instance.mongodash.startReactiveTasks();
 
-            // 1. Create source doc and wait for task
             await sourceCollection.insertOne({ _id: 'docReal3' as any });
-            let task;
-            for (let i = 0; i < 20; i++) {
-                task = await tasksCollection.findOne({ sourceDocId: 'docReal3' as any });
-                if (task) break;
-                await new Promise((r) => setTimeout(r, 100));
-            }
-            expect(task).toBeDefined();
+            await waitUntil(() => findTask(taskName, 'docReal3'));
 
-            // 2. Delete source doc
             await sourceCollection.deleteOne({ _id: 'docReal3' as any });
+            await waitUntilPlanned();
 
-            // Wait significantly
-            await new Promise((r) => setTimeout(r, 1000));
-
-            // 3. Verify task STILL EXISTS
-            task = await tasksCollection.findOne({ sourceDocId: 'docReal3' as any });
-            expect(task).not.toBeNull();
+            expect(await findTask(taskName, 'docReal3')).not.toBeNull();
         }, 20000);
     });
 

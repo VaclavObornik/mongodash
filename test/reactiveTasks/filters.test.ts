@@ -2,7 +2,8 @@ import _debug from 'debug';
 import { Document } from 'mongodb';
 import * as sinon from 'sinon';
 import { createSandbox } from 'sinon';
-import { createReusableWaitableStub, getNewInstance } from '../testHelpers';
+import { createReusableWaitableStub, getNewInstance, waitUntil } from '../testHelpers';
+import { createPlanningProbe } from '../testHelpersReactive';
 const debug = _debug('mongodash:reactiveTasks:filters');
 describe('reactiveTasks - filters', () => {
     let instance: ReturnType<typeof getNewInstance>;
@@ -20,11 +21,7 @@ describe('reactiveTasks - filters', () => {
         await instance.initInstance();
         const collection = instance.mongodash.getCollection(`filterTasks_${testId}`);
 
-        const {
-            stub: handler,
-            waitForNextCall,
-            expectNoCall,
-        } = createReusableWaitableStub(async (doc: any) => {
+        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (doc: any) => {
             debug(`Processing task ${testId}`, JSON.stringify(doc, null, 2));
         });
 
@@ -35,13 +32,14 @@ describe('reactiveTasks - filters', () => {
             handler,
             debounce,
         });
+        const { waitUntilSettled } = await createPlanningProbe(instance.mongodash);
         await instance.mongodash.startReactiveTasks();
 
-        return { collection, handler, waitForNextCall, expectNoCall };
+        return { collection, handler, waitForNextCall, waitUntilSettled };
     };
 
     it('should support simple equality and nested fields', async () => {
-        const { collection, handler, waitForNextCall } = await setupTestTask('simple', {
+        const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('simple', {
             $and: [{ $eq: ['$status', 'active'] }, { $eq: ['$meta.type', 'urgent'] }],
         });
 
@@ -53,17 +51,17 @@ describe('reactiveTasks - filters', () => {
 
         // No match (wrong status)
         await collection.insertOne({ _id: 2, status: 'pending', meta: { type: 'urgent' } } as Document);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
 
         // No match (wrong nested)
         await collection.insertOne({ _id: 3, status: 'active', meta: { type: 'normal' } } as Document);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
     }, 10000);
 
     it('should support logical operators ($or, $and)', async () => {
-        const { collection, handler, waitForNextCall } = await setupTestTask('logical', {
+        const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('logical', {
             $or: [
                 { $eq: ['$status', 'error'] },
                 {
@@ -86,12 +84,12 @@ describe('reactiveTasks - filters', () => {
 
         // No match (warning + low)
         await collection.insertOne({ _id: 3, status: 'warning', severity: 'low' } as Document);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
     }, 10000);
 
     it('should support array operators ($elemMatch, $in)', async () => {
-        const { collection, handler, waitForNextCall } = await setupTestTask('array', {
+        const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('array', {
             $and: [
                 // tags IN ['urgent', 'critical'] -> Intersection > 0
                 { $gt: [{ $size: { $setIntersection: ['$tags', ['urgent', 'critical']] } }, 0] },
@@ -134,7 +132,7 @@ describe('reactiveTasks - filters', () => {
             tags: ['info'],
             history: [{ action: 'created', user: 'admin' }],
         } as Document);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
 
         // No match (history)
@@ -143,13 +141,13 @@ describe('reactiveTasks - filters', () => {
             tags: ['urgent'],
             history: [{ action: 'created', user: 'user' }],
         } as Document);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
     }, 10000);
 
     it('should support $expr for field comparison', async () => {
         // Task: Process docs where 'end' > 'start'
-        const { collection, handler, waitForNextCall } = await setupTestTask('expr', { $gt: ['$end', '$start'] });
+        const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('expr', { $gt: ['$end', '$start'] });
 
         // Match (200 > 100)
         await collection.insertOne({ _id: 1, start: 100, end: 200 } as Document);
@@ -159,7 +157,7 @@ describe('reactiveTasks - filters', () => {
 
         // No match (50 < 100)
         await collection.insertOne({ _id: 2, start: 100, end: 50 } as Document);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
 
         // Update to match (150 > 100)
@@ -170,12 +168,12 @@ describe('reactiveTasks - filters', () => {
 
     it('should support $$NOW for date comparison', async () => {
         // Task: Process docs where 'deadline' < $$NOW (expired)
-        const { collection, handler, waitForNextCall } = await setupTestTask('now', { $lt: ['$deadline', '$$NOW'] });
+        const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('now', { $lt: ['$deadline', '$$NOW'] });
 
         // Future deadline (no match)
         const future = new Date(Date.now() + 10000);
         await collection.insertOne({ _id: 1, deadline: future } as Document);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
 
         // Past deadline (match)
@@ -197,14 +195,7 @@ describe('reactiveTasks - filters', () => {
 
         // Wait for task to be created (but not processed yet due to debounce)
         const tasksCollection = instance.mongodash.getCollection('filterTasks_check_tasks');
-        await new Promise<void>((resolve, _reject) => {
-            const check = async () => {
-                const task = await tasksCollection.findOne({ sourceDocId: 1 });
-                if (task) resolve();
-                else setTimeout(check, 100);
-            };
-            check();
-        });
+        await waitUntil(() => tasksCollection.findOne({ sourceDocId: 1 }));
 
         // 2. Immediately update to NOT MATCH
         await collection.updateOne({ _id: 1 } as Document, { $set: { status: 'inactive' } });
@@ -216,19 +207,11 @@ describe('reactiveTasks - filters', () => {
         // sinusoidal check: verify handler was called once
         sinon.assert.calledOnce(handler);
 
-        // Verify task status with polling
-        let taskRecord: any;
-        for (let i = 0; i < 50; i++) {
-            taskRecord = await tasksCollection.findOne({ sourceDocId: 1 });
-            if (taskRecord && taskRecord.status === 'completed') break;
-            await new Promise((r) => setTimeout(r, 100));
-        }
-        expect(taskRecord).toBeTruthy();
-        expect(taskRecord!.status).toBe('completed'); // Should be marked completed without running
+        await waitUntil(() => tasksCollection.findOne({ sourceDocId: 1, status: 'completed' }));
     }, 10000);
 
     it('should support comparison operators ($gt, $gte, $lt, $lte, $ne)', async () => {
-        const { collection, handler, waitForNextCall } = await setupTestTask('comparison', {
+        const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('comparison', {
             $and: [{ $gte: ['$score', 50] }, { $lt: ['$score', 100] }, { $ne: ['$category', 'archived'] }],
         });
 
@@ -240,22 +223,22 @@ describe('reactiveTasks - filters', () => {
 
         // No match (score 40 - too low)
         await collection.insertOne({ _id: 2, score: 40, category: 'active' } as Document);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
 
         // No match (score 100 - too high)
         await collection.insertOne({ _id: 3, score: 100, category: 'active' } as Document);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
 
         // No match (category archived)
         await collection.insertOne({ _id: 4, score: 75, category: 'archived' } as Document);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
     }, 10000);
 
     it('should support regex operator ($regex)', async () => {
-        const { collection, handler, waitForNextCall } = await setupTestTask('regex', {
+        const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('regex', {
             $regexMatch: { input: '$code', regex: '^ERR-\\d{3}$' },
         });
 
@@ -267,17 +250,17 @@ describe('reactiveTasks - filters', () => {
 
         // No match (wrong format)
         await collection.insertOne({ _id: 2, code: 'WARN-123' } as Document);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
 
         // No match (wrong format)
         await collection.insertOne({ _id: 3, code: 'ERR-12' } as Document);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
     }, 10000);
 
     it('should support exists operator ($exists)', async () => {
-        const { collection, handler, waitForNextCall } = await setupTestTask('exists', {
+        const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('exists', {
             $and: [{ $ne: [{ $type: '$error' }, 'missing'] }, { $eq: [{ $type: '$resolvedAt' }, 'missing'] }],
         });
 
@@ -289,17 +272,17 @@ describe('reactiveTasks - filters', () => {
 
         // No match (error missing)
         await collection.insertOne({ _id: 2, status: 'ok' } as Document);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
 
         // No match (resolvedAt exists)
         await collection.insertOne({ _id: 3, error: 'Fixed', resolvedAt: new Date() } as Document);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
     }, 10000);
 
     it('should support size operator ($size)', async () => {
-        const { collection, handler, waitForNextCall } = await setupTestTask('size', {
+        const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('size', {
             $eq: [{ $size: '$tags' }, 2],
         });
 
@@ -311,17 +294,17 @@ describe('reactiveTasks - filters', () => {
 
         // No match (size 1)
         await collection.insertOne({ _id: 2, tags: ['a'] } as Document);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
 
         // No match (size 3)
         await collection.insertOne({ _id: 3, tags: ['a', 'b', 'c'] } as Document);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
     }, 10000);
 
     it('should support simple query format (non-expression)', async () => {
-        const { collection, handler, waitForNextCall } = await setupTestTask('simple_query', {
+        const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('simple_query', {
             status: 'active',
             age: { $gt: 18 },
         });
@@ -334,12 +317,12 @@ describe('reactiveTasks - filters', () => {
 
         // No match (status)
         await collection.insertOne({ _id: 2, status: 'inactive', age: 20 } as any);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
 
         // No match (age)
         await collection.insertOne({ _id: 3, status: 'active', age: 10 } as any);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
         sinon.assert.notCalled(handler);
     }, 10000);
 
@@ -404,7 +387,7 @@ describe('reactiveTasks - filters', () => {
     });
 
     it('should support dot notation for nested fields', async () => {
-        const { collection, handler, waitForNextCall } = await setupTestTask('dot_notation', {
+        const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('dot_notation', {
             'meta.type': 'urgent',
             'meta.priority': { $gt: 5 },
         });
@@ -416,17 +399,14 @@ describe('reactiveTasks - filters', () => {
 
         // No match (wrong type)
         await collection.insertOne({ _id: 2, meta: { type: 'normal', priority: 10 } } as any);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
 
-        // Ensure _id: 2 was NOT called. Ignore extra calls for _id: 1 if any.
-        const callsId2 = handler.getCalls().filter((call: any) => call.args[0]._id === 2);
-        expect(callsId2.length).toBe(0);
+        sinon.assert.neverCalledWithMatch(handler, { docId: 2 });
 
         // No match (wrong priority)
         await collection.insertOne({ _id: 3, meta: { type: 'urgent', priority: 1 } } as any);
-        await new Promise((r) => setTimeout(r, 200));
+        await waitUntilSettled();
 
-        const callsId3 = handler.getCalls().filter((call: any) => call.args[0]._id === 3);
-        expect(callsId3.length).toBe(0);
+        sinon.assert.neverCalledWithMatch(handler, { docId: 3 });
     });
 });

@@ -4,6 +4,7 @@ import { Document } from 'mongodb';
 import * as sinon from 'sinon';
 import { createSandbox } from 'sinon';
 import { createReusableWaitableStub, getNewInstance } from '../testHelpers';
+import { createPlanningProbe } from '../testHelpersReactive';
 
 const debug = _debug('mongodash:reactiveTasks:watchedFields');
 
@@ -26,11 +27,7 @@ describe('reactiveTasks - watchedFields', () => {
         });
         const collection = instance.mongodash.getCollection('watchedFieldsTasks');
 
-        const {
-            stub: handler,
-            waitForNextCall,
-            expectNoCall,
-        } = createReusableWaitableStub(async (doc: any) => {
+        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (doc: any) => {
             debug('Processing task ', JSON.stringify(doc, null, 2));
         });
 
@@ -42,6 +39,7 @@ describe('reactiveTasks - watchedFields', () => {
             debounce: 0,
         });
 
+        const { waitUntilSettled } = await createPlanningProbe(instance.mongodash);
         await instance.mongodash.startReactiveTasks();
 
         try {
@@ -62,7 +60,7 @@ describe('reactiveTasks - watchedFields', () => {
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { other: 'changed' } });
 
             // Should NOT run
-            await expectNoCall(500);
+            await waitUntilSettled();
             sinon.assert.calledOnce(handler); // Count remains 1
 
             // 3. Update watched field (status)
@@ -85,7 +83,7 @@ describe('reactiveTasks - watchedFields', () => {
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { status: 'B' } });
 
             // Should NOT run
-            await expectNoCall(500);
+            await waitUntilSettled();
             sinon.assert.calledThrice(handler); // Count remains 3
         } finally {
             await instance.mongodash.stopReactiveTasks();
@@ -99,11 +97,7 @@ describe('reactiveTasks - watchedFields', () => {
         });
         const collection = instance.mongodash.getCollection('watchedFieldsEdgeCases');
 
-        const {
-            stub: handler,
-            waitForNextCall,
-            expectNoCall,
-        } = createReusableWaitableStub(async (doc: any) => {
+        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (doc: any) => {
             debug('Processing task ', JSON.stringify(doc, null, 2));
         });
 
@@ -115,6 +109,7 @@ describe('reactiveTasks - watchedFields', () => {
             debounce: 0,
         });
 
+        const { waitUntilSettled } = await createPlanningProbe(instance.mongodash);
         await instance.mongodash.startReactiveTasks();
 
         try {
@@ -151,7 +146,7 @@ describe('reactiveTasks - watchedFields', () => {
             // Our logic: extract value -> compare with lastObservedValues.
             // [1, 2] vs [1, 2] should be equal.
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { arrayField: [1, 2] } });
-            await expectNoCall(500);
+            await waitUntilSettled();
             sinon.assert.calledThrice(handler);
 
             // 5. Update array field with different content
@@ -161,7 +156,7 @@ describe('reactiveTasks - watchedFields', () => {
 
             // 6. Update object field with same content
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { objectField: { a: 1 } } });
-            await expectNoCall(500);
+            await waitUntilSettled();
             sinon.assert.callCount(handler, 4);
 
             // 7. Update object field with different content
@@ -201,11 +196,7 @@ describe('reactiveTasks - watchedFields', () => {
 
         const collection = instance.mongodash.getCollection<ComplexDoc>('deepNestedTasks');
 
-        const {
-            stub: handler,
-            waitForNextCall,
-            expectNoCall,
-        } = createReusableWaitableStub(async (doc: any) => {
+        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (doc: any) => {
             debug('Processing task ', JSON.stringify(doc, null, 2));
         });
 
@@ -218,6 +209,7 @@ describe('reactiveTasks - watchedFields', () => {
             debounce: 0,
         });
 
+        const { waitUntilSettled } = await createPlanningProbe(instance.mongodash);
         await instance.mongodash.startReactiveTasks();
 
         try {
@@ -256,7 +248,7 @@ describe('reactiveTasks - watchedFields', () => {
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { 'mixed.array': [2] } });
 
             // Should NOT run
-            await expectNoCall(500);
+            await waitUntilSettled();
             sinon.assert.calledThrice(handler);
         } finally {
             await instance.mongodash.stopReactiveTasks();
@@ -270,11 +262,7 @@ describe('reactiveTasks - watchedFields', () => {
         });
         const collection = instance.mongodash.getCollection('watchedFieldsId');
 
-        const {
-            stub: handler,
-            waitForNextCall,
-            expectNoCall,
-        } = createReusableWaitableStub(async (doc: any) => {
+        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (doc: any) => {
             debug('Processing task ', JSON.stringify(doc, null, 2));
         });
 
@@ -286,6 +274,7 @@ describe('reactiveTasks - watchedFields', () => {
             debounce: 0,
         });
 
+        const { waitUntilSettled } = await createPlanningProbe(instance.mongodash);
         await instance.mongodash.startReactiveTasks();
 
         try {
@@ -305,14 +294,14 @@ describe('reactiveTasks - watchedFields', () => {
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { status: 'B' } });
 
             // Should NOT run, because _id did not change
-            await expectNoCall(500);
+            await waitUntilSettled();
             sinon.assert.calledOnce(handler); // Count remains 1
 
             // 3. Update another non-watched field (value)
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { value: 2 } });
 
             // Should NOT run
-            await expectNoCall(500);
+            await waitUntilSettled();
             sinon.assert.calledOnce(handler); // Count remains 1
         } finally {
             await instance.mongodash.stopReactiveTasks();
@@ -338,6 +327,7 @@ describe('reactiveTasks - watchedFields', () => {
             debounce: 0,
         });
 
+        const { waitUntilSettled } = await createPlanningProbe(instance.mongodash);
         await instance.mongodash.startReactiveTasks();
 
         try {
@@ -350,8 +340,7 @@ describe('reactiveTasks - watchedFields', () => {
             await collection.updateOne({ _id: 'order1' } as Document, { $set: { price: 5, quantity: 4 } });
 
             // Should NOT trigger because computed 'total' is still 20
-            // We use a small wait to ensure no call happens
-            await new Promise((resolve) => setTimeout(resolve, 500));
+            await waitUntilSettled();
             sinon.assert.calledOnce(handler);
 
             // 3. Update quantity to change total (price 5 * qty 5 = 25)
@@ -389,7 +378,7 @@ describe('reactiveTasks - watchedFields', () => {
         });
 
         const collection = instance.mongodash.getCollection('complexProjectionTasks');
-        const { stub: handler, waitForNextCall, expectNoCall } = createReusableWaitableStub();
+        const { stub: handler, waitForNextCall } = createReusableWaitableStub();
 
         await instance.mongodash.reactiveTask({
             collection,
@@ -419,6 +408,7 @@ describe('reactiveTasks - watchedFields', () => {
             debounce: 0,
         });
 
+        const { waitUntilSettled } = await createPlanningProbe(instance.mongodash);
         await instance.mongodash.startReactiveTasks();
 
         try {
@@ -445,7 +435,7 @@ describe('reactiveTasks - watchedFields', () => {
 
             // 2. Update INACTIVE item val: activeTotal should NOT change (10). Max Val = 25 (HighVal = false).
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { 'items.1.val': 25 } });
-            await expectNoCall(500);
+            await waitUntilSettled();
             sinon.assert.calledOnce(handler); // Still 1
 
             // 3. Update ACTIVE item val: activeTotal changes (10 -> 15).
@@ -477,5 +467,5 @@ describe('reactiveTasks - watchedFields', () => {
         } finally {
             await instance.mongodash.stopReactiveTasks();
         }
-    });
+    }, 15000);
 });

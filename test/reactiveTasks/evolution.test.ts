@@ -1,6 +1,8 @@
 import { Document } from 'mongodb';
+import * as sinon from 'sinon';
 import { ReactiveTaskRegistry } from '../../src/reactiveTasks/ReactiveTaskRegistry';
-import { createReusableWaitableStub, getNewInstance, wait } from '../testHelpers';
+import { createReusableWaitableStub, getNewInstance, waitUntil } from '../testHelpers';
+import { createPlanningProbe } from '../testHelpersReactive';
 
 const COLLECTION_NAME = 'test_evolution_source';
 const TASK_NAME = 'test-evolution-task';
@@ -21,13 +23,11 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
         await app.initInstance({ globalsCollection: GLOBALS_COLLECTION }, skipDbClean);
 
         await setupFn(app.mongodash);
+        const { waitUntilSettled } = await createPlanningProbe(app.mongodash);
 
         await app.mongodash.startReactiveTasks();
 
-        // Wait for leader election and initial scan to stabilize
-        await wait(500);
-
-        return app;
+        return { ...app, waitUntilSettled };
     }
 
     afterEach(async () => {
@@ -71,13 +71,8 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
         await sourceCol.insertOne({ _id: 'docB', status: 'B' } as Document);
 
         // Verify Doc B is NOT processed by V1
-        try {
-            await waitForV1(1000);
-            throw new Error('Doc B should not have been processed');
-        } catch (e: any) {
-            // Expected timeout
-            if (e.message.includes('Doc B should not have been processed')) throw e;
-        }
+        await appV1.waitUntilSettled();
+        sinon.assert.calledOnce(handlerV1);
 
         // --- SHUTDOWN V1 ---
         await appV1.mongodash.stopReactiveTasks();
@@ -117,7 +112,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
         // --- DEPLOY V1 (Buggy) ---
         // This handler crashes if doc.shouldCrash needed
 
-        const { stub: handlerV1, waitForNextCall: waitForV1 } = createReusableWaitableStub(async (context: any) => {
+        const { stub: handlerV1 } = createReusableWaitableStub(async (context: any) => {
             const doc = await context.getDocument();
             if (doc.shouldCrash) throw new Error('V1 Bug');
         });
@@ -141,31 +136,9 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
         await sourceCol.insertOne({ _id: 'buggyDoc', shouldCrash: true } as Document);
 
         // It should try and fail maxAttempts times (2 times)
-        // We consume the failure calls
-        try {
-            await waitForV1(2000);
-        } catch (e) {
-            console.warn('Wait 1 timeout', e);
-        }
-        try {
-            await waitForV1(2000);
-        } catch (e) {
-            console.warn('Wait 2 timeout', e);
-        }
-
-        // Verify it is permanently failed in DB (poll for update)
         const tasksCol = appV1.mongodash.getCollection(`${COLLECTION_NAME}_tasks`);
-        let failedTask;
-        for (let i = 0; i < 30; i++) {
-            failedTask = await tasksCol.findOne({ sourceDocId: 'buggyDoc' });
-            if (failedTask?.status === 'failed') break;
-            await wait(100);
-        }
-
-        expect(failedTask).toBeDefined();
-        // If it's still pending/retrying, attempts might be < 2 or visible timeout
-        expect(failedTask?.status).toBe('failed');
-        expect(failedTask?.attempts).toBeGreaterThanOrEqual(2);
+        const failedTask = await waitUntil(() => tasksCol.findOne({ sourceDocId: 'buggyDoc', status: 'failed' }));
+        expect(failedTask.attempts).toBe(2);
 
         // --- SHUTDOWN V1 ---
         await appV1.mongodash.stopReactiveTasks();
@@ -203,15 +176,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
         // Check DB status
         const tasksColV2 = activeInstances[1].mongodash.getCollection(`${COLLECTION_NAME}_tasks`);
 
-        // Poll for completion
-        let finalTask;
-        for (let i = 0; i < 30; i++) {
-            finalTask = await tasksColV2.findOne({ sourceDocId: 'buggyDoc' });
-            if (finalTask?.status === 'completed') break;
-            await wait(100);
-        }
-
-        expect(finalTask?.status).toBe('completed');
+        await waitUntil(() => tasksColV2.findOne({ sourceDocId: 'buggyDoc', status: 'completed' }));
     }, 30000);
 
     it('Scenario 3: Logic Evolution (Reprocess All)', async () => {
@@ -291,12 +256,8 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
         // 2. Update Doc: { a: 1, b: 2 } -> V1 should IGNORE (b is not watched)
         await sourceCol.updateOne({ _id: 'docA' }, { $set: { b: 2 } });
 
-        try {
-            await waitForV1(1000);
-            throw new Error('Should have ignored change to field b');
-        } catch (e: any) {
-            if (e.message.includes('Should have ignored change')) throw e;
-        }
+        await appV1.waitUntilSettled();
+        sinon.assert.calledOnce(handlerV1);
 
         // --- SHUTDOWN V1 ---
         await appV1.mongodash.stopReactiveTasks();
@@ -358,7 +319,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
         const markerDoc = await markerCall[0].getDocument();
         expect(markerDoc._id).toBe('docMarker');
 
-        await wait(1000); // Wait for token flush to DB
+        await appV1.waitUntilSettled(); // the resume token is saved at the end of a flush
 
         // --- SHUTDOWN V1 ---
         await appV1.mongodash.stopReactiveTasks();
@@ -385,12 +346,8 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
 
         // Verification 1: docB (existing) should NOT be picked up
         // Because Token > docB (so no Stream replay) AND Reconciliation is OFF.
-        try {
-            await waitForV2(1000); // Shorter wait, if it happens it happens fast
-            throw new Error('Should not have reconciled docB');
-        } catch (e: any) {
-            if (e.message.includes('Should not have reconciled')) throw e;
-        }
+        await appV2.waitUntilSettled();
+        sinon.assert.notCalled(handlerV2);
 
         // Verification 2: New docs should still be processed
         const sourceColV2 = appV2.mongodash.getCollection(COLLECTION_NAME);
