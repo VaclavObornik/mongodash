@@ -85,3 +85,8 @@ await retryReactiveTasks({
     sourceDocFilter: { isVip: true }
 });
 ```
+
+A task must match all the fields you send. For example, `{ status: 'pending', hasError: true }` selects the tasks that wait for another attempt after an error.
+
+> [!WARNING]
+> `retryReactiveTasks({})` has no filter, so it retries **every** reactive task, including the completed ones. The [dashboard API](../dashboard.md#retry-requests) refuses an empty filter and needs `{ "all": true }` for this.

@@ -29,7 +29,8 @@ Displays a paginated list of all reactive tasks.
     - **Error Message** is a plain text search. It ignores case and does not accept regular expressions.
 - **Source Doc ID Filter**: A smart search that accepts exact strings, ObjectIDs, or numbers to find tasks related to a specific source document.
 - **Bulk Actions**:
-    - **Retry Matching**: A button to retry all tasks that match the current filters.
+    - **Retry Matching**: Retries exactly the tasks that the current filters show, on all pages. The confirmation lists the filters and the number of matching tasks.
+    - **Retry All**: This button replaces **Retry Matching** when no filter is selected. After you confirm, every reactive task runs again, including the completed ones.
 
 ### 3. Cron Tasks View
 Displays a list of all registered cron tasks.
@@ -103,14 +104,40 @@ server.listen(3000);
 
 When a request is not valid, the dashboard API answers with a `4xx` status and a message that says what is wrong. For any other error it answers `500` with the message `Internal server error`. The original error goes to your [`onError`](./error-handling.md#onerror) handler.
 
+### Retry Requests
+
+The dashboard retries reactive tasks with `POST <mount path>/api/reactive/retry`. You can send the same request from your own tools. The JSON body is a filter. It selects the same tasks as `GET <mount path>/api/reactive/list` with the same parameters:
+
+| Field | Selects tasks |
+| --- | --- |
+| `task` | with this task name, or one of a list of names |
+| `collection` | whose source collection has this name |
+| `status` | with this status. Use a list or `"failed,pending"` for more than one |
+| `errorMessage` | whose last error contains this text, in any letter case |
+| `hasError` | with a last error (`true`) or without one (`false`) |
+| `sourceDocId` | of this source document |
+| `_id` | with this task record id, or one of a list of ids |
+
+A task must match all the fields you send.
+
+A request without any filter gets a `400`, so that a mistake does not run everything again. To retry every reactive task, including the completed ones, say so:
+
+```json
+{ "all": true }
+```
+
+You cannot combine `"all": true` with a filter. That is also a `400`.
+
+This check is only in the HTTP API. In your code, [`retryReactiveTasks({})`](./reactive-tasks/management.md#retrying-tasks) retries everything.
+
 ## Manual Triggering & Retries
 
 While the system is autonomous, manual intervention might sometimes be handy.
 
 - **Reactive Tasks**: If tasks fail (e.g., due to a bug or temporary external outage), you can use the **Retry Matching** feature in the dashboard.
     1. Filter for the failed tasks (e.g., Status: `failed`, Error: `Timeout`).
-    2. Click "**Retry now**".
-    3. Confirm the action.
+    2. Click "**Retry Matching**".
+    3. Check the filters and the number of tasks, then confirm with "**Retry now**".
     - This will reschedule the tasks to `now` and reset their status to `pending`, allowing workers to pick them up immediately.
     - **History Preserved**: Unlike a full reset, this action **preserves** the task's error history (attempt count, first error timestamp) for auditing purposes. The attempts count will only be reset if the task subsequently succeeds or if the source document changes (depending on `resetRetriesOnDataChange` policy).
 
