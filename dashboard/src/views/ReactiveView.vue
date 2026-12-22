@@ -171,7 +171,8 @@ async function retrySingle(task: string, id: string) {
         await api.reactive.retry({ task, _id: id })
         loadData()
     } catch (err) {
-        console.error('Retry failed:', err)
+        console.error(err)
+        alert(`Failed to trigger retry: ${(err as Error).message}`)
     }
 }
 
