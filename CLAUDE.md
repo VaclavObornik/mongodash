@@ -168,6 +168,13 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    waits for the first one, because users rely on it. The legacy migration
    and `onHandlerVersionChange` updates still run inside the round.
 
+14. **A finished scan is worth nothing without a stream position.** The first
+   stream stores `streamState.startOperationTime` before it opens and before
+   the scan; the first saved token removes it. When both exist, the start
+   time wins: older versions do not know it and saved their token without
+   reading from it. Without any position, the reconciliation marks and
+   checkpoints are cleared, so everything is scanned again.
+
 ## Public API surface
 
 Keep this list in sync when adding/removing exports:

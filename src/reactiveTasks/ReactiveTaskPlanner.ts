@@ -54,6 +54,7 @@ export interface PlannerCallbacks {
 
 /** The server cannot continue from the saved resume token: ChangeStreamFatalError (token not found) and ChangeStreamHistoryLost. */
 const RESUME_POINT_LOST_CODES: unknown[] = [280, 286];
+const HISTORY_LOST = 'history lost';
 
 /** The driver resumes an interrupted stream at once and without a limit. After this many tries the planner restarts, which is paced. */
 const MAX_CLOSES_IN_A_ROW = 10;
@@ -70,7 +71,7 @@ interface StreamProgress {
     lastToken: ResumeToken | null;
     /** Some events were not planned. Only a new stream replays them, so the saved token must not move past them. */
     flushFailed: boolean;
-    /** The stream was opened from a saved token or has worked, so there is a position that can be lost. */
+    /** The stream was opened from a saved position or has worked, so there is a position that can be lost. */
     hasPosition: boolean;
 }
 
@@ -204,7 +205,11 @@ export class ReactiveTaskPlanner {
             setFields['streamState.lastClusterTime'] = lastClusterTime;
         }
 
-        await this.globalsCollection.updateOne({ _id: this.metaDocId }, { $set: setFields }, { upsert: true });
+        await this.globalsCollection.updateOne(
+            { _id: this.metaDocId },
+            { $set: setFields, $unset: { 'streamState.startOperationTime': '' } },
+            { upsert: true },
+        );
     }
 
     public get isEmpty(): boolean {
@@ -238,33 +243,8 @@ export class ReactiveTaskPlanner {
         }
 
         try {
-            const streamOptions: Document = {
-                resumeAfter: await this.getChangeStreamResumeToken(),
-                fullDocument: 'updateLookup',
-            };
-
-            if (run.stopped) return;
-
-            if (!streamOptions.resumeAfter) {
-                // get current server time to guarantee we get any operation from the current time
-                // even if the watch operation took a time, since it is async and we don't have
-                // any guaranty at what point we start listening
-                const serverStatus = await getMongoClient().db().command({ hello: 1 });
-                if (serverStatus && serverStatus.operationTime) {
-                    this.onInfo({
-                        message: `No token found. Starting from operationTime: ${serverStatus.operationTime}`,
-                        code: CODE_REACTIVE_TASK_PLANNER_STARTED,
-                        operationTime: serverStatus.operationTime,
-                    });
-                    streamOptions.startAtOperationTime = serverStatus.operationTime;
-                } else {
-                    // Fallback pro standalone instance bez oplogu (méně časté v produkci)
-                    this.onInfo({
-                        message: `Could not fetch operationTime. Starting standard watch.`,
-                        code: CODE_REACTIVE_TASK_PLANNER_STARTED,
-                    });
-                }
-            }
+            const position = await this.getStartPosition(run);
+            if (!position) return;
 
             const pipeline = this.getChangeStreamPipeline();
             if (debug.enabled) {
@@ -288,9 +268,9 @@ export class ReactiveTaskPlanner {
             // stop() does not wait for a slow start, and by now the client may be closed.
             if (run.stopped) return;
 
-            const stream = dbToWatch.watch(pipeline, streamOptions);
+            const stream = dbToWatch.watch(pipeline, { ...position.options, fullDocument: 'updateLookup' });
             this.changeStream = stream;
-            this.streamProgress = { lastToken: null, flushFailed: false, hasPosition: Boolean(streamOptions.resumeAfter) };
+            this.streamProgress = { lastToken: null, flushFailed: false, hasPosition: position.isSaved };
             this.readChangeStream(stream).catch((error) => this.onError(error as Error));
         } catch (error) {
             this.onInfo({
@@ -448,15 +428,40 @@ export class ReactiveTaskPlanner {
         return pipeline;
     }
 
-    private async getChangeStreamResumeToken(): Promise<ResumeToken | undefined> {
-        const state = (await this.globalsCollection.findOne({
-            _id: this.metaDocId,
-        })) as MetaDocument | null;
-        debug(`[DEBUG] getChangeStreamResumeToken loaded state (${this.metaDocId}): `, JSON.stringify(state, null, 2));
+    /** Returns null when the run was stopped meanwhile. */
+    private async getStartPosition(run: PlannerRun): Promise<{ options: Document; isSaved: boolean } | null> {
+        const metaDoc = (await this.globalsCollection.findOne({ _id: this.metaDocId })) as MetaDocument | null;
+        if (run.stopped) return null;
+        const { startOperationTime, resumeToken } = metaDoc?.streamState ?? {};
+        debug(`[Scheduler ${this.instanceId}] Saved position: `, { startOperationTime, resumeToken });
 
-        const token = state?.streamState?.resumeToken;
-        debug(`[DEBUG] Extracted token: `, token);
-        return token ?? undefined;
+        // When both exist, the token was saved by a version that does not know the start time, and did not read from it.
+        if (startOperationTime) return { options: { startAtOperationTime: startOperationTime }, isSaved: true };
+        if (resumeToken) return { options: { resumeAfter: resumeToken }, isSaved: true };
+
+        const { operationTime } = await getMongoClient().db().command({ hello: 1 });
+        if (run.stopped) return null;
+        if (!operationTime) {
+            this.onInfo({
+                message: `Could not fetch operationTime. Starting standard watch.`,
+                code: CODE_REACTIVE_TASK_PLANNER_STARTED,
+            });
+            return { options: {}, isSaved: false };
+        }
+
+        this.onInfo({
+            message: `No token found. Starting from operationTime: ${operationTime}`,
+            code: CODE_REACTIVE_TASK_PLANNER_STARTED,
+            operationTime,
+        });
+        // Stored before the scan, so that a crash cannot lose the changes that follow it. An earlier
+        // scan or its checkpoint does not count: without a position, the changes made since are unknown.
+        await this.globalsCollection.updateOne(
+            { _id: this.metaDocId },
+            { $set: { 'streamState.startOperationTime': operationTime }, $unset: { reconciliation: '', reconciliationState: '' } },
+            { upsert: true },
+        );
+        return { options: { startAtOperationTime: operationTime }, isSaved: false };
     }
 
     private enqueueTaskChange(change: FilteredChangeStreamDocument): void {
@@ -678,20 +683,22 @@ export class ReactiveTaskPlanner {
 
         const run = this.currentRun;
         try {
-            this.onError(new Error(`Critical error: Oplog history lost (ChangeStreamHistoryLost). Resetting Resume Token. Original error: ${error.message}`));
+            if (!this.reportedFailureCauses.has(HISTORY_LOST)) {
+                this.reportedFailureCauses.add(HISTORY_LOST);
+                this.onError(
+                    new Error(`Critical error: Oplog history lost (ChangeStreamHistoryLost). Resetting Resume Token. Original error: ${error.message}`),
+                );
+            }
 
             // Before the reset: the last flush saves a token, and a running scan saves its checkpoint.
             await this.stopChangeStream();
             await this.scan;
             if (run.stopped) return;
 
-            // Also clear the in-progress reconciliation checkpoint: a stale
-            // `reconciliationState` would make the recovery reconcile resume
-            // from `_id > lastId` and skip documents changed during the oplog
-            // gap. Oplog loss must trigger a complete rescan.
+            // Opening a stream without a position also starts a complete scan.
             await this.globalsCollection.updateOne(
                 { _id: this.metaDocId },
-                { $unset: { 'streamState.resumeToken': '', reconciliation: '', reconciliationState: '' } },
+                { $unset: { 'streamState.resumeToken': '', 'streamState.startOperationTime': '' } },
             );
 
             this.onInfo({
