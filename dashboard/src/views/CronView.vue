@@ -2,7 +2,7 @@
 import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
-import { refreshState, formatDateTime } from '../store'
+import { refreshState, refreshAll, formatDateTime } from '../store'
 import { useLoader } from '../useLoader'
 import type { CronTaskRecord } from '@shared/types'
 import LiveTimeAgo from '../components/LiveTimeAgo.vue'
@@ -82,7 +82,7 @@ watch([() => route.name, () => route.query.filter], () => {
 async function triggerTask(id: string) {
   try {
     await api.cron.trigger({ taskId: id })
-    loadData()
+    refreshAll()
   } catch (err) {
     console.error(err)
     alert(`Failed to trigger task: ${(err as Error).message}`)

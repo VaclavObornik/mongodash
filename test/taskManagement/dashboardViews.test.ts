@@ -75,6 +75,22 @@ interface SentRequest {
 
     afterEach(() => dashboard.unmount());
 
+    it('refreshes the sidebar and the table after a cron task is triggered', async () => {
+        let status = 'idle';
+        answer = ({ method, path }) => {
+            if (method === 'POST') status = 'scheduled';
+            const tasks = [{ _id: 'nightly', id: 'nightly', status }];
+            return path === '/info' ? { ...emptyInfo, cronTasks: tasks } : { items: tasks, total: 1 };
+        };
+        await open('/cron');
+        await cron().triggerTask('nightly');
+        await settled();
+        expect(lastSent('POST', '/cron/trigger').body).toEqual({ taskId: 'nightly' });
+        expect(cron().items.value).toMatchObject([{ status: 'scheduled' }]);
+        expect(dashboard.store.refreshState.cronTasks.value).toMatchObject([{ status: 'scheduled' }]);
+        expect(alert).not.toHaveBeenCalled();
+    });
+
     it('says why a cron task was not triggered', async () => {
         await open('/cron');
         answer = () => Promise.reject(new Error('No task with id "gone" is registered.'));

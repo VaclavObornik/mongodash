@@ -246,6 +246,7 @@ describe('retry of reactive tasks from the dashboard', () => {
     (canMountDashboard ? describe : describe.skip)('view', () => {
         let view: any;
         let unmount: () => void;
+        let store: any;
         let pendingRequests: number;
         let retryBodies: unknown[];
         let retryResponse: Response | undefined;
@@ -277,12 +278,15 @@ describe('retry of reactive tasks from the dashboard', () => {
                 },
             });
             unmount = dashboard.unmount;
+            store = dashboard.store;
             await waitUntil(() => dashboard.views['ReactiveView.vue'], { intervalMs: 5 });
             view = dashboard.views['ReactiveView.vue'];
             await settled();
         };
 
         const settled = () => waitUntil(() => pendingRequests === 0 && !view.loading.value, { intervalMs: 5 });
+
+        const sidebarCount = (name: string) => store.refreshState.reactiveTasks.value.reduce((sum: number, task: any) => sum + task.stats[name], 0);
 
         const confirm = async () => {
             await view.confirmRetryTasks();
@@ -314,6 +318,8 @@ describe('retry of reactive tasks from the dashboard', () => {
             await confirm();
             expect(retryBodies).toEqual([request]);
             expect(await retried()).toEqual(shown);
+            expect(sidebarCount('pending')).toBe(count);
+            expect(view.stats.value.statuses).toEqual(expect.arrayContaining([{ _id: 'pending', count }]));
             expect(alert.mock.calls).toEqual([[`Retry triggered for ${count} tasks`]]);
         });
 
@@ -350,6 +356,8 @@ describe('retry of reactive tasks from the dashboard', () => {
             await settled();
             expect(retryBodies).toEqual([{ task, _id }]);
             expect(await retried()).toEqual(['charge/p1']);
+            expect(sidebarCount('pending')).toBe(1);
+            expect(sidebarCount('failed')).toBe(2);
             expect(alert).not.toHaveBeenCalled();
 
             await view.retrySingle('unregistered', _id);
