@@ -57,6 +57,9 @@ const RESUME_POINT_LOST_CODES: unknown[] = [280, 286];
 /** The driver resumes an interrupted stream at once and without a limit. After this many tries the planner restarts, which is paced. */
 const MAX_CLOSES_IN_A_ROW = 10;
 
+/** So many full batches may wait for the running flush. Then the planner stops reading, which keeps the memory bounded. */
+const MAX_WAITING_BATCHES = 10;
+
 /** One start() of the planner. Late steps check their own run, so that they do not touch a newer one. */
 type PlannerRun = { stopped: boolean };
 
@@ -307,6 +310,9 @@ export class ReactiveTaskPlanner {
                 if (this.changeStream !== stream) return;
                 onWorking();
                 this.enqueueTaskChange(change);
+                if (this.taskBatch.size >= MAX_WAITING_BATCHES * this.internalOptions.batchSize) {
+                    await this.runningFlush;
+                }
             }
         } catch (error) {
             if (this.changeStream !== stream) return;
@@ -413,7 +419,7 @@ export class ReactiveTaskPlanner {
         return token ?? undefined;
     }
 
-    private async enqueueTaskChange(change: FilteredChangeStreamDocument): Promise<void> {
+    private enqueueTaskChange(change: FilteredChangeStreamDocument): void {
         if (debug.enabled) {
             debug(`[Scheduler ${this.instanceId}] Change detected: `, JSON.stringify(change, null, 2));
         }
@@ -435,7 +441,7 @@ export class ReactiveTaskPlanner {
 
         // Immediate flush if batch size reached
         if (this.taskBatch.size >= this.internalOptions.batchSize) {
-            await this.flushTaskBatch();
+            this.flushTaskBatch();
             return;
         }
 
@@ -450,7 +456,7 @@ export class ReactiveTaskPlanner {
 
             if (elapsedSinceFirst >= this.internalOptions.batchIntervalMs) {
                 // Max wait reached
-                await this.flushTaskBatch();
+                this.flushTaskBatch();
             } else {
                 // Reset sliding window timer
                 if (this.batchFlushTimer) {
@@ -461,7 +467,8 @@ export class ReactiveTaskPlanner {
         }
     }
 
-    private flushChain: Promise<void> = Promise.resolve();
+    private runningFlush: Promise<void> = Promise.resolve();
+    private queuedFlush: Promise<void> | null = null;
 
     /**
      * Serialize flushes. Two flushes can otherwise overlap (the sliding-window
@@ -471,15 +478,16 @@ export class ReactiveTaskPlanner {
      * true while a flush is still writing - and a heartbeat landing there would
      * save a resume token past events that flush has not durably planned,
      * losing them if it later fails.
+     *
+     * One queued flush is enough: it takes everything that is in the batch when it starts.
      */
     private flushTaskBatch(): Promise<void> {
-        const next = this.flushChain.then(
-            () => this.flushTaskBatchInner(),
-            () => this.flushTaskBatchInner(),
-        );
-        // Keep the chain from rejecting so a failed flush cannot break the tail.
-        this.flushChain = next.catch(() => undefined);
-        return next;
+        this.queuedFlush ??= this.runningFlush.then(() => {
+            this.queuedFlush = null;
+            this.runningFlush = this.flushTaskBatchInner().catch((error) => this.onError(error as Error));
+            return this.runningFlush;
+        });
+        return this.queuedFlush;
     }
 
     private async flushTaskBatchInner(): Promise<void> {
