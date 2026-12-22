@@ -141,6 +141,23 @@ describe('cronTasks - behavior', () => {
         return () => (call < dates.length ? dates[call++] : distantFuture());
     }
 
+    async function getRunOrderOfWaitingTasks(specs: { name: string; dueForMs?: number; runImmediately?: boolean }[]): Promise<string[]> {
+        const order: string[] = [];
+        stopCronTasks();
+
+        const tasks = specs.map(({ name }) => makeTask(() => order.push(name)));
+        for (const [i, { dueForMs, runImmediately = false }] of specs.entries()) {
+            const { taskId, handler } = tasks[i];
+            await cronTask(taskId, distantFuture, handler);
+            const runSince = dueForMs === undefined ? distantFuture() : new Date(Date.now() - dueForMs);
+            await collection.updateOne({ _id: taskId }, { $set: { runSince, runImmediately } });
+        }
+
+        startCronTasks();
+        await Promise.all(tasks.map((task) => task.waitForNextRun()));
+        return order;
+    }
+
     describe('registration', () => {
         it('runs a registered task automatically', async () => {
             const { taskId, handler, waitForNextRun } = makeTask();
@@ -221,9 +238,10 @@ describe('cronTasks - behavior', () => {
             await first.waitForNextRun();
             await second!.waitForNextRun();
 
+            const idlePollMs = 5000;
             const gap = second!.callTimes[0].startedAt.getTime() - first.callTimes[0].finishedAt.getTime();
             assert(gap >= 0, `second must start after first finished (gap: ${gap}ms)`);
-            assert(gap < 500, `second must not wait too long (gap: ${gap}ms)`);
+            assert(gap < idlePollMs / 2, `second must not wait for the idle poll (gap: ${gap}ms)`);
         });
 
         it.each(times(3, String))('a newly registered task starts promptly when idle [%i]', async () => {
@@ -249,26 +267,15 @@ describe('cronTasks - behavior', () => {
         // The preferred public way to set runImmediately is scheduleCronTaskImmediately(),
         // which both flips the flag and wakes the scheduler. The raw-flag flow
         // (another process writes runImmediately:true directly to the DB) is
-        // exercised by the precedence test below via a sibling task that wakes
-        // the loop.
+        // exercised by the precedence test below.
         it('runImmediately tasks take precedence over runSince-scheduled ones', async () => {
-            const immediate = makeTask();
-            const scheduledEarly = makeTask();
-            const scheduledLate = makeTask();
+            const order = await getRunOrderOfWaitingTasks([
+                { name: 'late', dueForMs: 1000 },
+                { name: 'immediate', runImmediately: true },
+                { name: 'early', dueForMs: 2000 },
+            ]);
 
-            const allRan = Promise.all([immediate.waitForNextRun(3000), scheduledEarly.waitForNextRun(3000), scheduledLate.waitForNextRun(3000)]);
-
-            // Early's delay must outlast the rest of this setup, or early is legitimately due first.
-            await cronTask(scheduledEarly.taskId, runOnceIn(500), scheduledEarly.handler);
-            await cronTask(immediate.taskId, distantFuture, immediate.handler);
-            await cronTask(scheduledLate.taskId, runOnceIn(800), scheduledLate.handler);
-
-            await collection.updateOne({ _id: immediate.taskId }, { $set: { runImmediately: true } });
-
-            await allRan;
-
-            assert(immediate.callTimes[0].startedAt < scheduledEarly.callTimes[0].startedAt, 'immediate ran before early');
-            assert(scheduledEarly.callTimes[0].startedAt < scheduledLate.callTimes[0].startedAt, 'early ran before late');
+            assert.deepStrictEqual(order, ['immediate', 'early', 'late']);
         });
     });
 
@@ -291,7 +298,7 @@ describe('cronTasks - behavior', () => {
 
             await cronTask(taskId, scheduleAt(...dates), handler);
             await waitUntil(() => callTimes.length >= dates.length, { timeoutMs: 5000, message: 'all runs executed' });
-            await wait(100); // allow last run's DB write to land
+            await waitUntil(async () => (await getDocument(taskId)).lockedTill === null, { message: 'the last run is recorded' });
 
             const doc = await getDocument(taskId);
             assert.strictEqual(doc.runLog.length, 5, 'runLog keeps only last 5 entries');
@@ -306,18 +313,13 @@ describe('cronTasks - behavior', () => {
         });
 
         it('prefers tasks with earlier runSince', async () => {
-            const early = makeTask();
-            const mid = makeTask();
-            const late = makeTask();
-            const allRan = Promise.all([early.waitForNextRun(3000), mid.waitForNextRun(3000), late.waitForNextRun(3000)]);
+            const order = await getRunOrderOfWaitingTasks([
+                { name: 'mid', dueForMs: 2000 },
+                { name: 'early', dueForMs: 3000 },
+                { name: 'late', dueForMs: 1000 },
+            ]);
 
-            await cronTask(mid.taskId, runOnceIn(300), mid.handler);
-            await cronTask(early.taskId, runOnceIn(100), early.handler);
-            await cronTask(late.taskId, runOnceIn(500), late.handler);
-
-            await allRan;
-            assert(early.callTimes[0].startedAt < mid.callTimes[0].startedAt, 'early before mid');
-            assert(mid.callTimes[0].startedAt < late.callTimes[0].startedAt, 'mid before late');
+            assert.deepStrictEqual(order, ['early', 'mid', 'late']);
         });
 
         it('locks a processed task for a reasonable duration (~5 minutes)', async () => {
@@ -583,7 +585,7 @@ describe('cronTasks - behavior', () => {
 
                 await instance.mongodash.cronTask(taskId, () => (call < dates.length ? dates[call++] : new Date(Date.now() + DISTANT_FUTURE_MS)), handler);
                 await waitUntil(() => handler.callCount >= dates.length, { timeoutMs: 5000, message: 'all scheduled runs completed' });
-                await wait(100); // allow last 'scheduled' event to land
+                await waitUntil(() => events.filter((e) => e.code === 'cronTaskScheduled').length >= dates.length, { message: 'all runs rescheduled' });
 
                 // Each of the 3 runs must carry a distinct correlation id,
                 // and the handler event for a run shares that id with the

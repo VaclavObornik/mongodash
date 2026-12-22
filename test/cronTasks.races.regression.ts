@@ -112,6 +112,7 @@ describe('cronTasks - regressions / internal invariants', () => {
                 isEqual(paths(update), ['$set.runSince', '$set.lockedTill', '$set["runLog.0.error"]', '$set["runLog.0.finishedAt"]']),
             ),
         );
+        finishTaskStub.wrappedMethod = updateOneStub.wrappedMethod;
 
         // @ts-ignore
         returnTaskStub = updateOneStub.withArgs(sinon.match.any, sinon.match(matches({ $pop: { runLog: -1 } })));
@@ -190,6 +191,27 @@ describe('cronTasks - regressions / internal invariants', () => {
         debug('WAITING');
         await sandbox.clock.nextAsync();
         await wait(100);
+    }
+
+    function isFinished(taskId: string) {
+        return finishTaskStub.calledWith(sinon.match({ _id: taskId }));
+    }
+
+    function createQueryAwareTick() {
+        // The fake clock must not run ahead of real DB round-trips, or a slow query reads as a stale lock.
+        const inFlight = new Set<Promise<unknown>>();
+        for (const stub of [prolongLockStub, finishTaskStub, findNextTaskStub, findNextRunSinceStub]) {
+            stub.callsFake((...args: unknown[]) => {
+                const promise: Promise<unknown> = stub.wrappedMethod.apply(collection, args);
+                inFlight.add(promise);
+                promise.finally(() => inFlight.delete(promise)).catch(noop);
+                return promise;
+            });
+        }
+        return async (ms: number) => {
+            await Promise.allSettled(inFlight);
+            await sandbox.clock.tickAsync(ms);
+        };
     }
 
     /**
@@ -334,19 +356,9 @@ describe('cronTasks - regressions / internal invariants', () => {
      */
     it('prolongs the lock while a handler runs longer than lockTaskTime', async () => {
         const lockTimes: { at: Date; lockedTill: Date }[] = [];
+        const tick = createQueryAwareTick();
 
-        // The fake clock must not run ahead of real DB round-trips, or a slow query reads as a stale lock.
-        const inFlight = new Set<Promise<unknown>>();
-        for (const stub of [prolongLockStub, findNextTaskStub, findNextRunSinceStub]) {
-            stub.callsFake((...args: unknown[]) => {
-                const promise: Promise<unknown> = stub.wrappedMethod.apply(collection, args);
-                inFlight.add(promise);
-                promise.finally(() => inFlight.delete(promise)).catch(noop);
-                return promise;
-            });
-        }
-
-        const { taskId, task, getDocument, callTimes } = getTestingTask(async () => {
+        const { taskId, task, getDocument } = getTestingTask(async () => {
             const taskStart = new Date();
             while (Date.now() - taskStart.getTime() < 2 * lockTaskTime) {
                 const { lockedTill } = await getDocument();
@@ -362,9 +374,8 @@ describe('cronTasks - regressions / internal invariants', () => {
         await cronTask(task3.taskId, getRunOnceInterval(), task3.task);
         prolongLockStub.resetHistory();
 
-        while (callTimes.length === 0) {
-            await Promise.allSettled(inFlight);
-            await sandbox.clock.tickAsync(100);
+        while (![taskId, task2.taskId, task3.taskId].every(isFinished)) {
+            await tick(100);
         }
 
         assert(prolongLockStub.callCount > 0, 'prolongLock must fire during a long-running handler');
@@ -397,15 +408,12 @@ describe('cronTasks - regressions / internal invariants', () => {
 
         await cronTask(taskId, getRunOnceInterval(), task);
 
-        while (!finishTaskStub.called) {
+        while (!isFinished(taskId)) {
             await triggerNextRound();
         }
 
         prolongLockStub.resetHistory();
-        for (let i = 10; i >= 0; i--) {
-            sandbox.clock.next();
-            await wait(50);
-        }
+        await sandbox.clock.tickAsync(lockTaskTime);
         assert(prolongLockStub.notCalled, 'no prolong after handler finish');
     });
 
@@ -460,6 +468,17 @@ describe('cronTasks - regressions / internal invariants', () => {
         const task2 = getTestingTask(); // extra tasks so matchers on the revert are not trivial
         const task3 = getTestingTask();
 
+        let shouldCancel = false;
+        const lockedDocuments: TaskDocument[] = [];
+        findNextTaskStub.callsFake(async (...args) => {
+            const result = await findNextTaskStub.wrappedMethod.apply(collection, args);
+            if (shouldCancel && result.value?._id === task1.taskId) {
+                lockedDocuments.push(await task1.getDocument());
+                stopCronTasks(); // cancel right before the returned task is processed
+            }
+            return result;
+        });
+
         const firstRunPromise = task1.waitForNextRun();
 
         await cronTask(task2.taskId, distantFutureInterval, task2.task);
@@ -468,28 +487,24 @@ describe('cronTasks - regressions / internal invariants', () => {
 
         assert.strictEqual((await task1.getDocument()).runImmediately, false);
 
+        const waitForUnlock = () => waitUntil(async () => (await task1.getDocument()).lockedTill === null, { timeoutMs: 3000, message: 'task1 is locked' });
+
         await firstRunPromise;
-        await wait(100);
+        await waitForUnlock();
         const originalDocument = await task1.getDocument();
 
-        const documentDuringProcessingPromise = new Promise<TaskDocument>((resolve) => {
-            onNextCall(findNextTaskStub).callsFake(async function (...args) {
-                const document = await findNextTaskStub.wrappedMethod.call(collection, ...args);
-                resolve(await task1.getDocument());
-                stopCronTasks(); // cancel right before the returned task is processed
-                return document;
-            });
-        });
-
+        shouldCancel = true;
         await task1.setRunImmediately();
 
-        await triggerNextRound();
-        const documentBeforeProcessing = await documentDuringProcessingPromise;
+        while (lockedDocuments.length === 0) {
+            await triggerNextRound();
+        }
+        const [documentBeforeProcessing] = lockedDocuments;
         assert.strictEqual(documentBeforeProcessing.runLog.length, 2);
         assert(documentBeforeProcessing.runLog[0].startedAt);
         assert(!documentBeforeProcessing.runLog[0].finishedAt);
 
-        await wait(100);
+        await waitForUnlock();
         const documentAfterCancellation = await task1.getDocument();
         assert.deepStrictEqual(documentAfterCancellation, { ...originalDocument, runImmediately: true });
         assert.strictEqual(task1.callTimes.length, 1, 'task must not run a second time');
@@ -579,6 +594,7 @@ describe('cronTasks - regressions / internal invariants', () => {
         /** Race regression: failure of a single prolongLock query must not tear down the long-running handler's lock loop. */
         it('prolongLock failure is reported via onError but loop continues', async () => {
             const someMongoError = new Error('Some MongoError BBB');
+            const tick = createQueryAwareTick();
 
             const { taskId, task, callTimes } = getTestingTask(async () => {
                 const taskStart = new Date();
@@ -597,7 +613,7 @@ describe('cronTasks - regressions / internal invariants', () => {
             await cronTask(taskId, getRunOnceInterval(), task);
 
             while (callTimes.length === 0) {
-                await sandbox.clock.tickAsync(100);
+                await tick(100);
             }
 
             assert(prolongLockStub.callCount > 2, 'prolong fired multiple times despite one rejection');
