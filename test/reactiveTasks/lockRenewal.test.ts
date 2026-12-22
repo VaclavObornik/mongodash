@@ -1,5 +1,4 @@
-import { waitUntil } from '../../src/testing';
-import { createReusableWaitableStub, getNewInstance, wait } from '../testHelpers';
+import { getNewInstance, waitUntil } from '../testHelpers';
 
 describe('Reactive Task - Lock Renewal', () => {
     let instance: ReturnType<typeof getNewInstance>;
@@ -12,8 +11,8 @@ describe('Reactive Task - Lock Renewal', () => {
         });
         await instance.initInstance({
             globalsCollection: '_mongodash_lock_test',
-            visibilityTimeoutMs: 200, // Very short lock
-        } as any);
+            visibilityTimeoutMs: 3000, // Renewed every 600ms, but a slow renewal must not let the lock expire
+        });
     });
 
     afterEach(async () => {
@@ -21,19 +20,19 @@ describe('Reactive Task - Lock Renewal', () => {
     });
 
     it('should prolong the lock by updating nextRunAt on the task document', async () => {
-        // Lock prolong happens at lockTime / 5 = 40ms.
-        // Handler should run for > 200ms.
-
-        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (_ctx: any) => {
-            // Task runs for 500ms
-            await wait(500);
-        });
+        let inHandler = false;
+        let releaseHandler!: () => void;
+        const handlerGate = new Promise<void>((resolve) => (releaseHandler = resolve));
 
         const collectionName = 'lock_renewal_test';
         await instance.mongodash.reactiveTask({
             task: 'lock_task',
             collection: collectionName,
-            handler: handler,
+            debounce: 0,
+            handler: async () => {
+                inHandler = true;
+                await handlerGate;
+            },
         });
 
         const collection = instance.mongodash.getCollection(collectionName);
@@ -41,43 +40,22 @@ describe('Reactive Task - Lock Renewal', () => {
 
         await instance.mongodash.startReactiveTasks();
 
-        // Must exceed the default 1000ms debounce before the first run.
-        await waitForNextCall(10000);
+        try {
+            await waitUntil(() => inHandler, { message: 'the handler started' });
 
-        const tasksCol = instance.mongodash.getCollection(`${collectionName}_tasks`);
+            const tasksCol = instance.mongodash.getCollection(`${collectionName}_tasks`);
+            const claimed = (await tasksCol.findOne({ sourceDocId: 'doc1' }))!;
 
-        // Poll checking nextRunAt
-        let initialTask = await tasksCol.findOne({ sourceDocId: 'doc1' as any });
-        // It might be difficult to catch the "exact" moment, but we can check if it INCREASES.
-        expect(initialTask).toBeDefined();
-        const startNextRunAt = initialTask!.nextRunAt!.getTime();
+            const renewed = await waitUntil(() => tasksCol.findOne({ sourceDocId: 'doc1', nextRunAt: { $gt: claimed.nextRunAt } }), {
+                timeoutMs: 10000,
+                message: 'nextRunAt moved forward',
+            });
 
-        // Renewal fires every visibilityTimeoutMs/5 (40ms here). Poll for the
-        // lock to move rather than sleeping a fixed 150ms and hoping a renewal
-        // landed - on a loaded runner it may not have, which is what made this
-        // test intermittently fail.
-        await waitUntil(
-            async () => {
-                const doc = await tasksCol.findOne({ sourceDocId: 'doc1' as any });
-                return (doc?.nextRunAt?.getTime() ?? 0) > startNextRunAt;
-            },
-            { timeoutMs: 10000, pollIntervalMs: 20 },
-        );
-
-        const updatedTask = await tasksCol.findOne({ sourceDocId: 'doc1' as any });
-        const currentNextRunAt = updatedTask!.nextRunAt!.getTime();
-
-        // VERIFY: The lock (nextRunAt) should have moved forward
-        expect(currentNextRunAt).toBeGreaterThan(startNextRunAt);
-
-        // Also, explicitly check that lockExpiresAt (legacy) is NOT there or disregarded
-        // The current implementation ADDS lockExpiresAt! We want to ensure nextRunAt is the one moving.
-        // Current buggy implementation: Updates lockExpiresAt, ignores nextRunAt.
-        // So nextRunAt will be INITIAL value.
-        // Failed expectation: currentNextRunAt > startNextRunAt
-        // Explicit timeout: startReactiveTasks() (leader election + planner start
-        // + reconcile) plus the 500ms handler and the polls above can exceed
-        // Jest's 5s default on a loaded CI runner - the cause of this test's
-        // long-standing intermittent failures.
+            // The same claim, so it was a renewal and not another worker taking over an expired lock.
+            expect(renewed.startedAt).toEqual(claimed.startedAt);
+            expect(renewed.attempts).toBe(1);
+        } finally {
+            releaseHandler();
+        }
     }, 30000);
 });
