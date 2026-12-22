@@ -4,6 +4,7 @@ import { isEqual, times } from 'lodash';
 import { Document } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { getNewInstance, wait, waitUntil } from './testHelpers';
+import { getLaterClock } from './testHelpersClock';
 
 const debug = _debug('mongodash:withLockTests');
 
@@ -88,12 +89,12 @@ describe('withLock', () => {
 
         try {
             const collection = getCollection('locks');
-            const replaceOne = collection.replaceOne.bind(collection);
+            const findOneAndUpdate = collection.findOneAndUpdate.bind(collection);
             let slowestAttempt = 0;
-            sandbox.stub(collection, 'replaceOne').callsFake(async (...args) => {
+            sandbox.stub(collection, 'findOneAndUpdate').callsFake(async (...args: Parameters<typeof findOneAndUpdate>) => {
                 const attemptStart = Date.now();
                 try {
-                    return await replaceOne(...args);
+                    return await findOneAndUpdate(...args);
                 } finally {
                     slowestAttempt = Math.max(slowestAttempt, Date.now() - attemptStart);
                 }
@@ -192,7 +193,7 @@ describe('withLock', () => {
         const start = Date.now();
         await withLock(key, async () => {
             const doc = await collection.findOne({ _id: `${key}` });
-            assert(doc![expirationKey] <= new Date(Date.now() + defaultExpiration), 'expiration is too long');
+            assert(doc![expirationKey].getTime() <= (await getLaterClock(instance.mongodash)) + defaultExpiration, 'expiration is too long');
             assert(doc![expirationKey] >= new Date(start + defaultExpiration), 'expiration is too short');
 
             const expectedIndex = { name: 'expiresAtIndex', key: { [expirationKey]: 1 }, expireAfterSeconds: 0 };

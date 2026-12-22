@@ -72,8 +72,9 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    `onLockLost`. Worker passes `taskRecord.nextRunAt`; CAS detects
    another worker stealing the visibility lock. Cron passes `ownerFilter`
    instead (invariant 8). **Without these options the default behavior is
-   unchanged** — withLock passes none and gets the legacy
-   unconditional-update semantics.
+   unchanged** — withLock passes none of them and gets the legacy
+   unconditional-update semantics. Every mode also writes the server time
+   (invariant 10); CAS still compares the plain field.
 
 4. **`finalizeTask` CAS on `startedAt`** — returns `boolean` (`matchedCount > 0`).
    The worker treats `false` as a silent lock loss: bumps
@@ -116,6 +117,19 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    to the instance. Run ids grow: a newer run takes the lock of an older run
    of the same instance at once, never the other way round. So the election
    write of a stopped run may land at any time without harm to a newer run.
+
+10. **The server clock decides when a lock expires.** Use
+    `src/lockExpiration.ts` to write or compare a lock expiration
+    (`locks.expiresAt`, `lock.expiresAt`, `lockedTill`, `nextRunAt` of a task
+    that is being processed), never `new Date()`. The plain field keeps the
+    client clock, because 2.10.5 and older write and compare only that one.
+    `<field>ByServer: { value, serverTime }` next to it holds the server time.
+    It counts only while `value` equals the plain field, so a lock taken by an
+    old instance falls back to the old rule, and any pair with an old instance
+    behaves like two old ones. `expiresAt` of `withLock` is also never in the
+    past of the server, because its TTL index would delete a held lock.
+    Due times (`runSince`, `nextRunAt` of a waiting task) stay on the client
+    clock: a wrong clock there only shifts the start.
 
 ## Public API surface
 

@@ -1,9 +1,10 @@
-import { Collection, Filter, ObjectId, UpdateFilter } from 'mongodb';
+import { Collection, Filter, ObjectId } from 'mongodb';
+import { lockExpirationFields, LockExpirationOptions } from './lockExpiration';
 import { onError } from './OnError';
 
 type StopContinuousLock = () => Promise<void>;
 
-export interface CreateContinuousLockOptions<DocumentType> {
+export interface CreateContinuousLockOptions<DocumentType> extends LockExpirationOptions {
     /**
      * Initial value of the lock property written by whoever acquired the lock.
      * When provided, every renewal becomes a compare-and-swap: the update only
@@ -47,16 +48,14 @@ export function createContinuousLock<DocumentType extends { _id: string | Object
             lastProlongPromise = (async () => {
                 try {
                     if (!taskInProgress) return;
-                    const newValue = new Date(Date.now() + lockTime);
+                    const newFields = lockExpirationFields(lockProperty as string, lockTime, options);
                     const filter = {
                         ...options?.ownerFilter,
                         _id: documentId,
                         ...(casEnabled && { [lockProperty]: expectedValue }),
                     } as Filter<DocumentType>;
 
-                    const result = await collection.updateOne(filter, {
-                        $set: { [lockProperty]: newValue },
-                    } as UpdateFilter<DocumentType>);
+                    const result = await collection.updateOne(filter, [{ $set: newFields }]);
 
                     if ((casEnabled || options?.ownerFilter) && result.matchedCount === 0) {
                         taskInProgress = false;
@@ -70,7 +69,7 @@ export function createContinuousLock<DocumentType extends { _id: string | Object
                         }
                         return;
                     }
-                    expectedValue = newValue;
+                    expectedValue = newFields[lockProperty as string];
                 } catch (err) {
                     onError(err as Error);
                 } finally {

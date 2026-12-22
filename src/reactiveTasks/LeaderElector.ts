@@ -1,6 +1,7 @@
 import * as _debug from 'debug';
 import { ModifyResult, ObjectId } from 'mongodb';
 import { GlobalsCollection } from '../globalsCollection';
+import { isLockExpired, lockExpirationFields } from '../lockExpiration';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { CODE_REACTIVE_TASK_LEADER_LOCK_LOST, isClientClosedError, MetaDocument, REACTIVE_TASK_META_DOC_ID } from './ReactiveTaskTypes';
@@ -128,9 +129,6 @@ export class LeaderElector {
     }
 
     private async tryAcquireLock(): Promise<void> {
-        const now = new Date();
-        const expiresAt = new Date(now.getTime() + this.options.lockTtlMs);
-
         try {
             debug(`[Scheduler ${this.instanceId}] Trying to acquire lock on ${this.metaDocId} in ${this.globalsCollection.collectionName}`);
 
@@ -141,13 +139,13 @@ export class LeaderElector {
                             $cond: {
                                 if: {
                                     $or: [
-                                        { $lt: ['$lock.expiresAt', now] },
+                                        isLockExpired('lock.expiresAt'),
                                         { $eq: ['$lock.expiresAt', null] },
                                         { $eq: ['$lock', null] },
                                         { $and: [{ $eq: ['$lock.instanceId', this.instanceId] }, { $lte: ['$lock.runId', this.runId] }] },
                                     ],
                                 },
-                                then: { expiresAt, instanceId: this.instanceId, runId: this.runId },
+                                then: { ...lockExpirationFields('expiresAt', this.options.lockTtlMs), instanceId: this.instanceId, runId: this.runId },
                                 else: '$lock',
                             },
                         },

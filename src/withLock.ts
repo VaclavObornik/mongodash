@@ -4,6 +4,8 @@
 import { Collection, MongoError, ObjectId } from 'mongodb';
 import { createContinuousLock } from './createContinuousLock';
 import { getCollection } from './getCollection';
+import { isLockExpired, lockExpirationFields } from './lockExpiration';
+import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult } from './mongoCompatibility';
 import { onError } from './OnError';
 
 // const debug = _debug('mongodash:withLock');
@@ -88,11 +90,17 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
     let lastAcquireDuration = 0;
     const acquireLock = async () => {
         // debug('acquireLock called');
-        const now = new Date();
+        const start = Date.now();
+        let lock: LockDocument | null | undefined;
         try {
-            const matcher = { _id: stringKey, [expirationKey]: { $lte: now } };
-            const doc = { lockId, [expirationKey]: new Date(now.getTime() + expireIn) };
-            await collection.replaceOne(matcher, doc, { upsert: true });
+            // $expr is not allowed in the filter of an upsert, so the update itself keeps a lock that is still valid.
+            const newLock = { _id: '$_id', lockId, ...lockExpirationFields(expirationKey, expireIn, { ttlIndexed: true }) };
+            const result = await collection.findOneAndUpdate(
+                { _id: stringKey },
+                [{ $replaceWith: { $cond: [isLockExpired(expirationKey), newLock, '$$ROOT'] } }],
+                { upsert: true, returnDocument: 'after', includeResultMetadata: true } as CompatibleFindOneAndUpdateOptions,
+            );
+            lock = (result as unknown as CompatibleModifyResult<LockDocument>).value;
         } catch (err) {
             if ([11000, 11001].includes(<number>(err as MongoError).code)) {
                 throw new LockAlreadyAcquiredError(key);
@@ -100,8 +108,11 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
             await releaseLock().catch(onError); // the lock could be possible acquired
             throw err;
         } finally {
-            lastAcquireDuration = Date.now() - now.getTime();
+            lastAcquireDuration = Date.now() - start;
             // debug(`lastAcquireDuration: ${lastAcquireDuration}`);
+        }
+        if (!lock || !lockId.equals(lock.lockId)) {
+            throw new LockAlreadyAcquiredError(key);
         }
     };
 
@@ -134,7 +145,7 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
         }
     }
 
-    const stopContinuousLock = createContinuousLock(collection, stringKey, expirationKey, expireIn);
+    const stopContinuousLock = createContinuousLock(collection, stringKey, expirationKey, expireIn, { ttlIndexed: true });
 
     try {
         return await callback();
