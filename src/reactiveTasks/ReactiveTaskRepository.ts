@@ -141,7 +141,8 @@ export class ReactiveTaskRepository<T extends Document> {
     ): Promise<boolean> {
         const isError = !!error;
         const errorMessage = error?.message || 'Unknown error';
-        const lastError = isError ? errorMessage : null;
+        // A message may start with "$", which means a field path in the update below.
+        const lastError = { $literal: isError ? errorMessage : null };
 
         // Determine First Error At
         let firstErrorAt = taskRecord.firstErrorAt;
@@ -243,7 +244,7 @@ export class ReactiveTaskRepository<T extends Document> {
                         executionHistory: {
                             $slice: [
                                 {
-                                    $concatArrays: [{ $ifNull: ['$executionHistory', []] }, [historyEntry]],
+                                    $concatArrays: [{ $ifNull: ['$executionHistory', []] }, [{ $literal: historyEntry }]],
                                 },
                                 -executionHistoryLimit, // Keep last N
                             ],
