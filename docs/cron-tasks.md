@@ -31,7 +31,7 @@ That's it! Now the task will run every 5 minutes and 20 seconds!
 
 -   **The interval counts from the end of a run.** A task with the interval `5m` that takes 2 minutes starts every 7 minutes. Use a [CRON expression](#valid-values-for-interval-argument) if you need fixed times.
 -   **The first run** of a new task comes after the first interval, not right after the registration.
--   **The time of the next run is stored in the database.** When you deploy a new interval, the task still waits for the time that is already stored. The new interval applies after that run. To apply it at once, run the task with [`scheduleCronTaskImmediately`](#schedulecrontaskimmediatelytaskid-promise).
+-   **The time of the next run is stored in the database.** When you deploy a new interval, the task still waits for the time that is already stored. The new interval applies after that run. To apply it at once, run the task with [`scheduleCronTaskImmediately`](#schedulecrontaskimmediately-taskid-promise).
 -   **Missed runs are not repeated one by one.** If no instance was running for a day, an overdue task runs once after the start.
 
 What you can rely on:
@@ -117,7 +117,7 @@ runCronTask('my-task-id');
 ## Do not use the runCronTask method inside a cron task
 
 **Do not use the runCronTask method inside a cron task.**
-It will not work. Use non-blocking [`scheduleCronTaskImmediately`](#schedulecrontaskimmediatelytaskid-promise) instead.
+It will not work. Use non-blocking [`scheduleCronTaskImmediately`](#schedulecrontaskimmediately-taskid-promise) instead.
 
 ## stopCronTasks() => void
 

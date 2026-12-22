@@ -27,7 +27,7 @@ With `resetRetriesOnDataChange: false`, a change of the document does not reset 
 | **`exponential`** | `max` | **Required** | The longest delay (duration string or ms). In JavaScript you can leave it out, and the delay then grows without a limit. |
 | **`exponential`** | `factor` | `2` | Multiplication factor per attempt. |
 | **`series`** | `intervals` | **Required** | Array of fixed delays (e.g., `['1m', '5m', '15m']`). |
-| **`cron`** | `expression` | **Required** | Standard cron string for scheduling retries, for example `'0 * * * *'`. Write it without the `CRON ` prefix that [cron tasks](../cron-tasks.md) need. |
+| **`cron`** | `expression` | **Required** | Standard cron string for scheduling retries, for example `'0 * * * *'`. Write it without the `CRON ` prefix that [cron tasks](../cron-tasks.md) need. In JavaScript you can leave it out, and the task then tries again every minute. |
 
 ### Examples
 

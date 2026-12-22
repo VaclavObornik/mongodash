@@ -58,10 +58,13 @@ const arrayOf = (path: string) => ({ $cond: [{ $isArray: path }, path, []] });
 | `{ n: { $gt: 5 } }`, `$gte` | numbers only | also strings, objects, arrays, booleans and dates | `{ $and: [{ $isNumber: '$n' }, { n: { $gt: 5 } }] }` |
 | `{ at: { $lt: date } }`, `$lte` | dates only | also a **missing** field, `null`, numbers, strings and most other types | `{ at: { $type: 'date', $lt: date } }` |
 | `{ s: { $gt: 'a' } }` and other comparisons of strings | strings only | also other types, as above | `{ s: { $type: 'string', $gt: 'a' } }` |
-| `{ roles: 'admin' }`, where `roles` is an array. The same is true for `$in`, comparisons, regular expressions and `$type`. | when one element matches | only when the **whole array** is equal | `{ $in: ['admin', arrayOf('$roles')] }` |
+| `{ roles: 'admin' }`, where `roles` is an array, and `$in` | when one element matches | only when the **whole array** is equal | `{ $in: ['admin', arrayOf('$roles')] }` |
+| `{ scores: { $gt: 5 } }`, where `scores` is an array, and `$gte` | when one element matches | **every** array, also an empty one | `{ $anyElementTrue: [{ $map: { input: arrayOf('$scores'), as: 'n', in: { $gt: ['$$n', 5] } } }] }` |
+| `{ scores: { $lt: 5 } }`, where `scores` is an array, and `$lte` | when one element matches | **never** | the same with `$lt` |
+| `{ roles: /^a/ }` or `{ roles: { $type: 'string' } }`, where `roles` is an array | when one element matches | **never** | an expression with `$map`, as above |
 | `{ roles: { $ne: 'admin' } }`, where `roles` is an array, and `$nin` | arrays without this element | every array | `{ $not: [{ $in: ['admin', arrayOf('$roles')] }] }` |
 | `{ 'items.sku': 'A' }`, where `items` is an array of objects | when one item matches | **never** | `{ $in: ['A', arrayOf('$items.sku')] }` |
-| `{ 'items.0.sku': 'A' }` | the first item | **never** | `{ $eq: [{ $arrayElemAt: [arrayOf('$items.sku'), 0] }, 'A'] }` |
+| `{ 'items.0.sku': 'A' }` | the first item | **never** | `{ $eq: [{ $let: { vars: { first: { $arrayElemAt: [arrayOf('$items'), 0] } }, in: '$$first.sku' } }, 'A'] }` |
 | `{ name: { $in: [/^a/, 'b'] } }` | the pattern and the value | only the value `'b'` | `{ $or: [{ name: /^a/ }, { name: 'b' }] }` |
 | `{ currency: '$usd' }`, some [strings that start with `$`](#strings-that-start-with-a-dollar-sign) | the text `$usd` | the value of the **field** `usd` | `{ currency: { $eq: { $literal: '$usd' } } }` |
 | `{ n: { $type: 2 } }`, `'number'`, a list of types | the type | **never** ([reported](./configuration.md#mistakes-that-are-only-reported)) | `{ n: { $type: 'string' } }`, `{ $isNumber: '$n' }`, `$or` |
@@ -228,7 +231,7 @@ handler: async ({ docId, markCompleted, getDocument }) => {
     });
 }
 ```
-When `markCompleted` is called, the library skips its automatic finalization.
+When `markCompleted` is called, the library skips its automatic finalization. If another worker has taken the task in the meantime, `markCompleted({ session })` throws. Do not catch this error inside the transaction: it aborts the transaction, so the work is not saved twice.
 
 **3. Locking Resources (`withLock`)**
 While the *task itself* is locked (ensuring only one worker processes this specific task instance), you might need to lock shared resources if your handler accesses data outside the source document.
