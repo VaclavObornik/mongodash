@@ -100,6 +100,40 @@ const server = http.createServer(async (req, res) => {
 server.listen(3000);
 ```
 
+### Bundled Applications
+
+The dashboard page is a file in the package, in `node_modules/mongodash/dist/dashboard`. Bundlers such as esbuild, webpack or Rollup do not copy it. Then the API works, but the page is not found, and your [`onError`](./error-handling.md#onerror) handler gets one error about it. You can fix it in two ways:
+
+- Keep `mongodash` out of the bundle, for example with `esbuild --external:mongodash`, and install it in production.
+- Copy the directory next to your bundle and set its path in the `dashboardPath` option:
+
+```bash
+cp -R node_modules/mongodash/dist/dashboard dist/mongodash-dashboard
+```
+
+```typescript
+const dashboardPath = path.join(__dirname, 'mongodash-dashboard');
+const handled = await serveDashboard(req, res, { dashboardPath });
+```
+
+In an ES module, use `import.meta.dirname` instead of `__dirname`. Every user of the dashboard can download any file in this directory, so keep nothing else there.
+
+### Content Security Policy
+
+The page is one HTML file with its script and styles inside. A policy with `script-src 'self'`, which is the default of [helmet](https://helmetjs.github.io/), blocks the script and the page stays blank. The dashboard needs this policy:
+
+```
+default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:
+```
+
+Set it only for the dashboard path. With helmet in Express, add this line before the dashboard, after your general `app.use(helmet())`:
+
+```typescript
+app.use('/dashboard', helmet({ contentSecurityPolicy: { directives: { scriptSrc: ["'self'", "'unsafe-inline'"] } } }));
+```
+
+If you cannot use `'unsafe-inline'`, allow the script by its hash (`'sha256-...'`). The browser console shows the hash when it blocks the script. The hash changes with new versions of mongodash.
+
 ### API Errors
 
 When a request is not valid, the dashboard API answers with a `4xx` status and a message that says what is wrong. For any other error it answers `500` with the message `Internal server error`. The original error goes to your [`onError`](./error-handling.md#onerror) handler.
