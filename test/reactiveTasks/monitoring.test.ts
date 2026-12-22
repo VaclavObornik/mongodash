@@ -799,9 +799,9 @@ describe('Reactive Task Monitoring', () => {
             initialScheduledAt: initialTime,
         } as Document);
 
-        // Lag should be at least 10 seconds (from dueAt), not 0 (from future nextRunAt)
-        const { value } = await waitForMetricValue('reactive_tasks_global_lag_seconds', { task_name: 'lag_test_task' });
-        expect(value).toBeGreaterThanOrEqual(10);
+        // Lag should be at least 10 seconds (from dueAt), not 0 (from future nextRunAt).
+        // A collection that started before the insert may still report slightly less.
+        await waitForMetricValue('reactive_tasks_global_lag_seconds', { task_name: 'lag_test_task' }, 10);
 
         await instance.mongodash.stopReactiveTasks();
     });
