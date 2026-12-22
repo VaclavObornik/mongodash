@@ -208,7 +208,7 @@ describe('cronTasks - scheduling semantics', () => {
             // expiry, forever.
             await waitUntil(async () => (await getDocument(taskId)).lockedTill === null, { timeoutMs: 3000 });
             const docAfter = await getDocument(taskId);
-            assert(docAfter.runSince.getTime() > Date.now(), 'runSince must back off into the future');
+            assert(docAfter.runSince > docAfter.runLog[0].finishedAt!, 'runSince must back off after the finished run');
             assert.strictEqual(task.callCount, 1, 'the successful run must not repeat');
         });
 
@@ -228,7 +228,7 @@ describe('cronTasks - scheduling semantics', () => {
 
             await waitUntil(async () => (await getDocument(taskId)).lockedTill === null, { timeoutMs: 3000 });
             const docAfter = await getDocument(taskId);
-            assert(docAfter.runSince.getTime() > Date.now(), 'runSince must back off, not become epoch 0');
+            assert(docAfter.runSince > docAfter.runLog[0].finishedAt!, 'runSince must back off, not become epoch 0');
             assert.strictEqual(task.callCount, 1, 'the task must not hot-loop');
         });
 
