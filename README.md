@@ -20,15 +20,18 @@ npm install mongodash
 ```
 
 Requirements:
-- MongoDB server 7, 8 or 9. Reactive tasks and `withTransaction` need a replica set or a sharded cluster.
+- MongoDB server 7, 8 or 9.
+  - Reactive tasks need a replica set. They do not work on a sharded cluster: `startReactiveTasks()` throws there. A single server works when you start it as a replica set with one member.
+  - `withTransaction` needs a replica set or a sharded cluster.
+  - Cron tasks, `withLock` and the rest work with every type of deployment.
 - MongoDB Node.js driver 4.1 or newer (tested with 4.1, 5.x, 6.x, 7.x and 8.x). Driver 8 needs mongodash 2.10.0 or newer.
 - Node.js 20 or newer. Driver 8 itself needs Node.js 22.24 or newer.
 
 Initialization
 ```typescript
-import mongodash from 'mongodash';
+import { init } from 'mongodash';
 
-await mongodash.init({
+await init({
     uri: 'mongodb://mongodb0.example.com:27017/myDatabase' 
 });
 ```
@@ -39,7 +42,7 @@ See more initialization options [here](https://vaclavobornik.github.io/mongodash
 ## Reactive Tasks
 
 ```typescript
-import { reactiveTask } from 'mongodash';
+import { reactiveTask, startReactiveTasks } from 'mongodash';
 
 // Trigger a task when a user is updated
 await reactiveTask({
@@ -49,6 +52,9 @@ await reactiveTask({
         console.log('User changed:', docId);
     }
 });
+
+// Call it once, after you have registered all tasks
+await startReactiveTasks();
 ```
 See detailed description [here](https://vaclavobornik.github.io/mongodash/reactive-tasks).
 
@@ -75,8 +81,7 @@ import { withLock } from 'mongodash';
 
 await withLock('my-lock-id', async () => {
   
-  // it is quaranteed this callback will never run in parallel, 
-  // so all race-conditions are solved
+  // only one callback with this key runs at a time, on all your instances
   const data = await loadFromDatabase();
   data.counter += 1;
   await saveToDatabase(data);
@@ -130,10 +135,10 @@ See detailed description [here](https://vaclavobornik.github.io/mongodash/getter
 ## processInBatches
 
 ```typescript
-import { processInBatches } from 'mongodash';
+import { getCollection, processInBatches } from 'mongodash';
 
 await processInBatches(
-    db.collection('users'), 
+    getCollection('users'), 
     { status: 'active' }, 
     async (user) => {
         // Transform user data
@@ -146,7 +151,7 @@ await processInBatches(
     },
     async (batchOps) => {
         // Execute batch
-        await db.collection('users').bulkWrite(batchOps);
+        await getCollection('users').bulkWrite(batchOps);
     }
 );
 ```
@@ -189,10 +194,16 @@ import { getPrometheusMetrics } from 'mongodash';
 
 app.get('/metrics', async (req, res) => {
     const registry = await getPrometheusMetrics();
+    if (!registry) {
+        // monitoring is off, or startReactiveTasks() has not been called yet
+        res.status(503).end();
+        return;
+    }
     res.set('Content-Type', registry.contentType);
     res.end(await registry.metrics());
 });
 ```
+See detailed description [here](https://vaclavobornik.github.io/mongodash/reactive-tasks/monitoring).
 
 <br>
 

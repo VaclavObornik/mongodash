@@ -7,14 +7,14 @@ This utility handles cursor management, batch accumulation, and memory efficienc
 ## processInBatches
 
 ```typescript
-import { processInBatches } from 'mongodash';
+import { getCollection, processInBatches } from 'mongodash';
 
 // 1. Fetch users
 // 2. Transform them (e.g. enrich data)
 // 3. Save them (e.g. bulk write)
 await processInBatches(
     // 1. Collection
-    db.collection('users'), 
+    getCollection('users'), 
     
     // 2. Filter or Pipeline
     { status: 'active' }, 
@@ -34,7 +34,7 @@ await processInBatches(
     // 4. Execute Batch: Receives array of operations
     async (batchOps) => {
         if (batchOps.length > 0) {
-            await db.collection('users').bulkWrite(batchOps);
+            await getCollection('users').bulkWrite(batchOps);
         }
     },
     
@@ -62,12 +62,12 @@ function processInBatches<TDoc, TOp>(
 | `collection` | `Collection` | The source MongoDB collection. |
 | `queryOrPipeline` | `Filter` \| `Document[]` | Standard query object OR Aggregation Pipeline. |
 | `transform` | `Function` | Function called for **each document**. Returns an operation (to be batched), an array of operations, or `null`/`undefined` to skip. |
-| `executeBatch` | `Function` | Function called when `batchSize` is reached. Receives the array of accumulated operations. |
+| `executeBatch` | `Function` | Function called when `batchSize` is reached. Receives the array of accumulated operations. It is called once more at the end with the rest, if there is any. |
 | `options` | `Object` | Optional configuration. |
 
 ### Options
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `batchSize` | `number` | `1000` | Size of the batch passed to `executeBatch`. |
-| `shouldStop` | `() => boolean` | `undefined` | Callback checked before processing each document. If returns `true`, processing stops gracefully. |
+| `batchSize` | `number` | `1000` | Number of operations after which `executeBatch` is called. A batch can be larger when `transform` returns arrays. |
+| `shouldStop` | `() => boolean` | `undefined` | Callback checked before processing each document. If it returns `true`, no more documents are read, and the operations collected so far are still passed to `executeBatch`. |
