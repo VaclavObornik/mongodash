@@ -139,6 +139,7 @@ export class MetricsCollector {
     // State
     private pushInterval?: NodeJS.Timeout;
     private pushInFlight: Promise<void> | null = null;
+    private ticksDuringPush = 0;
     private queueMetricsPromise: Promise<void> | null = null;
 
     // ========================================================================
@@ -281,19 +282,31 @@ export class MetricsCollector {
     public start(): void {
         if (!this.enabled || this.options.scrapeMode === 'local') return;
 
-        const push = () => {
-            // One at a time: an older write landing last would replace newer metrics.
-            if (this.pushInFlight) return;
-            this.pushInFlight = this.pushLocalMetrics()
-                .catch((err) => this.onError(err))
-                .finally(() => {
-                    this.pushInFlight = null;
-                });
-        };
-        this.pushInterval = setInterval(push, this.options.pushIntervalMs);
+        this.pushInterval = setInterval(() => this.onPushTick(), this.options.pushIntervalMs);
 
         // Push immediately to register presence
-        push();
+        this.startPush();
+    }
+
+    private onPushTick(): void {
+        if (!this.pushInFlight) {
+            this.startPush();
+            return;
+        }
+
+        this.ticksDuringPush++;
+    }
+
+    /** One push at a time: an older write landing last would replace newer metrics. */
+    private startPush(): void {
+        this.ticksDuringPush = 0;
+        this.pushInFlight = this.pushLocalMetrics().finally(() => {
+            this.pushInFlight = null;
+            // Without waiting for the next tick, by which followers may already drop the leader's values as stale.
+            if (this.pushInterval && this.ticksDuringPush > 0) {
+                this.startPush();
+            }
+        });
     }
 
     public async stop(): Promise<void> {
@@ -499,6 +512,7 @@ export class MetricsCollector {
     // Push to Global Registry (Cluster Mode)
     // ========================================================================
 
+    /** Never rejects. */
     private async pushLocalMetrics(): Promise<void> {
         if (!this.localPromRegistry) return;
 
