@@ -1,3 +1,28 @@
+## [2.10.3](https://github.com/VaclavObornik/mongodash/compare/v2.10.2...v2.10.3) (2026-12-22)
+
+Security patch: the dashboard API now checks its input ([#519](https://github.com/VaclavObornik/mongodash/pull/519)).
+
+- **The dashboard API accepted MongoDB operators in place of text.** A crafted
+  request such as `{"taskId": {"$ne": null}}` could trigger a cron task without
+  naming it. The `status` and `_id` filters of the reactive task retry had the
+  same problem. These requests now get a `400`. `scheduleCronTaskImmediately`
+  also throws when the task id is an object.
+- **The dashboard searches are now plain text.** This is the cron task search
+  and the error message filter for reactive tasks. They were read as regular
+  expressions, so a crafted pattern could block the process or load the
+  database. `getCronTasksList` and `getReactiveTasks` still accept regular
+  expressions.
+- **A malformed request address could stop the process.** A single request
+  with a broken address made `serveDashboard` reject. Without your own error
+  handling around it, Node.js exits on such an error. The dashboard now treats
+  the request like any other unknown path. This also removes the `url.parse()`
+  deprecation warning (`DEP0169`).
+- **Unexpected dashboard errors no longer show internal details.** The response
+  is `500` with the message `Internal server error`, and the original error goes
+  to `onError`.
+- Invalid requests keep their error messages, but the status is now `400` or
+  `404` instead of `500`. The error objects carry it as `statusCode`.
+
 ## [2.10.2](https://github.com/VaclavObornik/mongodash/compare/v2.10.1...v2.10.2) (2026-12-22)
 
 Release pipeline change ([#520](https://github.com/VaclavObornik/mongodash/pull/520)). The code is the same as in 2.10.1.
