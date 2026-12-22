@@ -9,11 +9,13 @@ const NETWORK_NAME = 'mongodash-local-matrix-net';
 const MONGO_CONTAINER_NAME = 'mongodash-local-mongo';
 const NODE_CONTAINER_NAME = 'mongodash-local-node';
 
-interface TestMatrix {
-    'node-version': string[];
-    'mongodb-version': string[];
-    'mongodb-driver-version': string[];
+interface Combination {
+    'node-version': string;
+    'mongodb-version': string;
+    'mongodb-driver-version': string;
 }
+
+type TestMatrix = Record<keyof Combination, string[]> & { exclude?: Partial<Combination>[] };
 
 interface TestOptions {
     nodeVersion: string;
@@ -78,6 +80,16 @@ function parseArgs(matrix: TestMatrix): TestOptions {
         }
     }
     return options;
+}
+
+/** Same semantics as GitHub's `matrix.exclude`: a rule matches when all the keys it lists match. */
+function isExcluded(matrix: TestMatrix, options: TestOptions): boolean {
+    const combination: Combination = {
+        'node-version': options.nodeVersion,
+        'mongodb-version': options.mongoVersion,
+        'mongodb-driver-version': options.driverVersion,
+    };
+    return (matrix.exclude ?? []).some((rule) => (Object.keys(rule) as (keyof Combination)[]).every((key) => rule[key] === combination[key]));
 }
 
 async function cleanupContainers() {
@@ -166,7 +178,7 @@ async function runTest(options: TestOptions) {
         // Command script
         const testScript = [
             'echo ">>> Inside Container Setup"',
-            'npm install -g npm@latest', // Ensure npm is decent
+            'npm install -g npm@11', // Same npm as CI; newer majors do not support every Node.js version in the matrix
             'npm ci',
             `npm install mongodb@${options.driverVersion}`,
             'npx tsc', // Ensure build is fresh or just rely on ts-node in tests?
@@ -175,7 +187,8 @@ async function runTest(options: TestOptions) {
             // We need to point to the mongo container.
             // In CI we might use explicit hostname. in docker network it is the container name.
             `export MONGODB_URI="mongodb://${MONGO_CONTAINER_NAME}:27017/mongodashTesting?replicaSet=rs0&directConnection=true"`,
-            'npm run test:simple',
+            // With MONGODB_URI set, all Jest workers share one database.
+            'npm run test:simple -- --runInBand',
         ].join(' && ');
 
         await spawn('docker', [
@@ -215,10 +228,16 @@ async function main() {
             for (const n of matrix['node-version']) {
                 for (const m of matrix['mongodb-version']) {
                     for (const d of matrix['mongodb-driver-version']) {
-                        await runTest({ nodeVersion: n, mongoVersion: m, driverVersion: d, all: false });
+                        const combination = { nodeVersion: n, mongoVersion: m, driverVersion: d, all: false };
+                        if (!isExcluded(matrix, combination)) {
+                            await runTest(combination);
+                        }
                     }
                 }
             }
+        } else if (isExcluded(matrix, options)) {
+            console.error(`Node ${options.nodeVersion}, Mongo ${options.mongoVersion}, Driver ${options.driverVersion} is excluded in test-matrix.json.`);
+            process.exit(1);
         } else {
             await runTest(options);
         }
