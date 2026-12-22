@@ -5,6 +5,7 @@ import { defaultOnError, OnError } from '../OnError';
 import { LeaderElector } from './LeaderElector';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import { MetaDocument, REACTIVE_TASK_META_DOC_ID, ReactiveTaskSchedulerOptions, ReactiveTaskStatus, RegistryDocument } from './ReactiveTaskTypes';
+import { waitForInFlight } from './waitForInFlight';
 
 // ============================================================================
 // Constants
@@ -136,6 +137,7 @@ export class MetricsCollector {
 
     // State
     private pushInterval?: NodeJS.Timeout;
+    private lastPush: Promise<void> | null = null;
     private queueMetricsPromise: Promise<void> | null = null;
 
     // ========================================================================
@@ -277,13 +279,16 @@ export class MetricsCollector {
     public start(): void {
         if (!this.enabled || this.options.scrapeMode === 'local') return;
 
-        this.pushInterval = setInterval(() => this.pushLocalMetrics(), this.options.pushIntervalMs);
+        const push = () => {
+            this.lastPush = this.pushLocalMetrics().catch((err) => this.onError(err));
+        };
+        this.pushInterval = setInterval(push, this.options.pushIntervalMs);
 
         // Push immediately to register presence
-        this.pushLocalMetrics().catch((err) => this.onError(err));
+        push();
     }
 
-    public stop(): void {
+    public async stop(): Promise<void> {
         if (this.pushInterval) {
             clearInterval(this.pushInterval);
             this.pushInterval = undefined;
@@ -291,6 +296,8 @@ export class MetricsCollector {
         // Extra safety: Clear registries to release references to Metric objects
         this.localPromRegistry?.clear();
         this.globalStatsRegistry?.clear();
+
+        await waitForInFlight(this.lastPush);
     }
 
     // ========================================================================
