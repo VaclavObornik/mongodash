@@ -136,8 +136,9 @@ describe('Reactive Tasks Clearing', () => {
         await sourceCollection.insertOne({ _id: 'doc3' as any, expiresAt });
         await waitForTasks('doc3', taskName);
 
+        await waitUntil(() => new Date() > expiresAt, { message: 'the document expired' });
         await cleanUpUntilDeleted(taskName, 'doc3');
-    }, 10000);
+    }, 20000);
 
     describe('deleteWhen strategies', () => {
         it('should delete task when source document is deleted (sourceDocumentDeleted)', async () => {
