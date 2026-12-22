@@ -396,6 +396,32 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             expect(indexes.map(({ name }) => name)).toEqual(expect.arrayContaining(['polling_idx', 'sourceDocId_1_task_1']));
         });
 
+        it('creates no indexes when the replica set check ends after stop', async () => {
+            const tasks = instance.mongodash.getCollection('lifecycleOther_tasks');
+            const failing = sandbox.stub(tasks, 'createIndex').rejects(new Error('no primary'));
+            const registration = instance.mongodash.reactiveTask({ collection: 'lifecycleOther', task: 'otherTask', handler: async () => undefined });
+            await expect(registration).rejects.toThrow('no primary');
+            failing.restore();
+            const retried = sandbox.spy(tasks, 'createIndex');
+            const { command } = dbPrototype();
+            const gate = createGate();
+            sandbox.stub(dbPrototype(), 'command').callsFake(async function (this: unknown, ...args: any[]) {
+                const result = await command.apply(this, args);
+                if (args[0].hello) await gate.pass();
+                return result;
+            });
+
+            const starting = instance.mongodash.startReactiveTasks();
+            await gate.reached;
+            await instance.mongodash.stopReactiveTasks();
+            await instance.mongodash.getMongoClient().close();
+            gate.open();
+
+            await expect(starting).resolves.toBeUndefined();
+            expect(retried.callCount).toBe(0);
+            expect(errors).toEqual([]);
+        });
+
         it('leaves nothing running when the last step fails', async () => {
             sandbox.stub(scheduler.concurrentRunner, 'start').onFirstCall().throws(new Error('workers failed')).callThrough();
 
