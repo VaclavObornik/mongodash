@@ -4,6 +4,7 @@ import { createSandbox } from 'sinon';
 import { CODE_CRON_TASK_FINISHED, CODE_CRON_TASK_SCHEDULED } from '../src';
 import { createContinuousLock } from '../src/createContinuousLock';
 import { getNewInstance, Instance, waitUntil } from './testHelpers';
+import { shiftClientClock } from './testHelpersClock';
 
 interface TaskDocument {
     _id: string;
@@ -18,6 +19,7 @@ jest.setTimeout(20_000);
 const TASK_ID = 'task';
 const LOCK_TIME_MS = 5 * 60 * 1000;
 const LOCK_RENEWAL_MS = LOCK_TIME_MS / 5;
+const TEN_MINUTES_MS = 10 * 60 * 1000;
 const distantFuture = () => new Date(Date.now() + 24 * 60 * 60 * 1000);
 
 function createGate() {
@@ -56,10 +58,7 @@ describe('cronTasks - lock ownership', () => {
     const getDocument = async () => (await collection.findOne({ _id: TASK_ID }))!;
 
     async function expireLock() {
-        const { matchedCount } = await collection.updateOne(
-            { _id: TASK_ID, lockedTill: { $ne: null } },
-            { $set: { lockedTill: new Date(Date.now() - 60000) } },
-        );
+        const { matchedCount } = await collection.updateOne({ _id: TASK_ID, lockedTill: { $ne: null } }, { $set: { lockedTill: new Date('2000-01-01') } });
         assert.strictEqual(matchedCount, 1);
     }
 
@@ -124,6 +123,56 @@ describe('cronTasks - lock ownership', () => {
         assert.strictEqual(lockedTill, null);
         assert(runLog[0].finishedAt);
         assert(firstInfoCodes.includes(CODE_CRON_TASK_SCHEDULED));
+    });
+
+    describe.each([
+        ['ahead', TEN_MINUTES_MS],
+        ['behind', -TEN_MINUTES_MS],
+    ])('when the clock of an instance is %s', (_name, shiftMs) => {
+        it('its run is finished and recorded after a run of another instance', async () => {
+            const handler = async () => undefined;
+            await first.mongodash.cronTask(TASK_ID, distantFuture, handler);
+            await second.mongodash.cronTask(TASK_ID, distantFuture, handler);
+            await second.mongodash.runCronTask(TASK_ID);
+
+            shiftClientClock(sandbox, shiftMs);
+            const startedAfter = Date.now();
+            await first.mongodash.runCronTask(TASK_ID);
+
+            const { lockedTill, runLog } = await getDocument();
+            assert.strictEqual(lockedTill, null);
+            assert.strictEqual(runLog.length, 2);
+            assert(runLog[0].startedAt.getTime() >= startedAfter && runLog[0].startedAt.getTime() <= Date.now(), 'its run is the first entry');
+            assert(
+                runLog.every(({ finishedAt }) => finishedAt),
+                'both runs are finished',
+            );
+            assert(firstInfoCodes.includes(CODE_CRON_TASK_SCHEDULED));
+        });
+
+        it('it keeps the lock it took over when the previous run ends', async () => {
+            const firstRun = createGate();
+            const secondRun = createGate();
+            await first.mongodash.cronTask(TASK_ID, distantFuture, firstRun.pass);
+            await second.mongodash.cronTask(TASK_ID, distantFuture, secondRun.pass);
+            const firstResult = first.mongodash.runCronTask(TASK_ID);
+            await firstRun.reached;
+            await expireLock();
+
+            const clock = shiftClientClock(sandbox, shiftMs);
+            const secondResult = second.mongodash.runCronTask(TASK_ID);
+            await secondRun.reached;
+            clock.restore();
+            const lockedBySecond = await getDocument();
+
+            firstRun.open();
+            await firstResult;
+            assert.deepStrictEqual(await getDocument(), lockedBySecond);
+
+            secondRun.open();
+            await secondResult;
+            assert.strictEqual((await getDocument()).lockedTill, null);
+        });
     });
 
     it('a run that lost its lock does not renew the lock of the instance that took over', async () => {
