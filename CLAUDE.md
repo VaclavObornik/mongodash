@@ -206,16 +206,26 @@ Root `mongodash`:
   `getPrometheusMetrics`, plus types: `ReactiveTask`, `ReactiveTaskHandler`,
   `ReactiveTaskRecord`, `ReactiveTaskStatus`, `ReactiveTaskQuery`,
   `PagedResult`, `PaginationOptions`, `TaskConditionFailedError`,
-  `_scheduler` (@internal).
+  `ReactiveTaskContext`, `ReactiveTaskCaller`, `ReactiveTaskFilter`,
+  `ReactiveTaskSchedulerOptions`, `RetryPolicy`, `EvolutionConfig`,
+  `CleanupPolicy`, `CleanupDeleteWhen`, `DocumentFilter`,
+  `UntypedDocumentFilter`, `AnyIdDocumentFilter`, `_scheduler` (@internal).
 - Cron: `cronTask`, `startCronTasks`, `stopCronTasks` (**void!**),
   `runCronTask` (awaits completion, test helper),
   `scheduleCronTaskImmediately`, `triggerCronTask` (**@deprecated** alias),
-  `getCronTasksList`, `getRegisteredCronTaskIds`.
+  `getCronTasksList`, `getRegisteredCronTaskIds`, plus types: `Interval`,
+  `IntervalFunction`, `ScalarInterval`, `StaticInterval`, `TaskFunction`,
+  `TaskId`, `CronTaskCaller`, `CronTaskFilter`, `CronTaskRecord`,
+  `CronTaskStatus`, `CronTaskQuery`, `CronPagedResult`.
 - Lock: `withLock`, `LockAlreadyAcquiredError`, `isLockAlreadyAcquiredError`,
-  `WithLockOptions`.
+  `WithLockOptions`, `LockKey`, `LockCallback`.
 - Transaction: `withTransaction`, `PostCommitHook`, `registerPostCommitHook`.
 - Utility: `processInBatches`, `getCollection`, `getMongoClient`,
-  `OperationalTaskController`, `serveDashboard`.
+  `OperationalTaskController`, `serveDashboard`, `ServeDashboardOptions`,
+  `init`, `InitOptions`, `TaskCaller`, `OnError`, `OnInfo`, `CollectionFactory`,
+  `ProcessInBatchesOptions`, `ProcessInBatchesResult`.
+- Export every type that a public signature uses. Otherwise a consumer with
+  `declaration: true` gets TS2742 as soon as TypeScript has to name it.
 - Event codes: `CODE_REACTIVE_TASK_*` (many), `CODE_CRON_TASK_*` (5).
   Every emitted code must be an exported constant - do not emit bare string
   literals (2.9.0 promoted `CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION` and

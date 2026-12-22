@@ -1,6 +1,59 @@
 import { Collection, Document, Filter, ObjectId } from 'mongodb';
-import { countReactiveTasks, getReactiveTasks, reactiveTask, ReactiveTask, ReactiveTaskQuery, retryReactiveTasks } from '../src';
+import {
+    AnyIdDocumentFilter,
+    CleanupDeleteWhen,
+    CleanupPolicy,
+    CollectionFactory,
+    countReactiveTasks,
+    CronTaskCaller,
+    CronTaskFilter,
+    DocumentFilter,
+    EvolutionConfig,
+    getReactiveTasks,
+    IntervalFunction,
+    LockCallback,
+    LockKey,
+    OnInfo,
+    reactiveTask,
+    ReactiveTask,
+    ReactiveTaskCaller,
+    ReactiveTaskContext,
+    ReactiveTaskFilter,
+    ReactiveTaskQuery,
+    ReactiveTaskSchedulerOptions,
+    RetryPolicy,
+    retryReactiveTasks,
+    ScalarInterval,
+    ServeDashboardOptions,
+    StaticInterval,
+    UntypedDocumentFilter,
+} from '../src';
 import { assertNoReactiveTaskErrors, waitUntilReactiveTasksIdle, WhitelistRule } from '../src/testing';
+
+/** A consumer that emits declarations needs a name for every type that a public signature uses. */
+export type ImportableTypes = [
+    AnyIdDocumentFilter<Order>,
+    CleanupDeleteWhen,
+    CleanupPolicy,
+    CollectionFactory,
+    CronTaskCaller,
+    CronTaskFilter,
+    DocumentFilter<Order>,
+    EvolutionConfig,
+    IntervalFunction,
+    LockCallback<void>,
+    LockKey,
+    OnInfo,
+    ReactiveTaskCaller,
+    ReactiveTaskContext<Order>,
+    ReactiveTaskFilter,
+    ReactiveTaskSchedulerOptions,
+    RetryPolicy,
+    ScalarInterval,
+    ServeDashboardOptions,
+    StaticInterval,
+    UntypedDocumentFilter,
+];
 
 interface Order {
     _id: string;
@@ -10,6 +63,11 @@ interface User {
     _id: ObjectId;
     email: string;
 }
+interface LooseOrder extends Document {
+    total: number;
+}
+type OrderWithAnyId = { _id: any; total: number };
+type OrderWithUnknownId = { _id: unknown; total: number };
 
 // `npm run test:ts` checks these functions. They are never called.
 const compiled = {
@@ -78,9 +136,26 @@ const compiled = {
         await reactiveTask<Order>({ task: 'e', collection: 'orders', filter: { _id: 5 }, handler });
     },
 
+    async documentsWithoutAKnownId(anyId: Collection<OrderWithAnyId>, loose: Collection<LooseOrder>) {
+        const handler = async () => {};
+        await reactiveTask({ task: 'g', collection: anyId, filter: { _id: 'order-123', total: { $gt: 5 } }, handler });
+        await reactiveTask({ task: 'h', collection: loose, filter: { _id: 'order-123', total: 5, note: 'x' }, handler });
+        const unknownId: ReactiveTaskQuery<OrderWithUnknownId> = { sourceDocFilter: { $or: [{ _id: 5 }, { total: 5 }] } };
+        const untyped: UntypedDocumentFilter | AnyIdDocumentFilter<LooseOrder> = { _id: 5 };
+
+        // @ts-expect-error the total is a number
+        await reactiveTask({ task: 'i', collection: anyId, filter: { total: 'x' }, handler });
+        // @ts-expect-error the total is a number
+        await reactiveTask({ task: 'j', collection: loose, filter: { _id: 5, total: { $gt: 'x' } }, handler });
+        // @ts-expect-error the total is a number
+        const wrongTotal: ReactiveTaskQuery<OrderWithUnknownId> = { sourceDocFilter: { total: 'x' } };
+        return [unknownId, untyped, wrongTotal];
+    },
+
     async genericWrapper<T extends Document>(collection: Collection<T>, filter: Filter<T>, task: ReactiveTask<T>) {
         await reactiveTask<T>({ task: 'f', collection, filter, handler: async () => {} });
         await reactiveTask(task);
+        return { filter: task.filter satisfies Filter<T> | undefined };
     },
 };
 
