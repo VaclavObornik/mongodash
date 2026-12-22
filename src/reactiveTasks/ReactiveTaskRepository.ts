@@ -3,6 +3,7 @@ import { CompatibleBulkWriteOptions, CompatibleFindOneAndUpdateOptions, Compatib
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { processInBatches } from '../processInBatches';
+import { getErrorText } from './getErrorText';
 import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 import {
     CleanupDeleteWhen,
@@ -140,7 +141,7 @@ export class ReactiveTaskRepository<T extends Document> {
         options?: { session?: import('mongodb').ClientSession },
     ): Promise<boolean> {
         const isError = !!error;
-        const errorMessage = error?.message || 'Unknown error';
+        const errorMessage = getErrorText(error);
         // A message may start with "$", which means a field path in the update below.
         const lastError = { $literal: isError ? errorMessage : null };
 
