@@ -13,6 +13,8 @@ You can configure the retry behavior using the `retryPolicy` option.
 
 *\* If `maxDuration` is specified, `maxAttempts` defaults to unlimited.*
 
+With `resetRetriesOnDataChange: false`, a change of the document does not reset the count or the time of the first failure. A success does. The change still runs the task, but it adds no new retries: when the limit is already used up, the task runs once for the change, and it is marked as `failed` again if that run fails.
+
 ### Policy Specific Settings
 
 | Policy | Property | Default | Description |

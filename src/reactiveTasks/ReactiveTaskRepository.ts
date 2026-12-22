@@ -141,6 +141,7 @@ export class ReactiveTaskRepository<T extends Document> {
     ): Promise<boolean> {
         const isError = !!error;
         const errorMessage = error?.message || 'Unknown error';
+        const lastError = isError ? errorMessage : null;
 
         // Determine First Error At
         let firstErrorAt = taskRecord.firstErrorAt;
@@ -153,6 +154,9 @@ export class ReactiveTaskRepository<T extends Document> {
         const attempts = taskRecord.attempts || 0;
         const shouldFail = isError && strategy.shouldFail(attempts, firstErrorAt);
         const nextRetryScheduledAt = isError && !shouldFail ? strategy.calculateNextRetry(attempts) : null;
+
+        // The planner has already reset the history of a dirty record, unless the policy says to keep it.
+        const keepsHistoryOnChange = strategy.policy.resetRetriesOnDataChange === false;
 
         const updateSet: Document = {
             status: {
@@ -179,19 +183,22 @@ export class ReactiveTaskRepository<T extends Document> {
             firstErrorAt: {
                 $cond: {
                     if: { $eq: ['$status', 'processing_dirty'] },
-                    then: '$firstErrorAt',
+                    then: keepsHistoryOnChange ? firstErrorAt : '$firstErrorAt',
                     else: firstErrorAt,
                 },
             },
             lastError: {
                 $cond: {
                     if: { $eq: ['$status', 'processing_dirty'] },
-                    then: '$lastError',
-                    else: isError ? errorMessage : null,
+                    then: keepsHistoryOnChange ? lastError : '$lastError',
+                    else: lastError,
                 },
             },
             lastFinalizedAt: new Date(),
         };
+        if (keepsHistoryOnChange && !isError) {
+            updateSet.attempts = { $cond: { if: { $eq: ['$status', 'processing_dirty'] }, then: 0, else: '$attempts' } };
+        }
 
         const durationMs = executionStats?.durationMs ?? 0;
         const historyEntry = {
