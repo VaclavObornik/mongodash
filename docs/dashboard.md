@@ -128,7 +128,9 @@ A request without any filter gets a `400`, so that a mistake does not run everyt
 
 You cannot combine `"all": true` with a filter. That is also a `400`.
 
-This check is only in the HTTP API. In your code, [`retryReactiveTasks({})`](./reactive-tasks/management.md#retrying-tasks) retries everything.
+A field that the request does not know, such as a misspelled one, is also a `400`. So is a field with a blank value (`""` or `null`). The message names the field, and no task runs. The list ignores such fields: a blank value lists everything, but a retry never selects more tasks than you wrote down.
+
+The check for an empty filter is only in the HTTP API. In your code, [`retryReactiveTasks({})`](./reactive-tasks/management.md#retrying-tasks) retries everything.
 
 ## Manual Triggering & Retries
 
