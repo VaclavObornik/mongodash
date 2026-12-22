@@ -74,6 +74,20 @@ describe('dashboard request body read before serveDashboard', () => {
         expect(onError).not.toHaveBeenCalled();
     });
 
+    it('is an empty filter for a retry when every field in req.body is undefined', async () => {
+        middleware = async (req) => {
+            await read(req);
+            Object.assign(req, { body: { status: undefined, all: undefined } });
+        };
+        const response = await fetch(`http://127.0.0.1:${port}/dashboard/api/reactive/retry`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+        });
+        expect(response.status).toBe(400);
+        expect(((await response.json()) as { error: string }).error).toContain('The filter is empty.');
+    });
+
     it('answers with an error when nothing is left in req.body', async () => {
         middleware = read;
         expect(await trigger()).toEqual({ status: 500, body: { error: 'Internal server error' } });
