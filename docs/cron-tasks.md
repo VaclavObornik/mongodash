@@ -93,6 +93,8 @@ runCronTask(taskId) => Promise
 
 Run a task and return a promise. The promise is resolved as soon as the task is done. The main purpose of the function is to easily test the tasks in automated tests.
 
+If [`stopCronTasks()`](#stopcrontasks--void) is called before the task has started, the promise stays pending until `startCronTasks()` or another `runCronTask()` call starts the processing again.
+
 ```typescript
 import { runCronTask } from 'mongodash';
 runCronTask('my-task-id');
