@@ -137,6 +137,11 @@ export class ReactiveTaskOps {
             return [];
         }
 
+        // A record keeps `attempts` after a success. The outcome of a run in progress is not known yet.
+        const hasNoFailureToCount: Document = {
+            $and: [{ $not: [{ $in: ['$status', ['processing', 'processing_dirty']] }] }, { $eq: [{ $ifNull: ['$firstErrorAt', null] }, null] }],
+        };
+
         const pipeline: Document[] = [
             { $match: matchFilter || {} },
             {
@@ -274,7 +279,11 @@ export class ReactiveTaskOps {
                                     },
                                 },
                                 attempts: {
-                                    $cond: { if: '$hasChanged', then: 0, else: '$attempts' },
+                                    $cond: {
+                                        if: '$hasChanged',
+                                        then: { $cond: { if: { $or: ['$$new.resetRetriesOnDataChange', hasNoFailureToCount] }, then: 0, else: '$attempts' } },
+                                        else: '$attempts',
+                                    },
                                 },
                             },
                         },
