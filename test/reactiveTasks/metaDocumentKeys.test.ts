@@ -277,7 +277,7 @@ describe('Reactive tasks - names with special characters in the meta document', 
         });
     });
 
-    it('stores metrics of tasks and instances whose names start with "$"', async () => {
+    it('stores metrics of tasks whose names start with "$"', async () => {
         await insertDocuments(1);
         await boot([{ task: '$orders' }], { monitoring: { pushIntervalMs: 50 } });
         const registries = db.collection<GlobalsRegistryDoc>(GLOBALS_COLLECTION);
@@ -292,5 +292,28 @@ describe('Reactive tasks - names with special characters in the meta document', 
 
         expect(labels[0]).toEqual(expect.arrayContaining(['$orders']));
         expect(labels[1]).toEqual(expect.arrayContaining(['$orders']));
+    });
+
+    it('stores metrics of an instance whose id starts with "$"', async () => {
+        const instance = getNewInstance();
+        instances.push(instance);
+        await instance.initInstance({ globalsCollection: GLOBALS_COLLECTION, runCronTasks: false }, true);
+        const globals = instance.mongodash.getCollection<GlobalsRegistryDoc>(GLOBALS_COLLECTION);
+        const { MetricsCollector } = require('../../src/reactiveTasks/MetricsCollector');
+        const registry = instance.mongodash._scheduler.getRegistry();
+
+        async function push(instanceId: string, isLeader: boolean) {
+            const collector = new MetricsCollector(instanceId, registry, globals, { isLeader }, { enabled: true }, (error: Error) => errors.push(error));
+            await collector.pushLocalMetrics();
+        }
+        await push('other', false);
+        for (const isLeader of [false, true, true]) {
+            await push('$pod', isLeader);
+        }
+
+        const stored = (await globals.findOne({ _id: 'reactive_tasks_metrics_registry' }))!;
+        expect(stored.instances.map(({ id }) => id)).toEqual(['other', '$pod']);
+        expect(stored.globalStats!.leaderId).toBe('$pod');
+        expect(errors).toEqual([]);
     });
 });
