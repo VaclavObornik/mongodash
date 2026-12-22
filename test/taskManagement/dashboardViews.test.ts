@@ -38,7 +38,8 @@ interface SentRequest {
     const all = (selector: string, parent: any = dashboard.root): any[] => [...parent.querySelectorAll(selector)];
     const textOf = (element: any): string => element.textContent.replace(/\s+/g, ' ').trim();
     const shownRows = () => all('tbody tr').map(textOf);
-    const button = (name: string, parent?: any) => all('button', parent).find((element) => (element.getAttribute('aria-label') ?? textOf(element)) === name);
+    const nameOf = (element: any): string => element.getAttribute('aria-label') ?? (textOf(element) || element.title);
+    const button = (name: string, parent?: any) => all('button', parent).find((element) => nameOf(element) === name);
     const click = (name: string, parent?: any) => act(() => button(name, parent).click());
     const dialog = () => all('dialog')[0];
     const type = (placeholder: string, text: string) => {
@@ -776,6 +777,215 @@ interface SentRequest {
         await open(url);
         await act(() => all('.filter-clear-btn')[index].click());
         expect(currentUrl()).toBe(cleared);
+    });
+
+    describe('the detail of a reactive task', () => {
+        const record = (id: string) => ({ _id: id, task: 'ship', sourceDocId: `doc-${id}`, status: 'failed', attempts: 2, nextRunAt: null });
+        const rows = ['1', '2'].map(record);
+        let details: Record<string, object>;
+
+        beforeEach(() => {
+            details = {};
+            const reactiveTasks = [
+                { name: 'bill', collection: 'invoices', stats: {} },
+                { name: 'ship', collection: 'orders', stats: {} },
+            ];
+            answer = ({ path, query }) => {
+                if (path === '/info') return { ...emptyInfo, reactiveTasks };
+                if (!query._id) return { items: rows, total: 50, stats: { statuses: [], errorCount: 0 } };
+                const items = query._id === 'gone' ? [] : [{ ...record(query._id), attempts: 3, ...details[query._id] }];
+                return { items, total: items.length, stats: { statuses: [], errorCount: 0 } };
+            };
+        });
+
+        it.each<[string, () => void]>([
+            ['a click on the row', () => all('tbody tr:nth-child(2) td')[2].click()],
+            ['the link in the row', () => all('.detail-link')[1].click()],
+        ])('opens by %s, keeps the list and is in the URL', async (_name, openDetail) => {
+            const showModal = jest.spyOn(browserPage.HTMLDialogElement.prototype, 'showModal');
+            await open('/reactive?status=failed&page=2');
+            requests = [];
+            await act(openDetail);
+            expect(showModal).toHaveBeenCalledTimes(1);
+            showModal.mockRestore();
+            expect(currentUrl()).toBe('/reactive?status=failed&page=2&detail=2');
+            expect(requests.map(({ path, query }) => [path, query])).toEqual([['/reactive/list', { _id: '2', limit: '1' }]]);
+            expect(textOf(dialog())).toContain('Source Doc IDdoc-2');
+
+            requests = [];
+            await act(() => dialog().close());
+            expect(dialog()).toBeUndefined();
+            expect(currentUrl()).toBe('/reactive?status=failed&page=2');
+            expect(requests).toEqual([]);
+        });
+
+        it.each(['Retry now', 'Copy ID'])('is not opened by the button "%s" of the row', async (name) => {
+            await open('/reactive');
+            await click(name);
+            expect(dialog()).toBeUndefined();
+        });
+
+        it('applies an unfinished search when it opens', async () => {
+            await open('/reactive?page=2');
+            type('Search ID...', 'doc');
+            await vue.nextTick();
+            requests = [];
+            await act(() => all('.detail-link')[0].click());
+            await runTimers();
+            expect(currentUrl()).toBe('/reactive?sourceDocId=doc&detail=1');
+            expect(requests.map(({ query }) => query._id ?? query.skip).sort()).toEqual(['0', '1']);
+        });
+
+        it('has links that open it in another tab', async () => {
+            await open('/reactive?status=failed');
+            expect(all('.detail-link').map((link) => link.getAttribute('href'))).toEqual(['1', '2'].map((id) => `/reactive?status=failed&detail=${id}`));
+        });
+
+        it('shows the row at once, before the answer', async () => {
+            await open('/reactive');
+            let respond!: (value: unknown) => void;
+            answer = () => new Promise((resolve) => (respond = resolve));
+            reactive().select('1');
+            await waitUntil(() => dialog(), { pollIntervalMs: 5 });
+            expect(textOf(dialog())).toContain('Attempts2');
+            await act(() => respond({ items: [{ ...record('1'), attempts: 4 }], total: 1 }));
+            expect(textOf(dialog())).toContain('Attempts4');
+        });
+
+        it('opens from a link, also for a task on another page', async () => {
+            await open('/reactive?detail=99');
+            expect(textOf(dialog())).toContain('Source Doc IDdoc-99');
+            expect(currentUrl()).toBe('/reactive?detail=99');
+        });
+
+        it('says that the task does not exist', async () => {
+            await open('/reactive?detail=gone');
+            expect(textOf(dialog())).toMatch(/does not exist/);
+        });
+
+        it('closes when the user leaves the page, and opens again with the link', async () => {
+            await open('/reactive?detail=1');
+            await goTo('/cron');
+            expect(dialog()).toBeUndefined();
+            expect(reactive().selected.value).toBe('');
+            expect(currentUrl()).toBe('/cron');
+            await goTo('/reactive?detail=2');
+            expect(textOf(dialog())).toContain('Source Doc IDdoc-2');
+        });
+
+        it.each(['trigger', 'backgroundTrigger'])('is loaded again by the %s of the refresh, but only while it is open', async (trigger) => {
+            await open('/reactive?detail=1');
+            requests = [];
+            await act(() => dashboard.store.refreshState[trigger].value++);
+            expect(requests.map(({ query }) => query._id)).toEqual(expect.arrayContaining([undefined, '1']));
+
+            await act(() => reactive().select(''));
+            requests = [];
+            await act(() => dashboard.store.refreshState[trigger].value++);
+            expect(requests.map(({ query }) => query._id)).toEqual([undefined]);
+        });
+
+        it('shows the fields, the full error as text and the newest run first', async () => {
+            const lastError = `<img src=x onerror=alert(1)> ${'long '.repeat(200)}end`;
+            const executionHistory = [
+                { at: '2026-01-01T00:00:00.000Z', status: 'completed', durationMs: 11 },
+                { at: '2026-01-02T00:00:00.000Z', status: 'failed', durationMs: 22, error: 'Timeout <b>' },
+            ];
+            details['1'] = { lastError, executionHistory };
+            await open('/reactive?detail=1');
+            expect(all('dt', dialog()).map(textOf)).toEqual([
+                ...['Task', 'Collection', 'Source Doc ID', 'Status', 'Attempts'],
+                ...['First planned for', 'Next run', 'Last start', 'Last completed', 'Failing since'],
+            ]);
+            expect(all('dd', dialog()).slice(0, 5).map(textOf)).toEqual(['ship', 'orders', 'doc-1', 'failed', '3']);
+            expect(all('pre', dialog()).map((element) => element.textContent)).toEqual([lastError, 'Timeout <b>']);
+            expect(all('img, b', dialog())).toEqual([]);
+            const runs = all('li', dialog()).map(textOf);
+            expect(runs).toEqual([expect.stringMatching(/^failed.*took 22 ms/), expect.stringMatching(/^completed.*took 11 ms/)]);
+        });
+
+        it.each([
+            ['doc-1', 'doc-1'],
+            [{ shop: 7, order: 'a' }, '{"shop":7,"order":"a"}'],
+        ])('copies the id %j', async (sourceDocId, copied) => {
+            details['1'] = { sourceDocId };
+            await open('/reactive?detail=1');
+            await click('Copy ID', dialog());
+            expect(await browserPage.navigator.clipboard.readText()).toBe(copied);
+        });
+
+        it.each([
+            ['processing', 'Statusprocessing', '-'],
+            ['processing_dirty', 'Statusprocessingruns again', '-'],
+            ['pending', 'Statuspending', expect.stringContaining('2026')],
+        ])('shows the next run only for a task that waits (%s)', async (status, shownStatus, nextRun) => {
+            details['1'] = { status, nextRunAt: '2026-01-02T12:00:00.000Z' };
+            await open('/reactive?detail=1');
+            expect(textOf(dialog())).toContain(shownStatus);
+            expect(textOf(all('dd', dialog())[6])).toEqual(nextRun);
+            expect(textOf(dialog())).toContain('No run is recorded yet.');
+        });
+    });
+
+    describe('the detail of a cron task', () => {
+        const error = `<img src=x onerror=alert(1)> ${'long '.repeat(200)}end`;
+        const finished = { startedAt: '2026-01-01T00:00:00.000Z', finishedAt: '2026-01-01T00:00:01.500Z', durationMs: 1500, error };
+        const lastRuns: Record<string, object | null> = {
+            'nightly-report': null,
+            report: finished,
+            import: { startedAt: '2026-01-01T00:00:00.000Z', finishedAt: null, error: null },
+        };
+
+        beforeEach(() => {
+            const nextRunAt = '2100-01-01T00:00:00.000Z';
+            const tasks = Object.entries(lastRuns).map(([_id, lastRun]) => ({ _id, status: 'failed', nextRunAt, isRegistered: true, lastRun }));
+            answer = ({ path, query }) => {
+                const items = tasks.filter(({ _id }) => _id.includes(query.filter ?? ''));
+                return path === '/info' ? emptyInfo : { items, total: items.length };
+            };
+        });
+
+        it('opens from a link with the task that has exactly this id', async () => {
+            await open('/cron?filter=nightly&detail=report');
+            expect(shownRows()).toHaveLength(1);
+            expect(textOf(all('dd', dialog())[0])).toBe('report');
+            await act(() => dialog().close());
+            expect(currentUrl()).toBe('/cron?filter=nightly');
+        });
+
+        it('opens by a click on the row and by its link', async () => {
+            await open('/cron');
+            await act(() => all('tbody tr:nth-child(2) td')[1].click());
+            expect(currentUrl()).toBe('/cron?detail=report');
+            await click('Close', dialog());
+            await act(() => all('.detail-link')[2].click());
+            expect(currentUrl()).toBe('/cron?detail=import');
+        });
+
+        it.each([
+            ['report', ['Duration1500 ms', 'Last error<img src=x onerror=alert(1)>', 'long end']],
+            ['import', ['Last end-Duration-']],
+            ['nightly-report', ['Last start-Last end-Duration-']],
+        ])('shows the last run of "%s"', async (id, expected) => {
+            await open(`/cron?detail=${id}`);
+            expected.forEach((text) => expect(textOf(dialog())).toContain(text));
+            expect(all('img', dialog())).toEqual([]);
+        });
+    });
+
+    it('shows and hides the sidebar by a button, and remembers it in the browser tab', async () => {
+        await open('/reactive');
+        const isOpen = () => [all('.sidebar')[0].classList.contains('open'), all('.sidebar-toggle')[0].getAttribute('aria-expanded')];
+        expect(isOpen()).toEqual([false, 'false']);
+        await click('Show the tasks');
+        expect(isOpen()).toEqual([true, 'true']);
+
+        const first = dashboard;
+        await open('/cron');
+        expect(isOpen()).toEqual([true, 'true']);
+        await click('Hide the tasks');
+        expect(isOpen()).toEqual([false, 'false']);
+        first.unmount();
     });
 
     describe('the shown filters', () => {

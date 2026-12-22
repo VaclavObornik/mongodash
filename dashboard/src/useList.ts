@@ -33,6 +33,8 @@ export function useList<Response extends { items: unknown[]; total: number }>(op
     const page = ref(0);
     /** What the URL selects. The form can already have more, such as a text that is still being typed. */
     const applied = ref({ filters: {} as UrlFilters, page: 0 });
+    /** The item whose detail is open. It is in the URL, but it does not change the list. */
+    const selected = ref('');
     let requested = '';
     let asked = '';
     const shown = ref('');
@@ -68,8 +70,15 @@ export function useList<Response extends { items: unknown[]; total: number }>(op
         },
     );
 
+    const linkTo = (id: string) => ({ query: { ...writeQuery(), ...(id && { detail: id }) } });
+
     function updateUrl() {
-        if (ownsUrl()) router.replace({ query: writeQuery() });
+        if (ownsUrl()) router.replace(linkTo(selected.value));
+    }
+
+    function select(id: string) {
+        selected.value = id;
+        updateUrl();
     }
 
     function goToPage(newPage: number) {
@@ -90,11 +99,13 @@ export function useList<Response extends { items: unknown[]; total: number }>(op
             if (!ownsUrl()) {
                 // The data can be old when the user comes back, so the next visit has to load it again.
                 requested = '';
+                selected.value = '';
                 return;
             }
             options.readFilters(query);
             page.value = readPage(query.page);
             applied.value = { filters: withoutBlanks(options.writeFilters()), page: page.value };
+            selected.value = queryText(query.detail);
             updateUrl();
             if (JSON.stringify(applied.value) !== requested) load();
         },
@@ -110,5 +121,21 @@ export function useList<Response extends { items: unknown[]; total: number }>(op
         return `Showing ${start}-${Math.min(start + PAGE_SIZE - 1, total.value)} of ${total.value}`;
     });
 
-    return { items, total, page, maxPage, paginationInfo, loading, loadError, isStale, load, goToPage, applyFilters: updateUrl, applyFiltersSoon };
+    return {
+        items,
+        total,
+        page,
+        maxPage,
+        paginationInfo,
+        loading,
+        loadError,
+        isStale,
+        load,
+        goToPage,
+        applyFilters: updateUrl,
+        applyFiltersSoon,
+        selected,
+        select,
+        linkTo,
+    };
 }

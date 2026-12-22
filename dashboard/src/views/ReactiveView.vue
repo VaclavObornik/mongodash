@@ -2,11 +2,16 @@
 import { ref, reactive, computed, onDeactivated } from 'vue'
 import { api } from '../api'
 import { refreshState, refreshAll, formatDateTime } from '../store'
+import { statusGroups, statusOptions, toShownStatus, toShownStatuses, toStoredStatuses } from '../statuses'
 import { queryText, useList, withoutBlanks, type UrlFilters } from '../useList'
+import { useDetail } from '../useDetail'
 import { showError, showSuccess } from '../notices'
 import type { FacetStats, GetReactiveTasksResponse, ReactiveTaskRecord } from '@shared/types'
+import CopyButton from '../components/CopyButton.vue'
 import LiveTimeAgo from '../components/LiveTimeAgo.vue'
 import ModalDialog from '../components/ModalDialog.vue'
+import ReactiveTaskDetail from '../components/ReactiveTaskDetail.vue'
+import TaskStatus from '../components/TaskStatus.vue'
 
 const stats = ref<FacetStats>({ statuses: [], errorCount: 0 })
 
@@ -19,18 +24,6 @@ const filters = reactive({
   sourceDocId: ''
 })
 
-// `processing_dirty` runs now too, so it is a part of "processing" in the filter and in the counts
-const statusGroups: Record<string, ReactiveTaskRecord['status'][]> = {
-  pending: ['pending'],
-  processing: ['processing', 'processing_dirty'],
-  completed: ['completed'],
-  failed: ['failed']
-}
-const statusOptions = Object.keys(statusGroups)
-
-const toShownStatus = (status: string) => statusOptions.find(option => statusGroups[option].some(stored => stored === status)) ?? status
-const toShownStatuses = (statuses: string) => [...new Set(statuses.split(',').filter(Boolean).map(toShownStatus))]
-
 const writeFilters = () => ({
   task: filters.task,
   collection: filters.collection,
@@ -40,7 +33,6 @@ const writeFilters = () => ({
   hasError: filters.hasError ? 'true' : ''
 })
 
-const toStoredStatuses = (statuses: string) => statuses.split(',').flatMap(status => statusGroups[status] ?? [status]).join(',')
 const toApiFilter = ({ status, ...others }: UrlFilters): UrlFilters => ({ ...others, ...(status && { status: toStoredStatuses(status) }) })
 
 // The retry also takes a text that the table does not use yet. Its confirmation shows the filter and the count
@@ -64,7 +56,7 @@ const list = useList<GetReactiveTasksResponse>({
     stats.value = response.stats
   }
 })
-const { items, page, maxPage, paginationInfo, loading, loadError, isStale, goToPage, applyFilters, applyFiltersSoon } = list
+const { items, page, maxPage, paginationInfo, loading, loadError, isStale, goToPage, applyFilters, applyFiltersSoon, selected, select, linkTo } = list
 
 function toggleStatus(status: string) {
   filters.statuses = filters.statuses.includes(status) ? filters.statuses.filter(selected => selected !== status) : [...filters.statuses, status]
@@ -106,16 +98,7 @@ function clearFilters(cleared: ShownFilter[]) {
   filterBar.value?.focus()
 }
 
-// Browsers offer the clipboard only over HTTPS and on localhost
-const canCopy = Boolean(navigator.clipboard)
-
-function copyToClipboard(text: string, event: Event) {
-  const btn = (event.currentTarget as HTMLElement)
-  navigator.clipboard.writeText(text).then(() => {
-    btn.classList.add('copied')
-    setTimeout(() => btn.classList.remove('copied'), 1500)
-  }).catch(err => showError('Failed to copy the id', err))
-}
+const { detail, detailLoading, detailError, openFromRow } = useDetail<ReactiveTaskRecord>(list, async (id) => (await api.reactive.list({ _id: id, limit: 1 })).items[0])
 
 const retryConfirmation = ref<{ filter: typeof activeFilter.value; retryAll: boolean; total: number } | null>(null)
 
@@ -243,28 +226,17 @@ function getStatusCount(status: string) {
           <tr v-if="items.length === 0">
             <td :colspan="filters.task ? 6 : 7" style="text-align: center; color: var(--text-secondary);">{{ loading ? 'Loading…' : loadError ? 'No data' : 'No tasks found' }}</td>
           </tr>
-          <tr v-for="item in items" :key="String(item._id)">
+          <tr v-for="item in items" :key="String(item._id)" class="clickable" @click="openFromRow($event, String(item._id))">
             <td v-if="!filters.task" style="overflow-wrap: break-word;">
               <strong>{{ item.task }}</strong><br>
               <small class="text-secondary" style="white-space: nowrap;">#{{ String(item._id).substring(0,8) }}...</small>
             </td>
             <td>
-              <div style="display: inline-flex; align-items: center; gap: 2px;">
-                <code>{{ item.sourceDocId }}</code>
-                <button v-if="canCopy" class="copy-btn" @click="copyToClipboard(String(item.sourceDocId), $event)" title="Copy ID">
-                  <svg class="copy-icon" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                  </svg>
-                  <svg class="check-icon" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="20 6 9 17 4 12"></polyline>
-                  </svg>
-                </button>
-              </div>
+              <router-link class="detail-link" :to="linkTo(String(item._id))" replace title="Open the details"><code>{{ item.sourceDocId }}</code></router-link>
+              <CopyButton :value="item.sourceDocId" />
             </td>
             <td>
-              <span class="status-badge" :class="`status-${toShownStatus(item.status)}`">{{ toShownStatus(item.status) }}</span>
-              <span v-if="item.status === 'processing_dirty'" class="stat-badge warning rerun-badge" title="The source document has changed during this run, so the task runs once more afterwards">runs again</span>
+              <TaskStatus :status="item.status" />
             </td>
             <td>
               <div style="font-size:12px">
@@ -311,6 +283,12 @@ function getStatusCount(status: string) {
         <button class="btn btn-secondary" @click="goToPage(page + 1)" :disabled="page >= maxPage">Next</button>
       </div>
     </div>
+
+    <ModalDialog v-if="selected" title="Task Details" @close="select('')">
+      <ReactiveTaskDetail v-if="detail" :record="detail" />
+      <p v-else-if="detailLoading">Loading…</p>
+      <p v-else>{{ detailError || 'This task record does not exist.' }}</p>
+    </ModalDialog>
 
     <!-- Retry Confirmation Modal -->
     <ModalDialog v-if="retryConfirmation" :title="retryConfirmation.retryAll ? 'Retry All Tasks' : 'Confirm Retry'" @close="retryConfirmation = null">
@@ -407,51 +385,9 @@ function getStatusCount(status: string) {
   cursor: pointer;
 }
 
-tbody tr:hover {
-  background-color: rgba(59, 130, 246, 0.04);
-}
-
-/* The sticky cell covers the scrolled ones, so it needs the same colors without transparency. */
-tbody tr:hover .actions-cell {
-  background-color: #f7fafe;
-}
-
 .table-responsive {
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
-}
-
-.copy-btn {
-  background: none;
-  border: none;
-  padding: 2px;
-  cursor: pointer;
-  color: #9ca3af;
-  vertical-align: middle;
-  margin-left: 0;
-}
-
-.copy-btn:hover {
-  color: #6b7280;
-}
-
-.copy-btn .check-icon {
-  display: none;
-}
-
-.copy-btn.copied .copy-icon {
-  display: none;
-}
-
-.copy-btn.copied .check-icon {
-  display: inline;
-  color: #16a34a;
-}
-
-.rerun-badge {
-  display: inline-block;
-  margin-top: 4px;
-  white-space: nowrap;
 }
 
 .btn-action {
