@@ -5,7 +5,17 @@ import { canMountDashboard, mountDashboard, vue } from '../testHelpersDashboard'
 
 const all = ['charge/p1', 'charge/p2', 'charge/p3', 'charge/p4', 'crm/o1', 'crm/o2', 'crm/o3', 'email/o1', 'email/o2', 'email/o3'];
 const failed = ['charge/p1', 'crm/o1', 'email/o1'];
+const knownFields = 'task, collection, status, errorMessage, hasError, sourceDocId, _id, all';
 const emptyFilterError = 'The filter is empty. To retry every reactive task, including the completed ones, send {"all": true}';
+
+const record = (task: string, sourceDocId: unknown, lastError: string | null = null) => ({
+    task,
+    sourceDocId,
+    lastError,
+    status: lastError ? 'failed' : 'completed',
+    nextRunAt: null,
+    updatedAt: new Date(0),
+});
 
 describe('retry of reactive tasks from the dashboard', () => {
     let instance: Instance;
@@ -21,14 +31,6 @@ describe('retry of reactive tasks from the dashboard', () => {
         instance.setOnError(onError);
         await instance.initInstance({ runCronTasks: false, onInfo: () => undefined });
 
-        const record = (task: string, sourceDocId: string, lastError: string | null = null) => ({
-            task,
-            sourceDocId,
-            lastError,
-            status: lastError ? 'failed' : 'completed',
-            nextRunAt: null,
-            updatedAt: new Date(0),
-        });
         for (const [task, collection] of [
             ['charge', 'payments'],
             ['email', 'orders'],
@@ -108,6 +110,7 @@ describe('retry of reactive tasks from the dashboard', () => {
             [{ errorMessage: 'timeout', hasError: false }, []],
             [{ sourceDocId: 'o1' }, ['crm/o1', 'email/o1']],
             [{ sourceDocId: 'o1', collection: 'payments' }, []],
+            [{ task: ['charge', 'charge'] }, ['charge/p1', 'charge/p2', 'charge/p3', 'charge/p4']],
         ])('lists and retries the same tasks for %j', async (filter, expected) => {
             const list = await call(listUrl(filter));
             expect(names(list.body.items)).toEqual(expected);
@@ -124,13 +127,56 @@ describe('retry of reactive tasks from the dashboard', () => {
             expect(await retried()).toEqual(['crm/o2']);
         });
 
-        it.each([[{}], [{ all: false }], [{ task: '', status: null, hasError: '' }], [{ taskId: 'charge' }], [[]]])(
-            'rejects %j as an empty filter',
-            async (body) => {
-                expect(await call('/reactive/retry', body)).toEqual({ status: 400, body: { error: emptyFilterError } });
+        it('lists and retries the tasks of the source document id 0', async () => {
+            await mongodash.getCollection('orders_tasks').insertMany([0, '0', '', false].map((id) => record('crm', id)));
+            expect(names((await call(listUrl({ sourceDocId: 0 }))).body.items)).toEqual(['crm/0', 'crm/0']);
+            expect(await call('/reactive/retry', { sourceDocId: '0' })).toEqual({ status: 200, body: { modifiedCount: 2 } });
+            expect(await retried()).toEqual(['crm/0', 'crm/0']);
+        });
+
+        describe.each(['task', 'collection', 'status', 'errorMessage', 'hasError', 'sourceDocId', '_id'])('with a blank %s', (field) => {
+            it('lists everything', async () => {
+                const { status, body } = await call(listUrl({ [field]: '' }));
+                expect({ status, total: body.total, items: names(body.items) }).toEqual({ status: 200, total: 10, items: all });
+                expect(names((await call(listUrl({ status: 'failed', [field]: '' }))).body.items)).toEqual(field === 'status' ? all : failed);
+            });
+
+            it.each(['', null])('refuses the retry (%j)', async (value) => {
+                const expected = { status: 400, body: { error: `Empty field: ${field}. Give it a value or leave it out` } };
+                expect(await call('/reactive/retry', { [field]: value })).toEqual(expected);
+                expect(await call('/reactive/retry', { status: 'failed', [field]: value })).toEqual(expected);
+                expect(await call('/reactive/retry', { all: true, [field]: value })).toEqual(expected);
                 expect(await retried()).toEqual([]);
-            },
-        );
+            });
+        });
+
+        it('lists everything for a form with only blank fields', async () => {
+            const { status, body } = await call('/reactive/list?task=&collection=&status=&errorMessage=&hasError=&sourceDocId=&_id=&limit=&skip=');
+            expect({ status, items: names(body.items), limit: body.limit }).toEqual({ status: 200, items: all, limit: 50 });
+        });
+
+        it.each([[{}], [{ all: false }], [[]]])('rejects %j as an empty filter', async (body) => {
+            expect(await call('/reactive/retry', body)).toEqual({ status: 400, body: { error: emptyFilterError } });
+            expect(await retried()).toEqual([]);
+        });
+
+        it.each([
+            [{ task: 'charge', sourceDocFilter: { _id: 'p1' } }, 'sourceDocFilter'],
+            [{ all: true, sourceDocFilter: { _id: 'p1' } }, 'sourceDocFilter'],
+            [{ status: 'completed', colection: 'payments' }, 'colection'],
+            [{ taskId: 'charge' }, 'taskId'],
+            [{ status: 'failed', limit: 1, skip: 0 }, 'limit, skip'],
+            [[{ status: 'failed' }], '0'],
+        ])('rejects the unknown field in %j', async (body, fields) => {
+            const error = `Unknown field: ${fields}. Use only: ${knownFields}`;
+            expect(await call('/reactive/retry', body)).toEqual({ status: 400, body: { error } });
+            expect(await retried()).toEqual([]);
+        });
+
+        it('ignores an unknown parameter of the list', async () => {
+            const { status, body } = await call('/reactive/list?status=failed&colection=payments');
+            expect({ status, items: names(body.items) }).toEqual({ status: 200, items: failed });
+        });
 
         it('retries everything when asked for it explicitly', async () => {
             expect(await call('/reactive/retry', { all: true })).toEqual({ status: 200, body: { modifiedCount: 10 } });
@@ -147,6 +193,13 @@ describe('retry of reactive tasks from the dashboard', () => {
             [{ hasError: 'yes' }, 'hasError must be true or false'],
             [{ hasError: { $ne: null } }, 'hasError must be true or false'],
             [{ all: 1 }, 'all must be true or false'],
+            [{ all: null, status: 'failed' }, 'all must be true or false'],
+            [{ status: 'failed', task: false }, 'task must be a string'],
+            [{ status: 'failed', collection: 0 }, 'collection must be a string'],
+            [{ task: 'charge', status: false }, 'status must be a string'],
+            [{ task: 'charge', errorMessage: 0 }, 'errorMessage must be a string'],
+            [{ task: 'charge', sourceDocId: 0 }, 'sourceDocId must be a string'],
+            [{ task: 'charge', _id: false }, '_id must be a string'],
             [{ collection: { $ne: null } }, 'collection must be a string'],
             [{ task: 'unknown', collection: 'orders' }, "Task 'unknown' not found in registry."],
         ])('rejects %j', async (body, error) => {
@@ -169,6 +222,17 @@ describe('retry of reactive tasks from the dashboard', () => {
             const controller = new mongodash.OperationalTaskController(mongodash._scheduler);
             expect(await controller.retryReactiveTasks({})).toEqual({ modifiedCount: 10 });
             expect(await retried()).toEqual(all);
+        });
+
+        it.each(['', null, undefined])('lists everything for %j in every filter field of the controller, but refuses to retry it', async (blank) => {
+            const controller = new mongodash.OperationalTaskController(mongodash._scheduler);
+            const fields = ['task', 'collection', 'status', 'errorMessage', 'hasError', 'sourceDocId', '_id'];
+            const filter = Object.fromEntries(fields.map((field) => [field, blank])) as object;
+            expect(names((await controller.getReactiveTasks(filter)).items)).toEqual(all);
+            if (blank !== undefined) {
+                await expect(controller.retryReactiveTasks(filter)).rejects.toThrow(`Empty field: ${fields.join(', ')}.`);
+                expect(await retried()).toEqual([]);
+            }
         });
 
         it.each([/^timeout/i, '^timeout'])('combines errorMessage %s with hasError', async (errorMessage) => {
@@ -277,6 +341,21 @@ describe('retry of reactive tasks from the dashboard', () => {
             await confirm();
             expect(retryBodies).toEqual([{ errorMessage: 'timeout' }]);
             expect(await retried()).toEqual(['charge/p1', 'email/o1']);
+        });
+
+        it('retries one task and shows why the server refused it', async () => {
+            await open('/reactive?task=charge&status=failed');
+            const [{ task, _id }] = view.items.value;
+            await view.retrySingle(task, _id);
+            await settled();
+            expect(retryBodies).toEqual([{ task, _id }]);
+            expect(await retried()).toEqual(['charge/p1']);
+            expect(alert).not.toHaveBeenCalled();
+
+            await view.retrySingle('unregistered', _id);
+            expect(alert).toHaveBeenCalledTimes(1);
+            expect(alert.mock.calls[0][0]).toContain('Failed to trigger retry');
+            expect(alert.mock.calls[0][0]).toContain("Task 'unregistered' not found in registry.");
         });
 
         it('shows why a retry was refused', async () => {
