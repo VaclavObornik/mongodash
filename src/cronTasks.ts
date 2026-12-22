@@ -357,6 +357,11 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null): Promise<Locked
     return run;
 }
 
+/** An empty value means "no error" further on, so a rejection with one needs a real error. */
+function toFailure(reason: unknown): Error {
+    return (reason || new Error('The handler rejected without an error.')) as Error;
+}
+
 async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
     const { task } = run;
     const ownerFilter = getOwnRunFilter(run);
@@ -388,11 +393,12 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
             await runCronHandler(task.taskId, () => mongoDashRunTaskNotCyclic());
             const duration = Date.now() - start.getTime();
             onInfo({ message: `Cron task '${task.taskId}' finished in ${duration} ms.`, taskId: task.taskId, code: CODE_CRON_TASK_FINISHED, duration });
-        } catch (err) {
+        } catch (rejection) {
+            const err = toFailure(rejection);
             const duration = Date.now() - start.getTime();
             const reason = err instanceof Error ? err.message : `${err} `;
             onInfo({ message: `Cron task '${task.taskId}' failed in ${duration} ms.`, taskId: task.taskId, code: CODE_CRON_TASK_FAILED, reason, duration });
-            taskError = err as Error;
+            taskError = err;
         }
 
         try {
@@ -444,7 +450,7 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
         // todo revise why we need to do this
         // this should fix situations when the _taskCaller has a problem
         await stopContinuousLock();
-        onError(err as Error);
+        onError(toFailure(err));
     }
 }
 
