@@ -93,48 +93,39 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
         }
     }
 
-    // 2. Handle Static Files
-    if (method === 'GET' && fs.existsSync(dashboardPath)) {
-        // We need to decide which part of pathname is the file.
-        // If mounted at /dash, pathname might be /dash/assets/log.png
-        // We try to find the file from the end of the pathname.
-        // Brute force: try suffixes? No, too slow.
-        // Better: The dashboard is a single-file build or limited assets.
-        // We can check if the pathname (or parts of it) exist in dashboardPath.
-
-        const pathParts = pathname.split('/').filter(Boolean);
-        const root = path.resolve(dashboardPath);
-        // Reject path-traversal attempts outright: `parseRequestUrl` does not normalize
-        // `..` segments, so without this a request like
-        // `/dashboard/../../../../etc/passwd` would escape the dashboard root and
-        // disclose arbitrary process-readable files.
-        if (!pathParts.includes('..')) {
-            // Try suffixes from longest to shortest
-            for (let i = 0; i < pathParts.length; i++) {
-                const potentialFile = pathParts.slice(i).join('/');
-                const filePath = path.resolve(root, potentialFile);
-                // Defense in depth: the resolved path must stay inside the root.
-                if (filePath !== root && !filePath.startsWith(root + path.sep)) {
-                    continue;
-                }
-                if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-                    return pipeFile(res, filePath);
-                }
-            }
-        }
-
-        // 3. SPA Fallback
-        // If it's a GET request and no file found, and it looks like a dashboard route (no extension)
-        const lastPart = pathParts[pathParts.length - 1] || '';
-        if (!lastPart.includes('.') || pathname.endsWith('/')) {
-            const indexPath = path.join(dashboardPath, 'index.html');
-            if (fs.existsSync(indexPath)) {
-                return pipeFile(res, indexPath);
-            }
-        }
+    if (method === 'GET') {
+        const file = await findDashboardFile(path.resolve(dashboardPath), pathname);
+        if (file) return pipeFile(res, file);
     }
 
     return false;
+}
+
+/** Files deeper in the dashboard directory are not found. Without a limit, a long URL means thousands of lookups. */
+const MAX_FILE_DEPTH = 8;
+
+const isFile = (filePath: string): Promise<boolean> =>
+    fs.promises.stat(filePath).then(
+        (stats) => stats.isFile(),
+        () => false,
+    );
+
+/** The mount path is not known, so the file is looked up by the end of the URL, from the longest match. */
+async function findDashboardFile(root: string, pathname: string): Promise<string | undefined> {
+    const pathParts = pathname.split('/').filter(Boolean);
+
+    // `parseRequestUrl` keeps `..` segments, so such a path could leave the root.
+    if (!pathParts.includes('..')) {
+        const tail = pathParts.slice(-MAX_FILE_DEPTH);
+        for (let i = 0; i < tail.length; i++) {
+            const filePath = path.resolve(root, tail.slice(i).join('/'));
+            if (filePath.startsWith(root + path.sep) && (await isFile(filePath))) return filePath;
+        }
+    }
+
+    const isPage = !(pathParts[pathParts.length - 1] || '').includes('.') || pathname.endsWith('/');
+    const index = path.join(root, 'index.html');
+    return isPage && (await isFile(index)) ? index : undefined;
 }
 
 /** The CORS middleware of the application has already set the header when it runs before the dashboard. */
