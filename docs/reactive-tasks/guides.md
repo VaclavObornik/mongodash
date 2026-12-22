@@ -36,6 +36,12 @@ Decides **WHEN** to re-run the task *if it already exists*.
 > explicitly with an aggregation expression, e.g.
 > `filter: { $expr: { $in: ['admin', { $ifNull: ['$roles', []] }] } }`.
 
+> [!CAUTION]
+> **An expression must accept a document without the field.** An expression
+> that fails on one document, such as `{ $size: '$tags' }` on a document without
+> `tags`, stops the change stream for all tasks, not only for this one. Give the
+> field a default value, e.g. `{ $size: { $ifNull: ['$tags', []] } }`.
+
 ## Execution Model & Guarantees
 
 The system follows a **Reactive (State-Based)** execution model. It prioritizes **Eventual Consistency** over strict event logging.
