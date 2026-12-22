@@ -1,3 +1,30 @@
+## [2.10.6](https://github.com/VaclavObornik/mongodash/compare/v2.10.5...v2.10.6) (2026-12-22)
+
+Start and stop fixes for reactive and cron tasks ([#527](https://github.com/VaclavObornik/mongodash/pull/527)).
+
+- **`stopReactiveTasks()` called while `startReactiveTasks()` was still running
+  left workers, timers, the change stream or the leader lock active.** Nothing
+  starts after a stop now.
+- `startReactiveTasks()` called during a stop now waits for it, and every
+  concurrent `stopReactiveTasks()` call resolves only when the shutdown is
+  complete.
+- After a failed `startReactiveTasks()` (for example, the database was down),
+  calling it again now really starts the tasks. Before, it did nothing until
+  `stopReactiveTasks()` was called.
+- An instance stopped just after a change stream or flush error kept the leader
+  lock for up to 30 seconds, so no other instance could take over.
+- `stopReactiveTasks()` waits briefly for a metrics write in progress, so
+  closing the client right after it no longer causes an error. A stop during
+  startup can take up to 2 seconds when the database is slow.
+- `stopCronTasks()` called while `init()` is still running now keeps cron tasks
+  stopped.
+- `init()` options passed as `undefined` now use their defaults. Before, an
+  undefined `monitoring.pushIntervalMs` wrote metrics to the database without a
+  pause, and an undefined `reactiveTaskConcurrency` started one worker instead
+  of five. `monitoring.enabled: undefined` still keeps monitoring off.
+- `configureForTesting()` called after `startReactiveTasks()` stopped regular
+  polling, so retries and deferred tasks could hang in tests.
+
 ## [2.10.5](https://github.com/VaclavObornik/mongodash/compare/v2.10.4...v2.10.5) (2026-12-22)
 
 Dashboard retry fix ([#526](https://github.com/VaclavObornik/mongodash/pull/526)).
