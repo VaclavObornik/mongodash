@@ -128,6 +128,13 @@ export class ReactiveTaskWorker {
         }
     }
 
+    private async isStillProcessing(taskRecord: ReactiveTaskRecord<Document>, session: import('mongodb').ClientSession): Promise<boolean> {
+        const { tasksCollection } = this.registry.getTask(taskRecord.task)!;
+        const { _id, startedAt } = taskRecord;
+        const status: Filter<ReactiveTaskRecord<Document>>['status'] = { $in: ['processing', 'processing_dirty'] };
+        return (await tasksCollection.findOne({ _id, startedAt, status }, { session })) !== null;
+    }
+
     private async processTask(taskRecord: ReactiveTaskRecord<Document>): Promise<void> {
         const taskDef = this.registry.getTask(taskRecord.task)!;
         const tasksCollection = taskDef.tasksCollection;
@@ -229,7 +236,10 @@ export class ReactiveTaskWorker {
                 throttledUntil = typeof until === 'number' ? new Date(Date.now() + until) : until;
             },
             markCompleted: async (options?: { session?: import('mongodb').ClientSession }) => {
-                if (isManuallyFinalized) {
+                const session = options?.session;
+                // The driver repeats a transaction after a temporary error, and the first completion is rolled back then.
+                const isRolledBack = isManuallyFinalized && session !== undefined && (await this.isStillProcessing(taskRecord, session));
+                if (isManuallyFinalized && !isRolledBack) {
                     return; // Idempotent
                 }
 
@@ -243,10 +253,14 @@ export class ReactiveTaskWorker {
                 await stopLock();
 
                 try {
-                    await finalizeTaskSuccess(duration, options?.session);
+                    await finalizeTaskSuccess(duration, session);
                 } catch (error) {
                     isManuallyFinalized = false;
                     throw error;
+                }
+                if (lockLost && session) {
+                    // The new owner of the task repeats the work, so this transaction must not commit it as well.
+                    throw new Error(`Reactive task '${taskRecord.task}' lost its lock. The transaction has to be aborted.`);
                 }
             },
         };
