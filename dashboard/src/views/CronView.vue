@@ -154,7 +154,7 @@ onUnmounted(() => {
             <th style="min-width: 100px;">Status</th>
             <th style="white-space: nowrap">Next Run</th>
             <th style="min-width: 180px;">Last Run Status</th>
-            <th style="text-align: left; min-width: 100px;">Actions</th>
+            <th class="actions-cell" style="text-align: left; min-width: 80px;">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -191,8 +191,8 @@ onUnmounted(() => {
               </div>
               <span v-else class="text-secondary">Never run</span>
             </td>
-            <td>
-              <button class="btn btn-secondary" @click="triggerTask(item._id)" :disabled="isRunning(item)">Run Now</button>
+            <td class="actions-cell">
+              <button class="btn btn-secondary" style="white-space: nowrap;" @click="triggerTask(item._id)" :disabled="isRunning(item)">Run Now</button>
             </td>
           </tr>
         </tbody>

@@ -615,7 +615,9 @@ button.btn-danger:hover:not(:disabled) { background-color: #dc2626; }
 
 table {
   width: 100%;
-  border-collapse: collapse;
+  /* Collapsed borders do not move with a sticky cell. */
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: 14px;
 }
 
@@ -644,6 +646,15 @@ td code {
 }
 
 tr:last-child td { border-bottom: none; }
+
+.actions-cell {
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  border-left: 1px solid var(--border-color);
+}
+
+td.actions-cell { background-color: var(--card-bg); }
 
 .load-error {
   padding: 12px 16px;
