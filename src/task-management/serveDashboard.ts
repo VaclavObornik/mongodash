@@ -191,12 +191,31 @@ function requireFilterOrAll(scheduler: ReactiveTaskScheduler, body: RetryReactiv
     }
 }
 
+function parseBody(text: string): Record<string, unknown> {
+    try {
+        const body = text ? JSON.parse(text) : {};
+        if (body === null) throw new Error('null body');
+        return body;
+    } catch {
+        throw clientError(400, 'Invalid JSON body');
+    }
+}
+
 async function getBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-    // If body is already parsed (Express/Koa with body-parser). Checked against
-    // undefined: a falsy parsed body still means the stream is consumed, and
-    // attaching listeners to it would wait forever.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    if ((req as any).body !== undefined) return (req as any).body || {};
+    // Set by a body parser of the application. A falsy value also means that the request was read.
+    const { body } = req as { body?: unknown };
+    if (typeof body === 'string' || Buffer.isBuffer(body)) return parseBody(body.toString());
+    if (body !== undefined) return (body || {}) as Record<string, unknown>;
+
+    // The events below were already emitted for such a request, so waiting for them would never end.
+    if (req.readableEnded) {
+        throw new Error(
+            'The request body was read before serveDashboard was called, but it is not in "req.body". ' +
+                'With Koa, copy it from "ctx.request.body", as in https://vaclavobornik.github.io/mongodash/dashboard#koa',
+        );
+    }
+    const aborted = () => clientError(400, 'Request aborted before the body was received');
+    if (req.destroyed) throw aborted();
 
     return new Promise((resolve, reject) => {
         // Cap the buffered body. Without a limit an attacker (the dashboard has
@@ -228,15 +247,11 @@ async function getBody(req: IncomingMessage): Promise<Record<string, unknown>> {
             if (settled) return;
             settled = true;
             try {
-                const text = Buffer.concat(chunks).toString('utf8');
-                const body = text ? JSON.parse(text) : {};
-                if (body === null) throw new Error('null body');
-                resolve(body);
-            } catch {
-                reject(clientError(400, 'Invalid JSON body'));
+                resolve(parseBody(Buffer.concat(chunks).toString('utf8')));
+            } catch (err) {
+                reject(err);
             }
         });
-        const aborted = () => clientError(400, 'Request aborted before the body was received');
         req.on('error', (err: NodeJS.ErrnoException) => {
             if (settled) return;
             settled = true;
