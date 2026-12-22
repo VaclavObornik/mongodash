@@ -13,6 +13,7 @@ interface SentRequest {
     let pendingRequests: number;
     let answer: (request: SentRequest) => unknown;
     let timers: Array<{ callback: () => void; delay: number }>;
+    let intervals: Array<{ callback: () => void; delay: number }>;
     let dashboard: Awaited<ReturnType<typeof mountDashboard>>;
 
     const reactive = () => dashboard.views['ReactiveView.vue'];
@@ -45,6 +46,7 @@ interface SentRequest {
         requests = [];
         pendingRequests = 0;
         timers = [];
+        intervals = [];
         const fetch = async (target: string, { method = 'GET', body }: { method?: string; body?: string }) => {
             const { pathname, searchParams } = new URL(target, 'http://localhost');
             const request = { method, path: pathname.replace('/dashboard/api', ''), query: Object.fromEntries(searchParams), body: body && JSON.parse(body) };
@@ -66,7 +68,8 @@ interface SentRequest {
                 fetch,
                 console: { ...console, error: jest.fn() },
                 setTimeout: (callback: () => void, delay: number) => timers.push({ callback, delay }),
-                setInterval: () => undefined,
+                setInterval: (callback: () => void, delay: number) => intervals.push({ callback, delay }),
+                localStorage: { getItem: () => null, setItem: () => undefined },
             },
         });
         await waitUntil(() => (url.startsWith('/cron') ? cron() : reactive()), { pollIntervalMs: 5 });
@@ -265,6 +268,29 @@ interface SentRequest {
             expect(answers).toHaveLength(2);
         });
 
+        it('shows the reason that the API gives', async () => {
+            await open(url);
+            answer = () => Promise.reject(new Error(JSON.stringify({ error: 'The database is down' })));
+            await refresh();
+            expect(view().loadError.value).toBe('The database is down');
+        });
+
+        it('stays on the next page when an answer for the previous one comes late', async () => {
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
+            await open(`${url}?page=2`);
+            const answers: Array<(total: number) => void> = [];
+            answer = ({ query }) => new Promise((resolve) => answers.push((total) => resolve(page(total, query))));
+            const refreshed = view().list.load('refresh');
+            view().goToPage(2);
+            await waitUntil(() => answers.length === 2, { pollIntervalMs: 5 });
+            answers[0](40);
+            await refreshed;
+            await act(() => answers[1](41));
+            expect(currentUrl()).toBe(`${url}?page=3`);
+            expect(view().paginationInfo.value).toBe('Showing 41-41 of 41');
+            expect(answers).toHaveLength(2);
+        });
+
         it('goes to the last page when the current one is gone', async () => {
             let total = 41;
             answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(total, query));
@@ -283,6 +309,7 @@ interface SentRequest {
             total = 0;
             await refresh();
             expect(view().paginationInfo.value).toBe('Showing 0-0 of 0');
+            expect([view().page.value, view().maxPage.value]).toEqual([0, 0]);
             expect(currentUrl()).toBe(url);
         });
 
@@ -318,10 +345,35 @@ interface SentRequest {
         it('loads again when the user comes back to the same page', async () => {
             await open(`${url}?page=1`);
             await goTo(url === '/cron' ? '/reactive' : '/cron');
+            await refresh();
             requests = [];
             await goTo(url);
             expect(sent('GET', listPath)).toHaveLength(1);
         });
+    });
+
+    it('reloads the sidebar and the table by the auto refresh', async () => {
+        await open('/reactive');
+        requests = [];
+        dashboard.store.setAutoRefresh(7);
+        await act(() => intervals.find(({ delay }) => delay === 7000)!.callback());
+        expect(requests.map(({ path }) => path).sort()).toEqual(['/info', '/reactive/list']);
+    });
+
+    it('applies a filter that was typed while the timer found a request in flight', async () => {
+        await open('/reactive');
+        let respond!: (value: unknown) => void;
+        answer = () => new Promise((resolve) => (respond = resolve));
+        const load = reactive().list.load();
+        reactive().filters.errorMessage = 'smtp';
+        dashboard.store.refreshState.backgroundTrigger.value++;
+        await vue.nextTick();
+        respond(page(3, {}));
+        await load;
+        answer = ({ query }) => page(1, query);
+        await act(() => reactive().applyFilters());
+        expect(lastSent('GET', '/reactive/list').query.errorMessage).toBe('smtp');
+        expect(reactive().list.total.value).toBe(1);
     });
 
     describe('a filter change', () => {
