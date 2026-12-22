@@ -1,0 +1,55 @@
+import { ObjectId } from 'mongodb';
+import { createSandbox } from 'sinon';
+import { getNewInstance, Instance } from './testHelpers';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const LONGEST_TIMER_MS = 2 ** 31 - 1;
+
+describe('withLock - arguments', () => {
+    const sandbox = createSandbox();
+    let instance: Instance;
+    let withLock: Instance['mongodash']['withLock'];
+
+    beforeAll(async () => {
+        instance = getNewInstance();
+        withLock = instance.mongodash.withLock;
+        await instance.initInstance({ runCronTasks: false });
+    });
+
+    afterEach(() => sandbox.restore());
+    afterAll(() => instance.cleanUpInstance());
+
+    const readLockName = async () => {
+        const [lock] = await instance.mongodash.getCollection<any>('locks').find().toArray();
+        return lock._id;
+    };
+
+    const id = new ObjectId();
+    it.each([
+        ['', ''],
+        ['key', 'key'],
+        [0, '0'],
+        [1, '1'],
+        [id, id.toHexString()],
+        [BigInt(5), '5'],
+        [true, 'true'],
+        [['a', 1], 'a,1'],
+        [undefined, 'undefined'],
+        [null, 'null'],
+        [{ a: 1 }, '[object Object]'],
+    ])('locks the key %p as %p', async (key, lockName) => {
+        expect(await withLock(key as string, readLockName)).toBe(lockName);
+    });
+
+    it.each([[undefined], [null], [1500.5], [DAY_MS], [200 * DAY_MS], [0], [-1], [NaN], [Infinity], ['1000']])(
+        'runs the callback with expireIn %p and starts no timer that would fire at once',
+        async (expireIn) => {
+            const setTimeoutSpy = sandbox.spy(globalThis, 'setTimeout');
+
+            expect(await withLock('key', async () => 'done', { expireIn: expireIn as number })).toBe('done');
+
+            const tooLong = setTimeoutSpy.args.map(([, ms]) => ms).filter((ms) => ms !== undefined && !(ms <= LONGEST_TIMER_MS));
+            expect(tooLong).toEqual([]);
+        },
+    );
+});

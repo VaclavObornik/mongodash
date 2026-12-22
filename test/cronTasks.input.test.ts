@@ -1,5 +1,5 @@
 import { ObjectId } from 'mongodb';
-import { getNewInstance, Instance } from './testHelpers';
+import { getNewInstance, Instance, waitUntil } from './testHelpers';
 
 const distantFuture = () => new Date('2100-01-01');
 const handler = async () => undefined;
@@ -55,6 +55,22 @@ describe('cronTask - arguments', () => {
         await expect(mongodash.cronTask('task', 'not an interval', undefined as any)).rejects.toThrow();
 
         expect(errors).toEqual([]);
+    });
+
+    it('an interval longer than the longest timer of Node.js does not make the scheduler spin', async () => {
+        const setTimeoutSpy = jest.spyOn(globalThis, 'setTimeout');
+        try {
+            await mongodash.cronTask('task', '60 days', handler);
+            const findOne = jest.spyOn(mongodash.getCollection('cronTasks'), 'findOne');
+            mongodash.startCronTasks();
+            await waitUntil(() => findOne.mock.results.length > 0, { intervalMs: 10, message: 'the scheduler looks for the next run' });
+            await findOne.mock.results[0].value;
+            await mongodash.runCronTask('task');
+
+            expect(setTimeoutSpy.mock.calls.filter(([, ms]) => ms! >= 2 ** 31)).toEqual([]);
+        } finally {
+            setTimeoutSpy.mockRestore();
+        }
     });
 
     it.each([
