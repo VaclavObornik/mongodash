@@ -138,7 +138,7 @@ export class MetricsCollector {
 
     // State
     private pushInterval?: NodeJS.Timeout;
-    private lastPush: Promise<void> | null = null;
+    private pushInFlight: Promise<void> | null = null;
     private queueMetricsPromise: Promise<void> | null = null;
 
     // ========================================================================
@@ -282,7 +282,13 @@ export class MetricsCollector {
         if (!this.enabled || this.options.scrapeMode === 'local') return;
 
         const push = () => {
-            this.lastPush = this.pushLocalMetrics().catch((err) => this.onError(err));
+            // One at a time: an older write landing last would replace newer metrics.
+            if (this.pushInFlight) return;
+            this.pushInFlight = this.pushLocalMetrics()
+                .catch((err) => this.onError(err))
+                .finally(() => {
+                    this.pushInFlight = null;
+                });
         };
         this.pushInterval = setInterval(push, this.options.pushIntervalMs);
 
@@ -299,7 +305,7 @@ export class MetricsCollector {
         this.localPromRegistry?.clear();
         this.globalStatsRegistry?.clear();
 
-        await waitForInFlight(this.lastPush);
+        await waitForInFlight(this.pushInFlight);
     }
 
     // ========================================================================
