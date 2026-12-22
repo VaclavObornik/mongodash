@@ -564,12 +564,11 @@ describe('Reactive Task Monitoring', () => {
             { _id: 'reactive_tasks_metrics_registry' },
             {
                 $set: {
-                    'instances.corrupt-1': { lastSeen: new Date(), metrics: 'NOT_AN_ARRAY' }, // Invalid type
-                    'instances.corrupt-2': { lastSeen: new Date() }, // Missing metrics
-                    'instances.valid-1': {
-                        lastSeen: new Date(),
-                        metrics: [],
-                    },
+                    instances: [
+                        { id: 'corrupt-1', lastSeen: new Date(), metrics: 'NOT_AN_ARRAY' }, // Invalid type
+                        { id: 'corrupt-2', lastSeen: new Date() }, // Missing metrics
+                        { id: 'valid-1', lastSeen: new Date(), metrics: [] },
+                    ] as any,
                 },
             },
             { upsert: true },
@@ -593,14 +592,18 @@ describe('Reactive Task Monitoring', () => {
             { _id: 'reactive_tasks_metrics_registry' },
             {
                 $set: {
-                    'instances.inst-1': {
-                        lastSeen: new Date(),
-                        metrics: [{ name: 'my_metric', type: 'counter', help: 'h', aggregator: 'sum', values: [] }],
-                    },
-                    'instances.inst-2': {
-                        lastSeen: new Date(),
-                        metrics: [{ name: 'my_metric', type: 'histogram', help: 'h', aggregator: 'sum', values: [] }],
-                    },
+                    instances: [
+                        {
+                            id: 'inst-1',
+                            lastSeen: new Date(),
+                            metrics: [{ name: 'my_metric', type: 'counter', help: 'h', aggregator: 'sum', values: [] }],
+                        },
+                        {
+                            id: 'inst-2',
+                            lastSeen: new Date(),
+                            metrics: [{ name: 'my_metric', type: 'histogram', help: 'h', aggregator: 'sum', values: [] }],
+                        },
+                    ] as any,
                 },
             },
             { upsert: true },
@@ -624,7 +627,11 @@ describe('Reactive Task Monitoring', () => {
         // We need global doc to exist for aggregation to happen
         await instance.mongodash
             .getCollection<GlobalsRegistryDoc>(GLOBAL_COLLECTION_NAME)
-            .updateOne({ _id: 'reactive_tasks_metrics_registry' }, { $set: { 'instances.test': { lastSeen: new Date(), metrics: [] } } }, { upsert: true });
+            .updateOne(
+                { _id: 'reactive_tasks_metrics_registry' },
+                { $set: { instances: [{ id: 'test', lastSeen: new Date(), metrics: [] }] } },
+                { upsert: true },
+            );
 
         // Trigger 10 parallel scrapes
         const promises = [];
@@ -820,9 +827,14 @@ describe('Reactive Task Monitoring', () => {
         expect(hasDurationData).toBe(true);
 
         // 9. Scrape Follower and verify
-        const followerRegistry = await followerInstance.mongodash.getPrometheusMetrics();
-        expect(followerRegistry).toBeDefined();
-        const followerJson = await followerRegistry!.getMetricsAsJSON();
+        const followerJson = await waitUntil(
+            async () => {
+                const followerRegistry = await followerInstance.mongodash.getPrometheusMetrics();
+                const json = await followerRegistry!.getMetricsAsJSON();
+                return find(json, { name: 'reactive_tasks_queue_depth' }) ? json : null;
+            },
+            { message: 'the follower serves the global stats' },
+        );
 
         // Follower should now include Global Stats too: the leader pushes them
         // to the registry doc on each interval, and the follower reads them

@@ -1,11 +1,10 @@
-import { find, map, noop } from 'lodash';
+import { find, map, noop, uniqueId } from 'lodash';
 import { Document } from 'mongodb';
 import { getNewInstance, waitUntil } from '../testHelpers';
 import { getMetric, getMetricValue } from '../testHelpersReactive';
 
 const OLD_PACKAGE = 'prom-client';
 const NEW_PACKAGE = '@prometheus-io/client';
-const GLOBAL_COLLECTION_NAME = '_mongodash_globals';
 
 // `@prometheus-io/client` does not support Node < 22, CI also runs Node 20.
 const itWithNewPackage = Number(process.versions.node.split('.')[0]) >= 22 ? it : it.skip;
@@ -27,8 +26,10 @@ function setInstalledPackages(...installed: string[]): void {
 describe('Reactive Task metrics packages', () => {
     let instances: Instance[];
     let errors: Error[];
+    let globalsCollection: string;
 
     beforeEach(() => {
+        globalsCollection = uniqueId('_mongodash_globals_');
         instances = [];
         errors = [];
     });
@@ -44,7 +45,7 @@ describe('Reactive Task metrics packages', () => {
         const instance = getNewInstance();
         const skipClean = instances.length > 0;
         instances.push(instance);
-        await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, onError: (e) => errors.push(e), onInfo: noop, monitoring }, skipClean);
+        await instance.initInstance({ globalsCollection, onError: (e) => errors.push(e), onInfo: noop, monitoring }, skipClean);
         return instance;
     }
 
@@ -121,7 +122,7 @@ describe('Reactive Task metrics packages', () => {
 
         expect(await instance.mongodash.getPrometheusMetrics()).toBeNull();
         expect(map(errors, 'message')).toEqual(['ReactiveTasks Monitoring is enabled but "prom-client" is not installed. Monitoring disabled.']);
-        expect(await instance.mongodash.getCollection(GLOBAL_COLLECTION_NAME).countDocuments({ _id: 'reactive_tasks_metrics_registry' } as Document)).toBe(0);
+        expect(await instance.mongodash.getCollection(globalsCollection).countDocuments({ _id: 'reactive_tasks_metrics_registry' } as Document)).toBe(0);
     });
 
     it('disables monitoring but keeps running tasks when no package is installed', async () => {
