@@ -353,6 +353,7 @@ export interface ReactiveTaskSchedulerOptions {
      * Optional unique identifier for this scheduler instance.
      * Used for leader election, metrics aggregation, and debugging.
      * If not provided, a random ObjectId hex string will be generated.
+     * Every running process needs a different value: processes that share one all become the leader.
      */
     instanceId?: string;
     /** Number of concurrent workers polling the DB. */
@@ -388,7 +389,7 @@ export interface ReactiveTaskSchedulerOptions {
     };
     /**
      * How often to run periodic cleanup of orphaned task records.
-     * Accepts duration strings ('24h'), milliseconds, or cron expressions ('0 3 * * *').
+     * Accepts duration strings ('24h'), milliseconds, or cron expressions ('CRON 0 3 * * *').
      * Default: '24h'
      */
     reactiveTaskCleanupInterval?: number | string;

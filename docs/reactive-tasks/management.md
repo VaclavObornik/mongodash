@@ -10,7 +10,7 @@ These functions allow you to build custom admin UIs or automated recovery workfl
 
 ## Listing Tasks
 
-Use `getReactiveTasks` to inspect the queue. You can filter by task name, status, error message, or properties of the **source document**.
+Use `getReactiveTasks` to inspect the queue. You can filter by task name, status, error message, or the id of the **source document**.
 
 ```typescript
 import { getReactiveTasks } from 'mongodash';
@@ -21,7 +21,7 @@ const failedTasks = await getReactiveTasks({
     status: 'failed' 
 });
 
-// list with pagination
+// list with pagination (the default limit is 50)
 const page1 = await getReactiveTasks(
     { task: 'send-welcome-email' }, 
     { limit: 50, skip: 0, sort: { field: 'nextRunAt', direction: -1 } }
@@ -70,6 +70,8 @@ const dlqSize = await countReactiveTasks({
 ## Retrying Tasks
 
 Use `retryReactiveTasks` to manually re-trigger tasks. This is useful for DLQ recovery after fixing a bug.
+
+A `failed` task gets [exactly one attempt](./policy-retry.md#retrying-a-failed-task-by-hand), because the attempt count is not reset.
 
 This operation is **concurrency-safe**. If a task is currently `processing`, it will be marked to re-run immediately after the current execution finishes (`processing_dirty`), ensuring no race conditions.
 

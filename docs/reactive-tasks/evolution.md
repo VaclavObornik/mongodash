@@ -26,7 +26,7 @@ await reactiveTask({
         reconcileOnTriggerChange: true
     },
 
-    handler: async (order) => { /* ... */ }
+    handler: async (context) => { /* ... */ }
 });
 ```
 
@@ -35,8 +35,8 @@ await reactiveTask({
 When the scheduler starts, it compares the current `filter` and `watchProjection` with the stored configuration from the previous deployment.
 
 *   **Narrowing the Filter** (e.g., `amount > 50` → `amount > 100`):
-    *   **Pending Tasks**: Workers will pick up pending tasks. Before execution, they perform a "Late-Binding Check". If the document no longer matches the new filter (e.g. amount is 75), the task is **skipped** (completed) without running the handler.
-    *   **Existing Tasks**: Tasks for documents that no longer match are **not deleted** immediately; they remain as history but won't satisfy the filter for future updates. See the cleanup policies for more details.
+    *   **Pending Tasks**: Workers run the handler for pending tasks. If the document does not match the new filter (e.g. amount is 75), `context.getDocument()` throws and the task is **skipped** (completed). A handler that does not call `getDocument()` [runs to the end](./guides.md#state-based-consistency-vs-event-based).
+    *   **Existing Tasks**: Tasks for documents that no longer match are **not deleted** immediately; they remain as history but won't satisfy the filter for future updates. See the [Cleanup Policy](./policy-cleanup.md).
 
 *   **Widening the Filter** (e.g., `amount > 100` → `amount > 50`):
     *   **Reconciliation**: The system detects the filter change and automatically triggers a **Reconciliation** scan for this specific task.
@@ -50,11 +50,11 @@ When the scheduler starts, it compares the current `filter` and `watchProjection
 
 Sometimes you fix a bug in your handler and want to retry failed tasks, or you implement a new feature (e.g. generic data migration) and want to re-run the task for *every* document.
 
-*   **Versioning**: Increment `evolution.handlerVersion` (integer, default 1).
+*   **Versioning**: Increment `evolution.handlerVersion` (integer, default 1). Going back to a lower version does nothing.
 *   **Policies (`onHandlerVersionChange`)**:
     *   `'none'`: The system acknowledges the new version but doesn't touch existing task states. New executions will use the new code.
-    *   `'reprocess_failed'`: Finds all tasks currently in `failed` status and resets them to `pending` (resetting attempts count). Useful for bug fixes.
-    *   `'reprocess_all'`: Resets **ALL** tasks (failed, completed) to `pending`. Useful for migrations or re-calculating data for the entire dataset.
+    *   `'reprocess_failed'`: Sets all tasks in `failed` status back to `pending`. The attempt count is **not** reset, so each of them gets [exactly one attempt](./policy-retry.md#retrying-a-failed-task-by-hand). Useful for bug fixes.
+    *   `'reprocess_all'`: Sets **ALL** finished tasks (`failed` and `completed`) back to `pending`. The attempt count is not reset here either. Useful for migrations or re-calculating data for the entire dataset.
 
 > [!TIP]
 > Use `reprocess_failed` for bug fixes and `reprocess_all` sparingly for data migrations. The system automatically handles the "reset" operation efficiently using database-side updates.

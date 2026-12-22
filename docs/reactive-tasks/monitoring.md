@@ -40,7 +40,7 @@ Do not install `prom-client` only for its types. Mongodash would then use it at 
 Monitoring is configured in the initialization options under the `monitoring` key:
 
 ```typescript
-await mongodash.init({
+await init({
     // ...
     monitoring: {
         enabled: true,           // Default: true. Must be set to use @prometheus-io/client
@@ -89,7 +89,7 @@ The system exposes the following metrics with standardized labels:
 
 | Metric Name | Type | Labels | Description |
 | :--- | :--- | :--- | :--- |
-| `reactive_tasks_duration_seconds` | Histogram | `task_name`, `status` | Distribution of task processing time (success/failure). Each execution records exactly one sample. For a transactional `markCompleted({ session })`, the success sample is held back until the handler returns - i.e. until the transaction has actually committed. If the transaction aborts, only the retry's outcome is recorded, not a success. |
+| `reactive_tasks_duration_seconds` | Histogram | `task_name`, `status` | Distribution of task processing time. `status` is `success` or `failed`. Each execution records exactly one sample. For a transactional `markCompleted({ session })`, the success sample is held back until the handler returns - i.e. until the transaction has actually committed. If the transaction aborts, only the retry's outcome is recorded, not a success. |
 | `reactive_tasks_retries_total` | Counter | `task_name` | Total number of retries attempted. |
 | `reactive_tasks_queue_depth` | Gauge | `task_name`, `status` | Current number of tasks in the queue, grouped by status (`pending`, `processing`, `processing_dirty`, `completed`, `failed`). `completed` records stay in this count until the cleanup policy removes them. |
 | `reactive_tasks_global_lag_seconds` | Gauge | `task_name` | Age of the oldest `pending` task, measured from `dueAt`. This ensures deferred tasks still reflect their true waiting time. |
