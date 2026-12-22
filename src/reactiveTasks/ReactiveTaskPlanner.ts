@@ -54,6 +54,14 @@ export interface PlannerCallbacks {
     onRequestRestart?: () => void;
 }
 
+/** Each stream has its own, so that a late flush of an old stream cannot affect a newer one. */
+interface StreamProgress {
+    /** Token of the last event that was put in a batch. */
+    lastToken: ResumeToken | null;
+    /** Some events were not planned. Only a new stream replays them, so the saved token must not move past them. */
+    flushFailed: boolean;
+}
+
 /**
  * Responsible for listening to MongoDB Change Stream events and planning tasks.
  *
@@ -67,11 +75,10 @@ export interface PlannerCallbacks {
 export class ReactiveTaskPlanner {
     private changeStream: ChangeStream | null = null;
     private taskBatch = new Map<string, FilteredChangeStreamDocument>();
-    private taskBatchLastResumeToken: ResumeToken | null = null;
     private batchFlushTimer: NodeJS.Timeout | null = null;
     private batchFirstEventTime: number | null = null;
     private isFlushing = false;
-    private lastFlushFailed = false;
+    private streamProgress: StreamProgress = { lastToken: null, flushFailed: false };
     private metaDocId = REACTIVE_TASK_META_DOC_ID;
     private lastClusterTime: number | null = null;
 
@@ -172,7 +179,7 @@ export class ReactiveTaskPlanner {
         // Save resume token if stream is running and idle.
         // Skip if the previous flush failed: advancing the token would cause
         // the un-planned events to be lost forever on resume.
-        if (this.changeStream && this.isEmpty && !this.lastFlushFailed) {
+        if (this.changeStream && this.isEmpty && !this.streamProgress.flushFailed) {
             await this.saveResumeToken(this.changeStream.resumeToken, this.lastClusterTime ? new Date(this.lastClusterTime * 1000) : undefined);
         }
 
@@ -180,7 +187,6 @@ export class ReactiveTaskPlanner {
         await this.reconciler.performPeriodicCleanup(this.getIsStoppedTester());
     }
 
-    private isStopping = false;
     /** Set by stop(); lets the long leader-startup steps bail out early. */
     private stopRequested = false;
 
@@ -240,8 +246,7 @@ export class ReactiveTaskPlanner {
 
             const stream = dbToWatch.watch(pipeline, streamOptions);
             this.changeStream = stream;
-            // Stream started successfully — safe to advance resume tokens again.
-            this.lastFlushFailed = false;
+            this.streamProgress = { lastToken: null, flushFailed: false };
 
             stream.on('change', (change: FilteredChangeStreamDocument) => {
                 this.enqueueTaskChange(change);
@@ -262,11 +267,7 @@ export class ReactiveTaskPlanner {
                     message: `Change Stream closed.`,
                     code: CODE_REACTIVE_TASK_PLANNER_STOPPED,
                 });
-                // The identity check guards against late/duplicate 'close'
-                // emissions from a deliberately retired stream (driver 4.x emits
-                // 'close' twice, once after isStopping is already reset) - only
-                // an unexpected close of the CURRENT stream may trigger a restart.
-                if (!this.isStopping && this.changeStream === stream) {
+                if (this.changeStream === stream) {
                     this.callbacks.onStreamError();
                 }
             });
@@ -281,17 +282,12 @@ export class ReactiveTaskPlanner {
     }
 
     private async stopChangeStream(): Promise<void> {
-        if (this.changeStream) {
-            this.isStopping = true;
+        const stream = this.changeStream;
+        // Cleared first: a new stream can be opened while this one is still closing.
+        this.changeStream = null;
+        if (stream) {
             debug(`[Scheduler ${this.instanceId}] Stopping Change Stream...`);
-            try {
-                await this.changeStream.close();
-            } finally {
-                // Must clear even if close() throws: a stuck isStopping would
-                // silently suppress the 'close' handler's restart signal.
-                this.changeStream = null;
-                this.isStopping = false;
-            }
+            await stream.close();
         }
         await this.flushTaskBatch();
     }
@@ -368,7 +364,7 @@ export class ReactiveTaskPlanner {
         const collectionName = change.ns?.coll ?? '';
         const docId = `${collectionName}\u0000${EJSON.stringify(change.documentKey._id, { relaxed: false })}`;
         this.taskBatch.set(docId, change);
-        this.taskBatchLastResumeToken = change._id;
+        this.streamProgress.lastToken = change._id;
 
         const now = Date.now();
 
@@ -434,7 +430,8 @@ export class ReactiveTaskPlanner {
         const events = Array.from(this.taskBatch.values());
         this.taskBatch.clear();
 
-        const lastToken = this.taskBatchLastResumeToken;
+        const progress = this.streamProgress;
+        const { lastToken } = progress;
         const lastClusterTime = this.lastClusterTime ? new Date(this.lastClusterTime * 1000) : undefined; // Capture time associated with this batch (approx)
         this.isFlushing = true;
 
@@ -444,19 +441,12 @@ export class ReactiveTaskPlanner {
             await this.processDeletions(deletedIdsByTask);
             await this.executeUpsertOperations(idsByCollection);
 
-            // Do not advance the token past events that could not be planned in a
-            // previous batch.  lastFlushFailed is cleared only when the stream restarts
-            // (startChangeStream), so it stays true across any subsequent successful
-            // flushes that run before the restart completes.
-            if (lastToken && !this.lastFlushFailed) {
+            if (lastToken && !progress.flushFailed) {
                 await this.saveResumeToken(lastToken, lastClusterTime);
             }
         } catch (error) {
             this.onError(error as Error);
-            // Mark as failed so heartbeat and future flushes do not advance the
-            // resume token past events we could not plan.  The flag is cleared only
-            // when the change stream is restarted (startChangeStream).
-            this.lastFlushFailed = true;
+            progress.flushFailed = true;
             this.callbacks.onFlushFailure?.();
             // Use onRequestRestart (not onStreamError) so flush failures don't
             // pollute the stream-error metric.
