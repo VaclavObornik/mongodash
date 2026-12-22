@@ -11,10 +11,6 @@ import { Document, ObjectId } from 'mongodb';
  *
  * THROWS error on unsupported operators (like $elemMatch, $all, $xyz) to avoid silent failures.
  */
-export interface UnsupportedFieldOperatorError extends Error {
-    isUnsupportedFieldOperator?: boolean;
-}
-
 export function queryToExpression(query: Document): Document {
     if (!query || Object.keys(query).length === 0) {
         return {};
@@ -65,10 +61,100 @@ export function queryToExpression(query: Document): Document {
  * throwing server-side and killing the reconciliation / change-stream
  * pipeline for every scanned document.
  */
-function regexMatchGuarded(rawFieldPath: string, regex: string, options: string): Document {
+function regexMatchGuarded(rawFieldPath: string, regex: string | Document, options: string): Document {
     return {
         $cond: [{ $eq: [{ $type: rawFieldPath }, 'string'] }, { $regexMatch: { input: rawFieldPath, regex, options } }, false],
     };
+}
+
+/** A pattern such as /$^/ would be read as a field path. */
+const literalPattern = (source: string): string | Document => (source.startsWith('$') ? { $literal: source } : source);
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function parseRegExp(value: any): { source: string; flags: string } | null {
+    if (value instanceof RegExp) {
+        return { source: value.source, flags: value.flags };
+    }
+    return value?._bsontype === 'BSONRegExp' ? { source: value.pattern, flags: value.options } : null;
+}
+
+/** All results of the aggregation `$type`. It never returns a number or 'number', which the query `$type` accepts. */
+const TYPE_NAMES = [
+    'missing',
+    'double',
+    'string',
+    'object',
+    'array',
+    'binData',
+    'undefined',
+    'objectId',
+    'bool',
+    'date',
+    'null',
+    'regex',
+    'dbPointer',
+    'javascript',
+    'symbol',
+    'javascriptWithScope',
+    'int',
+    'timestamp',
+    'long',
+    'decimal',
+    'minKey',
+    'maxKey',
+];
+
+const BSON_NUMBERS = ['Int32', 'Long', 'Double', 'Decimal128'];
+
+/** `'$otherField'`, `'$$NOW'` or `{ $operator: ... }`: the value is known only when the filter runs. */
+function isComputed(value: unknown): boolean {
+    if (typeof value === 'string') {
+        return value.startsWith('$');
+    }
+    return typeof value === 'object' && value !== null && Object.keys(value).some((key) => key.startsWith('$'));
+}
+
+/** Refuses values that never match, or that fail on every document and so stop the shared change stream. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function checkOperand(field: string, op: string, value: any): void {
+    if (isComputed(value)) {
+        return;
+    }
+    const refuse = (reason: string): never => {
+        throw new Error(`ReactiveTasks: Invalid value for '${op}' on field '${field}': ${reason}`);
+    };
+
+    switch (op) {
+        case '$in':
+        case '$nin':
+            if (!Array.isArray(value)) {
+                refuse('it must be an array.');
+            } else if (value.length > 0 && value.every(parseRegExp)) {
+                refuse('regular expressions are not supported here. Use one $regex condition for each of them.');
+            }
+            break;
+        case '$ne':
+        case '$gt':
+        case '$gte':
+        case '$lt':
+        case '$lte':
+            if (parseRegExp(value)) {
+                refuse('a regular expression is not supported here.');
+            }
+            break;
+        case '$type':
+            if (!TYPE_NAMES.includes(value)) {
+                refuse(`it must be one of ${TYPE_NAMES.join(', ')}. For more types use $or.`);
+            }
+            break;
+        case '$size': {
+            const isCount = typeof value === 'number' ? Number.isInteger(value) && value >= 0 : typeof value === 'bigint';
+            if (!isCount && !BSON_NUMBERS.includes(value?._bsontype)) {
+                refuse('it must be a non-negative integer.');
+            }
+            break;
+        }
+    }
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -76,20 +162,21 @@ function parseFieldCondition(field: string, value: any): Document | null {
     const rawFieldPath = `$${field}`;
     const ifNullFieldPath = { $ifNull: [rawFieldPath, null] };
 
+    const regExp = parseRegExp(value);
+    if (regExp) {
+        return regexMatchGuarded(rawFieldPath, literalPattern(regExp.source), regExp.flags);
+    }
+
     // 1. Equality / Direct Value
     if (
         typeof value !== 'object' ||
         value === null ||
         Array.isArray(value) ||
         value instanceof Date ||
-        value instanceof RegExp ||
         value instanceof ObjectId ||
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (value as any)._bsontype === 'ObjectId' // Handling different ObjectId implementations
     ) {
-        if (value instanceof RegExp) {
-            return regexMatchGuarded(rawFieldPath, value.source, value.flags);
-        }
         return { $eq: [ifNullFieldPath, value] };
     }
 
@@ -102,6 +189,7 @@ function parseFieldCondition(field: string, value: any): Document | null {
         const fieldConditions: Document[] = [];
         for (const op of valueKeys) {
             const opVal = value[op];
+            checkOperand(field, op, opVal);
 
             switch (op) {
                 case '$eq':
@@ -136,12 +224,17 @@ function parseFieldCondition(field: string, value: any): Document | null {
                         fieldConditions.push({ $eq: [{ $type: rawFieldPath }, 'missing'] });
                     }
                     break;
-                case '$regex':
+                case '$regex': {
                     // { name: { $regex: 'val', $options: 'i' } }
-
-                    const options = value['$options'] || '';
-                    fieldConditions.push(regexMatchGuarded(rawFieldPath, opVal, options));
+                    const pattern = parseRegExp(opVal);
+                    if (pattern?.flags) {
+                        // $regexMatch refuses flags in the pattern when there is an `options` argument.
+                        fieldConditions.push(regexMatchGuarded(rawFieldPath, literalPattern(pattern.source), value['$options'] || pattern.flags));
+                    } else {
+                        fieldConditions.push(regexMatchGuarded(rawFieldPath, opVal, value['$options'] || ''));
+                    }
                     break;
+                }
                 case '$options':
                     // Handled in $regex
                     break;
@@ -156,16 +249,10 @@ function parseFieldCondition(field: string, value: any): Document | null {
                     fieldConditions.push({ $cond: [{ $isArray: rawFieldPath }, { $eq: [{ $size: rawFieldPath }, opVal] }, false] });
                     break;
 
-                default: {
-                    // Tag field-level failures so normalizeTaskFilter can tell a
-                    // genuine query misuse (must fail fast) apart from an
-                    // aggregation expression it merely could not convert.
-                    const err = new Error(
+                default:
+                    throw new Error(
                         `ReactiveTasks: Operator '${op}' on field '${field}' is not supported in simple filter conversion. Use Aggregation syntax.`,
-                    ) as UnsupportedFieldOperatorError;
-                    err.isUnsupportedFieldOperator = true;
-                    throw err;
-                }
+                    );
             }
         }
 
