@@ -5,14 +5,20 @@ import { getNewInstance, waitUntil } from '../testHelpers';
 describe('reactiveTasks - validation of the task options', () => {
     let instance: ReturnType<typeof getNewInstance>;
     let errors: string[];
+    let infos: Record<string, unknown>[];
 
     beforeAll(async () => {
         instance = getNewInstance();
-        await instance.initInstance();
+        await instance.initInstance({
+            onInfo: (info) => {
+                if (info.code === instance.mongodash.CODE_REACTIVE_TASK_UNKNOWN_OPTIONS) infos.push(info);
+            },
+        });
     }, 10000);
 
     beforeEach(() => {
         errors = [];
+        infos = [];
         instance.setOnError((error) => errors.push(error.message));
     });
 
@@ -73,20 +79,34 @@ describe('reactiveTasks - validation of the task options', () => {
     });
 
     describe('unknown options', () => {
-        it('reports them once and registers the task', async () => {
+        it('are reported once for the task, with the most similar known option', async () => {
             const task = await register({
                 fliter: { status: 'paid' },
+                owner: 'team-x',
                 retryPolicy: { type: 'fixed', interval: '1s', maxAttemps: 3 },
                 cleanupPolicy: { keepfor: '1h' },
             });
-            expect(task).toBeDefined();
-            expect(errors).toHaveLength(1);
-            expect(errors[0]).toMatch(/unknown options are ignored: fliter, retryPolicy\.maxAttemps, cleanupPolicy\.keepfor/);
+            expect(infos).toEqual([
+                {
+                    message:
+                        `Task '${task!.task}': unknown options are ignored: fliter (did you mean 'filter'?), owner, ` +
+                        `retryPolicy.maxAttemps (did you mean 'maxAttempts'?), cleanupPolicy.keepfor (did you mean 'keepFor'?).`,
+                    code: instance.mongodash.CODE_REACTIVE_TASK_UNKNOWN_OPTIONS,
+                    task: task!.task,
+                    options: ['fliter', 'owner', 'retryPolicy.maxAttemps', 'cleanupPolicy.keepfor'],
+                },
+            ]);
+            expect(errors).toEqual([]);
         });
 
-        it('does not report an option without a value', async () => {
+        it.each(['description', 'owner', 'tag', 'name', 'meta', 'enabled'])('gives no hint for %s, which is no typo', async (option) => {
+            await register({ [option]: 'value' });
+            expect(infos).toEqual([expect.objectContaining({ message: expect.stringMatching(new RegExp(`ignored: ${option}\\.$`)) })]);
+        });
+
+        it('are not reported without a value', async () => {
             await register({ fliter: undefined });
-            expect(errors).toEqual([]);
+            expect(infos).toEqual([]);
         });
     });
 

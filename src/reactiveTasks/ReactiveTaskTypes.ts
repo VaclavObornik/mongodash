@@ -444,6 +444,8 @@ export const CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_FINISHED = 'reactiveTaskP
 export const CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR = 'reactiveTaskPlannerStreamError';
 export const CODE_REACTIVE_TASK_LEADER_LOCK_LOST = 'reactiveTaskLeaderLockLost';
 export const CODE_REACTIVE_TASK_INITIALIZED = 'reactiveTaskInitialized';
+/** A task was registered with options that nothing reads. Typos are the usual reason. */
+export const CODE_REACTIVE_TASK_UNKNOWN_OPTIONS = 'reactiveTaskUnknownOptions';
 export const CODE_REACTIVE_TASK_CLEANUP = 'reactiveTaskCleanup';
 export const CODE_MANUAL_TRIGGER = 'manualTrigger';
 /**
