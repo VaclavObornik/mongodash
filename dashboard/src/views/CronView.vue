@@ -170,22 +170,30 @@ onUnmounted(() => {
               <span class="status-badge" :class="getStatusClass(item)">{{ item.status }}</span>
             </td>
             <td class="next-run-cell">
-              <div v-if="isOverdue(item.nextRunAt)" class="overdue-text">Should run already</div>
-              <div v-else>{{ formatDateTime(item.nextRunAt) }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small></div>
-              <small v-if="!isOverdue(item.nextRunAt)" class="text-secondary"><LiveTimeAgo :date="item.nextRunAt" /></small>
-              <div class="next-run-progress" v-if="getCountdownProgress(item.nextRunAt) > 0">
-                <div class="next-run-progress-bar" :style="{ width: getCountdownProgress(item.nextRunAt) + '%' }"></div>
-              </div>
+              <span v-if="isRunning(item)" class="text-secondary">Running now</span>
+              <template v-else>
+                <div v-if="isOverdue(item.nextRunAt)" class="overdue-text">Should run already</div>
+                <div v-else>{{ formatDateTime(item.nextRunAt) }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small></div>
+                <small v-if="!isOverdue(item.nextRunAt)" class="text-secondary"><LiveTimeAgo :date="item.nextRunAt" /></small>
+                <div class="next-run-progress" v-if="getCountdownProgress(item.nextRunAt) > 0">
+                  <div class="next-run-progress-bar" :style="{ width: getCountdownProgress(item.nextRunAt) + '%' }"></div>
+                </div>
+              </template>
             </td>
             <td>
               <div v-if="item.lastRun" style="font-size:12px">
-                <div v-if="item.lastRun.error" class="error-text" :title="item.lastRun.error">
-                  Failed at {{ formatDateTime(item.lastRun.finishedAt || item.lastRun.startedAt) }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small>
-                  <div class="text-secondary"><LiveTimeAgo :date="item.lastRun.finishedAt || item.lastRun.startedAt" /></div>
+                <div v-if="!item.lastRun.finishedAt">
+                  Started: {{ formatDateTime(item.lastRun.startedAt) }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small>
+                  <div class="text-secondary"><LiveTimeAgo :date="item.lastRun.startedAt" /></div>
+                </div>
+                <div v-else-if="item.lastRun.error" class="error-text" :title="item.lastRun.error">
+                  Failed at {{ formatDateTime(item.lastRun.finishedAt) }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small>
+                  <div class="text-secondary"><LiveTimeAgo :date="item.lastRun.finishedAt" /></div>
+                  <div>{{ item.lastRun.error }}</div>
                 </div>
                 <div v-else>
-                  Success: {{ formatDateTime(item.lastRun.finishedAt || item.lastRun.startedAt) }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small>
-                  <div class="text-secondary"><LiveTimeAgo :date="item.lastRun.finishedAt || item.lastRun.startedAt" /></div>
+                  Success: {{ formatDateTime(item.lastRun.finishedAt) }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small>
+                  <div class="text-secondary"><LiveTimeAgo :date="item.lastRun.finishedAt" /></div>
                   <div class="text-secondary text-xs">Duration: {{ item.lastRun.durationMs }}ms</div>
                 </div>
               </div>
