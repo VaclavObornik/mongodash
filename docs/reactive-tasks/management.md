@@ -35,6 +35,12 @@ const orderTasks = await getReactiveTasks({
 });
 ```
 
+The second argument selects one page:
+
+- `limit` is the number of records, 50 by default. `limit: 0` means no limit: you get **all** matching records at once.
+- `skip` is the number of records to leave out, 0 by default. A negative `skip` throws an error.
+- Records with the same value of the sorted field are ordered by their `_id`, so no record is repeated or missing between the pages.
+
 > [!IMPORTANT]
 > `getReactiveTasks` and `countReactiveTasks` only accept a **source-id** filter
 > (`sourceDocFilter: { _id: ... }`). A complex source-document filter (e.g.

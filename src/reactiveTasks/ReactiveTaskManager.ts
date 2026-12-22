@@ -5,78 +5,63 @@ import { processInBatches } from '../processInBatches';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import { PagedResult, PaginationOptions, ReactiveTaskQuery, ReactiveTaskRecord, ReactiveTaskStatsResult, ReactiveTaskStatus } from './ReactiveTaskTypes';
 
+const BLANK_MARK = '__mongodashBlank';
+
+type TaskGroup = { collection: ReturnType<ReactiveTaskRegistry['getEntry']>; mongoQuery: Filter<ReactiveTaskRecord<Document>> };
+type Page = { limit: number; skip: number; sortField: keyof ReactiveTaskRecord; sort: Record<string, 1 | -1> };
+
+/** `NaN` means 0, because `find()` reads it so and callers rely on it for a missing query parameter. */
+const toPageNumber = (value: number): number => Math.trunc(Math.min(Number(value), Number.MAX_SAFE_INTEGER)) || 0;
+
+/** Many records share one value, such as `nextRunAt: null`. MongoDB may order those differently for each page. */
+const withTieBreaker = (field: string, direction: 1 | -1): Record<string, 1 | -1> => (field === '_id' ? { _id: direction } : { [field]: direction, _id: 1 });
+
 export class ReactiveTaskManager {
     constructor(private registry: ReactiveTaskRegistry) {}
 
     public async getTasks(query: ReactiveTaskQuery<Document>, pagination: PaginationOptions = {}): Promise<PagedResult<ReactiveTaskRecord<Document>>> {
-        const groups = await this.resolveCollectionsAndQueries(query, 'getTasks');
-
-        const limit = pagination.limit ?? 50;
-        const offset = pagination.skip ?? 0;
+        // In MongoDB, a negative limit means the same number of records.
+        const limit = toPageNumber(Math.abs(pagination.limit ?? 50));
+        const offset = toPageNumber(pagination.skip ?? 0);
+        if (offset < 0) throw clientError(400, 'skip must not be negative');
         const sortField = pagination.sort?.field ?? 'nextRunAt';
-        const sortDirection = pagination.sort?.direction ?? 1;
-        const sort = { [sortField]: sortDirection } as Record<string, 1 | -1>;
+        const sort = withTieBreaker(sortField, pagination.sort?.direction ?? 1);
 
-        // Optimization: If only 1 group, use direct DB query (efficient)
-        if (groups.length === 1) {
-            const { collection, mongoQuery } = groups[0];
-            const [items, total] = await Promise.all([
-                collection.repository.findTasks(mongoQuery, { limit, skip: offset, sort }),
-                collection.repository.countTasks(mongoQuery),
-            ]);
-            return { items, total, limit, offset };
+        const groups = await this.resolveCollectionsAndQueries(query, 'getTasks');
+        const [items, ...totals] = await Promise.all([
+            this.findPage(groups, { limit, skip: offset, sortField, sort }),
+            ...groups.map(({ collection, mongoQuery }) => collection.repository.countTasks(mongoQuery)),
+        ]);
+
+        return { items, total: totals.reduce((sum, total) => sum + total, 0), limit, offset };
+    }
+
+    private async findPage(groups: TaskGroup[], { limit, skip, sortField, sort }: Page): Promise<ReactiveTaskRecord<Document>[]> {
+        const [first, ...others] = groups;
+        if (!first) return [];
+        if (others.length === 0) {
+            return first.collection.repository.findTasks(first.mongoQuery, { limit, skip, sort });
         }
 
-        // Scatter-Gather for multiple collections
-        // 1. Fetch (limit + offset) from ALL collections (sorted)
-        // 2. Merge, Sort in Memory, Apply Limit/Offset
-        // NOTE: This is expensive for deep pagination (offset > 1000).
-        // For admin dashboard, this is acceptable.
+        const blanksLast = { [BLANK_MARK]: 1, ...sort };
+        const select = (mongoQuery: TaskGroup['mongoQuery']): Document[] => [
+            { $match: mongoQuery },
+            { $set: { [BLANK_MARK]: { $eq: [{ $ifNull: ['$' + sortField, null] }, null] } } },
+            ...(limit ? [{ $sort: blanksLast }, { $limit: skip + limit }] : []),
+        ];
 
-        const fetchLimit = limit + offset;
-
-        const results = await Promise.all(
-            groups.map(async ({ collection, mongoQuery }) => {
-                const [items, total] = await Promise.all([
-                    collection.repository.findTasks(mongoQuery, { limit: fetchLimit, sort }),
-                    collection.repository.countTasks(mongoQuery),
-                ]);
-                return { items, total };
-            }),
-        );
-
-        const allItems = results.flatMap((r) => r.items);
-        const total = results.reduce((sum, r) => sum + r.total, 0);
-
-        // Sort in memory
-        allItems.sort((a, b) => {
-            const fieldA = a[sortField];
-            const fieldB = b[sortField];
-
-            // Normalize for comparison
-            const valA = fieldA instanceof Date ? fieldA.getTime() : fieldA;
-            const valB = fieldB instanceof Date ? fieldB.getTime() : fieldB;
-
-            if (valA === valB) return 0;
-            if (valA === undefined || valA === null) return 1;
-            if (valB === undefined || valB === null) return -1;
-
-            // Use 'any' cast for comparison to handle potentially mixed but logically comparable types (e.g. string vs string, number vs number)
-            // without TypeScript complaining about disjoint union types.
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            if ((valA as any) < (valB as any)) return sortDirection === 1 ? -1 : 1;
-            return sortDirection === 1 ? 1 : -1;
-        });
-
-        // Slice
-        const slicedItems = allItems.slice(offset, offset + limit);
-
-        return {
-            items: slicedItems,
-            total,
-            limit,
-            offset,
-        };
+        return first.collection.tasksCollection
+            .aggregate<ReactiveTaskRecord<Document>>([
+                ...select(first.mongoQuery),
+                ...others.map(({ collection, mongoQuery }) => ({
+                    $unionWith: { coll: collection.tasksCollection.collectionName, pipeline: select(mongoQuery) },
+                })),
+                { $sort: blanksLast },
+                { $skip: skip },
+                ...(limit ? [{ $limit: limit }] : []),
+                { $unset: BLANK_MARK },
+            ])
+            .toArray();
     }
 
     public async countTasks(query: ReactiveTaskQuery<Document>): Promise<number> {
@@ -231,10 +216,7 @@ export class ReactiveTaskManager {
     }
 
     /** For reading only: values from an empty form field mean "no filter" here. */
-    private async resolveCollectionsAndQueries(
-        requested: ReactiveTaskQuery<Document>,
-        operation: string,
-    ): Promise<Array<{ collection: ReturnType<ReactiveTaskRegistry['getEntry']>; mongoQuery: Filter<ReactiveTaskRecord<Document>> }>> {
+    private async resolveCollectionsAndQueries(requested: ReactiveTaskQuery<Document>, operation: string): Promise<TaskGroup[]> {
         const query: ReactiveTaskQuery<Document> = {
             ...requested,
             task: requested.task || undefined,
@@ -267,10 +249,7 @@ export class ReactiveTaskManager {
             groups.get(colName)!.push(tName);
         }
 
-        const result: Array<{
-            collection: ReturnType<ReactiveTaskRegistry['getEntry']>;
-            mongoQuery: Filter<ReactiveTaskRecord<Document>>;
-        }> = [];
+        const result: TaskGroup[] = [];
 
         for (const [, groupTaskNames] of groups) {
             // We need to find the entry associated with this collection.
