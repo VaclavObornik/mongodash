@@ -4,25 +4,9 @@ import { GlobalsCollection } from '../globalsCollection';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { CODE_REACTIVE_TASK_LEADER_LOCK_LOST, isClientClosedError, MetaDocument, REACTIVE_TASK_META_DOC_ID } from './ReactiveTaskTypes';
+import { waitForInFlight } from './waitForInFlight';
 
 const debug = _debug('mongodash:reactiveTasks:leader');
-
-/**
- * How long {@link LeaderElector.stop} waits for an in-flight election round.
- * Only needs to cover a single findOneAndUpdate round-trip; see the comment at
- * the await for why giving up early is safe.
- */
-const STOP_WAIT_MS = 2000;
-
-/** Timer-based delay that never keeps the process alive. */
-function delay(ms: number): Promise<void> {
-    return new Promise((resolve) => {
-        const timer = setTimeout(resolve, ms);
-        if (typeof timer.unref === 'function') {
-            timer.unref();
-        }
-    });
-}
 
 export interface LeaderElectorCallbacks {
     onBecomeLeader: () => Promise<void>;
@@ -88,13 +72,7 @@ export class LeaderElector {
         // could otherwise finish after stop() and leave the DB lock held for a
         // full TTL. Giving up early is safe - tryAcquireLock re-checks
         // isRunning after its write and releases the lock itself.
-        if (this.currentLoopPromise) {
-            try {
-                await Promise.race([this.currentLoopPromise, delay(STOP_WAIT_MS)]);
-            } catch {
-                // Already reported via onError inside the loop.
-            }
-        }
+        await waitForInFlight(this.currentLoopPromise);
 
         if (this._isLeader) {
             await this.releaseLock();
