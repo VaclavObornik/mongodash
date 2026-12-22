@@ -37,9 +37,9 @@ export function getTimestampSeconds(timestamp: { t?: number; getHighBits?(): num
     return timestamp.t ?? timestamp.getHighBits!();
 }
 
-/** `inTransaction()` is false after a commit too. The state is not in the public types of newer drivers. */
-export function isTransactionAborted(session: ClientSession): boolean {
-    return (session as unknown as { transaction?: { state?: string } }).transaction?.state === 'TRANSACTION_ABORTED';
+/** The driver creates a new object for every transaction of a session. Newer drivers do not have it in the public types. */
+export function getCurrentTransaction(session: ClientSession): unknown {
+    return (session as unknown as { transaction?: unknown }).transaction;
 }
 
 interface CompatibleEJSON {

@@ -76,6 +76,49 @@ describe('withTransaction - post-commit hook contract', () => {
         expect(hookCalls).toEqual(['committed']);
     });
 
+    describe('when the callback ends a transaction and goes on with the session', () => {
+        type Step = 'abort' | 'commit' | 'start' | 'read' | 'abortAgain' | string;
+
+        /** Every other step inserts a document and registers a hook with the name of the step. */
+        async function run(steps: Step[]) {
+            const { withTransaction, registerPostCommitHook } = mongodash;
+            const actions: Record<string, (session: ClientSession) => unknown> = {
+                abort: (session) => session.abortTransaction(),
+                commit: (session) => session.commitTransaction(),
+                start: (session) => session.startTransaction(),
+                read: (session) => collection.findOne({}, { session }),
+                abortAgain: async (session) => session.abortTransaction().catch(() => {}),
+            };
+            await withTransaction(async (session: ClientSession) => {
+                for (const step of steps) {
+                    if (actions[step]) {
+                        await actions[step](session);
+                    } else {
+                        await collection.insertOne({ step }, { session });
+                        registerPostCommitHook(session, hook(step));
+                    }
+                }
+            });
+            return (await collection.distinct('step')).sort();
+        }
+
+        it.each([
+            [['first', 'abort', 'start', 'second'], ['second']],
+            [
+                ['first', 'commit', 'start', 'second'],
+                ['first', 'second'],
+            ],
+            [['first', 'commit', 'start', 'second', 'abort'], ['first']],
+            [['first', 'abort', 'read'], []],
+            [['first', 'commit', 'read'], ['first']],
+            [['first', 'commit', 'abortAgain'], ['first']],
+        ])('%j runs only the hooks of the committed parts', async (steps, committed) => {
+            expect(await run(steps)).toEqual(committed);
+            expect(hookCalls).toEqual(committed);
+            expect(errors).toEqual([]);
+        });
+    });
+
     it('keeps the hooks of a nested transaction separate', async () => {
         const { withTransaction, registerPostCommitHook } = mongodash;
 
