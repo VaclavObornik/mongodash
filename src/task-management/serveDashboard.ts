@@ -285,7 +285,11 @@ function pipeFile(res: ServerResponse, filePath: string): boolean {
         res.end();
         return true;
     }
+    if (res.destroyed) return true;
+
     const stream = fs.createReadStream(filePath);
+    // `pipe` leaves the file open when the client disconnects.
+    res.once('close', () => stream.destroy());
     // .pipe() does not forward source errors; an unhandled 'error' on the read
     // stream (EMFILE, file removed after statSync, EACCES) would otherwise throw
     // an uncaughtException and crash the whole process.

@@ -1,10 +1,10 @@
 import * as fs from 'fs';
 import { createServer, IncomingHttpHeaders, request, Server } from 'http';
-import { AddressInfo } from 'net';
+import { AddressInfo, connect, Socket } from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import * as ts from 'typescript';
-import { getNewInstance, Instance } from '../testHelpers';
+import { getNewInstance, Instance, waitUntil } from '../testHelpers';
 
 describe('dashboard files', () => {
     let instance: Instance;
@@ -93,6 +93,36 @@ describe('dashboard files', () => {
         const responses = await Promise.all(Array.from({ length: 30 }, () => send(target)));
         expect(responses.map(({ status }) => status)).toEqual(responses.map(() => 404));
         expect(Date.now() - startedAt).toBeLessThan(3000);
+    });
+
+    const itWithHandleList = fs.existsSync('/dev/fd') ? it : it.skip;
+
+    itWithHandleList('closes the file when the client leaves during the download', async () => {
+        const file = path.join(dashboardPath!, 'index.html');
+        fs.writeFileSync(file, Buffer.alloc(20_000_000));
+        const { dev, ino } = fs.statSync(file);
+        const isHandleOfFile = (handle: string) => {
+            try {
+                const stats = fs.fstatSync(Number(handle));
+                return stats.dev === dev && stats.ino === ino;
+            } catch {
+                return false;
+            }
+        };
+        const countHandles = () => fs.readdirSync('/dev/fd').filter(isHandleOfFile).length;
+
+        const startDownload = () =>
+            new Promise<Socket>((resolve, reject) => {
+                const socket = connect(port, '127.0.0.1', () => socket.write('GET /dashboard HTTP/1.1\r\nHost: localhost\r\n\r\n'));
+                socket.on('error', reject);
+                socket.once('data', () => resolve(socket.pause()));
+            });
+        const sockets = await Promise.all(Array.from({ length: 20 }, startDownload));
+        expect(countHandles()).toBe(20);
+
+        sockets.forEach((socket) => socket.destroy());
+        await waitUntil(() => countHandles() === 0, { intervalMs: 20, message: 'files stay open' });
+        expect(onError).not.toHaveBeenCalled();
     });
 
     describe('response headers', () => {
