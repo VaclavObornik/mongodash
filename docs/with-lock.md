@@ -54,7 +54,7 @@ The members of your replica set must have synchronised clocks, because another m
 | Leader of reactive tasks | 20 seconds |
 | Cron task | 4 minutes |
 
-Older versions of mongodash compare the clocks of the application servers. If you upgrade one instance after another, those clocks matter until all instances are upgraded.
+Versions before 2.10.NEXT compare the clocks of the application servers. If you upgrade one instance after another, those clocks matter until all instances are upgraded.
 
 ## Options
 

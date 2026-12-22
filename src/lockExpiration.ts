@@ -1,7 +1,7 @@
 import { Document } from 'mongodb';
 
-// The server clock decides when a lock expires, so that a wrong clock of one instance cannot break it. Instances with
-// mongodash 2.10.5 or older know only the plain field and their own clock, so the server time is stored next to it.
+// The server clock decides when a lock expires, so that a wrong clock of one instance cannot break it. Older versions
+// know only the plain field and the clock of the instance, so the server time is stored next to it.
 
 export interface LockExpirationOptions {
     /** A TTL index deletes the document once the plain field passes, so it must not be in the past of the server. */
