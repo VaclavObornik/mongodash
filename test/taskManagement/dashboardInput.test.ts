@@ -176,7 +176,7 @@ describe('dashboard API input', () => {
             expect(onError).not.toHaveBeenCalled();
         });
 
-        it.each(['status', 'errorMessage', 'sourceDocId'])('rejects a repeated %s parameter in the list', async (name) => {
+        it.each(['errorMessage', 'sourceDocId'])('rejects a repeated %s parameter in the list', async (name) => {
             expect(await call(`/reactive/list?${name}=a&${name}=b`)).toEqual({ status: 400, body: { error: `${name} must be a string` } });
         });
 

@@ -1,6 +1,6 @@
-import { Filter, Document } from 'mongodb';
-import { ReactiveTaskRecord as BackendReactiveTaskRecord } from '../reactiveTasks/ReactiveTaskTypes';
+import { Document, Filter } from 'mongodb';
 import { CronTaskRecord as BackendCronTaskRecord } from '../cronTasks';
+import { ReactiveTaskRecord as BackendReactiveTaskRecord } from '../reactiveTasks/ReactiveTaskTypes';
 
 // --- Shared Entity Types (Derived for API) ---
 
@@ -28,15 +28,24 @@ export type CronTaskRecord = Omit<BackendCronTaskRecord, '_id'> & {
 // --- API Request/Response Interfaces ---
 
 // Reactive Tasks
-export interface GetReactiveTasksRequest {
+
+/** Selects the same task records in the list and in the retry. All fields are combined with AND. */
+export interface ReactiveTaskRecordFilter {
+    task?: string | string[];
+    collection?: string;
+    /** One status, a comma-separated list, or an array. */
+    status?: string | string[];
+    /** Plain text, case-insensitive. */
+    errorMessage?: string;
+    hasError?: boolean | string; // 'true' or 'false' as query string
+    sourceDocId?: string;
+    /** Id of the task record. */
+    _id?: string | string[];
+}
+
+export interface GetReactiveTasksRequest extends ReactiveTaskRecordFilter {
     limit?: number;
     skip?: number;
-    task?: string;
-    collection?: string;
-    status?: string;
-    errorMessage?: string;
-    hasError?: string; // 'true' or 'false' as query string
-    sourceDocId?: string;
     sortField?: keyof ReactiveTaskRecord;
     sortDirection?: 1 | -1;
 }
@@ -54,12 +63,9 @@ export interface GetReactiveTasksResponse {
     stats: FacetStats;
 }
 
-export interface RetryReactiveTasksRequest {
-    task?: string;
-    status?: string;
-    errorMessage?: string;
-    _id?: string;
-    sourceDocId?: string;
+export interface RetryReactiveTasksRequest extends ReactiveTaskRecordFilter {
+    /** Retries every task. Required over HTTP when there is no filter, not allowed together with one. */
+    all?: boolean;
     // We accept a loosely typed filter that can be passed to the backend
     sourceDocFilter?: Filter<Document>;
 }

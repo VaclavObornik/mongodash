@@ -194,7 +194,7 @@ describe('OperationalTaskController', () => {
             await controller.retryReactiveTasks(body);
             expect(taskManager.retryTasks).toHaveBeenCalledWith({
                 task: 'test',
-                status: 'failed',
+                status: ['failed'],
             });
         });
 

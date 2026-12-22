@@ -93,7 +93,7 @@ describe('serveDashboard Integration Tests', () => {
 
             const scheduler = (API as any)._scheduler;
             const p = serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });
-            emitBody({ taskId: 'some-task' });
+            emitBody({ task: 'some-task' });
             await p;
 
             expect(setHeaderSpy).toHaveBeenCalledWith('Content-Type', 'application/json');

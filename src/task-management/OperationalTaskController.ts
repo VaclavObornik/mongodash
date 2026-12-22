@@ -7,6 +7,7 @@ import { CronTaskQuery, getCronTasksList, scheduleCronTaskImmediately } from '..
 import { getMongoClient } from '../getMongoClient';
 import { onInfo } from '../OnInfo';
 import { CODE_MANUAL_TRIGGER, ReactiveTaskQuery, ReactiveTaskStatus } from '../reactiveTasks/ReactiveTaskTypes';
+import { ReactiveTaskRecordFilter } from './types';
 
 const DEFAULT_PAGE_LIMIT = 50;
 /** Upper bound for a dashboard page; the endpoint is unauthenticated by design. */
@@ -32,20 +33,74 @@ const requireStringOrList = (name: string, value: unknown): string | string[] =>
 /** Search boxes are plain text. The programmatic API reads the same values as regular expressions. */
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+export function parseFlag(name: string, value: unknown): boolean | undefined {
+    if (value === undefined || value === null || value === '') return undefined;
+    if (value === true || value === 'true') return true;
+    if (value === false || value === 'false') return false;
+    throw clientError(400, `${name} must be true or false`);
+}
+
+function createSmartIdFilter(sourceDocId: string) {
+    const input = requireString('sourceDocId', sourceDocId).trim();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const candidates: any[] = [input];
+
+    // Smart ID Matching:
+    // 1. Exact String (already added)
+    // 2. ObjectId (if valid hex)
+    if (/^[0-9a-fA-F]{24}$/.test(input)) {
+        candidates.push(new ObjectId(input));
+    }
+    // 3. Number (if valid number)
+    if (!isNaN(Number(input)) && input !== '') {
+        candidates.push(Number(input));
+    }
+
+    return { _id: { $in: candidates } };
+}
+
+/** The list and the retry must select the same records, so both build their query here. No key is set for an empty filter. */
+export function buildReactiveTaskQuery(scheduler: ReactiveTaskScheduler, filter: ReactiveTaskRecordFilter): ReactiveTaskQuery<Document> {
+    const query: ReactiveTaskQuery<Document> = {};
+
+    if (filter.task) {
+        query.task = requireStringOrList('task', filter.task);
+    }
+    if (filter.collection) {
+        const collection = requireString('collection', filter.collection);
+        const allTasks = scheduler.getRegistry().getAllTasks();
+        const inOtherCollections = new Set(allTasks.filter((t) => t.sourceCollection.collectionName !== collection).map((t) => t.task));
+        const candidates = query.task ? [query.task].flat() : allTasks.map((t) => t.task);
+        query.task = candidates.filter((task) => !inOtherCollections.has(task));
+    }
+    if (filter.status) {
+        query.status = [requireStringOrList('status', filter.status)]
+            .flat()
+            .flatMap((status) => status.split(','))
+            .map((status) => status.trim()) as ReactiveTaskStatus[];
+    }
+    if (filter.errorMessage) {
+        query.errorMessage = escapeRegExp(requireString('errorMessage', filter.errorMessage));
+    }
+    const hasError = parseFlag('hasError', filter.hasError);
+    if (hasError !== undefined) {
+        query.hasError = hasError;
+    }
+    if (filter.sourceDocId) {
+        query.sourceDocFilter = createSmartIdFilter(filter.sourceDocId);
+    }
+    if (filter._id) {
+        query._id = requireStringOrList('_id', filter._id);
+    }
+
+    return query;
+}
+
 export class OperationalTaskController {
     constructor(private scheduler: ReactiveTaskScheduler) {}
 
-    public async getReactiveTasks(params: {
-        limit?: number;
-        skip?: number;
-        task?: string;
-        collection?: string;
-        status?: string;
-        errorMessage?: string;
-        hasError?: string;
-        sourceDocId?: string;
-    }) {
-        const query: ReactiveTaskQuery<Document> = {};
+    public async getReactiveTasks(params: ReactiveTaskRecordFilter & { limit?: number; skip?: number }) {
+        const query = buildReactiveTaskQuery(this.scheduler, params);
 
         // Resolved once so the empty short-circuit below and the real query
         // cannot drift apart. Clamped, because this endpoint has no built-in
@@ -54,43 +109,14 @@ export class OperationalTaskController {
         const limit = clampLimit(params.limit);
         const skip = clampSkip(params.skip);
 
-        if (params.task) {
-            query.task = requireStringOrList('task', params.task);
-        } else if (params.collection) {
-            // Map collection to task names that belong to it
-            const allTasks = this.scheduler.getRegistry().getAllTasks();
-            const taskNamesInCollection = allTasks.filter((t) => t.sourceCollection.collectionName === params.collection).map((t) => t.task);
-            if (taskNamesInCollection.length === 0) {
-                // No reactive tasks registered for this collection. Short-circuit
-                // to an empty page: injecting a sentinel task name would fail
-                // registry validation and surface as an HTTP 500.
-                return {
-                    items: [],
-                    total: 0,
-                    limit,
-                    offset: skip,
-                    stats: { statuses: [], errorCount: 0 },
-                };
-            }
-            query.task = taskNamesInCollection;
-        }
-
-        if (params.status) {
-            query.status = requireString('status', params.status)
-                .split(',')
-                .map((s) => s.trim()) as ReactiveTaskStatus[];
-        }
-
-        if (params.errorMessage) {
-            query.errorMessage = escapeRegExp(requireString('errorMessage', params.errorMessage));
-        }
-
-        if (params.hasError !== undefined) {
-            query.hasError = params.hasError === 'true';
-        }
-
-        if (params.sourceDocId) {
-            query.sourceDocFilter = this.createSmartIdFilter(params.sourceDocId);
+        if (Array.isArray(query.task) && query.task.length === 0) {
+            return {
+                items: [],
+                total: 0,
+                limit,
+                offset: skip,
+                stats: { statuses: [], errorCount: 0 },
+            };
         }
 
         const statsQuery: ReactiveTaskQuery<Document> = { ...query };
@@ -115,24 +141,8 @@ export class OperationalTaskController {
         return { ...result, stats };
     }
 
-    public async retryReactiveTasks(body: { task?: string; status?: string; errorMessage?: string; _id?: string; sourceDocId?: string }) {
-        const query: ReactiveTaskQuery<Document> = {};
-        if (body.task) {
-            query.task = requireStringOrList('task', body.task);
-        }
-        if (body.status) {
-            query.status = requireStringOrList('status', body.status) as ReactiveTaskStatus | ReactiveTaskStatus[];
-        }
-        if (body.errorMessage) {
-            query.errorMessage = escapeRegExp(requireString('errorMessage', body.errorMessage));
-        }
-        if (body._id) {
-            query._id = requireStringOrList('_id', body._id);
-        }
-        if (body.sourceDocId) {
-            query.sourceDocFilter = this.createSmartIdFilter(body.sourceDocId);
-        }
-        const result = await this.scheduler.getTaskManager().retryTasks(query);
+    public async retryReactiveTasks(body: ReactiveTaskRecordFilter) {
+        const result = await this.scheduler.getTaskManager().retryTasks(buildReactiveTaskQuery(this.scheduler, body));
         onInfo({
             message: `Manual intervention via Dashboard: Retry tasks matching ${JSON.stringify(body)}`,
             code: CODE_MANUAL_TRIGGER,
@@ -141,25 +151,6 @@ export class OperationalTaskController {
             modifiedCount: result.modifiedCount,
         });
         return result;
-    }
-
-    private createSmartIdFilter(sourceDocId: string) {
-        const input = requireString('sourceDocId', sourceDocId).trim();
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const candidates: any[] = [input];
-
-        // Smart ID Matching:
-        // 1. Exact String (already added)
-        // 2. ObjectId (if valid hex)
-        if (/^[0-9a-fA-F]{24}$/.test(input)) {
-            candidates.push(new ObjectId(input));
-        }
-        // 3. Number (if valid number)
-        if (!isNaN(Number(input)) && input !== '') {
-            candidates.push(Number(input));
-        }
-
-        return { _id: { $in: candidates } };
     }
 
     public async getCronTasks(params: CronTaskQuery) {
