@@ -1,7 +1,7 @@
 import { ChangeStream, Collection, Document } from 'mongodb';
 import { createSandbox } from 'sinon';
-import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
-import { createReusableWaitableStub, getNewInstance } from '../testHelpers';
+import { CODE_REACTIVE_TASK_LEADER_LOCK_LOST, REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
+import { createReusableWaitableStub, getNewInstance, waitUntil } from '../testHelpers';
 
 jest.setTimeout(20_000);
 
@@ -310,6 +310,16 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
         expect(await getState()).toEqual(IDLE);
     });
 
+    it('releases the leader lock when stopped between a forced leadership loss and the next election', async () => {
+        await instance.mongodash.startReactiveTasks();
+        await expectRunningOnce();
+
+        scheduler.leaderElector.forceLoseLeader();
+        await instance.mongodash.stopReactiveTasks();
+
+        expect(await getState()).toEqual(IDLE);
+    });
+
     describe('stop during a re-election', () => {
         const holdReElection = async () => {
             scheduler.updateInternalOptions({ lockHeartbeatMs: 10 });
@@ -331,5 +341,30 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             expect(await getState()).toEqual(IDLE);
             expect(errors).toEqual([]);
         });
+
+        it('does not disturb a later run when the old election round fails late', async () => {
+            const gate = await holdReElection();
+            await instance.mongodash.stopReactiveTasks();
+            scheduler.updateInternalOptions({ lockHeartbeatMs: 10000 });
+            await instance.mongodash.startReactiveTasks();
+            await expectRunningOnce();
+
+            gate.fail(new Error('late failure'));
+            await waitUntil(() => errors.some((error) => error.message === 'late failure'));
+
+            await expectRunningOnce();
+            await expectHandles('after the late failure');
+        });
+    });
+
+    it('keeps the lock of another leader when a follower stops', async () => {
+        const lock = { instanceId: 'another instance', expiresAt: new Date(Date.now() + 60000) };
+        await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { lock } }, { upsert: true });
+
+        await instance.mongodash.startReactiveTasks();
+        await instance.mongodash.stopReactiveTasks();
+
+        expect(await getState()).toEqual({ ...IDLE, lockOwner: 'another instance' });
+        expect(infoCodes).not.toContain(CODE_REACTIVE_TASK_LEADER_LOCK_LOST);
     });
 });
