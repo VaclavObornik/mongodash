@@ -86,7 +86,7 @@ describe('LeaderElector - runs of the same instance', () => {
 
     it('a restarted instance takes over the lock of its previous run at once', async () => {
         const expiresAt = new Date(Date.now() + 30000);
-        await writeLock({ expiresAt, instanceId: INSTANCE_ID, runId: '000000000000000000000000' });
+        await writeLock({ expiresAt, instanceId: INSTANCE_ID, runId: '000000000000000000000000000000000000' });
 
         const elector = createElector();
         await elector.start();
