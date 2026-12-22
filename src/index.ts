@@ -17,26 +17,35 @@ export {
     CODE_CRON_TASK_STARTED,
     CronPagedResult,
     cronTask,
+    CronTaskCaller,
+    CronTaskFilter,
     CronTaskQuery,
     CronTaskRecord,
     CronTaskStatus,
     getCronTasksList,
     getRegisteredCronTaskIds,
     Interval,
+    IntervalFunction,
     runCronTask,
+    ScalarInterval,
     scheduleCronTaskImmediately,
     startCronTasks,
+    StaticInterval,
     stopCronTasks,
     TaskFunction,
     TaskId,
     triggerCronTask,
 } from './cronTasks';
-export { getCollection } from './getCollection';
+export { CollectionFactory, getCollection } from './getCollection';
 export { getMongoClient } from './getMongoClient';
 export { OnError } from './OnError';
+export { OnInfo } from './OnInfo';
 export { processInBatches, ProcessInBatchesOptions, ProcessInBatchesResult } from './processInBatches';
 export {
     _scheduler,
+    AnyIdDocumentFilter,
+    CleanupDeleteWhen,
+    CleanupPolicy,
     CODE_REACTIVE_TASK_CLEANUP,
     CODE_REACTIVE_TASK_DEFER_IGNORED,
     CODE_REACTIVE_TASK_FAILED,
@@ -54,24 +63,32 @@ export {
     CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION,
     CODE_REACTIVE_TASK_UNKNOWN_OPTIONS,
     countReactiveTasks,
+    DocumentFilter,
+    EvolutionConfig,
     getPrometheusMetrics,
     getReactiveTasks,
     PagedResult,
     PaginationOptions,
     reactiveTask,
     ReactiveTask,
+    ReactiveTaskCaller,
+    ReactiveTaskContext,
+    ReactiveTaskFilter,
     ReactiveTaskHandler,
     ReactiveTaskQuery,
     ReactiveTaskRecord,
+    ReactiveTaskSchedulerOptions,
     ReactiveTaskStatus,
+    RetryPolicy,
     retryReactiveTasks,
     startReactiveTasks,
     stopReactiveTasks,
     TaskConditionFailedError,
+    UntypedDocumentFilter,
 } from './reactiveTasks';
-export { OperationalTaskController, serveDashboard } from './task-management';
+export { OperationalTaskController, serveDashboard, ServeDashboardOptions } from './task-management';
 export * from './testing';
-export { isLockAlreadyAcquiredError, LockAlreadyAcquiredError, withLock, WithLockOptions } from './withLock';
+export { isLockAlreadyAcquiredError, LockAlreadyAcquiredError, LockCallback, LockKey, withLock, WithLockOptions } from './withLock';
 export { PostCommitHook, registerPostCommitHook, withTransaction } from './withTransaction';
 
 let initCalled = false;

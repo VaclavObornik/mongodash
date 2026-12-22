@@ -29,6 +29,9 @@ const debug = _debug('mongodash:reactiveTasks');
 
 // Re-export types for backward compatibility
 export {
+    AnyIdDocumentFilter,
+    CleanupDeleteWhen,
+    CleanupPolicy,
     CODE_REACTIVE_TASK_CLEANUP,
     CODE_REACTIVE_TASK_DEFER_IGNORED,
     CODE_REACTIVE_TASK_FAILED,
@@ -45,18 +48,23 @@ export {
     CODE_REACTIVE_TASK_STARTED,
     CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION,
     CODE_REACTIVE_TASK_UNKNOWN_OPTIONS,
+    DocumentFilter,
+    EvolutionConfig,
     PagedResult,
     PaginationOptions,
     REACTIVE_TASK_META_DOC_ID,
     ReactiveTask,
     ReactiveTaskCaller,
+    ReactiveTaskContext,
     ReactiveTaskFilter,
     ReactiveTaskHandler,
     ReactiveTaskQuery,
     ReactiveTaskRecord,
     ReactiveTaskSchedulerOptions,
     ReactiveTaskStatus,
+    RetryPolicy,
     TaskConditionFailedError,
+    UntypedDocumentFilter,
 } from './ReactiveTaskTypes';
 /**
  * @internal
