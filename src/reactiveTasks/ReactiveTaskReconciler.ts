@@ -182,7 +182,7 @@ export class ReactiveTaskReconciler {
                     return;
                 }
                 // Surface the failure. Reconciliation is the recovery mechanism
-                // after oplog loss (code 280); a silently-swallowed error means
+                // after oplog loss; a silently-swallowed error means
                 // missed tasks with zero operator visibility. The task is left
                 // un-reconciled so a later planner restart retries it. We still
                 // continue with the other collections.
