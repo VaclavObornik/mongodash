@@ -159,12 +159,13 @@ See detailed description [here](https://vaclavobornik.github.io/mongodash/proces
 ![Dashboard Screenshot](docs/assets/dashboard.png)
 
 ```typescript
-import * as express from 'express';
+import express from 'express';
 import { serveDashboard } from 'mongodash';
+import { requireAdmin } from './auth'; // your own login check
 
 const app = express();
 
-app.use('/dashboard', async (req, res, next) => {
+app.use('/dashboard', requireAdmin, async (req, res, next) => {
     // Check if mongodash handled the request
     const handled = await serveDashboard(req, res);
     if (!handled) {
@@ -174,6 +175,8 @@ app.use('/dashboard', async (req, res, next) => {
 
 app.listen(3000);
 ```
+
+**The dashboard has no login of its own.** Always put it behind the login check of your application. Anyone who can open it can read your tasks and run them again.
 
 See detailed description [here](https://vaclavobornik.github.io/mongodash/dashboard).
 
