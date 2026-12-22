@@ -111,6 +111,8 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    A stopped `start()` resolves, even if its abandoned work fails later.
    The metrics collector stops after the workers: running handlers still
    record metrics.
+   The same holds for `ReactiveTaskPlanner`: a step of its start checks
+   `run.stopped` after every await, a scan checks `shouldStop()`.
 
 8. **A cron run owns its task only while its entry is the first one in
    `runLog`.** Every claim puts its entry first, so the renewal, the finish

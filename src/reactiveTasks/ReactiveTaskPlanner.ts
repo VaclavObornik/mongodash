@@ -137,7 +137,7 @@ export class ReactiveTaskPlanner {
         await this.migrateLegacyTaskRecords(run);
 
         // 1. Check for schema/logic evolution (Filter changes, Version upgrades)
-        await this.checkEvolutionStrategies();
+        await this.checkEvolutionStrategies(run);
 
         await this.openStreamAndReconcile(run);
     }
@@ -242,6 +242,8 @@ export class ReactiveTaskPlanner {
                 resumeAfter: await this.getChangeStreamResumeToken(),
                 fullDocument: 'updateLookup',
             };
+
+            if (run.stopped) return;
 
             if (!streamOptions.resumeAfter) {
                 // get current server time to guarantee we get any operation from the current time
@@ -724,20 +726,13 @@ export class ReactiveTaskPlanner {
             const alreadyMigrated = new Set(metaDoc?.legacyMigratedCollections ?? []);
 
             const pending = this.registry.getAllEntries().filter((entry) => !alreadyMigrated.has(entry.tasksCollection.collectionName));
-            if (pending.length === 0) {
-                return;
-            }
 
             let migrated = 0;
             for (const entry of pending) {
-                // A single updateMany cannot be interrupted, but a shutdown
-                // should not have to wait for every remaining collection.
-                if (run.stopped) {
-                    debug(`[Scheduler ${this.instanceId}] Legacy migration interrupted by stop; will resume on next leader start.`);
-                    break;
-                }
-
+                if (run.stopped) return;
                 migrated += await entry.repository.migrateLegacyScheduledFields();
+                // Without the mark the next leader migrates the collection again, which changes nothing.
+                if (run.stopped) return;
                 await this.globalsCollection.updateOne(
                     { _id: this.metaDocId },
                     { $addToSet: { legacyMigratedCollections: entry.tasksCollection.collectionName } },
@@ -753,23 +748,27 @@ export class ReactiveTaskPlanner {
                 });
             }
         } catch (error) {
-            this.onError(error as Error);
+            if (!(run.stopped && isClientClosedError(error))) {
+                this.onError(error as Error);
+            }
         }
     }
 
     /** Every task is moved in its own update: paths of names like `a.b` and `a.b.c` would conflict in one. */
-    private async loadMetaDocumentWithEscapedKeys(): Promise<MetaDocument | null> {
+    private async loadMetaDocumentWithEscapedKeys(run: PlannerRun): Promise<MetaDocument | null> {
         const load = async () => (await this.globalsCollection.findOne({ _id: this.metaDocId })) as MetaDocument | null;
         const metaDoc = await load();
         const migrations = this.registry.getAllTasks().flatMap(({ task }) => buildUnescapedStateMigration(metaDoc, task) ?? []);
         for (const migration of migrations) {
+            if (run.stopped) return null;
             await this.globalsCollection.updateOne({ _id: this.metaDocId }, migration);
         }
         return migrations.length > 0 ? load() : metaDoc;
     }
 
-    private async checkEvolutionStrategies(): Promise<void> {
-        const metaDoc = await this.loadMetaDocumentWithEscapedKeys();
+    private async checkEvolutionStrategies(run: PlannerRun): Promise<void> {
+        if (run.stopped) return;
+        const metaDoc = await this.loadMetaDocumentWithEscapedKeys(run);
         const storedTasks = metaDoc?.tasks || {};
         const update: Document = {};
         const tasksToReconcile: string[] = [];
@@ -778,6 +777,7 @@ export class ReactiveTaskPlanner {
         const allTasks = this.registry.getAllTasks();
 
         for (const taskDef of allTasks) {
+            if (run.stopped) return;
             const taskName = taskDef.task;
             const defaultEvolution: EvolutionConfig = {
                 handlerVersion: 1,
@@ -795,11 +795,13 @@ export class ReactiveTaskPlanner {
             if (logicChanged) needsUpdate = true;
         }
 
+        if (run.stopped) return;
         // Before the config is stored: after a crash in between, the next start still sees the change.
         if (tasksToReconcile.length > 0) {
             await this.reconciler.markAsUnreconciled(tasksToReconcile);
         }
 
+        if (run.stopped) return;
         if (needsUpdate) {
             debug.enabled && debug(`[DEBUG] Updating meta doc with: `, JSON.stringify(update, null, 2));
             await this.globalsCollection.updateOne({ _id: this.metaDocId }, update, { upsert: true });

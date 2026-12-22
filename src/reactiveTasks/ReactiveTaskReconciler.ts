@@ -121,10 +121,11 @@ export class ReactiveTaskReconciler {
                     pipeline,
                     (doc) => doc._id, // Transform to ID
                     async (ids) => {
+                        if (shouldStop()) return;
                         await this.ops.executePlanningPipeline(entry.tasksCollection.collectionName, ids, tasksToReconcile);
 
                         // Update Checkpoint
-                        if (ids.length > 0) {
+                        if (ids.length > 0 && !shouldStop()) {
                             const lastProcessedId = ids[ids.length - 1];
                             const updatePath = `reconciliationState.${toMetaKey(collectionName)}`;
                             await this.globalsCollection.updateOne(
@@ -169,6 +170,7 @@ export class ReactiveTaskReconciler {
                             shouldStop,
                         );
                     }
+                    if (shouldStop()) return;
                     update.$set = update.$set || {};
                     update.$set[`reconciliation.${toMetaKey(taskName)}`] = true;
                 }
@@ -230,6 +232,7 @@ export class ReactiveTaskReconciler {
 
         // Slow path: query database to get accurate lastCleanupAt
         const metaDoc = (await this.globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID })) as MetaDocument | null;
+        if (shouldStop()) return;
         const lastCleanupDate = metaDoc?.lastCleanupAt ? new Date(metaDoc.lastCleanupAt) : undefined;
 
         // Calculate next run time based on last run
@@ -261,8 +264,8 @@ export class ReactiveTaskReconciler {
 
                     const entries = this.registry.getAllEntries();
                     for (const entry of entries) {
-                        if (shouldStop()) return;
                         for (const task of entry.tasks.values()) {
+                            if (shouldStop()) return;
                             await entry.repository.deleteOrphanedTasks(
                                 task.task,
                                 entry.sourceCollection.collectionName,
@@ -273,6 +276,7 @@ export class ReactiveTaskReconciler {
                         }
                     }
 
+                    if (shouldStop()) return;
                     // Update lastCleanupAt in meta document
                     const cleanupTime = new Date();
                     await this.globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { lastCleanupAt: cleanupTime } }, { upsert: true });
