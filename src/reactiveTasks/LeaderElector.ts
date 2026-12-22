@@ -32,6 +32,8 @@ export interface LeaderElectorOptions {
 export class LeaderElector {
     private isRunning = false;
     private _isLeader = false;
+    // Unlike _isLeader, stays true after forceLoseLeader() or a failed renewal.
+    private holdsLock = false;
     private leaderTimer: NodeJS.Timeout | null = null;
     private metaDocId = REACTIVE_TASK_META_DOC_ID;
     // The election round currently in flight (if any). stop() awaits it so a
@@ -74,10 +76,8 @@ export class LeaderElector {
         // isRunning after its write and releases the lock itself.
         await waitForInFlight(this.currentLoopPromise);
 
-        if (this._isLeader) {
-            await this.releaseLock();
-            this._isLeader = false;
-        }
+        await this.releaseLock();
+        this._isLeader = false;
     }
 
     /**
@@ -159,18 +159,18 @@ export class LeaderElector {
                 includeResultMetadata: true,
             })) as unknown as ModifyResult<MetaDocument>;
 
+            this.holdsLock = result.value?.lock?.instanceId === this.instanceId;
+
             // stop() may have run while this findOneAndUpdate was in flight. Do
             // not transition into leadership during shutdown (that would start
             // the planner as it is being torn down); release the lock if this
             // round just wrote it so it is not held for a full TTL.
             if (!this.isRunning) {
-                if (result.value?.lock?.instanceId === this.instanceId) {
-                    await this.releaseLock();
-                }
+                await this.releaseLock();
                 return;
             }
 
-            if (result.value?.lock?.instanceId === this.instanceId) {
+            if (this.holdsLock) {
                 if (!this._isLeader) {
                     this._isLeader = true;
                     debug(`[Scheduler ${this.instanceId}] Leader lock acquired.`);
@@ -214,6 +214,8 @@ export class LeaderElector {
     }
 
     private async releaseLock(): Promise<void> {
+        if (!this.holdsLock) return;
+
         try {
             await this.globalsCollection.updateOne(
                 {
@@ -222,6 +224,7 @@ export class LeaderElector {
                 },
                 { $unset: { lock: '' } },
             );
+            this.holdsLock = false;
             debug(`[Scheduler ${this.instanceId}] Leader lock released.`);
         } catch (error) {
             this.onError(error as Error);
