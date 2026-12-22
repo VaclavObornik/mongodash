@@ -31,7 +31,7 @@ That's it! Now the task will run every 5 minutes and 20 seconds!
 
 -   **The interval counts from the end of a run.** A task with the interval `5m` that takes 2 minutes starts every 7 minutes. Use a [CRON expression](#valid-values-for-interval-argument) if you need fixed times.
 -   **The first run** of a new task comes after the first interval, not right after the registration.
--   **The time of the next run is stored in the database.** When you deploy a new interval, the task still waits for the time that is already stored. The new interval applies after that run. To apply it at once, run the task with [`scheduleCronTaskImmediately`](#schedulecrontaskimmediatelytaskid--promise).
+-   **The time of the next run is stored in the database.** When you deploy a new interval, the task still waits for the time that is already stored. The new interval applies after that run. To apply it at once, run the task with [`scheduleCronTaskImmediately`](#schedulecrontaskimmediatelytaskid-promise).
 -   **Missed runs are not repeated one by one.** If no instance was running for a day, an overdue task runs once after the start.
 
 What you can rely on:
@@ -45,7 +45,7 @@ What you can rely on:
 ## First task registration also starts the internal loop
 
 First task registration also starts the internal loop watching for a task to run.
-This can be prevented by calling [`stopCronTasks()`](#stopcrontasks--void) or passing `runCronTasks: false` option to [mongodash init](#initialization-options-optional).
+This can be prevented by calling [`stopCronTasks()`](#stopcrontasks-void) or passing `runCronTasks: false` option to [mongodash init](#initialization-options-optional).
 
 ## Valid values for interval argument
 
@@ -107,7 +107,7 @@ Run a task and return a promise. The promise is resolved as soon as the task is 
 
 The promise is rejected when the task throws, when the task is not registered in this process, or when it is running right now. The error of the task goes only to the promise, not to `onError`.
 
-If [`stopCronTasks()`](#stopcrontasks--void) is called before the task has started, the promise stays pending until `startCronTasks()` or another `runCronTask()` call starts the processing again.
+If [`stopCronTasks()`](#stopcrontasks-void) is called before the task has started, the promise stays pending until `startCronTasks()` or another `runCronTask()` call starts the processing again.
 
 ```typescript
 import { runCronTask } from 'mongodash';
@@ -117,7 +117,7 @@ runCronTask('my-task-id');
 ## Do not use the runCronTask method inside a cron task
 
 **Do not use the runCronTask method inside a cron task.**
-It will not work. Use non-blocking [`scheduleCronTaskImmediately`](#schedulecrontaskimmediatelytaskid--promise) instead.
+It will not work. Use non-blocking [`scheduleCronTaskImmediately`](#schedulecrontaskimmediatelytaskid-promise) instead.
 
 ## stopCronTasks() => void
 
