@@ -88,15 +88,12 @@ describe('tasks selected by retryReactiveTasks, getReactiveTasks and countReacti
         await expectSelected({ task: 'charge', ...filter }, []);
     });
 
-    it.each([{}, { task: undefined, _id: undefined, status: undefined, errorMessage: undefined, sourceDocFilter: undefined }])(
-        'selects everything for %p',
-        async (query) => {
-            await expectSelected(query, everything);
-        },
-    );
+    it('selects everything without a filter', async () => {
+        await expectSelected({}, everything);
+    });
 
     describe.each(['task', 'status', 'errorMessage', 'hasError', '_id', 'sourceDocFilter'])('with a blank %s', (field) => {
-        it.each(['', null])('lists and counts everything but refuses the retry (%j)', async (value) => {
+        it.each(['', null, undefined])('lists and counts everything but refuses the retry (%j)', async (value) => {
             await expectListed({ [field]: value }, everything);
             await expectRefused({ [field]: value }, `Empty field: ${field}.`);
             if (field !== 'task') {
@@ -104,6 +101,12 @@ describe('tasks selected by retryReactiveTasks, getReactiveTasks and countReacti
                 await expectRefused({ task: 'charge', [field]: value }, `Empty field: ${field}.`);
             }
         });
+    });
+
+    it.each(['collection', 'sourceDocId'])('refuses a dashboard retry with an undefined %s', async (field) => {
+        const controller = new mongodash.OperationalTaskController(mongodash._scheduler);
+        await expect(controller.retryReactiveTasks({ task: 'charge', [field]: undefined })).rejects.toThrow(`Empty field: ${field}.`);
+        expect(await allCompleted()).toBe(true);
     });
 
     it('lists and counts everything for a null source document id but refuses the retry', async () => {

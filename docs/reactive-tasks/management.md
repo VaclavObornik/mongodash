@@ -94,9 +94,9 @@ await retryReactiveTasks({
 
 A task must match all the fields you send. For example, `{ status: 'pending', hasError: true }` selects the tasks that wait for another attempt after an error.
 
-A blank value (`''` or `null`), for example from an empty form field, lists and counts everything, but `retryReactiveTasks` refuses it with an error: a retry never selects more tasks than you wrote down.
+A blank value (`''`, `null` or `undefined`), for example from an empty form field or a missing variable, lists and counts everything. `retryReactiveTasks` refuses it with an error, because a retry never selects more tasks than you wrote down. Leave the field out if you do not want to filter by it.
 
-In `sourceDocFilter: { _id: ... }`, the values `0`, `false` and `''` are ids like any other. If the id is `null` or `undefined`, for example `{ _id: order?._id }` when `order` was not found, `retryReactiveTasks` refuses it with an error. `getReactiveTasks` and `countReactiveTasks` read it as "no id filter".
+In `sourceDocFilter: { _id: ... }`, the values `0`, `false` and `''` are ids like any other. If the id is `null` or `undefined`, for example `{ _id: order?._id }` when `order` was not found, `retryReactiveTasks` refuses it too. `getReactiveTasks` and `countReactiveTasks` read it as "no id filter".
 
 > [!WARNING]
 > `retryReactiveTasks({})` has no filter, so it retries **every** reactive task, including the completed ones. The [dashboard API](../dashboard.md#retry-requests) refuses an empty filter and needs `{ "all": true }` for this.
