@@ -45,7 +45,7 @@ export async function processInBatches<TDoc extends Document, TOp>(
                 }
             }
 
-            if (batch.length >= batchSize) {
+            if (batch.length > 0 && batch.length >= batchSize) {
                 await executeBatch(batch);
                 operationsPerformed += batch.length;
                 batch = [];
