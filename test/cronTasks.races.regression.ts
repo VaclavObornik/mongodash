@@ -320,33 +320,27 @@ describe('cronTasks - regressions / internal invariants', () => {
      */
     it('on runSince tie, the task waiting longest runs first', async () => {
         const sameRunSince = new Date(Date.now() + 60 * 1000);
+        const inSeconds = (seconds: number) => new Date(Date.now() + seconds * 1000);
+        const [first, second, third] = [10, 12, 14].map((seconds) => ({ ...getTestingTask(), firstRunSince: inSeconds(seconds) }));
 
-        const task1 = getTestingTask();
-        const interval1 = scheduledInterval(new Date(Date.now() + 12 * 1000), sameRunSince);
-        const callPromise1 = task1.waitForNextRun();
+        for (const { taskId, task, firstRunSince } of [second, first, third]) {
+            await cronTask(taskId, scheduledInterval(firstRunSince, sameRunSince), task);
+        }
 
-        const task2 = getTestingTask();
-        const interval2 = scheduledInterval(new Date(Date.now() + 10 * 1000), sameRunSince); // runs first
-        const callPromise2 = task2.waitForNextRun();
+        // Record every first run before the clock moves on, so that their finishedAt differ.
+        for (const { firstRunSince, waitForNextRun, getDocument } of [first, second, third]) {
+            const run = waitForNextRun();
+            sandbox.clock.tick(Math.max(0, firstRunSince.getTime() - Date.now()));
+            await run;
+            await waitUntil(async () => (await getDocument()).lockedTill === null, { message: 'the first run is recorded' });
+        }
 
-        const task3 = getTestingTask();
-        const interval3 = scheduledInterval(new Date(Date.now() + 14 * 1000), sameRunSince);
-        const callPromise3 = task3.waitForNextRun();
-
-        await Promise.all([
-            cronTask(task1.taskId, interval1, task1.task),
-            cronTask(task2.taskId, interval2, task2.task),
-            cronTask(task3.taskId, interval3, task3.task),
-        ]);
-
-        sandbox.clock.tick(15 * 1000);
-        await Promise.all([callPromise1, callPromise2, callPromise3]);
-
+        const secondRuns = [first, second, third].map(({ waitForNextRun }) => waitForNextRun());
         sandbox.clock.tick(sameRunSince.getTime() - Date.now());
-        await Promise.all([task1.waitForNextRun(), task2.waitForNextRun(), task3.waitForNextRun()]);
+        await Promise.all(secondRuns);
 
-        assert(task1.callTimes[1].startedAt > task2.callTimes[1].finishedAt);
-        assert(task3.callTimes[1].startedAt > task1.callTimes[1].finishedAt);
+        assert(second.task.getCall(1).calledAfter(first.task.getCall(1)));
+        assert(third.task.getCall(1).calledAfter(second.task.getCall(1)));
     });
 
     /**
@@ -543,9 +537,9 @@ describe('cronTasks - regressions / internal invariants', () => {
             await assert.rejects(() => runCronTask(taskId), pick(someMongoError, 'name', 'message'));
             assert(onError.notCalled);
 
-            await triggerNextRound();
-            await triggerNextRound();
-            assert(findNextTaskStub.callCount >= 2, 'loop must not break');
+            while (findNextTaskStub.callCount < 2) {
+                await triggerNextRound(); // the loop must not break
+            }
         });
 
         /** DB fault regression: failure of the finish-task updateOne must surface via onError, loop continues. */

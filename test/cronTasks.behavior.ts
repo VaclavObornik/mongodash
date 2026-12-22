@@ -46,6 +46,7 @@ describe('cronTasks - behavior', () => {
     const nextTaskId = () => `behav-task-${++taskSeq}`;
 
     const SHORT = 150; // ms – short schedule offset for "eventually runs" tests
+    const idlePollMs = 5000; // how long the scheduler sleeps when nothing is due
     const DISTANT_FUTURE_MS = 24 * 60 * 60 * 1000;
     const distantFuture = () => new Date(Date.now() + DISTANT_FUTURE_MS);
 
@@ -141,15 +142,27 @@ describe('cronTasks - behavior', () => {
         return () => (call < dates.length ? dates[call++] : distantFuture());
     }
 
+    /**
+     * Proves that the scheduler leaves the other tasks alone: it has just polled
+     * with all of them registered, because a due task registered last has run.
+     */
+    async function waitForSchedulerRound(): Promise<void> {
+        const { taskId, handler, waitForNextRun } = makeTask();
+        await cronTask(taskId, runOnceIn(), handler);
+        await waitForNextRun();
+        await waitUntil(async () => (await getDocument(taskId)).lockedTill === null, { message: 'the run is recorded' });
+    }
+
     async function getRunOrderOfWaitingTasks(specs: { name: string; dueForMs?: number; runImmediately?: boolean }[]): Promise<string[]> {
         const order: string[] = [];
+        const now = Date.now();
         stopCronTasks();
 
         const tasks = specs.map(({ name }) => makeTask(() => order.push(name)));
         for (const [i, { dueForMs, runImmediately = false }] of specs.entries()) {
             const { taskId, handler } = tasks[i];
             await cronTask(taskId, distantFuture, handler);
-            const runSince = dueForMs === undefined ? distantFuture() : new Date(Date.now() - dueForMs);
+            const runSince = dueForMs === undefined ? distantFuture() : new Date(now - dueForMs);
             await collection.updateOne({ _id: taskId }, { $set: { runSince, runImmediately } });
         }
 
@@ -238,7 +251,6 @@ describe('cronTasks - behavior', () => {
             await first.waitForNextRun();
             await second!.waitForNextRun();
 
-            const idlePollMs = 5000;
             const gap = second!.callTimes[0].startedAt.getTime() - first.callTimes[0].finishedAt.getTime();
             assert(gap >= 0, `second must start after first finished (gap: ${gap}ms)`);
             assert(gap < idlePollMs / 2, `second must not wait for the idle poll (gap: ${gap}ms)`);
@@ -251,6 +263,7 @@ describe('cronTasks - behavior', () => {
             await firstRun;
 
             // let the loop settle into idle
+            await waitUntil(async () => (await getDocument(first.taskId)).lockedTill === null, { message: 'the first run is recorded' });
             await wait(100);
 
             const second = makeTask(() => wait(50));
@@ -288,8 +301,8 @@ describe('cronTasks - behavior', () => {
             await waitForNextRun();
 
             const drift = callTimes[0].startedAt.getTime() - target.getTime();
-            assert(drift >= -50, `task started too early (drift ${drift}ms)`);
-            assert(drift <= 1000, `task started too late (drift ${drift}ms)`);
+            assert(drift >= 0, `task started too early (drift ${drift}ms)`);
+            assert(drift < idlePollMs / 2, `task must not wait for the idle poll (drift ${drift}ms)`);
         });
 
         it('persists a runLog with up to 5 entries in most-recent-first order', async () => {
@@ -329,12 +342,13 @@ describe('cronTasks - behavior', () => {
                 docDuringRun = await getDocument(taskId);
             });
 
+            const registeredAt = Date.now();
             await cronTask(taskId, runOnceIn(), handler);
             await waitForNextRun();
 
-            const expectedLock = callTimes[0].startedAt.getTime() + lockTaskTime;
-            assert(docDuringRun!.lockedTill!.getTime() >= expectedLock - 1000);
-            assert(docDuringRun!.lockedTill!.getTime() <= expectedLock + 1000);
+            const lockedTill = docDuringRun!.lockedTill!.getTime();
+            assert(lockedTill >= registeredAt + lockTaskTime);
+            assert(lockedTill <= callTimes[0].startedAt.getTime() + lockTaskTime);
         });
 
         it('records a thrown error in runLog and invokes onError', async () => {
@@ -361,33 +375,32 @@ describe('cronTasks - behavior', () => {
 
             // insert a sibling "legacy" doc that no handler in this process owns
             const orphanId = 'orphan-task-id';
-            const regDoc = await getDocument(registered.taskId);
+            const regDoc = await waitUntil(() => collection.findOne({ _id: registered.taskId, lockedTill: null }), { message: 'the run is recorded' });
             const orphanDoc = { ...regDoc, _id: orphanId, runSince: new Date(Date.now() - 1000) };
             await collection.insertOne(orphanDoc);
 
-            await wait(400); // let the loop turn a few times
+            await waitForSchedulerRound(); // the orphan is due longer, it would run first
             const orphanAfter = await collection.findOne({ _id: orphanId });
             assert.deepStrictEqual(orphanAfter, orphanDoc, 'orphan document must not be touched');
         });
     });
 
     describe('stopCronTasks / startCronTasks lifecycle', () => {
+        const waitUntilDueAndUnlocked = (taskId: string) =>
+            waitUntil(() => collection.findOne({ _id: taskId, lockedTill: null, runSince: { $lte: new Date() } }), { message: 'the task is due' });
+
         it('stops executing tasks after stopCronTasks()', async () => {
-            const { taskId, handler, callTimes, waitForNextRun } = makeTask();
+            const { taskId, handler, waitForNextRun } = makeTask();
             await cronTask(taskId, () => new Date(Date.now() + 50), handler);
             await waitForNextRun();
-            const runsBeforeStop = callTimes.length;
+            await waitForNextRun();
 
             stopCronTasks();
+            await waitUntilDueAndUnlocked(taskId); // a run that was in flight is over
+            const runsBeforeStop = handler.callCount;
             await wait(500); // would normally allow several more runs
 
-            // stopCronTasks is fire-and-forget for the parallel path and a
-            // worker already inside findOneAndUpdate can still complete one
-            // extra run. More than +1 would indicate the scheduler did not
-            // actually halt.
-            const delta = callTimes.length - runsBeforeStop;
-            assert(delta <= 1, `no new runs after stopCronTasks (saw +${delta})`);
-            assert(handler.callCount >= 1, 'at least one run before stop');
+            assert.strictEqual(handler.callCount, runsBeforeStop, 'no new runs after stopCronTasks');
         });
 
         it('returns void from stopCronTasks (public API invariant)', () => {
@@ -402,18 +415,17 @@ describe('cronTasks - behavior', () => {
             const { taskId, handler } = makeTask();
 
             await cronTask(taskId, runOnceIn(), handler);
+            await waitUntilDueAndUnlocked(taskId);
             await wait(200);
 
             assert.strictEqual(handler.callCount, 0);
-            const doc = await getDocument(taskId);
-            assert(doc.runSince <= new Date(Date.now() + 1), 'task is scheduled, just not processed');
         });
 
         it('can be restarted with startCronTasks() after a stop', async () => {
             stopCronTasks();
             const { taskId, handler, waitForNextRun } = makeTask();
             await cronTask(taskId, runOnceIn(), handler);
-            await wait(100);
+            await waitUntilDueAndUnlocked(taskId);
             assert.strictEqual(handler.callCount, 0);
 
             startCronTasks();
@@ -426,7 +438,7 @@ describe('cronTasks - behavior', () => {
         it('runs the task now and awaits its completion', async () => {
             const { taskId, handler } = makeTask(() => wait(50));
             await cronTask(taskId, distantFuture, handler);
-            await wait(100);
+            await waitForSchedulerRound();
             assert.strictEqual(handler.callCount, 0);
 
             await mongodash.runCronTask(taskId);
@@ -519,7 +531,7 @@ describe('cronTasks - behavior', () => {
         it('wakes the scheduler and runs the task promptly', async () => {
             const { taskId, handler, waitForNextRun } = makeTask();
             await cronTask(taskId, distantFuture, handler);
-            await wait(100);
+            await waitForSchedulerRound();
             assert.strictEqual(handler.callCount, 0);
 
             await mongodash.scheduleCronTaskImmediately(taskId);
@@ -529,7 +541,7 @@ describe('cronTasks - behavior', () => {
             assert.strictEqual((await getDocument(taskId)).runImmediately, false, 'flag cleared after execution');
 
             // does not re-fire
-            await wait(150);
+            await waitForSchedulerRound();
             assert.strictEqual(handler.callCount, 1);
         });
 

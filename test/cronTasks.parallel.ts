@@ -81,17 +81,17 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
 
     it('allows multiple distinct tasks to be in-flight simultaneously', async () => {
         await withInstance(4, async ({ mongodash }) => {
-            let inFlight = 0;
-            let maxInFlight = 0;
             const TASK_COUNT = 8;
-            const HANDLER_MS = 300;
+            let started = 0;
+            let secondTaskStarted!: () => void;
+            const overlap = new Promise<void>((resolve) => (secondTaskStarted = resolve));
 
+            // The first handler ends only after another one has started.
             const trackers = times(TASK_COUNT, () =>
                 makeTrackedHandler(async () => {
-                    inFlight += 1;
-                    maxInFlight = Math.max(maxInFlight, inFlight);
-                    await wait(HANDLER_MS);
-                    inFlight -= 1;
+                    started += 1;
+                    if (started === 2) secondTaskStarted();
+                    await overlap;
                 }),
             );
 
@@ -100,14 +100,7 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
             await waitUntil(() => trackers.every((t) => t.callTimes.length >= 1), {
                 timeoutMs: 15000,
                 message: `all ${TASK_COUNT} tasks completed`,
-            });
-
-            // Each handler holds the in-flight counter for HANDLER_MS. With
-            // concurrency=4 and many pending tasks ready at once, the runner
-            // must process at least two in parallel at some point (actual
-            // peak depends on ConcurrentRunner back-off dynamics; we assert
-            // the lower bound "not serial").
-            assert(maxInFlight >= 2, `expected overlap >= 2, got ${maxInFlight}`);
+            }).finally(secondTaskStarted);
         });
     });
 
@@ -177,9 +170,12 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
     });
 
     it('a task registered while the runner is idle is picked up promptly (pendingWake)', async () => {
-        await withInstance(4, async ({ mongodash }) => {
-            // Let the runner settle with no tasks - it should be idle-waiting.
-            await wait(300);
+        await withInstance(4, async ({ mongodash, collection }) => {
+            // Let the runner settle with nothing due - it should be idle-waiting.
+            const findOne = sinon.spy(collection, 'findOne');
+            await mongodash.cronTask(nextTaskId(), distantFuture, noop);
+            await waitUntil(() => findOne.callCount > 0, { message: 'a poll asked when the next task is due' });
+            await Promise.all(findOne.returnValues);
 
             const { handler, callTimes } = makeTrackedHandler();
             await mongodash.cronTask(nextTaskId(), runOnceIn(0), handler);
@@ -214,7 +210,7 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
     });
 
     it('stopCronTasks halts parallel execution and returns void', async () => {
-        await withInstance(4, async ({ mongodash }) => {
+        await withInstance(4, async ({ mongodash, collection }) => {
             const trackers = times(3, () => makeTrackedHandler());
 
             // Repeating interval: each task re-schedules itself 50ms after every
@@ -227,19 +223,23 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
                 timeoutMs: 5000,
                 message: 'each task fired at least twice (scheduler actively running)',
             });
-            const runsAtStop = trackers.map((t) => t.callTimes.length);
 
             const result: void = mongodash.stopCronTasks();
             assert.strictEqual(result, undefined, 'stopCronTasks must return void');
 
-            // Wait longer than several re-fire intervals. An in-flight worker may
-            // still add one final run after stopCronTasks (fire-and-forget stop);
-            // more than that indicates stopCronTasks did not actually halt.
-            await wait(500);
-            trackers.forEach((t, i) => {
-                const delta = t.callTimes.length - runsAtStop[i];
-                assert(delta <= 1, `tracker ${i}: ${runsAtStop[i]} -> ${t.callTimes.length} (+${delta}) — scheduler must halt`);
+            // Once every task is due and unlocked, the runs that were in flight are over.
+            await waitUntil(async () => (await collection.countDocuments({ lockedTill: null, runSince: { $lte: new Date() } })) === trackers.length, {
+                message: 'all tasks are due',
             });
+            const runsAtStop = trackers.map((t) => t.callTimes.length);
+
+            // Several re-fire intervals
+            await wait(500);
+            assert.deepStrictEqual(
+                trackers.map((t) => t.callTimes.length),
+                runsAtStop,
+                'scheduler must halt',
+            );
         });
     });
 });
