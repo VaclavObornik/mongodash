@@ -42,6 +42,10 @@ export function getCurrentTransaction(session: ClientSession): unknown {
     return (session as unknown as { transaction?: unknown }).transaction;
 }
 
+export function isTransactionAborted(transaction: unknown): boolean {
+    return (transaction as { state?: string } | undefined)?.state === 'TRANSACTION_ABORTED';
+}
+
 /** The server answered and refused the write, so nothing was changed. After a lost connection or an election this is not known. */
 export function isWriteRefused(error: unknown): boolean {
     const { code, name } = error as MongoError;
