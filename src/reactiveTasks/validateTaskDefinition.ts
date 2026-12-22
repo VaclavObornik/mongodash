@@ -50,8 +50,7 @@ export function validateTaskDefinition(taskDef: ReactiveTask<Document>): void {
         throw new Error(`Task '${task}': ${message}`);
     };
 
-    const collectionName: unknown = typeof collection === 'string' ? collection : collection?.collectionName;
-    if (typeof collectionName !== 'string' || collectionName === '') {
+    if (!collection || (typeof collection !== 'string' && typeof collection !== 'object')) {
         refuse(`'collection' must be a collection name or a Collection.`);
     }
     if (typeof handler !== 'function') {

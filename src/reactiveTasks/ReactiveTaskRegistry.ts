@@ -125,12 +125,20 @@ export class ReactiveTaskRegistry {
             sourceCollectionName,
             this.getAllEntries().map((entry) => entry.sourceCollection.collectionName),
         );
+        const sourceCollection = getCollection<Document>(sourceCollectionName);
+        const requestedDb = typeof taskDef.collection === 'string' ? undefined : taskDef.collection.dbName;
+        if (requestedDb && sourceCollection.dbName && requestedDb !== sourceCollection.dbName) {
+            throw new Error(
+                `Task '${taskDef.task}': the collection '${sourceCollectionName}' is in the database '${requestedDb}'. ` +
+                    `Reactive tasks can watch only the default database of the connection, '${sourceCollection.dbName}'.`,
+            );
+        }
 
         if (!this.map.has(sourceCollectionName)) {
             const tasksCollection = getCollection<ReactiveTaskRecord<Document>>(tasksCollectionName);
             const repository = new ReactiveTaskRepository(tasksCollection, this.onInfo, this.onError);
             const entry: TaskMapEntry = {
-                sourceCollection: getCollection<Document>(sourceCollectionName),
+                sourceCollection,
                 tasks: new Map<string, ReactiveTaskInternal<Document>>(),
                 tasksCollection,
                 repository,
