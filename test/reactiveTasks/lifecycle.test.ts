@@ -7,6 +7,7 @@ jest.setTimeout(20_000);
 
 const CONCURRENCY = 3;
 const SOURCE = 'lifecycleSource';
+const FAST_OPTIONS = { minPollMs: 10, maxPollMs: 50, jitterMs: 1, minBatchIntervalMs: 10, batchIntervalMs: 20 };
 
 const IDLE = {
     isRunning: false,
@@ -66,7 +67,7 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
         });
 
         scheduler = instance.mongodash._scheduler;
-        scheduler.updateInternalOptions({ minPollMs: 10, maxPollMs: 50, jitterMs: 1, minBatchIntervalMs: 10, batchIntervalMs: 20 });
+        scheduler.updateInternalOptions(FAST_OPTIONS);
         globals = instance.mongodash.getCollection('_mongodash_globals');
         source = instance.mongodash.getCollection(SOURCE);
         handler = createReusableWaitableStub(() => handlerBody());
@@ -322,7 +323,7 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
 
     describe('stop during a re-election', () => {
         const holdReElection = async () => {
-            scheduler.updateInternalOptions({ lockHeartbeatMs: 10 });
+            scheduler.updateInternalOptions({ ...FAST_OPTIONS, lockHeartbeatMs: 10 });
             await instance.mongodash.startReactiveTasks();
             const gate = createGate();
             holdFirst(scheduler.taskPlanner, 'checkEvolutionStrategies', gate);
@@ -345,7 +346,7 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
         it('does not disturb a later run when the old election round fails late', async () => {
             const gate = await holdReElection();
             await instance.mongodash.stopReactiveTasks();
-            scheduler.updateInternalOptions({ lockHeartbeatMs: 10000 });
+            scheduler.updateInternalOptions({ ...FAST_OPTIONS, lockHeartbeatMs: 10000 });
             await instance.mongodash.startReactiveTasks();
             await expectRunningOnce();
 
