@@ -1,6 +1,6 @@
 import { Collection, ObjectId } from 'mongodb';
 import { createContinuousLock } from '../../src/createContinuousLock';
-import { getNewInstance, wait } from '../testHelpers';
+import { getNewInstance, wait, waitUntil } from '../testHelpers';
 
 /**
  * Covers the opt-in CAS mode of createContinuousLock added in Iter 2.
@@ -34,11 +34,11 @@ describe('createContinuousLock - CAS mode', () => {
             expectedInitialValue: initial,
         });
 
-        await wait(250); // at least 2 renewals at 20ms intervals
+        const getLockUntil = async () => (await collection.findOne({ _id: id }))!.lockUntil!.getTime();
 
-        const after = await collection.findOne({ _id: id });
-        expect(after?.lockUntil).toBeTruthy();
-        expect(after!.lockUntil!.getTime()).toBeGreaterThan(initial.getTime());
+        await waitUntil(async () => (await getLockUntil()) > initial.getTime(), { message: 'the first renewal' });
+        const afterFirstRenewal = await getLockUntil();
+        await waitUntil(async () => (await getLockUntil()) > afterFirstRenewal, { message: 'the second renewal' });
 
         await stop();
     });
@@ -60,8 +60,7 @@ describe('createContinuousLock - CAS mode', () => {
         const stolenAt = new Date(Date.now() + 5000);
         await collection.updateOne({ _id: id }, { $set: { lockUntil: stolenAt } });
 
-        // Wait past the next renewal tick.
-        await wait(150);
+        await waitUntil(() => lockLost > 0, { message: 'the renewal detected the lost lock' });
 
         const after = await collection.findOne({ _id: id });
         // CAS renewal must have left the third-party value intact.

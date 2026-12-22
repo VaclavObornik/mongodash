@@ -80,6 +80,7 @@ describe('Reactive Task Management', function () {
                 if (tasks.items.length > 0) break;
                 await setTimeout(100);
             }
+            await API.stopReactiveTasks();
 
             const res = await API.retryReactiveTasks({ task: taskName, status: 'failed' });
             expect(res.modifiedCount).toBe(1);
