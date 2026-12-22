@@ -47,8 +47,10 @@ describe('Reactive tasks - names that would share their stored state', () => {
             await register(`${name} of the other collection`, name);
         }
         await register('orders..sync', 'documents');
+        await register('Orders.sync', 'documents');
+        await register('Orders.sync of the other collection', 'Orders.sync');
         await register('orders%2Esync of the same collection', 'orders.sync');
 
-        expect(instance.mongodash._scheduler.getRegistry().getAllTasks()).toHaveLength(14);
+        expect(instance.mongodash._scheduler.getRegistry().getAllTasks()).toHaveLength(16);
     });
 });
