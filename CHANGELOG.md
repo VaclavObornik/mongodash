@@ -1,3 +1,15 @@
+## [2.10.4](https://github.com/VaclavObornik/mongodash/compare/v2.10.3...v2.10.4) (2026-12-22)
+
+Dashboard fixes.
+
+- **The dashboard lost its filter when you moved between cron and reactive
+  tasks.** A click on a cron task in the sidebar showed all cron tasks, and the
+  cron search was cleared right after you typed it. The view you had left kept
+  running and replaced the address of the open one. Links, the back button and
+  auto refresh now keep the filter.
+- The monitoring docs now say how old cluster metrics can be, how long stopped
+  instances count, and what `readPreference` does.
+
 ## [2.10.3](https://github.com/VaclavObornik/mongodash/compare/v2.10.2...v2.10.3) (2026-12-22)
 
 Security patch: the dashboard API now checks its input ([#519](https://github.com/VaclavObornik/mongodash/pull/519)).
