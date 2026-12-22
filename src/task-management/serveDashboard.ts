@@ -2,6 +2,8 @@ import * as fs from 'fs';
 import { IncomingMessage, ServerResponse } from 'http';
 import * as path from 'path';
 import { parse as parseUrl } from 'url';
+import { clientError } from '../clientError';
+import { onError } from '../OnError';
 import { ReactiveTaskScheduler, _scheduler as defaultScheduler } from '../reactiveTasks/index';
 import { OperationalTaskController } from './OperationalTaskController';
 
@@ -131,11 +133,6 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
     return false;
 }
 
-/** Error carrying the HTTP status {@link sendError} should report. */
-function httpError(statusCode: number, message: string): Error & { statusCode: number } {
-    return Object.assign(new Error(message), { statusCode });
-}
-
 async function getBody(req: IncomingMessage): Promise<Record<string, unknown>> {
     // If body is already parsed (Express/Koa with body-parser). Checked against
     // undefined: a falsy parsed body still means the stream is consumed, and
@@ -164,7 +161,7 @@ async function getBody(req: IncomingMessage): Promise<Record<string, unknown>> {
                 // closes the connection itself once we reply without having
                 // consumed the request.
                 req.pause();
-                reject(httpError(413, 'Request body too large'));
+                reject(clientError(413, 'Request body too large'));
                 return;
             }
             chunks.push(buf);
@@ -173,23 +170,26 @@ async function getBody(req: IncomingMessage): Promise<Record<string, unknown>> {
             if (settled) return;
             settled = true;
             try {
-                const body = Buffer.concat(chunks).toString('utf8');
-                resolve(body ? JSON.parse(body) : {});
+                const text = Buffer.concat(chunks).toString('utf8');
+                const body = text ? JSON.parse(text) : {};
+                if (body === null) throw new Error('null body');
+                resolve(body);
             } catch {
-                reject(new Error('Invalid JSON body'));
+                reject(clientError(400, 'Invalid JSON body'));
             }
         });
-        req.on('error', (err) => {
+        const aborted = () => clientError(400, 'Request aborted before the body was received');
+        req.on('error', (err: NodeJS.ErrnoException) => {
             if (settled) return;
             settled = true;
-            reject(err);
+            reject(err.code === 'ECONNRESET' ? aborted() : err);
         });
         // A client abort emits neither 'end' nor (reliably) 'error'; without
         // this the promise stays pending and the request handler leaks.
         req.on('close', () => {
             if (settled) return;
             settled = true;
-            reject(httpError(400, 'Request aborted before the body was received'));
+            reject(aborted());
         });
     });
 }
@@ -205,9 +205,14 @@ function sendJson(res: ServerResponse, data: any): boolean {
 }
 
 function sendError(res: ServerResponse, err: unknown): boolean {
-    res.statusCode = (err as { statusCode?: number })?.statusCode ?? 500;
+    const statusCode = (err as { statusCode?: unknown })?.statusCode;
+    const isClientError = err instanceof Error && typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500;
+    if (!isClientError) {
+        onError(err as Error);
+    }
+    res.statusCode = isClientError ? statusCode : 500;
     res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+    res.end(JSON.stringify({ error: isClientError ? err.message : 'Internal server error' }));
     return true;
 }
 
