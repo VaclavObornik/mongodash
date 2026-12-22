@@ -74,7 +74,6 @@ describe('tasks selected by retryReactiveTasks, getReactiveTasks and countReacti
         [1, ['charge/1']],
         [objectId, [`charge/${objectId}`]],
         [{ $in: [0, '', 'a'] }, ['charge/0', 'charge/', 'charge/a']],
-        [undefined, charges],
     ])('uses the source document id %j as a filter', async (_id, expected) => {
         await expectSelected({ task: 'charge', sourceDocFilter: { _id } }, expected);
     });
@@ -110,6 +109,13 @@ describe('tasks selected by retryReactiveTasks, getReactiveTasks and countReacti
     it('lists and counts everything for a null source document id but refuses the retry', async () => {
         await expectListed({ task: 'charge', sourceDocFilter: { _id: null } }, charges);
         await expectRefused({ task: 'charge', sourceDocFilter: { _id: null } }, 'sourceDocFilter._id must not be null');
+    });
+
+    it('lists and counts everything for an undefined source document id but refuses the retry', async () => {
+        await expectListed({ task: 'charge', sourceDocFilter: { _id: undefined } }, charges);
+        await expectRefused({ task: 'charge', sourceDocFilter: { _id: undefined } }, 'Empty field: sourceDocFilter._id.');
+        await expectRefused({ sourceDocFilter: { _id: undefined } }, 'Empty field: sourceDocFilter._id.');
+        await expectRefused({ task: 'charge', sourceDocFilter: { _id: undefined, region: 'EU' } }, 'Empty field: sourceDocFilter._id.');
     });
 
     it.each([0, false, 5, 'a', []])('refuses to retry by the source filter %j', async (sourceDocFilter) => {

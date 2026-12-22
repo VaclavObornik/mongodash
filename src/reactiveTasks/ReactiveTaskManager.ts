@@ -210,6 +210,9 @@ export class ReactiveTaskManager {
         if (sourceDocFilter._id === null) {
             throw clientError(400, 'sourceDocFilter._id must not be null');
         }
+        if ('_id' in sourceDocFilter && sourceDocFilter._id === undefined) {
+            throw clientError(400, 'Empty field: sourceDocFilter._id. Give it a value or leave it out');
+        }
     }
 
     private resolveTaskNames(taskInput?: string | string[]): string[] {
