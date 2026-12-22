@@ -4,6 +4,7 @@ import { getCollection } from '../getCollection';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { compileWatchProjection } from './compileWatchProjection';
+import { findMetaKeyCollision } from './metaDocumentKeys';
 import { ReactiveTaskRepository } from './ReactiveTaskRepository';
 import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 import { CODE_REACTIVE_TASK_INITIALIZED, EvolutionConfig, ReactiveTask, ReactiveTaskInternal, ReactiveTaskRecord } from './ReactiveTaskTypes';
@@ -47,6 +48,7 @@ export class ReactiveTaskRegistry {
         if (this.tasksByIdentifiers.has(taskDef.task)) {
             throw new Error(`Task with name '${taskDef.task}' already exists.`);
         }
+        this.refuseCollidingName('Task', taskDef.task, [...this.tasksByIdentifiers.keys()]);
 
         const normalizedFilter = normalizeTaskFilter(taskDef.filter, taskDef.task);
         try {
@@ -80,6 +82,11 @@ export class ReactiveTaskRegistry {
 
         const sourceCollectionName = typeof taskDef.collection === 'string' ? taskDef.collection : taskDef.collection.collectionName;
         const tasksCollectionName = sourceCollectionName + '_tasks';
+        this.refuseCollidingName(
+            'Collection',
+            sourceCollectionName,
+            this.getAllEntries().map((entry) => entry.sourceCollection.collectionName),
+        );
 
         if (!this.map.has(sourceCollectionName)) {
             const tasksCollection = getCollection<ReactiveTaskRecord<Document>>(tasksCollectionName);
@@ -189,6 +196,14 @@ export class ReactiveTaskRegistry {
             uniqueEntries.add(entry);
         }
         return Array.from(uniqueEntries);
+    }
+
+    /** Such a pair would share one state: the filter, the handler version and the reconciliation of one hide those of the other. */
+    private refuseCollidingName(kind: 'Task' | 'Collection', name: string, registeredNames: string[]): void {
+        const other = findMetaKeyCollision(name, registeredNames);
+        if (other !== undefined) {
+            throw new Error(`${kind} name '${name}' cannot be used together with '${other}': both would be stored under the same key. Rename one of them.`);
+        }
     }
 
     private validateEvolutionConfig(taskName: string, config: EvolutionConfig) {

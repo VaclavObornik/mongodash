@@ -13,6 +13,11 @@ export function toMetaKey(name: string): string {
     return name.replace(/[%.]|^\$/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
+/** An ordinary name can look like an escaped one: `a%2Eb` and `a.b` have the same key. */
+export function findMetaKeyCollision(name: string, otherNames: string[]): string | undefined {
+    return otherNames.find((other) => other !== name && toMetaKey(other) === toMetaKey(name));
+}
+
 function readPath(map: unknown, path: string): unknown {
     return path.split('.').reduce<unknown>((node, field) => (node as Document | undefined)?.[field], map);
 }
