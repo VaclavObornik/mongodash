@@ -27,6 +27,7 @@ import {
     CODE_REACTIVE_TASK_PLANNER_STOPPED,
     CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
     EvolutionConfig,
+    isClientClosedError,
     MetaDocument,
     REACTIVE_TASK_META_DOC_ID,
     ReactiveTaskInternal,
@@ -253,6 +254,8 @@ export class ReactiveTaskPlanner {
                 code: CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
                 error: (error as Error).message,
             });
+            // A newer run may be working by now.
+            if (run.stopped) return;
             this.callbacks.onStreamError();
             this.callbacks.onRequestRestart?.();
         }
@@ -458,7 +461,10 @@ export class ReactiveTaskPlanner {
             this.onError(error as Error);
             progress.flushFailed = true;
             this.callbacks.onFlushFailure?.();
-            this.callbacks.onRequestRestart?.();
+            // A newer stream already replays these events.
+            if (progress === this.streamProgress) {
+                this.callbacks.onRequestRestart?.();
+            }
         } finally {
             this.isFlushing = false;
             this.batchFirstEventTime = null;
@@ -600,7 +606,10 @@ export class ReactiveTaskPlanner {
 
             await this.openStreamAndReconcile(run);
         } catch (recoveryError) {
-            this.onError(recoveryError as Error);
+            if (!(run.stopped && isClientClosedError(recoveryError))) {
+                this.onError(recoveryError as Error);
+            }
+            if (run.stopped) return;
             // Fall back to the normal restart path (leader re-election).
             this.callbacks.onStreamError();
             this.callbacks.onRequestRestart?.();
