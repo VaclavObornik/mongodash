@@ -95,6 +95,7 @@ onUnmounted(() => {
             </td>
             <td class="next-run-cell">
               <span v-if="isRunning(item)" class="text-secondary">Running now</span>
+              <span v-else-if="item.status === 'scheduled'" class="text-secondary">Scheduled to run now</span>
               <template v-else>
                 <div v-if="isOverdue(item.nextRunAt)" class="overdue-text">Should run already</div>
                 <div v-else>{{ formatDateTime(item.nextRunAt) }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small></div>
