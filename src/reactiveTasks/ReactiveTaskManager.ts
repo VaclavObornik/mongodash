@@ -281,11 +281,13 @@ export class ReactiveTaskManager {
             }
         }
 
+        const lastErrorFilters: Filter<ReactiveTaskRecord<Document>>[] = [];
+
         if (query.errorMessage) {
             if (query.errorMessage instanceof RegExp) {
-                mongoQuery.lastError = query.errorMessage;
+                lastErrorFilters.push({ lastError: query.errorMessage });
             } else {
-                mongoQuery.lastError = { $regex: query.errorMessage, $options: 'i' };
+                lastErrorFilters.push({ lastError: { $regex: query.errorMessage, $options: 'i' } });
             }
         }
 
@@ -313,14 +315,18 @@ export class ReactiveTaskManager {
 
         if (query.hasError !== undefined) {
             if (query.hasError) {
-                mongoQuery.lastError = { $exists: true, $ne: null };
+                lastErrorFilters.push({ lastError: { $exists: true, $ne: null } });
             } else {
                 // finalizeTask writes `lastError: null` on success, so completed
                 // tasks HAVE the field. `{ $exists: false }` matched only
                 // never-run tasks and hid every healthy completed task; `null`
                 // matches both missing and explicit-null.
-                mongoQuery.lastError = null;
+                lastErrorFilters.push({ lastError: null });
             }
+        }
+
+        if (lastErrorFilters.length > 0) {
+            mongoQuery.$and = lastErrorFilters;
         }
 
         return mongoQuery;
