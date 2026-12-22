@@ -14,15 +14,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
 
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
 
       - name: Start MongoDB
-        uses: supercharge/mongodb-github-action@1.12.0
+        uses: supercharge/mongodb-github-action@1.12.1
         with:
           mongodb-replica-set: rs0
 
       - name: Use Node.js 24.x
-        uses: actions/setup-node@v2
+        uses: actions/setup-node@v7
         with:
           node-version: 24.x
 
@@ -32,7 +32,7 @@ jobs:
         run: npm run test:coverage
 
       - name: Coveralls
-        uses: coverallsapp/github-action@master
+        uses: coverallsapp/github-action@v2
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          path-to-lcov: './reports/coverage/lcov.info'
+          file: './reports/coverage/lcov.info'
