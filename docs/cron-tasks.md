@@ -109,7 +109,7 @@ It will not work. Use non-blocking [`scheduleCronTaskImmediately`](#schedulecron
 stopCronTasks() => void
 ```
 
-Stop triggering registered tasks. Useful for automated tests, where is usually not desired to run tasks in the background. Calling stopCronTasks function before the first cronTask registration will prevent running any task.
+Stop triggering registered tasks. Useful for automated tests, where is usually not desired to run tasks in the background. Calling stopCronTasks function before the first cronTask registration will prevent running any task. It also works while `init()` is still running, but a call made before `init()` has no effect.
 
 ```typescript
 import { stopCronTasks } from 'mongodash'; 
