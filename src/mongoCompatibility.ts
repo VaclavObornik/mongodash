@@ -1,5 +1,5 @@
 import * as mongodb from 'mongodb';
-import { BulkWriteOptions, ClientSession, Document, FindOneAndUpdateOptions } from 'mongodb';
+import { BulkWriteOptions, ClientSession, Document, FindOneAndUpdateOptions, MongoError } from 'mongodb';
 
 /**
  * Compatible options for findOneAndUpdate across MongoDB drivers v4, v5, v6, v7.
@@ -40,6 +40,12 @@ export function getTimestampSeconds(timestamp: { t?: number; getHighBits?(): num
 /** The driver creates a new object for every transaction of a session. Newer drivers do not have it in the public types. */
 export function getCurrentTransaction(session: ClientSession): unknown {
     return (session as unknown as { transaction?: unknown }).transaction;
+}
+
+/** The server answered and refused the write, so nothing was changed. After a lost connection or an election this is not known. */
+export function isWriteRefused(error: unknown): boolean {
+    const { code, name } = error as MongoError;
+    return typeof code === 'number' && name !== 'MongoWriteConcernError' && !(error as MongoError).hasErrorLabel?.('RetryableWriteError');
 }
 
 interface CompatibleEJSON {
