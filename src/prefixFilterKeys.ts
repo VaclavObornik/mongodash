@@ -48,7 +48,7 @@ export function prefixFilterKeys<T extends Document>(filter: Filter<T>, prefix: 
  * no enumerable keys and collapses to `{}`), so they must be treated as
  * opaque leaves and passed through unchanged.
  */
-function isPlainObject(value: unknown): boolean {
+export function isPlainObject(value: unknown): boolean {
     if (value === null || typeof value !== 'object') {
         return false;
     }
