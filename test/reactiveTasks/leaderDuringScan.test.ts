@@ -1,0 +1,187 @@
+import { Collection } from 'mongodb';
+import { createSandbox } from 'sinon';
+import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
+import { getNewInstance, Instance, waitUntil } from '../testHelpers';
+
+jest.setTimeout(30_000);
+
+const SOURCE = 'leaderDuringScan';
+const LOCK_TTL_MS = 3000;
+
+function createGate() {
+    let markReached!: () => void;
+    let open!: () => void;
+    const reached = new Promise<void>((resolve) => (markReached = resolve));
+    const opened = new Promise<void>((resolve) => (open = resolve));
+    const pass = async () => {
+        markReached();
+        await opened;
+    };
+    return { reached, open, pass };
+}
+
+describe('Reactive Tasks - leadership during a long scan', () => {
+    const sandbox = createSandbox();
+    const instances: Instance[] = [];
+    let handled: string[];
+    let errors: Error[];
+
+    async function createInstance(skipClean = false) {
+        const instance = getNewInstance();
+        instances.push(instance);
+        instance.setOnError((error) => errors.push(error));
+        await instance.initInstance({ runCronTasks: false, onInfo: () => undefined }, skipClean);
+        const scheduler = instance.mongodash._scheduler as any;
+        scheduler.updateInternalOptions({
+            lockHeartbeatMs: 150,
+            lockTtlMs: LOCK_TTL_MS,
+            minPollMs: 10,
+            maxPollMs: 50,
+            jitterMs: 1,
+            minBatchIntervalMs: 10,
+            batchIntervalMs: 20,
+        });
+        await instance.mongodash.reactiveTask({
+            collection: SOURCE,
+            task: 'leaderDuringScanTask',
+            debounce: 0,
+            handler: async ({ docId }) => {
+                handled.push(String(docId));
+            },
+        });
+        const watch = sandbox.spy(Object.getPrototypeOf(instance.mongodash.getMongoClient().db()), 'watch');
+        return {
+            scheduler,
+            watch,
+            start: instance.mongodash.startReactiveTasks,
+            stop: instance.mongodash.stopReactiveTasks,
+            source: instance.mongodash.getCollection(SOURCE) as Collection<any>,
+            globals: instance.mongodash.getCollection('_mongodash_globals') as Collection<any>,
+        };
+    }
+
+    const readMeta = (globals: Collection<any>) => globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID });
+
+    async function waitUntilLockOutlivesItsTtl(globals: Collection<any>) {
+        const { lock } = await readMeta(globals);
+        const target = lock.expiresAt.getTime() + LOCK_TTL_MS;
+        await waitUntil(async () => (await readMeta(globals)).lock?.expiresAt.getTime() > target, {
+            timeoutMs: 5 * LOCK_TTL_MS,
+            message: 'the lock was renewed after it would have expired',
+        });
+    }
+
+    beforeEach(() => {
+        handled = [];
+        errors = [];
+    });
+
+    afterEach(async () => {
+        await Promise.all(instances.splice(0).map((instance) => instance.cleanUpInstance()));
+        sandbox.restore();
+    });
+
+    it('stays the only leader while it reconciles, and starts only after that', async () => {
+        const leader = await createInstance();
+        const followers = [await createInstance(true), await createInstance(true)];
+        await leader.source.insertOne({ _id: 'existing' });
+        const gate = createGate();
+        const updateOne = leader.globals.updateOne.bind(leader.globals);
+        sandbox.stub(leader.globals, 'updateOne').callsFake((async (...args: any[]) => {
+            if (JSON.stringify(args[1]).includes('.lastId')) await gate.pass();
+            return (updateOne as any)(...args);
+        }) as any);
+
+        let started = false;
+        const starting = leader.start().then(() => (started = true));
+        await gate.reached;
+        await Promise.all(followers.map(({ start }) => start()));
+        await waitUntilLockOutlivesItsTtl(followers[0].globals);
+
+        expect([leader, ...followers].map(({ scheduler }) => scheduler.leaderElector.isLeader)).toEqual([true, false, false]);
+        expect([leader, ...followers].map(({ watch }) => watch.callCount)).toEqual([1, 0, 0]);
+        expect(started).toBe(false);
+
+        gate.open();
+        await starting;
+        await waitUntil(() => handled.includes('existing'), { message: 'the existing document was handled' });
+        expect(errors).toEqual([]);
+    });
+
+    it('renews the lock while it cleans up, and does not clean up twice at once', async () => {
+        const { scheduler, start, globals, source } = await createInstance();
+        await start();
+        const gate = createGate();
+        const { reconciler } = scheduler.taskPlanner;
+        const cleanUp = sandbox.stub(reconciler, 'performPeriodicCleanup').callsFake(() => gate.pass());
+        await gate.reached;
+
+        await waitUntilLockOutlivesItsTtl(globals);
+
+        expect(cleanUp.callCount).toBe(1);
+        await source.insertOne({ _id: 'during the cleanup' });
+        await waitUntil(() => handled.includes('during the cleanup'), { message: 'the change was handled during the cleanup' });
+
+        gate.open();
+        await waitUntil(() => cleanUp.callCount > 1, { message: 'the next cleanup check ran' });
+        expect(cleanUp.callCount).toBeLessThan(5);
+    });
+
+    it('waits for a running scan when it stops', async () => {
+        const { scheduler, start, stop, globals } = await createInstance();
+        await start();
+        const gate = createGate();
+        const events: string[] = [];
+        sandbox.stub(scheduler.taskPlanner.reconciler, 'performPeriodicCleanup').callsFake(async () => {
+            await gate.pass();
+            events.push('scan ended');
+        });
+        await gate.reached;
+
+        const stopping = stop().then(() => events.push('stopped'));
+        await waitUntil(async () => !(await readMeta(globals)).lock, { intervalMs: 5, message: 'the lock was released' });
+        for (let i = 0; i < 20; i++) await globals.findOne({});
+        expect(events).toEqual([]);
+        gate.open();
+        await stopping;
+
+        expect(events).toEqual(['scan ended', 'stopped']);
+    });
+
+    it('reports a failed reconciliation and tries again', async () => {
+        const { scheduler, start, source } = await createInstance();
+        await source.insertOne({ _id: 'existing' });
+        const { ReactiveTaskReconciler } = require('../../src/reactiveTasks/ReactiveTaskReconciler');
+        sandbox.stub(ReactiveTaskReconciler.prototype, 'reconcile').onFirstCall().rejects(new Error('scan failed')).callThrough();
+
+        await start();
+
+        await waitUntil(() => handled.includes('existing'), { message: 'the existing document was handled' });
+        expect(errors.map(({ message }) => message)).toEqual(['scan failed']);
+        expect(scheduler.leaderElector.isLeader).toBe(true);
+    });
+
+    it('saves a position right after the first reconciliation', async () => {
+        const { scheduler, start, globals } = await createInstance();
+        scheduler.updateInternalOptions({
+            lockHeartbeatMs: 60_000,
+            lockTtlMs: 180_000,
+            minPollMs: 10,
+            maxPollMs: 50,
+            jitterMs: 1,
+            minBatchIntervalMs: 10,
+            batchIntervalMs: 20,
+        });
+        const gate = createGate();
+        const { ReactiveTaskReconciler } = require('../../src/reactiveTasks/ReactiveTaskReconciler');
+        sandbox.stub(ReactiveTaskReconciler.prototype, 'reconcile').callsFake(() => gate.pass());
+
+        const starting = start();
+        await gate.reached;
+        await waitUntil(() => scheduler.taskPlanner.changeStream.resumeToken, { intervalMs: 5, message: 'the server returned a position' });
+        gate.open();
+        await starting;
+
+        expect((await readMeta(globals)).streamState?.resumeToken).toBeTruthy();
+    });
+});

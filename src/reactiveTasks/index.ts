@@ -397,6 +397,8 @@ export class ReactiveTaskScheduler {
 
         // Start Leader Election
         await this.leaderElector.start();
+        // The first reconciliation is part of the start.
+        await taskPlanner.waitForScan();
         if (run.stopped) return;
 
         // Start Metrics Collector
