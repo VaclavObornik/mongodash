@@ -86,6 +86,8 @@ export interface MetaDocument {
     lock?: {
         expiresAt: Date;
         instanceId: string;
+        /** Which start of the instance took the lock. Missing when mongodash 2.10.5 or older took it. */
+        runId?: string;
     };
     streamState?: {
         resumeToken: ResumeToken;

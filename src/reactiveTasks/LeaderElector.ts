@@ -1,5 +1,5 @@
 import * as _debug from 'debug';
-import { ModifyResult } from 'mongodb';
+import { ModifyResult, ObjectId } from 'mongodb';
 import { GlobalsCollection } from '../globalsCollection';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
@@ -34,6 +34,8 @@ export class LeaderElector {
     private _isLeader = false;
     // Unlike _isLeader, stays true after forceLoseLeader() or a failed renewal.
     private holdsLock = false;
+    // Ids grow with every run, so an election write of a stopped run that lands late cannot take the lock from a newer run.
+    private readonly runId = new ObjectId().toHexString();
     private leaderTimer: NodeJS.Timeout | null = null;
     private metaDocId = REACTIVE_TASK_META_DOC_ID;
     // The election round currently in flight (if any). stop() awaits it so a
@@ -142,10 +144,10 @@ export class LeaderElector {
                                         { $lt: ['$lock.expiresAt', now] },
                                         { $eq: ['$lock.expiresAt', null] },
                                         { $eq: ['$lock', null] },
-                                        { $eq: ['$lock.instanceId', this.instanceId] },
+                                        { $and: [{ $eq: ['$lock.instanceId', this.instanceId] }, { $lte: ['$lock.runId', this.runId] }] },
                                     ],
                                 },
-                                then: { expiresAt, instanceId: this.instanceId },
+                                then: { expiresAt, instanceId: this.instanceId, runId: this.runId },
                                 else: '$lock',
                             },
                         },
@@ -159,7 +161,8 @@ export class LeaderElector {
                 includeResultMetadata: true,
             })) as unknown as ModifyResult<MetaDocument>;
 
-            this.holdsLock = result.value?.lock?.instanceId === this.instanceId;
+            const lock = result.value?.lock;
+            this.holdsLock = lock?.instanceId === this.instanceId && lock.runId === this.runId;
 
             // stop() may have run while this findOneAndUpdate was in flight. Do
             // not transition into leadership during shutdown (that would start
@@ -221,6 +224,7 @@ export class LeaderElector {
                 {
                     _id: this.metaDocId,
                     'lock.instanceId': this.instanceId,
+                    'lock.runId': this.runId,
                 },
                 { $unset: { lock: '' } },
             );
