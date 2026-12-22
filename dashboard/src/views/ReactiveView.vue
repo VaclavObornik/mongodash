@@ -2,7 +2,7 @@
 import { ref, reactive, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api'
-import { refreshState, formatDateTime } from '../store'
+import { refreshState, refreshAll, formatDateTime } from '../store'
 import { useLoader } from '../useLoader'
 import type { ReactiveTaskRecord } from '@shared/types'
 import LiveTimeAgo from '../components/LiveTimeAgo.vue'
@@ -162,7 +162,7 @@ async function confirmRetryTasks() {
   try {
     const res = await api.reactive.retry(retryAll ? { all: true } : filter)
     alert(`Retry triggered for ${res.modifiedCount} tasks`)
-    loadData()
+    refreshAll()
   } catch (err) {
     console.error(err)
     alert(`Failed to trigger retry: ${(err as Error).message}`)
@@ -172,7 +172,7 @@ async function confirmRetryTasks() {
 async function retrySingle(task: string, id: string) {
     try {
         await api.reactive.retry({ task, _id: id })
-        loadData()
+        refreshAll()
     } catch (err) {
         console.error(err)
         alert(`Failed to trigger retry: ${(err as Error).message}`)

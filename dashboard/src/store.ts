@@ -81,6 +81,13 @@ export async function fetchInfo() {
     }
 }
 
+/** Reloads the counts in the sidebar and the tables of the open views. */
+export async function refreshAll() {
+    refreshState.trigger.value++;
+    refreshState.lastRefresh.value = new Date();
+    await fetchInfo();
+}
+
 let intervalId: ReturnType<typeof setInterval> | null = null;
 
 export function setAutoRefresh(seconds: number) {
@@ -142,11 +149,7 @@ export function formatDateTime(date: Date | string | number): string {
 
 function startTimer() {
     stopTimer();
-    intervalId = setInterval(async () => {
-        await fetchInfo();
-        refreshState.trigger.value++;
-        refreshState.lastRefresh.value = new Date();
-    }, refreshState.intervalSeconds.value * 1000);
+    intervalId = setInterval(refreshAll, refreshState.intervalSeconds.value * 1000);
 }
 
 function stopTimer() {
