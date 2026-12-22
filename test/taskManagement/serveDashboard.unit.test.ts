@@ -57,6 +57,7 @@ describe('serveDashboard Integration Tests', () => {
             write: writeSpy,
             setHeader: setHeaderSpy,
             hasHeader: () => false,
+            once: jest.fn(),
             statusCode: 404,
         };
 
