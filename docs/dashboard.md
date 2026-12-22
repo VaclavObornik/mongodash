@@ -22,12 +22,15 @@ The dashboard features a clean, responsive UI with two main sections:
     - **Error Counts**: An orange badge indicates the total number of errors encountered by tasks in that group.
 - **Cron Tasks**: View next run times for scheduled jobs directly in the sidebar.
 
+In a window narrower than 768 px the sidebar is hidden. The button **Show the tasks** opens it.
+
 ### 2. Reactive Tasks View
 Displays a paginated list of all reactive tasks.
 - **Filters**: Filter tasks by Name, Status (e.g., `failed`, `pending`), Error Message, and **Source Document ID**. The status `processing` includes the tasks that will run again after the current run.
     - **URL Sync**: All filters are automatically synchronized with the URL query parameters, making it easy to share specific views (e.g., "Show me all failed email tasks"). The page number is in the URL too, so a reload or a shared link opens the same page.
     - **Error Message** is a plain text search. It ignores case and does not accept regular expressions.
 - **Source Doc ID Filter**: A smart search that accepts exact strings, ObjectIDs, or numbers to find tasks related to a specific source document.
+- **Task Details**: Click a row, or press Enter on its Source Doc ID, to see the whole task: its times, the full last error and the execution history with the newest run first. The open task is in the URL, so you can share a link to it. Press Esc to close the details.
 - **Bulk Actions**:
     - **Retry Matching**: Retries exactly the tasks that the current filters show, on all pages. The confirmation lists the filters and the number of matching tasks.
     - **Retry All**: This button replaces **Retry Matching** when no filter is selected. After you confirm, every reactive task runs again, including the completed ones.
@@ -36,6 +39,7 @@ Displays a paginated list of all reactive tasks.
 Displays a list of all registered cron tasks.
 - **Search**: Filter tasks by ID. This is a plain text search. It ignores case and does not accept regular expressions.
 - **Status**: Shows the next scheduled run time (relative time) and the last execution status.
+- **Task Details**: Click a row, or press Enter on its ID, to see the last run with the full error.
 - **Actions**:
     - **Trigger Now**: A button to immediately execute a cron task, regardless of its schedule.
 
