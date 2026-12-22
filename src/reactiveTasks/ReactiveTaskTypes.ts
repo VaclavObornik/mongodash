@@ -54,6 +54,9 @@ export interface ReactiveTaskRecord<T = Document> {
      */
     nextRunAt: Date | null;
 
+    /** Internal bookkeeping of the lock, only while the task is processed. */
+    nextRunAtByServer?: { value: Date; serverTime: Date };
+
     /**
      * The original time the task was first scheduled to run.
      * This preserves the original baseline for global lag calculation.

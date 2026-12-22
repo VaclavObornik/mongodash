@@ -150,6 +150,7 @@ export class OperationalTaskController {
         // Hide sensitive internal data
         result.items.forEach((item) => {
             delete item.lastObservedValues;
+            delete item.nextRunAtByServer;
         });
 
         return { ...result, stats };

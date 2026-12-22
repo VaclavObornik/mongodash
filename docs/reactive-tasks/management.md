@@ -41,6 +41,9 @@ The second argument selects one page:
 - `skip` is the number of records to leave out, 0 by default. A negative `skip` throws an error.
 - Records with the same value of the sorted field are ordered by their `_id`, so no record is repeated or missing between the pages.
 
+A record of a task in `processing` also has the field `nextRunAtByServer`. It
+belongs to the lock of the task and is internal: do not use or change it.
+
 > [!IMPORTANT]
 > `getReactiveTasks` and `countReactiveTasks` only accept a **source-id** filter
 > (`sourceDocFilter: { _id: ... }`). A complex source-document filter (e.g.
