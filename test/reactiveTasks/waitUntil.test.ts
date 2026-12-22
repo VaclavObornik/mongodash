@@ -1,6 +1,9 @@
 import { waitUntil } from '../../src/testing/waitUntil';
 
 describe('waitUntil', () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
     it('resolves when condition is met immediately', async () => {
         await waitUntil(() => true);
     });
@@ -10,11 +13,15 @@ describe('waitUntil', () => {
         setTimeout(() => {
             satisfied = true;
         }, 100);
-        await waitUntil(() => satisfied, { pollIntervalMs: 10 });
+        const promise = waitUntil(() => satisfied, { pollIntervalMs: 10 });
+        await jest.advanceTimersByTimeAsync(100);
+        await promise;
     });
 
     it('throws error on timeout', async () => {
-        await expect(waitUntil(() => false, { timeoutMs: 100, pollIntervalMs: 10 })).rejects.toThrow(/waitUntil timeout/);
+        const rejection = expect(waitUntil(() => false, { timeoutMs: 100, pollIntervalMs: 10 })).rejects.toThrow(/waitUntil timeout/);
+        await jest.advanceTimersByTimeAsync(110);
+        await rejection;
     });
 
     it('respects stability duration', async () => {
@@ -24,11 +31,12 @@ describe('waitUntil', () => {
             return true;
         });
 
-        // Stability 100ms, poll 20ms -> should check approx 5+ times
-        await waitUntil(condition, { stabilityDurationMs: 100, pollIntervalMs: 20 });
+        const promise = waitUntil(condition, { stabilityDurationMs: 100, pollIntervalMs: 20 });
+        await jest.advanceTimersByTimeAsync(100);
+        await promise;
 
-        // Initial success + wait for 100ms with 20ms polls = ~5 checks
-        expect(callCount).toBeGreaterThanOrEqual(4);
+        // Initial success + 100ms with 20ms polls
+        expect(callCount).toBe(6);
     });
 
     it('resets stability if condition flips to false', async () => {
@@ -39,16 +47,18 @@ describe('waitUntil', () => {
             return true;
         };
 
-        const start = Date.now();
-        await waitUntil(condition, { stabilityDurationMs: 50, pollIntervalMs: 10 });
-        const duration = Date.now() - start;
+        let resolved = false;
+        const promise = waitUntil(condition, { stabilityDurationMs: 50, pollIntervalMs: 10 }).then(() => (resolved = true));
 
-        // Should take at least 50ms (initial attempt) + 50ms (after flip)
-        expect(duration).toBeGreaterThan(50);
-        expect(calls).toBeGreaterThan(2);
+        // Stable again since 20ms (the third check)
+        await jest.advanceTimersByTimeAsync(69);
+        expect(resolved).toBe(false);
+        await jest.advanceTimersByTimeAsync(1);
+        await promise;
     });
 
     it('detects time jumps (simulated pause) and extends timeout', async () => {
+        jest.useRealTimers();
         // We use a real sleep to simulate "pause" between polls is hard because waitUntil sleeps.
         // But we can trick it by overriding Date.now
 

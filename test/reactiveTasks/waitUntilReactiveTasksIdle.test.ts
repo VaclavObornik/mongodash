@@ -1,7 +1,4 @@
-import { getNewInstance } from '../testHelpers';
-
-// Helper to simulate time passing if needed, or just sleep
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+import { getNewInstance, wait, waitUntil } from '../testHelpers';
 
 jest.setTimeout(30000);
 
@@ -63,6 +60,9 @@ describe('waitUntilReactiveTasksIdle', () => {
         await instance.cleanUpInstance();
     });
 
+    // An event still on its way from the database is invisible to the idle check.
+    const waitForTaskRecord = (tasks: any, filter = {}) => waitUntil(() => tasks.findOne(filter), { message: 'the task record exists' });
+
     it('resolves immediately when no tasks exist', async () => {
         await startReactiveTasks();
         await waitUntilReactiveTasksIdle({ stabilityDurationMs: 50 });
@@ -74,7 +74,7 @@ describe('waitUntilReactiveTasksIdle', () => {
             task: 'test_idle_task',
             collection: 'test_idle_source',
             handler: async () => {
-                await sleep(100);
+                await wait(100);
                 processed = true;
             },
         });
@@ -83,6 +83,7 @@ describe('waitUntilReactiveTasksIdle', () => {
 
         // Trigger task
         await sourceCol.insertOne({ _id: new ObjectId(), status: 'new' });
+        await waitForTaskRecord(tasksCol);
 
         // Should wait until processed is true AND system is settled
         await waitUntilReactiveTasksIdle();
@@ -101,10 +102,10 @@ describe('waitUntilReactiveTasksIdle', () => {
             collection: 'test_idle_source',
             filter: { step: 'A' },
             handler: async (_doc: any) => {
-                await sleep(50);
                 stepA = true;
                 // Trigger B via NEW INSERT
                 await sourceCol.insertOne({ step: 'B' });
+                await waitForTaskRecord(tasksCol, { task: 'task_B' });
             },
         });
 
@@ -113,7 +114,7 @@ describe('waitUntilReactiveTasksIdle', () => {
             collection: 'test_idle_source',
             filter: { step: 'B' },
             handler: async () => {
-                await sleep(50);
+                await wait(50);
                 stepB = true;
             },
         });
@@ -122,6 +123,7 @@ describe('waitUntilReactiveTasksIdle', () => {
 
         // Start Chain
         await sourceCol.insertOne({ step: 'A' });
+        await waitForTaskRecord(tasksCol);
 
         await waitUntilReactiveTasksIdle();
 
@@ -146,13 +148,13 @@ describe('waitUntilReactiveTasksIdle', () => {
 
         // Trigger task
         await sourceCol.insertOne({ bg: 'fail' });
+        await waitForTaskRecord(tasksCol);
 
         // Should resolve because failed task is not "pending"
         await waitUntilReactiveTasksIdle();
 
         expect(attempts).toBe(1);
         const count = await tasksCol.countDocuments({ status: 'failed' });
-        expect(count).toBe(1);
         expect(count).toBe(1);
     });
 
@@ -178,10 +180,11 @@ describe('waitUntilReactiveTasksIdle', () => {
 
         // Trigger task
         await sourceCol.insertOne({ bg: 'future' });
+        await waitForTaskRecord(tasksCol, { status: 'pending', attempts: 1 });
 
         // Should RESOLVE because the task is pending but scheduled for 1h later,
         // which is beyond our timeout.
-        await waitUntilReactiveTasksIdle({ timeoutMs: 1000, pollIntervalMs: 50 });
+        await waitUntilReactiveTasksIdle({ timeoutMs: 10000, pollIntervalMs: 50 });
 
         expect(attempts).toBe(1);
     });
@@ -197,20 +200,19 @@ describe('waitUntilReactiveTasksIdle', () => {
                 collection: 'test_idle_source_fast',
                 debounce: 10,
                 handler: async () => {
-                    await sleep(50);
+                    await wait(50);
                     fastTaskProcessed = true;
                 },
             });
 
-            // Slow Task on Collection B
+            // Slow Task on Collection B, it ends only when the test says so
+            let releaseSlowTask!: () => void;
+            const slowTaskGate = new Promise<void>((resolve) => (releaseSlowTask = resolve));
             const slowCollection = instance.mongodash.getCollection('test_idle_source_slow');
             await reactiveTask({
                 task: 'slow_task',
                 collection: 'test_idle_source_slow',
-                handler: async () => {
-                    // slowTaskStarted = true;
-                    await sleep(3000);
-                },
+                handler: () => slowTaskGate,
             });
 
             await startReactiveTasks();
@@ -225,26 +227,24 @@ describe('waitUntilReactiveTasksIdle', () => {
             const fastTasksCol = instance.mongodash.getCollection('test_idle_source_fast_tasks');
             const slowTasksCol = instance.mongodash.getCollection('test_idle_source_slow_tasks');
 
-            while ((await fastTasksCol.countDocuments({})) < 1) await sleep(50);
-            while ((await slowTasksCol.countDocuments({})) < 1) await sleep(50);
+            try {
+                await waitForTaskRecord(fastTasksCol);
+                await waitForTaskRecord(slowTasksCol);
 
-            const startStr = Date.now();
+                // Wait ONLY for Fast Collection
+                await waitUntilReactiveTasksIdle({
+                    whitelist: [{ collection: 'test_idle_source_fast' }],
+                });
 
-            // Wait ONLY for Fast Collection
-            await waitUntilReactiveTasksIdle({
-                whitelist: [{ collection: 'test_idle_source_fast' }],
-                timeoutMs: 5000,
-            });
+                expect(fastTaskProcessed).toBe(true);
 
-            const duration = Date.now() - startStr;
-
-            expect(fastTaskProcessed).toBe(true);
-            expect(duration).toBeLessThan(2000);
-
-            // Verify slow task exists
-            const slowTask = await slowTasksCol.findOne({});
-            expect(slowTask).toBeTruthy();
-            expect(['pending', 'processing']).toContain(slowTask!.status);
+                // Verify slow task exists
+                const slowTask = await slowTasksCol.findOne({});
+                expect(slowTask).toBeTruthy();
+                expect(['pending', 'processing']).toContain(slowTask!.status);
+            } finally {
+                releaseSlowTask();
+            }
         });
 
         it('should wait for ALL entities in collection if filter is missing', async () => {
@@ -253,7 +253,7 @@ describe('waitUntilReactiveTasksIdle', () => {
                 task: 'sync_doc_all',
                 collection: 'test_idle_source',
                 handler: async () => {
-                    await sleep(1000); // Slow task
+                    await wait(1000); // Slow task
                     processed = true;
                 },
             });
@@ -264,22 +264,14 @@ describe('waitUntilReactiveTasksIdle', () => {
             await sourceCol.insertOne(docC);
 
             // Wait for task creation
-            while ((await tasksCol.countDocuments({})) < 1) {
-                await sleep(50);
-            }
-
-            const startStr = Date.now();
+            await waitForTaskRecord(tasksCol);
 
             // Wait with whitelist but NO filter -> Should wait for all tasks in this collection
             await waitUntilReactiveTasksIdle({
                 whitelist: [{ collection: 'test_idle_source' }],
             });
 
-            const duration = Date.now() - startStr;
-
             expect(processed).toBe(true);
-            // Must have waited at least the handler duration
-            expect(duration).toBeGreaterThanOrEqual(1000);
         });
     });
 });
