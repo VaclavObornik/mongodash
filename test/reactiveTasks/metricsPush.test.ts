@@ -3,7 +3,7 @@ import { MetricsCollector } from '../../src/reactiveTasks/MetricsCollector';
 
 const PUSH_INTERVAL_MS = 1000;
 
-type PendingWrite = { finish: () => void; fail: (error: Error) => void };
+type PendingWrite = { finish: () => void; fail: (error: Error) => void; options: { maxTimeMS?: number } };
 
 describe('MetricsCollector - pushes slower than the push interval', () => {
     const sandbox = createSandbox();
@@ -23,7 +23,8 @@ describe('MetricsCollector - pushes slower than the push interval', () => {
         );
     }
 
-    const pendingWrite = () => new Promise<void>((finish, fail) => writes.push({ finish, fail }));
+    const pendingWrite = (_filter: unknown, _update: unknown, options: PendingWrite['options']) =>
+        new Promise<void>((finish, fail) => writes.push({ finish, fail, options }));
 
     beforeEach(() => {
         clock = sandbox.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
@@ -144,6 +145,62 @@ describe('MetricsCollector - pushes slower than the push interval', () => {
         writes[1].fail(new Error('fast failure'));
         await settle();
         expect(writes).toHaveLength(2);
+    });
+
+    it('lets the server end a write that takes too long', async () => {
+        collector.start();
+        await settle();
+
+        expect(writes[0].options.maxTimeMS).toBe(5 * PUSH_INTERVAL_MS);
+    });
+
+    it('keeps the time limit within what the server accepts', async () => {
+        await collector.stop();
+        collector = createCollector(pendingWrite, { pushIntervalMs: 2 ** 31 - 1 });
+        collector.start();
+        await settle();
+
+        expect(writes[0].options.maxTimeMS).toBe(2 ** 31 - 1);
+    });
+
+    it('reports a hanging push once', async () => {
+        collector.start();
+        await settle();
+
+        clock.tick(6 * PUSH_INTERVAL_MS);
+        expect(errors).toEqual([]);
+
+        clock.tick(20 * PUSH_INTERVAL_MS);
+        expect(errors.map(({ message }) => message)).toEqual([
+            'A push of reactive task metrics has been running for 7000 ms. This instance saves no metrics until it ends.',
+        ]);
+    });
+
+    it('does not take a brief stall for an error when the push interval is very short', async () => {
+        await collector.stop();
+        collector = createCollector(pendingWrite, { pushIntervalMs: 50 });
+        collector.start();
+        await settle();
+        expect(writes[0].options.maxTimeMS).toBe(5000);
+
+        clock.tick(6950);
+        expect(errors).toEqual([]);
+
+        clock.tick(5000);
+        expect(errors).toHaveLength(1);
+    });
+
+    it('reports the next hanging push again', async () => {
+        collector.start();
+        await settle();
+        clock.tick(10 * PUSH_INTERVAL_MS);
+        writes[0].finish();
+        await settle();
+
+        clock.tick(10 * PUSH_INTERVAL_MS);
+
+        expect(writes).toHaveLength(2);
+        expect(errors).toHaveLength(2);
     });
 
     describe('last push on stop', () => {
