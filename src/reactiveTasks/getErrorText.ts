@@ -4,6 +4,8 @@ const MAX_LENGTH = 10_000;
 const CUT_MARK = '... (cut)';
 /** One level more than `inspect` prints. */
 const MAX_DEPTH = 3;
+/** One line of a stack. `inspect` continues on the same line after the last one, so the end of the location matters. */
+const STACK_LINE = /\n\s+at (?:.*?(?::\d+:\d+\)?(?:, <anonymous>:\d+:\d+\))?|\((?:<anonymous>|native|index \d+)\))|.*)/g;
 
 /** Text for `lastError`. A handler can reject with any value, and the message of an error can be any value too. */
 export function getErrorText(reason: unknown): string {
@@ -15,7 +17,9 @@ export function getErrorText(reason: unknown): string {
 }
 
 export function cutText(text: string, maxLength: number): string {
-    return text.length <= maxLength ? text : text.slice(0, Math.max(0, maxLength - CUT_MARK.length)) + CUT_MARK;
+    if (text.length <= maxLength) return text;
+    const kept = text.slice(0, Math.max(0, maxLength - CUT_MARK.length));
+    return kept.replace(/[\uD800-\uDBFF]$/, '') + CUT_MARK;
 }
 
 function describe(reason: unknown): string {
@@ -26,7 +30,7 @@ function describe(reason: unknown): string {
 
     const text = inspect(replaceErrors(message ?? reason), { compact: true, breakLength: Infinity });
     // Errors that replaceErrors() does not reach, for example in a Map, still print their stack.
-    return text.replace(/\n\s+at .*/g, '');
+    return text.replace(STACK_LINE, '');
 }
 
 /** `inspect` prints an error with its stack, which shows the file paths of the server. Returns a copy without them. */
