@@ -233,6 +233,9 @@ export class ReactiveTaskPlanner {
 
             debug(`[ReactiveTaskPlanner] Watching database: ${dbToWatch.databaseName}`);
 
+            // stop() does not wait for a slow start, and by now the client may be closed.
+            if (this.stopRequested) return;
+
             const stream = dbToWatch.watch(pipeline, streamOptions);
             this.changeStream = stream;
             // Stream started successfully — safe to advance resume tokens again.

@@ -15,13 +15,14 @@ import {
     CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
     PagedResult,
     PaginationOptions,
+    REACTIVE_TASK_META_DOC_ID,
     ReactiveTask,
     ReactiveTaskQuery,
     ReactiveTaskRecord,
     ReactiveTaskSchedulerOptions,
-    REACTIVE_TASK_META_DOC_ID,
 } from './ReactiveTaskTypes';
 import { ReactiveTaskWorker } from './ReactiveTaskWorker';
+import { waitForInFlight } from './waitForInFlight';
 
 const debug = _debug('mongodash:reactiveTasks');
 
@@ -44,6 +45,7 @@ export {
     CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION,
     PagedResult,
     PaginationOptions,
+    REACTIVE_TASK_META_DOC_ID,
     ReactiveTask,
     ReactiveTaskCaller,
     ReactiveTaskFilter,
@@ -52,7 +54,6 @@ export {
     ReactiveTaskRecord,
     ReactiveTaskSchedulerOptions,
     ReactiveTaskStatus,
-    REACTIVE_TASK_META_DOC_ID,
     TaskConditionFailedError,
 } from './ReactiveTaskTypes';
 /**
@@ -71,6 +72,9 @@ export type InitOptions = {
 } & Partial<ReactiveTaskSchedulerOptions>;
 
 let globalsCollection: GlobalsCollection;
+
+/** One start() call; `launching` is pending until that call has finished. */
+type SchedulerRun = { stopped: boolean; launching: Promise<void> | null };
 
 /**
  * Main scheduler class implementing the described logic.
@@ -96,7 +100,9 @@ export class ReactiveTaskScheduler {
     private _instanceId?: string;
 
     // Internal state
-    private isRunning = false;
+    private currentRun: SchedulerRun = { stopped: true, launching: null };
+    // Settles when the last stop() has finished; never rejects.
+    private stopPromise: Promise<void> = Promise.resolve();
 
     // Outstanding debounce timers scheduled by onTaskPlanned. Tracked so stop()
     // can clear them; unref'd so a large debounce cannot keep the process alive
@@ -123,6 +129,10 @@ export class ReactiveTaskScheduler {
         minBatchIntervalMs: 50,
         getNextCleanupDate: (d?: Date) => new Date((d?.getTime() ?? Date.now()) + 24 * 60 * 60 * 1000), // 24h default
     };
+
+    private get isRunning(): boolean {
+        return !this.currentRun.stopped;
+    }
 
     constructor() {
         // Registry is created, instanceId is lazy-generated or configured later
@@ -239,9 +249,22 @@ export class ReactiveTaskScheduler {
             throw new Error('Scheduler is not configured. Call configure() first.');
         }
 
-        this.isRunning = true;
+        const run: SchedulerRun = { stopped: false, launching: null };
+        this.currentRun = run;
+        run.launching = this.launch(run, this.concurrentRunner);
+        try {
+            await run.launching;
+        } finally {
+            run.launching = null;
+        }
+    }
+
+    /** stop() can arrive during any await here: check `run.stopped` again before starting anything. */
+    private async launch(run: SchedulerRun, concurrentRunner: ConcurrentRunner): Promise<void> {
+        await this.stopPromise;
         debug(`[Scheduler ${this.instanceId}] Starting...`);
         await initPromise; // Ensure init is complete
+        if (run.stopped) return;
 
         const helloResult = await getMongoClient().db().command({ hello: 1 });
         if (!helloResult.setName) {
@@ -249,12 +272,13 @@ export class ReactiveTaskScheduler {
         }
 
         await Promise.all(this.registry.getAllTasks().map((task) => task.initPromise));
+        if (run.stopped) return;
 
         for (const { tasksCollection } of this.registry.getAllEntries()) {
-            if (this.concurrentRunner.hasSource(tasksCollection.collectionName)) {
+            if (concurrentRunner.hasSource(tasksCollection.collectionName)) {
                 continue;
             }
-            this.concurrentRunner.registerSource(tasksCollection.collectionName, {
+            concurrentRunner.registerSource(tasksCollection.collectionName, {
                 minPollMs: this.internalOptions.minPollMs,
                 maxPollMs: this.internalOptions.maxPollMs,
                 jitterMs: this.internalOptions.jitterMs,
@@ -263,7 +287,7 @@ export class ReactiveTaskScheduler {
 
         // Initialize components
 
-        this.taskPlanner = new ReactiveTaskPlanner(
+        const taskPlanner = new ReactiveTaskPlanner(
             globalsCollection,
             this.instanceId,
             this.registry,
@@ -302,9 +326,10 @@ export class ReactiveTaskScheduler {
             onInfo,
             onError,
         );
+        this.taskPlanner = taskPlanner;
 
         if (typeof this._forceDebounce === 'number') {
-            this.taskPlanner.setForceDebounce(this._forceDebounce);
+            taskPlanner.setForceDebounce(this._forceDebounce);
         }
 
         this.leaderElector = new LeaderElector(
@@ -316,6 +341,7 @@ export class ReactiveTaskScheduler {
                 metaDocId: REACTIVE_TASK_META_DOC_ID,
             },
             {
+                // An election round can outlive stop(), so these must not touch the planner of a later run.
                 onBecomeLeader: async () => {
                     // Counted on acquisition, not after a successful start: the
                     // metric measures how often this instance took leadership,
@@ -329,14 +355,14 @@ export class ReactiveTaskScheduler {
                         return;
                     }
                     debug(`[Scheduler ${this.instanceId}] Became leader, starting planner.`);
-                    await this.taskPlanner?.start();
+                    await taskPlanner.start();
                 },
                 onLoseLeader: async () => {
                     debug(`[Scheduler ${this.instanceId}] Lost leader, stopping planner.`);
-                    await this.taskPlanner?.stop();
+                    await taskPlanner.stop();
                 },
                 onHeartbeat: async () => {
-                    await this.taskPlanner?.onHeartbeat();
+                    await taskPlanner.onHeartbeat();
                 },
             },
             onInfo,
@@ -363,6 +389,7 @@ export class ReactiveTaskScheduler {
 
         // Start Leader Election
         await this.leaderElector.start();
+        if (run.stopped) return;
 
         // Start Metrics Collector
         if (this.metricsCollector) {
@@ -370,7 +397,7 @@ export class ReactiveTaskScheduler {
         }
 
         // Start Workers
-        this.concurrentRunner.start((collectionName) => this.worker!.tryRunATask(collectionName));
+        concurrentRunner.start((collectionName) => this.worker!.tryRunATask(collectionName));
 
         debug(`[Scheduler ${this.instanceId}] Started with ${this.options.reactiveTaskConcurrency} workers.`);
     }
@@ -380,12 +407,27 @@ export class ReactiveTaskScheduler {
      */
     public async stop(): Promise<void> {
         if (!this.isRunning) {
+            await this.stopPromise;
             return;
         }
-        debug(`[Scheduler ${this.instanceId}] Stopping...`);
-        this.isRunning = false;
+        const run = this.currentRun;
+        run.stopped = true;
+        const shutdown = this.shutDown(run);
+        this.stopPromise = shutdown.catch(() => undefined);
+        await shutdown;
+    }
 
-        await Promise.all([this.leaderElector?.stop(), this.taskPlanner?.stop(), this.concurrentRunner!.stop(), this.metricsCollector?.stop()]);
+    private async shutDown(run: SchedulerRun): Promise<void> {
+        debug(`[Scheduler ${this.instanceId}] Stopping...`);
+
+        await Promise.all([
+            this.stopPromise, // still pending when this run was started during the previous stop
+            this.leaderElector?.stop(),
+            this.taskPlanner?.stop(),
+            this.concurrentRunner!.stop(),
+            this.metricsCollector?.stop(),
+            waitForInFlight(run.launching),
+        ]);
 
         // Clear outstanding debounce timers AFTER the planner's final flush,
         // which can itself schedule one via onTaskPlanned. They are unref'd so
