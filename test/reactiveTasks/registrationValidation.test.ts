@@ -37,7 +37,7 @@ describe('reactiveTasks - validation of the task options', () => {
             ['a name with an empty part', { task: 'orders..paid' }, /invalid 'task' name/],
             ['a name that ends with a dot', { task: 'orders.' }, /invalid 'task' name/],
             ['a missing collection', { collection: undefined }, /'collection' must be/],
-            ['an object that is not a collection', { collection: {} }, /'collection' must be/],
+            ['a collection that is not an object', { collection: 5 }, /'collection' must be/],
             ['an empty collection name', { collection: '' }, /'collection' must be/],
             ['a debounce of NaN', { debounce: NaN }, /'debounce' must be a non-negative number/],
             ['an infinite debounce', { debounce: Infinity }, /'debounce' must be a non-negative number/],
@@ -51,6 +51,16 @@ describe('reactiveTasks - validation of the task options', () => {
         ])('refuses %s', async (_name, options, message) => {
             await expect(register(options)).rejects.toThrow(message);
         });
+    });
+
+    it('refuses a collection of another database, which it would never watch', async () => {
+        const collection = instance.mongodash.getMongoClient().db('mongodashOtherDatabase').collection('validated');
+        await expect(register({ collection })).rejects.toThrow(/'mongodashOtherDatabase'/);
+    });
+
+    it('accepts a collection of the default database', async () => {
+        await register({ collection: instance.mongodash.getMongoClient().db().collection('validated') });
+        expect(errors).toEqual([]);
     });
 
     describe('accepted values', () => {
