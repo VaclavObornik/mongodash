@@ -1,0 +1,43 @@
+name: Start MongoDB
+description: Start a single-node MongoDB replica set on localhost:27017
+
+inputs:
+  version:
+    description: Tag of the mongo Docker image
+    default: latest
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        MONGODB_IMAGE: mongo:${{ inputs.version }}
+      run: |
+        # mongod sometimes exits right after start on the hosted runners, so retry and show its log.
+        for attempt in 1 2 3; do
+          docker rm --force mongodb > /dev/null 2>&1 || true
+          docker run --detach --name mongodb --publish 27017:27017 "$MONGODB_IMAGE" --replSet rs0 --bind_ip_all > /dev/null
+
+          for _ in $(seq 1 30); do
+            if [ "$(docker inspect --format '{{.State.Running}}' mongodb 2> /dev/null)" != "true" ]; then
+              break
+            fi
+            if docker exec mongodb mongosh --quiet --eval 'db.runCommand({ ping: 1 }).ok' > /dev/null 2>&1; then
+              docker exec mongodb mongosh --quiet --eval "rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] })" > /dev/null
+              for _ in $(seq 1 30); do
+                if docker exec mongodb mongosh --quiet --eval 'db.hello().isWritablePrimary' 2> /dev/null | grep -q true; then
+                  echo "MongoDB $(docker exec mongodb mongosh --quiet --eval 'db.version()') is ready (attempt $attempt)"
+                  exit 0
+                fi
+                sleep 1
+              done
+              break
+            fi
+            sleep 1
+          done
+
+          echo "::warning::MongoDB did not start (attempt $attempt of 3)"
+          uname -r
+          docker logs --tail 40 mongodb 2>&1 || true
+        done
+        exit 1

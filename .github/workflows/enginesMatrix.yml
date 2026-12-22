@@ -37,10 +37,9 @@ jobs:
           node-version: ${{ matrix.node-version }}
 
       - name: Start MongoDB
-        uses: supercharge/mongodb-github-action@1.12.1
+        uses: ./.github/actions/start-mongodb
         with:
-          mongodb-version: ${{ matrix.mongodb-version }}
-          mongodb-replica-set: rs0
+          version: ${{ matrix.mongodb-version }}
 
       # Node 20 bundles npm 10, which resolves the lockfile differently than the npm 11
       # the other workflows use; one npm generation across CI keeps npm ci deterministic.
