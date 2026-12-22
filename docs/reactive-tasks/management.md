@@ -90,10 +90,7 @@ A task must match all the fields you send. For example, `{ status: 'pending', ha
 
 A blank value (`''` or `null`), for example from an empty form field, lists and counts everything, but `retryReactiveTasks` refuses it with an error: a retry never selects more tasks than you wrote down.
 
-In `sourceDocFilter: { _id: ... }`, the values `0`, `false` and `''` are ids like any other.
-
-> [!WARNING]
-> Check that an id is set before you retry by it. `{ task: 'sync-order', sourceDocFilter: { _id: undefined } }` retries **all** tasks of `sync-order`.
+In `sourceDocFilter: { _id: ... }`, the values `0`, `false` and `''` are ids like any other. If the id is `null` or `undefined`, for example `{ _id: order?._id }` when `order` was not found, `retryReactiveTasks` refuses it with an error. `getReactiveTasks` and `countReactiveTasks` read it as "no id filter".
 
 > [!WARNING]
 > `retryReactiveTasks({})` has no filter, so it retries **every** reactive task, including the completed ones. The [dashboard API](../dashboard.md#retry-requests) refuses an empty filter and needs `{ "all": true }` for this.
