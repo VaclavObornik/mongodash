@@ -201,23 +201,8 @@ export function createReusableWaitableStub(originalFunction = noop, defaultTimeo
         }
     };
 
-    // 3. EXPECT NO CALL FUNCTION
-    const expectNoCall = async (timeoutMs: number) => {
-        // Check buffer first
-        if (callArgsBuffer.length > 0) {
-            throw new Error(`Expected no call, but stub was called with: ${JSON.stringify(callArgsBuffer[0])}`);
-        }
-
-        const result = await waitForCallOrTimeout(timeoutMs);
-        if (result.type === 'call') {
-            throw new Error(`Expected no call, but stub was called with: ${JSON.stringify(result.args)}`);
-        }
-        // Timeout means success (no call happened)
-    };
-
     return {
         stub,
         waitForNextCall,
-        expectNoCall,
     };
 }

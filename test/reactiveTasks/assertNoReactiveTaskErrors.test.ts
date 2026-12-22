@@ -1,4 +1,4 @@
-import { getNewInstance } from '../testHelpers';
+import { getNewInstance, waitUntil } from '../testHelpers';
 
 describe('assertNoReactiveTaskErrors', () => {
     let instance: ReturnType<typeof getNewInstance>;
@@ -38,11 +38,20 @@ describe('assertNoReactiveTaskErrors', () => {
         await instance.cleanUpInstance();
     });
 
+    async function waitUntilFinished(...sourceDocIds: unknown[]): Promise<void> {
+        const tasks = instance.mongodash.getCollection('test_assert_errors_tasks');
+        await waitUntil(async () => (await tasks.countDocuments({ sourceDocId: { $in: sourceDocIds } })) === sourceDocIds.length, {
+            message: 'all documents were planned',
+        });
+        await waitUntilReactiveTasksIdle();
+    }
+
     it('should pass if no errors occurred', async () => {
         // Register a simple task before starting
         await reactiveTask({
             task: 'simple_task',
             collection: 'test_assert_errors',
+            debounce: 0,
             handler: async () => {
                 // no-op
             },
@@ -57,6 +66,7 @@ describe('assertNoReactiveTaskErrors', () => {
         await reactiveTask({
             task: 'failing_task',
             collection: 'test_assert_errors',
+            debounce: 0,
             handler: async () => {
                 throw new Error('Planned Failure');
             },
@@ -65,9 +75,9 @@ describe('assertNoReactiveTaskErrors', () => {
         await startReactiveTasks();
 
         const since = new Date();
-        await testDB.insertOne({ status: 'new' });
+        const { insertedId } = await testDB.insertOne({ status: 'new' });
 
-        await waitUntilReactiveTasksIdle();
+        await waitUntilFinished(insertedId);
 
         let error;
         try {
@@ -84,6 +94,7 @@ describe('assertNoReactiveTaskErrors', () => {
         await reactiveTask({
             task: 'failing_task',
             collection: 'test_assert_errors',
+            debounce: 0,
             handler: async () => {
                 throw new Error('Should Be Ignored');
             },
@@ -92,8 +103,8 @@ describe('assertNoReactiveTaskErrors', () => {
         await startReactiveTasks();
 
         const since = new Date();
-        await testDB.insertOne({ status: 'new' });
-        await waitUntilReactiveTasksIdle();
+        const { insertedId } = await testDB.insertOne({ status: 'new' });
+        await waitUntilFinished(insertedId);
 
         // Check ONLY another collection (where no errors exist)
         await assertNoReactiveTaskErrors({
@@ -106,6 +117,7 @@ describe('assertNoReactiveTaskErrors', () => {
         await reactiveTask({
             task: 'target_task',
             collection: 'test_assert_errors',
+            debounce: 0,
             handler: async () => {
                 throw new Error('Should Be Detected');
             },
@@ -115,7 +127,7 @@ describe('assertNoReactiveTaskErrors', () => {
 
         const since = new Date();
         const res = await testDB.insertOne({ status: 'new' });
-        await waitUntilReactiveTasksIdle();
+        await waitUntilFinished(res.insertedId);
 
         let error;
         try {
@@ -135,9 +147,7 @@ describe('assertNoReactiveTaskErrors', () => {
         await reactiveTask({
             task: 'multi_failing_task',
             collection: 'test_assert_errors',
-            // maxAttempts: 1 so the task reaches 'failed' immediately rather than
-            // staying in 'pending' with a 10s retry (which would race the idle
-            // check's stable-threshold window and cause false timeouts on slow CI).
+            debounce: 0,
             retryPolicy: { type: 'fixed', interval: '10s', maxAttempts: 1 },
             handler: async (ctx: any) => {
                 const doc = await testDB.findOne({ _id: ctx.docId });
@@ -151,7 +161,7 @@ describe('assertNoReactiveTaskErrors', () => {
         const since = new Date();
         const a = await testDB.insertOne({ kind: 'auth' });
         const b = await testDB.insertOne({ kind: 'authz' });
-        await waitUntilReactiveTasksIdle({ timeoutMs: 20000, stabilityDurationMs: 300 });
+        await waitUntilFinished(a.insertedId, b.insertedId);
 
         // Both errors are whitelisted (one as string exact, one via RegExp).
         await assertNoReactiveTaskErrors({
@@ -162,7 +172,7 @@ describe('assertNoReactiveTaskErrors', () => {
 
         // A non-whitelisted error still fails the assertion.
         const c = await testDB.insertOne({ kind: 'real' });
-        await waitUntilReactiveTasksIdle({ timeoutMs: 20000, stabilityDurationMs: 300 });
+        await waitUntilFinished(c.insertedId);
         await expect(
             assertNoReactiveTaskErrors({
                 since,
@@ -176,6 +186,7 @@ describe('assertNoReactiveTaskErrors', () => {
         await reactiveTask({
             task: 'target_task',
             collection: 'test_assert_errors',
+            debounce: 0,
             handler: async (ctx: any) => {
                 // Only fail for docs with status 'new'
                 const doc = await ctx.getDocument();
@@ -188,10 +199,10 @@ describe('assertNoReactiveTaskErrors', () => {
         await startReactiveTasks();
 
         const since = new Date();
-        await testDB.insertOne({ status: 'new' }); // Fails
+        const failingDoc = await testDB.insertOne({ status: 'new' }); // Fails
         const otherDoc = await testDB.insertOne({ status: 'new_ok' }); // Succeeds
 
-        await waitUntilReactiveTasksIdle();
+        await waitUntilFinished(failingDoc.insertedId, otherDoc.insertedId);
 
         // Whitelist a DIFFERENT doc (using filter)
         // The first doc has errors but isn't in the whitelist, so should be ignored
