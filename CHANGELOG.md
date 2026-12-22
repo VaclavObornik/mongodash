@@ -1,3 +1,19 @@
+## [2.10.0](https://github.com/VaclavObornik/mongodash/compare/v2.9.3...v2.10.0) (2026-12-22)
+
+Reactive-task monitoring works with `@prometheus-io/client`.
+
+- **`@prometheus-io/client` is a new optional peer dependency (`>=0.16`).**
+  It replaces `prom-client`, which is deprecated on npm. It needs Node.js 22,
+  24, or 26 and newer.
+- **Nothing changes for `prom-client` users.** The peer range is still `>=14`,
+  and Mongodash uses `prom-client` when both packages are installed.
+- You can switch with a rolling deploy. In `cluster` scrape mode, instances
+  with different packages read each other's metrics.
+- webpack now warns about the package you did not install. The warning is
+  harmless.
+- TypeScript users with only the new package should add a small declaration
+  file, see the [monitoring docs](https://vaclavobornik.github.io/mongodash/reactive-tasks/monitoring).
+
 ## [2.9.3](https://github.com/VaclavObornik/mongodash/compare/v2.9.2...v2.9.3) (2026-12-22)
 
 MongoDB driver 8 support.
