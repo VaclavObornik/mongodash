@@ -31,6 +31,7 @@ const MAX_HISTORY_TEXT = 1_000_000;
  */
 export class ReactiveTaskRepository<T extends Document> {
     private indexesPromise: Promise<void> | null = null;
+    private indexesExist = false;
 
     constructor(
         private tasksCollection: Collection<ReactiveTaskRecord<T>>,
@@ -38,15 +39,25 @@ export class ReactiveTaskRepository<T extends Document> {
         private onError: OnError = defaultOnError,
     ) {}
 
-    /** Resolves when the indexes exist. A failure is not kept: the next read tries again. */
+    /** Resolves when the indexes exist, or after stopIndexCreation(). A failure is not kept: the next read tries again. */
     public get initPromise(): Promise<void> {
         if (!this.indexesPromise) {
-            this.indexesPromise = this.ensureIndexes().catch((err) => {
-                this.indexesPromise = null;
+            const creation: Promise<void> = this.ensureIndexes(() => this.indexesPromise !== creation).catch((err) => {
+                if (this.indexesPromise === creation) {
+                    this.indexesPromise = null;
+                }
                 throw err;
             });
+            this.indexesPromise = creation;
         }
         return this.indexesPromise;
+    }
+
+    /** No further index is created until the next read of `initPromise`, which begins again. */
+    public stopIndexCreation(): void {
+        if (!this.indexesExist) {
+            this.indexesPromise = null;
+        }
     }
 
     /**
@@ -388,7 +399,7 @@ export class ReactiveTaskRepository<T extends Document> {
         return { modifiedCount: result.modifiedCount };
     }
 
-    private async ensureIndexes(): Promise<void> {
+    private async ensureIndexes(isStopped: () => boolean): Promise<void> {
         // Optimized index for findAndLockNextTask (ESR Rule Compliance)
         // 1. Equality: task (via $in)
         // 2. Sort: nextRunAt
@@ -404,9 +415,11 @@ export class ReactiveTaskRepository<T extends Document> {
                 name: 'polling_idx',
             },
         );
+        if (isStopped()) return;
 
         // Unique index to ensure one task per task definition per source document
         await this.tasksCollection.createIndex({ sourceDocId: 1, task: 1 }, { unique: true });
+        this.indexesExist = true;
     }
 
     /**

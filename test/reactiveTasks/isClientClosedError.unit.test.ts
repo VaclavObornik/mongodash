@@ -11,6 +11,12 @@ describe('isClientClosedError', () => {
         expect(isClientClosedError(new Error('Topology is closed'))).toBe(true);
     });
 
+    it('matches an operation that begins on a closed 4.x client', () => {
+        const err = new Error('Client must be connected before running operations');
+        err.name = 'MongoNotConnectedError';
+        expect(isClientClosedError(err)).toBe(true);
+    });
+
     it('rejects unrelated errors and non-errors', () => {
         expect(isClientClosedError(new Error('boom'))).toBe(false);
         expect(isClientClosedError('Topology is closed')).toBe(false);
