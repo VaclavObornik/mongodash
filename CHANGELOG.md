@@ -1,3 +1,23 @@
+## [2.10.11](https://github.com/VaclavObornik/mongodash/compare/v2.10.10...v2.10.11) (2026-12-23)
+
+Reactive task and transaction fixes ([#534](https://github.com/VaclavObornik/mongodash/pull/534)).
+
+- **A reactive task could run again and again without ever being marked as
+  `failed`.** This happened when its record became too large, for example
+  after huge error messages, or when the validation of the collection refused
+  it. The outcome is now stored in a short form without the execution
+  history, and the reason goes to `onError`. Error texts are cut at 10,000
+  characters.
+- `lastError` now has a readable text when a handler rejects with a string or
+  an object, or when the error message is not a string. Before, it said
+  `Unknown error`. Errors inside such an object are stored without their
+  stack.
+- `withTransaction` runs only the post-commit hooks of transactions that were
+  committed, also when the callback aborts one and goes on with the same
+  session.
+- Two task or collection names that would share their stored state, such as
+  `orders.sync` and `orders%2Esync`, are now refused at registration.
+
 ## [2.10.10](https://github.com/VaclavObornik/mongodash/compare/v2.10.9...v2.10.10) (2026-12-23)
 
 Dashboard server fixes ([#533](https://github.com/VaclavObornik/mongodash/pull/533)).
