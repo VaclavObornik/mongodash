@@ -16,7 +16,8 @@ runs:
         # mongod sometimes exits right after start on the hosted runners, so retry and show its log.
         for attempt in 1 2 3; do
           docker rm --force mongodb > /dev/null 2>&1 || true
-          docker run --detach --name mongodb --publish 27017:27017 "$MONGODB_IMAGE" --replSet rs0 --bind_ip_all > /dev/null
+          # Data in memory: on the runners' disks a journal flush sometimes takes seconds, which stalls writes in tests.
+          docker run --detach --name mongodb --publish 27017:27017 --tmpfs /data/db "$MONGODB_IMAGE" --replSet rs0 --bind_ip_all > /dev/null
 
           for _ in $(seq 1 30); do
             if [ "$(docker inspect --format '{{.State.Running}}' mongodb 2> /dev/null)" != "true" ]; then
