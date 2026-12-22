@@ -4,7 +4,7 @@ import { GlobalsCollection } from '../globalsCollection';
 import { defaultOnError, OnError } from '../OnError';
 import { LeaderElector } from './LeaderElector';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
-import { MetaDocument, ReactiveTaskSchedulerOptions, ReactiveTaskStatus, REACTIVE_TASK_META_DOC_ID, RegistryDocument } from './ReactiveTaskTypes';
+import { MetaDocument, REACTIVE_TASK_META_DOC_ID, ReactiveTaskSchedulerOptions, ReactiveTaskStatus, RegistryDocument } from './ReactiveTaskTypes';
 
 // ============================================================================
 // Constants
@@ -69,6 +69,21 @@ const DEFAULT_OPTIONS: Required<Pick<MonitoringOptions, 'enabled' | 'scrapeMode'
     pushIntervalMs: DEFAULT_PUSH_INTERVAL,
 };
 
+// Keep each `require` a literal directly inside a `try`: that is the form in
+// which bundlers include the package and tolerate it missing.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function loadPromClient(): any {
+    try {
+        return require('prom-client');
+    } catch {
+        try {
+            return require('@prometheus-io/client');
+        } catch {
+            return null;
+        }
+    }
+}
+
 // ============================================================================
 // MetricsCollector
 // ============================================================================
@@ -99,8 +114,8 @@ export class MetricsCollector {
     private readonly leaderElector: LeaderElector;
     private readonly onError: OnError;
 
-    // Prom-client module (dynamically loaded for optional peer dependency)
-    // Using 'any' because prom-client may not be installed. Full type: typeof import('prom-client')
+    // `prom-client` or its successor `@prometheus-io/client` (optional peer dependencies).
+    // Using 'any' because neither may be installed. Full type: typeof import('prom-client')
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     private promClientModule: any;
 
@@ -150,11 +165,12 @@ export class MetricsCollector {
     // ========================================================================
 
     private initPrometheus(): void {
-        try {
-            this.promClientModule = require('prom-client');
-        } catch {
+        this.promClientModule = loadPromClient();
+        if (!this.promClientModule) {
             this.enabled = false;
-            this.onError(new Error('ReactiveTasks Monitoring is enabled but "prom-client" is not installed. Monitoring disabled.'));
+            this.onError(
+                new Error('ReactiveTasks Monitoring is enabled but neither "prom-client" nor "@prometheus-io/client" is installed. Monitoring disabled.'),
+            );
             return;
         }
 
@@ -353,7 +369,9 @@ export class MetricsCollector {
         if (allMetrics.length === 0) return null;
 
         try {
-            return await this.promClientModule.AggregatorRegistry.aggregate(allMetrics);
+            // `@prometheus-io/client` keeps `AggregatorRegistry` only as a deprecated alias.
+            const { ClusterRegistry, AggregatorRegistry } = this.promClientModule;
+            return await (ClusterRegistry ?? AggregatorRegistry).aggregate(allMetrics);
         } catch (e) {
             this.onError(e as Error);
             return null;
