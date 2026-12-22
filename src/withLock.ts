@@ -145,7 +145,7 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
         }
     }
 
-    const stopContinuousLock = createContinuousLock(collection, stringKey, expirationKey, expireIn, { ttlIndexed: true });
+    const stopContinuousLock = createContinuousLock(collection, stringKey, expirationKey, expireIn, { ownerFilter: { lockId }, ttlIndexed: true });
 
     try {
         return await callback();

@@ -70,11 +70,11 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
 
 3. **`createContinuousLock` CAS mode** uses `expectedInitialValue` +
    `onLockLost`. Worker passes `taskRecord.nextRunAt`; CAS detects
-   another worker stealing the visibility lock. Cron passes `ownerFilter`
-   instead (invariant 8). **Without these options the default behavior is
-   unchanged** — withLock passes none of them and gets the legacy
-   unconditional-update semantics. Every mode also writes the server time
-   (invariant 10); CAS still compares the plain field.
+   another worker stealing the visibility lock. Cron (invariant 8) and
+   withLock (`lockId`) pass `ownerFilter` instead. **Without these options
+   the default behavior is unchanged**: legacy unconditional-update
+   semantics. Every mode also writes the server time (invariant 10); CAS
+   still compares the plain field.
 
 4. **`finalizeTask` CAS on `startedAt`** — returns `boolean` (`matchedCount > 0`).
    The worker treats `false` as a silent lock loss: bumps
