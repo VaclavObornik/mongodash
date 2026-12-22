@@ -51,6 +51,7 @@ export {
     CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
     CODE_REACTIVE_TASK_STARTED,
     CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION,
+    CODE_REACTIVE_TASK_UNKNOWN_OPTIONS,
     countReactiveTasks,
     getPrometheusMetrics,
     getReactiveTasks,
