@@ -2,20 +2,20 @@
 
 Utility functions for global access to Collections and MongoClient.
 
-## getCollection(name [, options]) => Collection
+## getCollection(name) => Collection
 
 ```typescript
-getCollection(name [, options]) => Collection
+getCollection(name) => Collection
 ```
 
-Get a new instance of a [collection](https://mongodb.github.io/node-mongodb-native/4.0/classes/collection.html). Uses default database determined from the connection string. See [official driver documentation](http://mongodb.github.io/node-mongodb-native/3.6/api/Db.html#collection) for valid options.
+Get a new instance of a [collection](https://mongodb.github.io/node-mongodb-native/Next/classes/Collection.html). Uses the default database of the connection, which is the database in the connection string.
 
 ```typescript
 import { getCollection } from 'mongodash'; 
 const myCollection = getCollection('myCollectionName');
 ```
 
-The method just shortens `getMongoClient().db().collection('myCollectionName')`.
+The method just shortens `getMongoClient().db().collection('myCollectionName')`. Use the long form when you need the options of the driver.
 
 ## getMongoClient() => MongoClient
 
@@ -23,7 +23,7 @@ The method just shortens `getMongoClient().db().collection('myCollectionName')`.
 getMongoClient() => MongoClient
 ```
 
-Returns the global instance of MongoClient. See [official driver documentation](https://mongodb.github.io/node-mongodb-native/4.0/classes/mongoclient.html) for documentation of MongoClient.
+Returns the global instance of MongoClient. See [official driver documentation](https://mongodb.github.io/node-mongodb-native/Next/classes/MongoClient.html) for documentation of MongoClient.
 
 ```typescript
 import { getMongoClient } from 'mongodash'; 

@@ -48,8 +48,8 @@ See [**Testing Reactive Tasks**](./reactive-tasks/testing.md) for:
 
 -   `waitUntilReactiveTasksIdle` — wait for the reactive-task subsystem to
     fully settle (planner empty, workers idle, DB drained).
--   `assertNoReactiveTaskErrors` — catch silent failures a handler logged
-    but never threw up the stack.
+-   `assertNoReactiveTaskErrors` — fail the test when a handler threw. The
+    library handles these errors, so the test does not see them on its own.
 -   `configureForTesting` — replace production debounce / polling intervals
     with testing-friendly values.
 -   `WhitelistRule` — scope the above helpers to specific
@@ -75,7 +75,7 @@ it('processes pending invoices', async () => {
 
 `runCronTask(taskId)` enqueues the task and awaits its completion. It throws
 if called from inside another running cron task (use
-`scheduleCronTaskImmediately` / `triggerCronTask` there instead).
+`scheduleCronTaskImmediately` there instead).
 
 ### Disable the scheduler
 
@@ -84,7 +84,7 @@ options:
 
 ```typescript
 // Option A: never auto-start.
-await mongodash.init({ ..., runCronTasks: false });
+await init({ uri, runCronTasks: false });
 
 // Option B: stop after init.
 import { stopCronTasks, startCronTasks } from 'mongodash';
@@ -94,6 +94,6 @@ startCronTasks(); // if a test needs it back
 ```
 
 Called before the first `cronTask()` registration, `stopCronTasks()` also
-prevents any task from starting later in the process.
+prevents tasks from starting until you call `startCronTasks()`.
 
 See [**Cron Tasks**](./cron-tasks.md) for the full cron reference.

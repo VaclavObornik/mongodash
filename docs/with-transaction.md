@@ -1,6 +1,6 @@
 # withTransaction
 
-The more perfect variant of the native driver's `withTransaction` function.
+A shorter way to use the native driver's `withTransaction` function. It needs a replica set or a sharded cluster.
 
 ## withTransaction(callback) => Promise
 
@@ -30,9 +30,11 @@ Benefits over the native driver's [withTransaction](https://mongodb.github.io/no
 
 - automatically starts a new `clientSession`
 - automatically ends the `clientSession` (even on failure)
-- propagates the value returned from the callback
+- propagates the value returned from the callback (drivers older than 6 do not)
 
-It does all the necessary code described in the [official docs](https://docs.mongodb.com/realm/mongodb/transactions/) automatically.
+::: warning The callback can run more than once
+The driver runs the callback again after a temporary error, for example when another write changed the same document. Do not send e-mails or call other services from the callback. Use a [post commit hook](#post-commit-hooks) for that.
+:::
 
 ## Post Commit Hooks
 
@@ -50,11 +52,11 @@ This is extremely useful for side effects that should happen effectively "outsid
 - Triggering webhooks
 
 ```typescript
-import { withTransaction, registerPostCommitHook } from 'mongodash';
+import { getCollection, withTransaction, registerPostCommitHook } from 'mongodash';
 
 await withTransaction(async (session) => {
     // 1. Modify DB inside transaction
-    await db.collection('orders').insertOne({ status: 'created' }, { session });
+    await getCollection('orders').insertOne({ status: 'created' }, { session });
     
     // 2. Register side-effect
     registerPostCommitHook(session, async () => {
