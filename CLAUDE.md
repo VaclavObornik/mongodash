@@ -88,9 +88,10 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    the finalize write (so scrapes between handler return and CAS are
    consistent).
 
-5. **Planner `lastFlushFailed` flag** — cleared only in `startChangeStream`
-   (when the stream restarts). A later successful flush must not advance
-   the resume token past events from a still-unreplayed failed batch.
+5. **Planner `streamProgress`** — each change stream has its own object, and
+   `flushFailed` is never reset. A later successful flush must not advance
+   the resume token past events from a still-unreplayed failed batch, also
+   when that flush ends after the next stream was opened.
 
 6. **Leader re-election counter inflation** — `forceLoseLeader` flips
    `_isLeader` to false + fires `onLoseLeader`, but does NOT release the
