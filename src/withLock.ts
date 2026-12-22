@@ -69,7 +69,7 @@ export function isLockAlreadyAcquiredError(err: unknown, key?: LockKey): boolean
     if (!rightError) {
         return false;
     }
-    return key ? err.key === key : true;
+    return key === undefined || key === null || `${err.key}` === `${key}`;
 }
 
 export async function withLock<T>(key: LockKey, callback: LockCallback<T>, options?: WithLockOptions): Promise<T> {
