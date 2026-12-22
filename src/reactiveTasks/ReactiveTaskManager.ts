@@ -30,8 +30,8 @@ export class ReactiveTaskManager {
     public async getTasks(query: ReactiveTaskQuery<Document>, pagination: PaginationOptions = {}): Promise<PagedResult<ReactiveTaskRecord<Document>>> {
         // In MongoDB, a negative limit means the same number of records.
         const limit = toPageNumber(Math.abs(pagination.limit ?? 50));
+        if (Number(pagination.skip) < 0) throw clientError(400, 'skip must not be negative');
         const offset = toPageNumber(pagination.skip ?? 0);
-        if (offset < 0) throw clientError(400, 'skip must not be negative');
         const sortField = pagination.sort?.field ?? 'nextRunAt';
         const sort = withTieBreaker(sortField, toDirection(pagination.sort?.direction ?? 1));
 
