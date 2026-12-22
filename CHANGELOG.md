@@ -1,3 +1,15 @@
+## [2.10.1](https://github.com/VaclavObornik/mongodash/compare/v2.10.0...v2.10.1) (2026-12-22)
+
+Cron scheduling fix ([#507](https://github.com/VaclavObornik/mongodash/pull/507)).
+
+- **A cron task could start up to 5 s late with `cronTaskConcurrency` above 1.**
+  Two workers can poll at the same time. When the older poll finished last,
+  its outdated wake time replaced the newer one, so a task registered in
+  between waited for the next regular poll. The default concurrency of 1 was
+  not affected.
+- A poll that takes longer than the back-off no longer triggers an immediate
+  second poll. On a slow database this removes a run of back-to-back polls.
+
 ## [2.10.0](https://github.com/VaclavObornik/mongodash/compare/v2.9.2...v2.10.0) (2026-12-22)
 
 MongoDB driver 8 support and a second Prometheus client ([#515](https://github.com/VaclavObornik/mongodash/pull/515)).
