@@ -140,6 +140,9 @@ function applyFilters() {
   loadData()
 }
 
+// Browsers offer the clipboard only over HTTPS and on localhost
+const canCopy = Boolean(navigator.clipboard)
+
 function copyToClipboard(text: string, event: Event) {
   const btn = (event.currentTarget as HTMLElement)
   navigator.clipboard.writeText(text).then(() => {
@@ -296,7 +299,7 @@ function getStatusCount(status: string) {
             <td>
               <div style="display: inline-flex; align-items: center; gap: 2px;">
                 <code>{{ item.sourceDocId }}</code>
-                <button class="copy-btn" @click="copyToClipboard(String(item.sourceDocId), $event)" title="Copy ID">
+                <button v-if="canCopy" class="copy-btn" @click="copyToClipboard(String(item.sourceDocId), $event)" title="Copy ID">
                   <svg class="copy-icon" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
                     <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
@@ -313,11 +316,11 @@ function getStatusCount(status: string) {
             </td>
             <td>
               <div style="font-size:12px">
-                <div v-if="item.status === 'pending' || item.status === 'processing'">
+                <div v-if="item.status === 'pending'">
                    <div>{{ item.nextRunAt ? formatDateTime(item.nextRunAt) : '-' }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small></div>
                    <small class="text-secondary" v-if="item.nextRunAt"><LiveTimeAgo :date="item.nextRunAt" /></small>
                 </div>
-                <span v-else class="text-secondary">-</span>
+                <span v-else class="text-secondary">{{ toShownStatus(item.status) === 'processing' ? 'Running now' : '-' }}</span>
               </div>
             </td>
             <td>
