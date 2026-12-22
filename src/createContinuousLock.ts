@@ -4,8 +4,12 @@ import { onError } from './OnError';
 
 type StopContinuousLock = () => Promise<void>;
 
+/** Node.js fires a timer with a longer delay after 1 ms. */
+const LONGEST_TIMER_MS = 2 ** 31 - 1;
+
 export function getRenewalDelay(lockTime: number): number {
-    return lockTime / 5;
+    // Written so that NaN, the delay of a lock time that is not a number, ends up with the longest delay too.
+    return lockTime / 5 <= LONGEST_TIMER_MS ? lockTime / 5 : LONGEST_TIMER_MS;
 }
 
 export interface CreateContinuousLockOptions<DocumentType> extends LockExpirationOptions {
