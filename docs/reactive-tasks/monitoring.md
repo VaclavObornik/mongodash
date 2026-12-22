@@ -54,6 +54,15 @@ await mongodash.init({
 - **scrapeMode**:
     - `'cluster'` (Default): Returns aggregated system-wide metrics. Any instance can respond to this request (by fetching state from the DB). It aggregates metrics from all other active instances. (Recommended for Load Balancers / Heroku)
     - `'local'`: Returns local metrics for THIS instance. If this instance is the Leader, it ALSO includes Global System Metrics (Queue Depth, Lag) so they are reported exactly once in the cluster. (Recommended for K8s Pod Monitors)
+- **readPreference**: Used for the database reads behind the metrics. The default `'secondaryPreferred'` keeps this load off the primary when a secondary is available.
+
+### How Fresh the Metrics Are
+
+This applies to the `'cluster'` mode. Each instance saves its metrics to the database every `pushIntervalMs`, and the instance that answers the scrape adds them up.
+
+- **Counters and durations**: The values of the other instances can be up to one `pushIntervalMs` old. A stopped instance stays in the sums for 20 intervals (20 minutes by default). Then its values are dropped and the sums go down. Prometheus reads this as a counter reset, so `rate()` can show a short spike.
+- **Queue depth, lag and last reconciliation**: The leader measures these. If the leader answers the scrape, the values are fresh. If another instance answers, you get the last values the leader saved.
+- **No leader**: Saved leader values are used for two intervals (2 minutes by default). After that these gauges are missing from the output until a leader saves new ones. Use `absent()` in Prometheus to get an alert for it.
 
 ## Retrieving Metrics
 
