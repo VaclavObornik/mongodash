@@ -181,7 +181,6 @@ async function runTest(options: TestOptions) {
             'npm install -g npm@11', // Same npm as CI; newer majors do not support every Node.js version in the matrix
             'npm ci',
             `npm install mongodb@${options.driverVersion}`,
-            'npx tsc', // Ensure build is fresh or just rely on ts-node in tests?
             // package.json test:simple runs jest directly (ts-jest)
             'echo ">>> Running Tests"',
             // We need to point to the mongo container.
