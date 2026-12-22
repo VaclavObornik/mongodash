@@ -138,6 +138,7 @@ const isReactiveTaskSelected = computed(() =>
               <span class="link-label">{{ t.id }}</span>
               <span v-if="t.status === 'failed'" class="status-badge error" title="Failed">!</span>
               <span v-else-if="t.status === 'running'" class="status-badge processing" title="Running">⋯</span>
+              <small v-else-if="t.status === 'scheduled'" class="cron-next-run">runs now</small>
               <small v-else-if="parseDate(t.nextRunAt)" class="cron-next-run"><LiveTimeAgo :date="parseDate(t.nextRunAt)!" /></small>
             </router-link>
           </div>
