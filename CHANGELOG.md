@@ -1,3 +1,39 @@
+## [2.10.0](https://github.com/VaclavObornik/mongodash/compare/v2.9.2...v2.10.0) (2026-12-22)
+
+MongoDB driver 8 support and a second Prometheus client ([#515](https://github.com/VaclavObornik/mongodash/pull/515)).
+
+- **Reactive tasks crashed the process on `mongodb` 8.** The first change event
+  threw an uncaught `TypeError: change.clusterTime.getHighBits is not a
+  function`, because the `Timestamp` of bson 8 no longer extends `Long`. The
+  peer range is `>=4`, so a fresh install already resolves to driver 8. Cron
+  tasks, locks and transactions were not affected. Drivers 4.1 to 7.x behave as
+  before.
+- **`BSONVersionError` when the app has its own `bson` of another major.** The
+  planner used the top-level `bson` package to serialise document ids. With
+  driver 4.9 or newer it now uses the copy that ships with the driver.
+- Driver 8 needs Node.js 22.24 or newer. Mongodash itself still runs on
+  Node.js 20 with drivers 4.1 to 7.x.
+- **`@prometheus-io/client` is a new optional peer dependency (`>=0.16`).**
+  It replaces `prom-client`, which is deprecated on npm. It needs Node.js 22,
+  24, or 26 and newer. Mongodash uses it only when you set
+  `monitoring: { enabled: true }`, so the upgrade does not start monitoring in
+  apps that already have the package installed.
+- **Nothing changes for `prom-client` users.** The peer range is still `>=14`,
+  monitoring stays on by default, and Mongodash uses `prom-client` when both
+  packages are installed.
+- You can switch with a rolling deploy. In `cluster` scrape mode, instances
+  with different packages read each other's metrics.
+- webpack now warns about the Prometheus package you did not install. The
+  warning is harmless.
+- TypeScript users with only the new package should add a small declaration
+  file, see the [monitoring docs](https://vaclavobornik.github.io/mongodash/reactive-tasks/monitoring).
+- CI now tests Node.js 20, 24 and 26, MongoDB server 7, 8 and 9, and drivers
+  4.1, 6.x, 7.x and 8.x.
+- Dev toolchain: removed the unused `coveralls` and `semantic-release`
+  packages, replaced `npm-run-all` with `npm-run-all2`, and refreshed the rest.
+  `npm audit` is clean. Runtime dependencies are unchanged. The bundled
+  dashboard is rebuilt with the newer vue and vite.
+
 ## [2.9.2](https://github.com/VaclavObornik/mongodash/compare/v2.9.1...v2.9.2) (2026-08-20)
 
 Security patch ([#486](https://github.com/VaclavObornik/mongodash/pull/486)).
