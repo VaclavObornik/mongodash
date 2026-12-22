@@ -181,6 +181,8 @@ So each version must meet the partners that can break it, not every partner:
   with the newest Node and server. Only something newer can break them. 5.x
   also stands in for 4.9 to 4.17 at run time: they take the same paths in
   `mongoCompatibility.ts`.
+- **Node 22** runs once, with driver 8: it is the oldest Node line that driver
+  supports.
 - **The middle server (8)** runs with the two most used drivers. The drivers
   do not treat servers 7, 8 and 9 differently.
 - **Node and the server** never talk to each other directly, so their pairs
