@@ -362,13 +362,14 @@ export class ReactiveTaskPlanner {
             if (!acc.has(collectionName)) {
                 acc.set(collectionName, { 'ns.coll': collectionName, $or: [] });
             }
-            acc.get(collectionName)!.$or.push(prefixFilterKeys({ $expr: taskDef.filter || {} }, 'fullDocument'));
+            const { $expr: filter } = prefixFilterKeys({ $expr: taskDef.filter || {} }, 'fullDocument');
+            // An expression that needs a field fails the whole stream on an event without the document (delete, or update of a deleted document).
+            acc.get(collectionName)!.$or.push({ $expr: { $cond: [{ $eq: [{ $type: '$fullDocument' }, 'object'] }, filter, false] } });
             return acc;
         }, new Map<string, Document>());
 
-        // Delete events never carry `fullDocument`, so a positive filter like
-        // { $eq: ['$fullDocument.status', 'active'] } evaluates false and the
-        // delete is dropped server-side - breaking real-time cleanup. Let
+        // Delete events never carry `fullDocument`, so the filters above drop
+        // them server-side - breaking real-time cleanup. Let
         // deletes through, but only for collections that actually act on them:
         // when every task there uses cleanupPolicy.deleteWhen 'never', matching
         // deletes would just stream events that processDeletions discards.
