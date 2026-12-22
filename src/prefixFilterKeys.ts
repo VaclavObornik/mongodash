@@ -64,7 +64,7 @@ function prefixExpr(expr: any, prefix: string): any {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const newExpr: any = {};
         for (const key in expr) {
-            newExpr[key] = prefixExpr(expr[key], prefix);
+            newExpr[key] = key === '$literal' ? expr[key] : prefixExpr(expr[key], prefix);
         }
         return newExpr;
     } else if (typeof expr === 'string') {

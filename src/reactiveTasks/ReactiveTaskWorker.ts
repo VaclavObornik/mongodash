@@ -173,7 +173,7 @@ export class ReactiveTaskWorker {
                     // Optimistic Locking: Ensure watched values match what triggered the task
                     // We use the same projection logic as the planner to compare current DB state vs snapshot
                     const projectionExpr = compileWatchProjection(taskDef.watchProjection);
-                    queryConditions.push({ $expr: { $eq: [projectionExpr, taskRecord.lastObservedValues] } });
+                    queryConditions.push({ $expr: { $eq: [projectionExpr, { $literal: taskRecord.lastObservedValues }] } });
                 }
 
                 const query = (queryConditions.length > 1 ? { $and: queryConditions } : queryConditions[0]) as Filter<Document>;
