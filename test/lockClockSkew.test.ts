@@ -214,7 +214,7 @@ describe('locks and the clocks of the instances', () => {
         expect(expiresAt.getTime()).toBeGreaterThanOrEqual(startedAt + locks.withLock.ttlMs);
     });
 
-    it.each([Infinity, NaN, '1000'])('withLock with expireIn %p still runs the callback', async (expireIn) => {
+    it.each([Infinity, NaN, '1000', true])('withLock with expireIn %p still runs the callback', async (expireIn) => {
         const result = await instance.mongodash.withLock('key', async () => 'done', { expireIn: expireIn as number });
 
         expect(result).toBe('done');
