@@ -33,18 +33,12 @@ const RETRY_POLICY_OPTIONS: Record<KeyOfUnion<RetryPolicy>, true> = {
 const CLEANUP_POLICY_OPTIONS: Record<keyof CleanupPolicy, true> = { deleteWhen: true, keepFor: true };
 const DELETE_WHEN: Record<CleanupDeleteWhen, true> = { sourceDocumentDeleted: true, sourceDocumentDeletedOrNoLongerMatching: true, never: true };
 
-/** The name is part of update paths in the meta document, where these segments are invalid or have a special meaning. */
-const isUsableTaskName = (name: string): boolean =>
-    !name.startsWith('$') && !name.includes('\0') && name.split('.').every((segment) => segment !== '' && segment !== '$' && !segment.startsWith('$['));
-
 /** Refuses values that stop all the tasks, and reports those that only break this one. The values come from untyped code too. */
 export function validateTaskDefinition(taskDef: ReactiveTask<Document>, onMistake: OnMistake): void {
     const { task, collection, handler, debounce, executionHistoryLimit, cleanupPolicy, evolution } = taskDef;
 
-    if (task === undefined || task === null || !isUsableTaskName(String(task))) {
-        throw new Error(
-            `Reactive task: invalid 'task' name: ${JSON.stringify(task)}. It must be a non-empty string that does not start with '$' and has no empty part between dots.`,
-        );
+    if (typeof task !== 'string' || task.includes('\0')) {
+        throw new Error(`Reactive task: invalid 'task' name: ${inspect(task)}. It must be a string without null characters.`);
     }
 
     if (collection === '') {
