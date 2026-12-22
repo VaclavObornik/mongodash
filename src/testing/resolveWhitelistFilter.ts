@@ -1,5 +1,6 @@
 import { Collection, Document, Filter } from 'mongodb';
 import { ReactiveTaskRecord } from '../reactiveTasks';
+import { DocumentFilter } from '../reactiveTasks/ReactiveTaskTypes';
 
 /**
  * A single rule used by the testing utilities to scope checks to a set of
@@ -11,7 +12,7 @@ export interface WhitelistRule {
      * Filter to find relevant source documents. When omitted every document
      * in the collection is considered.
      */
-    filter?: Filter<Document>;
+    filter?: DocumentFilter<Document>;
     /**
      * Optional: restrict to a specific reactive task name.
      */
