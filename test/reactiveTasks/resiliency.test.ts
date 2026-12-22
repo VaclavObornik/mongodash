@@ -1,5 +1,5 @@
 import _debug from 'debug';
-import { Document, MongoError } from 'mongodb';
+import { Document } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { createReusableWaitableStub, getNewInstance, waitUntil } from '../testHelpers';
@@ -56,7 +56,6 @@ describe('Reactive Tasks - Resiliency Test', () => {
         expect(planner).toBeDefined();
 
         debug('Simulating Stream Error...');
-        // Emitting 'error' on the change stream
         // planner.changeStream is private, but we can access it via cast on ANY or if exposed
         // Or we can mock the `onStreamError` callback?
         // No, we want to see if the callback is triggered AND system recovers.
@@ -65,8 +64,8 @@ describe('Reactive Tasks - Resiliency Test', () => {
         const stream = (planner as any).changeStream;
         if (!stream) throw new Error('Change stream not found on planner');
 
-        // Emit error
-        stream.emit('error', new MongoError('Simulated Stream Failure'));
+        // Close it behind the planner's back
+        await stream.close();
 
         // 3. Verify Error Handling
         // The `onStreamError` callback should be called.

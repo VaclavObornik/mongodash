@@ -307,7 +307,6 @@ export class ReactiveTaskScheduler {
                         code: CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
                     });
                     this.metricsCollector?.recordStreamError();
-                    this.leaderElector?.forceLoseLeader();
                 },
                 onTaskPlanned: (tasksCollectionName, debounceMs) => {
                     const timer = setTimeout(() => {
