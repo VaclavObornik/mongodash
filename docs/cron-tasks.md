@@ -33,7 +33,7 @@ The promise is rejected when `taskId` is already used or when the interval is no
 
 -   **The interval counts from the end of a run.** A task with the interval `5m` that takes 2 minutes starts every 7 minutes. Use a [CRON expression](#valid-values-for-interval-argument) if you need fixed times.
 -   **The first run** of a new task comes after the first interval, not right after the registration.
--   **The time of the next run is stored in the database.** When you deploy a new interval, the task still waits for the time that is already stored. The new interval applies after that run. To apply it at once, run the task with [`scheduleCronTaskImmediately`](#schedulecrontaskimmediatelytaskid-promise).
+-   **The time of the next run is stored in the database.** When you deploy a new interval, the task still waits for the time that is already stored. The new interval applies after that run. To apply it at once, run the task with [`scheduleCronTaskImmediately`](#schedulecrontaskimmediately-taskid-promise).
 -   **Missed runs are not repeated one by one.** If no instance was running for a day, an overdue task runs once after the start.
 
 What you can rely on:
@@ -119,7 +119,7 @@ runCronTask('my-task-id');
 ## Do not use the runCronTask method inside a cron task
 
 **Do not use the runCronTask method inside a cron task.**
-Use non-blocking [`scheduleCronTaskImmediately`](#schedulecrontaskimmediatelytaskid-promise) instead.
+Use non-blocking [`scheduleCronTaskImmediately`](#schedulecrontaskimmediately-taskid-promise) instead.
 
 The called task needs a free worker, and by default there is only one: the one that runs the calling task. If the calling task waits for the called one, both wait forever, and no other cron task runs. A call before the first `await` of the task is rejected. Later calls are only reported to [`onError`](./error-handling.md#onerror), once per calling task. Version 3.0 rejects all of them.
 

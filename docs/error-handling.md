@@ -60,11 +60,13 @@ import {
 const onInfo: InitOptions['onInfo'] = (event) => {
     switch (event.code) {
         case CODE_CRON_TASK_FAILED:
+            metrics.increment('cron_tasks.failed', { task: event.taskId });
+            break;
         case CODE_REACTIVE_TASK_FAILED:
-            metrics.increment('tasks.failed', { task: event.taskId });
+            metrics.increment('reactive_tasks.failed');
             break;
         case CODE_REACTIVE_TASK_LOCK_LOST:
-            metrics.increment('tasks.lock_lost', { task: event.taskId });
+            metrics.increment('reactive_tasks.lock_lost');
             break;
     }
     logger.info(event);
@@ -72,6 +74,12 @@ const onInfo: InitOptions['onInfo'] = (event) => {
 
 await init({ uri: '...', onInfo });
 ```
+
+`taskId` is the name of the task in the events of cron tasks. In the events of
+reactive tasks it is the `_id` of the task record, a different value for every
+document, so do not use it as a metric label. The
+[Prometheus metrics](./reactive-tasks/monitoring.md) of reactive tasks have a
+label with the task name.
 
 ### Signature
 
