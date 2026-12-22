@@ -79,6 +79,7 @@ describe('Reactive Tasks - a stop during the start of the planner', () => {
         'the legacy migration of a collection': () => ({ target: repositories()[0], method: 'migrateLegacyScheduledFields' }),
         'the mark of a migrated collection': () => ({ target: globals, method: 'updateOne', matches: isMetaUpdate('legacyMigratedCollections') }),
         'the reset for a new handler version': () => ({ target: repositories()[0], method: 'resetTasksForUpgrade' }),
+        'the last reset for a new handler version': () => ({ target: repositories()[1], method: 'resetTasksForUpgrade' }),
         'the reset of the reconciliation marks': () => ({ target: globals, method: 'updateOne', matches: isMetaUpdate('"reconciliation.') }),
         'the store of the task config': () => ({ target: globals, method: 'updateOne', matches: isMetaUpdate('triggerConfig') }),
         'the planning of a scanned batch': () => ({
@@ -124,18 +125,83 @@ describe('Reactive Tasks - a stop during the start of the planner', () => {
         expect(errors).toEqual([]);
     });
 
-    it('stays quiet when the client is closed during the legacy migration', async () => {
-        const [repository] = repositories();
-        const step = holdAfter(repository, 'migrateLegacyScheduledFields');
-        sandbox.stub(repository, 'migrateLegacyScheduledFields').callsFake(step.fake as any);
+    describe('when the application closes the client after the stop', () => {
+        const interrupted = Object.assign(new Error('Operation interrupted because client was closed'), { name: 'MongoClientClosedError' });
 
-        const starting = instance.mongodash.startReactiveTasks();
-        await step.reached;
-        await instance.mongodash.stopReactiveTasks();
-        await instance.mongodash.getMongoClient().close();
-        step.release();
-        await starting;
+        it.each<[string, () => { target: any; method: string }]>([
+            ['the legacy migration', () => ({ target: repositories()[0], method: 'migrateLegacyScheduledFields' })],
+            ['the reset for a new handler version', () => ({ target: repositories()[0], method: 'resetTasksForUpgrade' })],
+            ['the check of the replica set', () => ({ target: Object.getPrototypeOf(instance.mongodash.getMongoClient().db()), method: 'command' })],
+        ])('stays quiet when that interrupts %s', async (_name, getStep) => {
+            const { target, method } = getStep();
+            const step = holdAfter(target, method);
+            sandbox.stub(target, method).callsFake(async function (this: unknown, ...args: any[]) {
+                await step.fake.apply(this, args);
+                throw interrupted;
+            });
 
-        expect(errors).toEqual([]);
+            const starting = instance.mongodash.startReactiveTasks();
+            await step.reached;
+            await instance.mongodash.stopReactiveTasks();
+            await instance.mongodash.getMongoClient().close();
+            step.release();
+
+            await expect(starting).resolves.toBeUndefined();
+            await scheduler.taskPlannerInstance?.waitForBackgroundWork();
+            expect(errors).toEqual([]);
+        });
+    });
+
+    describe('while the first index of a new task is created', () => {
+        const NEW_SOURCE = 'plannerStopNew';
+
+        async function holdIndexCreation() {
+            const tasks = instance.mongodash.getCollection(`${NEW_SOURCE}_tasks`);
+            const step = holdAfter(tasks, 'createIndex');
+            const createIndex = sandbox.stub(tasks, 'createIndex').callsFake(step.fake as any);
+            const registering = instance.mongodash.reactiveTask({ collection: NEW_SOURCE, task: 'newTask', handler: async () => undefined });
+            await step.reached;
+
+            const { repository } = scheduler.getRegistry().getEntry(NEW_SOURCE);
+            const { get } = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(repository), 'initPromise')!;
+            const startWaits = new Promise<void>((resolve) => {
+                Object.defineProperty(repository, 'initPromise', {
+                    get() {
+                        resolve();
+                        return get!.call(this);
+                    },
+                });
+            });
+            const starting = instance.mongodash.startReactiveTasks();
+            await startWaits;
+            return { tasks, step, createIndex, registering, starting };
+        }
+
+        it('creates no other index, and rejects nothing when the client is closed', async () => {
+            const { step, createIndex, registering, starting } = await holdIndexCreation();
+
+            await instance.mongodash.stopReactiveTasks();
+            await instance.mongodash.getMongoClient().close();
+            step.release();
+
+            await expect(starting).resolves.toBeUndefined();
+            await expect(registering).resolves.toBeUndefined();
+            expect(createIndex.callCount).toBe(1);
+            expect(errors).toEqual([]);
+        });
+
+        it('creates all indexes in the next start, also when it comes before the end of the old creation', async () => {
+            const { tasks, step, createIndex, registering, starting } = await holdIndexCreation();
+            await instance.mongodash.stopReactiveTasks();
+
+            await instance.mongodash.startReactiveTasks();
+
+            const names = (await tasks.indexes()).map(({ name }) => name);
+            expect(names).toEqual(expect.arrayContaining(['polling_idx', 'sourceDocId_1_task_1']));
+            step.release();
+            await Promise.all([starting, registering]);
+            expect(createIndex.callCount).toBe(3);
+            expect(errors).toEqual([]);
+        });
     });
 });

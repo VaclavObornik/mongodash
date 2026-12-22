@@ -413,10 +413,11 @@ export const CODE_REACTIVE_TASK_DEFER_IGNORED = 'reactiveTaskDeferIgnored';
  * Detects the driver's client-already-closed error without referencing the
  * MongoClientClosedError class: it does not exist on driver <6.6, where an
  * `instanceof undefined` check would itself throw. Driver 4.x-5.x surface the
- * same condition as a MongoError with a "Topology is closed" message.
+ * same condition as a MongoError with a "Topology is closed" message, or as a
+ * MongoNotConnectedError when the operation begins after the close.
  */
 export function isClientClosedError(error: unknown): boolean {
-    return error instanceof Error && (error.name === 'MongoClientClosedError' || /topology is closed/i.test(error.message));
+    return error instanceof Error && (['MongoClientClosedError', 'MongoNotConnectedError'].includes(error.name) || /topology is closed/i.test(error.message));
 }
 
 export const CODE_REACTIVE_TASK_PLANNER_STARTED = 'reactiveTaskPlannerStarted';

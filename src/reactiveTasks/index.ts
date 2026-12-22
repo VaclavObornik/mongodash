@@ -432,6 +432,7 @@ export class ReactiveTaskScheduler {
 
     private async shutDown(run: SchedulerRun): Promise<void> {
         debug(`[Scheduler ${this.instanceId}] Stopping...`);
+        this.registry.getAllEntries().forEach(({ repository }) => repository.stopIndexCreation());
 
         const workersDone = Promise.all([
             this.stopPromise, // still pending when this run was started during the previous stop
