@@ -20,7 +20,10 @@ describe('reactiveTasks - completion inside a transaction', () => {
     const invoices = () => instance.mongodash.getCollection<any>('invoices').find({ orderId: 'order' }).toArray();
     const record = () => instance.mongodash.getCollection<any>('orders_tasks').findOne({ sourceDocId: 'order' });
 
-    const startTask = async (inTransaction: (session: ClientSession, complete: () => Promise<void>) => Promise<void>) => {
+    const startTask = async (
+        inTransaction: (session: ClientSession, complete: () => Promise<void>) => Promise<void>,
+        beforeTransaction: () => Promise<unknown> = async () => {},
+    ) => {
         let runs = 0;
         await instance.mongodash.reactiveTask({
             task: 'invoice',
@@ -30,6 +33,7 @@ describe('reactiveTasks - completion inside a transaction', () => {
             handler: async ({ docId, markCompleted }) => {
                 runs += 1;
                 await instance.mongodash.withTransaction(async (session) => {
+                    await beforeTransaction();
                     await instance.mongodash.getCollection<any>('invoices').insertOne({ orderId: docId, run: runs }, { session });
                     await inTransaction(session, () => markCompleted({ session }));
                 });
@@ -58,6 +62,31 @@ describe('reactiveTasks - completion inside a transaction', () => {
         expect(attempts).toBe(2);
         expect(getRuns()).toBe(1);
         expect(await invoices()).toHaveLength(1);
+    });
+
+    it('does not commit a repeated transaction when another worker has taken the task meanwhile', async () => {
+        const { MongoError } = require('mongodb');
+        let attempts = 0;
+        await startTask(
+            async (_session, complete) => {
+                attempts += 1;
+                await complete();
+                if (attempts === 1) {
+                    const error = new MongoError('write conflict');
+                    error.addErrorLabel('TransientTransactionError');
+                    throw error;
+                }
+            },
+            async () => {
+                if (attempts === 1) {
+                    await instance.mongodash.getCollection<any>('orders_tasks').updateOne({ sourceDocId: 'order' }, { $set: { startedAt: new Date(0) } });
+                }
+            },
+        );
+
+        await waitUntil(async () => (await record())?.status === 'completed', { message: 'the next run completed the task' });
+
+        expect(await invoices()).toEqual([expect.objectContaining({ run: 2 })]);
     });
 
     it('allows more calls in one transaction', async () => {
