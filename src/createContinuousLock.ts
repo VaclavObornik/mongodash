@@ -39,6 +39,10 @@ export function createContinuousLock<DocumentType extends { _id: string | Object
     let lastProlongPromise: Promise<unknown> = Promise.resolve(); // all errors have to be suppressed
 
     const casEnabled = options?.expectedInitialValue !== undefined;
+    if (casEnabled && options?.ttlIndexed) {
+        // The server computes the value of a ttlIndexed lock, so there would be nothing to compare the next renewal with.
+        throw new Error('expectedInitialValue cannot be used with ttlIndexed.');
+    }
     let expectedValue: unknown = options?.expectedInitialValue;
     let lockLostNotified = false;
 
