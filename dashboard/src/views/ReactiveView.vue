@@ -175,18 +175,18 @@ function getStatusCount(status: string) {
 
     <!-- Table -->
     <div class="table-responsive">
-      <table>
+      <table class="list-table">
         <thead>
           <tr>
-            <th v-if="!filters.task" style="width: 100px; min-width: 90px;">Task Name</th>
-            <th style="width: 120px; min-width: 100px;">
+            <th v-if="!filters.task" style="width: 15%;">Task Name</th>
+            <th style="width: 18%;">
               Source Doc ID
               <div style="margin-top: 4px" class="filter-input-wrapper">
                  <input type="text" v-model="filters.sourceDocId" @input="applyFiltersSoon" placeholder="Search ID..." class="filter-input">
                  <button v-if="filters.sourceDocId" class="filter-clear-btn" @click="filters.sourceDocId = ''; applyFilters()" title="Clear">&times;</button>
               </div>
             </th>
-            <th style="width: 200px">
+            <th style="width: 15%;">
                Status
                <div style="margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px;">
                   <button
@@ -200,8 +200,8 @@ function getStatusCount(status: string) {
                   >{{ status }} <span style="opacity:0.8; font-size: 0.9em; margin-left: 2px;">{{ getStatusCount(status) }}</span></button>
                </div>
             </th>
-            <th style="width: 130px;">Next Run</th>
-            <th style="width: 220px">
+            <th style="width: 14%;">Next Run</th>
+            <th>
               Last Run Status
               <div style="margin-top: 4px; display: flex; flex-direction: column; gap: 6px;">
                  <div class="filter-input-wrapper">
@@ -211,8 +211,7 @@ function getStatusCount(status: string) {
                  <button type="button" class="status-badge filter-toggle status-warning" :aria-pressed="filters.hasError" @click="toggleHasError">has error ({{ stats.errorCount }})</button>
               </div>
             </th>
-            <th style="width: 60px; text-align: center;">Attempts</th>
-            <th class="actions-cell" style="text-align: left; width: 100px;">
+            <th class="actions-cell" style="width: 110px;">
                Actions
                <div style="margin-top: 4px; display: flex; justify-content: flex-start;">
                  <button class="btn btn-danger btn-action" @click="openRetryModal">
@@ -224,7 +223,7 @@ function getStatusCount(status: string) {
         </thead>
         <tbody>
           <tr v-if="items.length === 0">
-            <td :colspan="filters.task ? 6 : 7" style="text-align: center; color: var(--text-secondary);">{{ loading ? 'Loading…' : loadError ? 'No data' : 'No tasks found' }}</td>
+            <td :colspan="filters.task ? 5 : 6" style="text-align: center; color: var(--text-secondary);">{{ loading ? 'Loading…' : loadError ? 'No data' : 'No tasks found' }}</td>
           </tr>
           <tr v-for="item in items" :key="String(item._id)" class="clickable" @click="openFromRow($event, String(item._id))">
             <td v-if="!filters.task" style="overflow-wrap: break-word;">
@@ -237,6 +236,7 @@ function getStatusCount(status: string) {
             </td>
             <td>
               <TaskStatus :status="item.status" />
+              <div class="attempts">{{ item.attempts }} {{ item.attempts === 1 ? 'attempt' : 'attempts' }}</div>
             </td>
             <td>
               <div style="font-size:12px">
@@ -252,11 +252,11 @@ function getStatusCount(status: string) {
                 <div v-if="item.lastError" class="error-text" :title="String(item.lastError)">
                   Error {{ item.lastFinalizedAt ? 'at ' + formatDateTime(item.lastFinalizedAt) : '' }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small>
                   <div v-if="item.lastFinalizedAt" class="text-secondary"><LiveTimeAgo :date="item.lastFinalizedAt" /></div>
-                  <div>{{ item.lastError }}</div>
+                  <div class="error-message">{{ item.lastError }}</div>
                 </div>
                 <div v-if="item.lastSuccess">
-                  <span style="white-space: nowrap;">Last success: {{ formatDateTime(item.lastSuccess.at) }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small></span>
-                  <div class="text-secondary" style="display: flex; justify-content: space-between;"><LiveTimeAgo :date="item.lastSuccess.at" /><span class="text-xs" title="Duration">{{ item.lastSuccess.durationMs }}ms</span></div>
+                  <span>Last success: {{ formatDateTime(item.lastSuccess.at) }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small></span>
+                  <div class="text-secondary" style="display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 8px;"><LiveTimeAgo :date="item.lastSuccess.at" /><span class="text-xs" title="Duration">{{ item.lastSuccess.durationMs }}ms</span></div>
                 </div>
                 <div v-else-if="item.lastError" class="text-secondary">
                   No success yet
@@ -266,7 +266,6 @@ function getStatusCount(status: string) {
                 </div>
               </div>
             </td>
-            <td>{{ item.attempts }}</td>
             <td class="actions-cell">
               <button class="btn btn-secondary btn-action" style="white-space: nowrap;" @click="retrySingle(item.task, String(item._id))" :disabled="isStale">Retry now</button>
             </td>
@@ -388,6 +387,12 @@ function getStatusCount(status: string) {
 .table-responsive {
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
+}
+
+.attempts {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
 }
 
 .btn-action {

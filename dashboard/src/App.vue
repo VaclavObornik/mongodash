@@ -273,14 +273,15 @@ body {
 }
 
 .sidebar {
-  width: 260px;
-  min-width: 260px;
+  box-sizing: border-box;
+  width: 240px;
+  min-width: 240px;
   position: sticky;
   top: 20px;
   background: var(--card-bg);
   border: 1px solid var(--border-color);
   border-radius: 12px;
-  padding: 20px;
+  padding: 16px;
   box-shadow: 0 1px 3px rgba(0,0,0,0.05);
   max-height: calc(100vh - 40px);
   overflow-y: auto;
@@ -703,10 +704,34 @@ td code {
 
 tr:last-child td { border-bottom: none; }
 
+/* Fits without scrolling from a window of 1024 px. In a smaller one it scrolls under the sticky actions. */
+.list-table {
+  table-layout: fixed;
+  min-width: 680px;
+}
+
+.list-table th,
+.list-table td {
+  box-sizing: border-box;
+  padding: 12px 8px;
+  overflow-wrap: break-word;
+}
+
+.list-table th:first-child,
+.list-table td:first-child { padding-left: 16px; }
+
 .clickable { cursor: pointer; }
 
 .detail-link {
   color: inherit;
+  overflow-wrap: anywhere;
+}
+
+.error-message {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
   overflow-wrap: anywhere;
 }
 
