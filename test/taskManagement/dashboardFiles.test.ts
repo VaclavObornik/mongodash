@@ -13,6 +13,7 @@ describe('dashboard files', () => {
     let directory: string;
     let dashboardPath: string | undefined;
     let serveDashboard: Instance['mongodash']['serveDashboard'];
+    let appHeaders: Record<string, string>;
     let onError: jest.Mock;
 
     beforeAll(async () => {
@@ -20,6 +21,7 @@ describe('dashboard files', () => {
         instance.setOnError((error) => onError(error));
         await instance.initInstance({ runCronTasks: false, onInfo: () => undefined });
         server = createServer(async (req, res) => {
+            for (const [name, value] of Object.entries(appHeaders)) res.setHeader(name, value);
             if (!(await serveDashboard(req, res, { dashboardPath }))) {
                 res.statusCode = 404;
                 res.end('not handled');
@@ -31,6 +33,7 @@ describe('dashboard files', () => {
 
     beforeEach(() => {
         onError = jest.fn();
+        appHeaders = {};
         serveDashboard = instance.mongodash.serveDashboard;
         directory = fs.mkdtempSync(path.join(os.tmpdir(), 'mongodash-files-'));
         dashboardPath = path.join(directory, 'dashboard');
@@ -90,6 +93,55 @@ describe('dashboard files', () => {
         const responses = await Promise.all(Array.from({ length: 30 }, () => send(target)));
         expect(responses.map(({ status }) => status)).toEqual(responses.map(() => 404));
         expect(Date.now() - startedAt).toBeLessThan(3000);
+    });
+
+    describe('response headers', () => {
+        const dashboardHeaders = async (target: string, method?: string) => {
+            const { headers } = await send(target, method);
+            return ['content-type', 'cache-control', 'x-content-type-options'].map((name) => headers[name]);
+        };
+
+        it.each([
+            ['/dashboard', 'text/html', 'no-cache'],
+            ['/dashboard/favicon.ico', 'image/x-icon', 'no-cache'],
+            ['/dashboard/api/info', 'application/json', 'no-store'],
+            ['/dashboard/api/reactive/list?task=nope', 'application/json', 'no-store'],
+        ])('protect %s', async (target, type, cacheControl) => {
+            const expected = [type, cacheControl, 'nosniff'];
+            expect(await dashboardHeaders(target)).toEqual(expected);
+            expect(await dashboardHeaders(target, 'HEAD')).toEqual(expected);
+        });
+
+        it('protect a refused command', async () => {
+            expect(await dashboardHeaders('/dashboard/api/cron/trigger', 'POST')).toEqual(['application/json', 'no-store', 'nosniff']);
+        });
+
+        it('keep the file caching of the application, but never cache the API', async () => {
+            appHeaders = { 'Cache-Control': 'private, max-age=60' };
+            expect(await dashboardHeaders('/dashboard')).toEqual(['text/html', 'private, max-age=60', 'nosniff']);
+            expect(await dashboardHeaders('/dashboard/api/info')).toEqual(['application/json', 'no-store', 'nosniff']);
+        });
+
+        it('leave framing to the application', async () => {
+            expect((await send('/dashboard')).headers).not.toHaveProperty('x-frame-options');
+            appHeaders = { 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "frame-ancestors 'none'" };
+            expect((await send('/dashboard')).headers).toMatchObject({ 'x-frame-options': 'DENY', 'content-security-policy': "frame-ancestors 'none'" });
+        });
+
+        it('are not added to a request left to the application', async () => {
+            expect(await dashboardHeaders('/dashboard/missing.png')).toEqual([undefined, undefined, undefined]);
+        });
+    });
+
+    it.each([
+        ['/dashboard', 200],
+        ['/dashboard/favicon.ico', 200],
+        ['/dashboard/api/info', 200],
+        ['/dashboard/api/reactive/list?task=nope', 400],
+        ['/dashboard/missing.png', 404],
+    ])('answers HEAD %s like GET, without a body', async (target, status) => {
+        expect(await send(target)).toMatchObject({ status });
+        expect(await send(target, 'HEAD')).toMatchObject({ status, body: '' });
     });
 
     describe('that are missing', () => {

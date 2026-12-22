@@ -134,6 +134,22 @@ app.use('/dashboard', helmet({ contentSecurityPolicy: { directives: { scriptSrc:
 
 If you cannot use `'unsafe-inline'`, allow the script by its hash (`'sha256-...'`). The browser console shows the hash when it blocks the script. The hash changes with new versions of mongodash.
 
+### Framing and Other Headers
+
+A page on another site can show the dashboard in an invisible `<iframe>` and make your logged-in user click a button in it, for example **Retry All** (clickjacking). The [rules for requests from other sites](#requests-from-other-sites) do not stop this, because the click happens in the dashboard itself. mongodash does not set a protection for you, so set one in your application, before you call `serveDashboard`. If you use helmet with its defaults, you already have it.
+
+```typescript
+// Only pages on the same origin can embed the dashboard
+res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
+
+// Also your admin page on another origin can embed it
+res.setHeader('Content-Security-Policy', "frame-ancestors 'self' https://admin.example.com");
+```
+
+If you already send a policy, add `frame-ancestors` to it.
+
+Every response has `X-Content-Type-Options: nosniff`. API responses have `Cache-Control: no-store`. Files have `Cache-Control: no-cache`, unless your application sets another value.
+
 ### API Errors
 
 When a request is not valid, the dashboard API answers with a `4xx` status and a message that says what is wrong. For any other error it answers `500` with the message `Internal server error`. The original error goes to your [`onError`](./error-handling.md#onerror) handler.
@@ -187,7 +203,7 @@ The dashboard retries reactive tasks with `POST <mount path>/api/reactive/retry`
 | `sourceDocId` | of this source document |
 | `_id` | with this task record id, or one of a list of ids |
 
-A task must match all the fields you send.
+A task must match all the fields you send. The list also accepts `limit` (50 by default, at most 500) and `skip`.
 
 A request without any filter gets a `400`, so that a mistake does not run everything again. To retry every reactive task, including the completed ones, say so:
 

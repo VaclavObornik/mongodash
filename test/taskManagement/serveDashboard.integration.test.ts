@@ -30,6 +30,7 @@ describe('serveDashboard Integration', () => {
             setHeader: () => {
                 headerSet = true;
             },
+            hasHeader: () => false,
             end: () => {
                 bodyEnded = true;
             },
@@ -50,6 +51,7 @@ describe('serveDashboard Integration', () => {
         let resData = '';
         const res = {
             setHeader: () => {},
+            hasHeader: () => false,
             end: (data: string) => {
                 resData = data;
             },
@@ -68,6 +70,7 @@ describe('serveDashboard Integration', () => {
             },
             res: {
                 setHeader: () => {},
+                hasHeader: () => false,
                 end: () => {},
             },
         } as any;
@@ -94,6 +97,7 @@ describe('serveDashboard Integration', () => {
 
         const res = {
             setHeader: () => {},
+            hasHeader: () => false,
             write: (chunk: Buffer | string) => {
                 resContent += chunk.toString();
             },
