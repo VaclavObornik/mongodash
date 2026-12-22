@@ -6,6 +6,8 @@ import * as path from 'path';
 import * as ts from 'typescript';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
 
+const SHIPPED_PAGE = '<html><title>Mongodash Task Management</title></html>';
+
 describe('dashboard files', () => {
     let instance: Instance;
     let server: Server;
@@ -188,24 +190,58 @@ describe('dashboard files', () => {
             expect(onError.mock.calls[0][0].message).toContain(`found no dashboard files in "${dashboardPath}"`);
             expect(onError.mock.calls[0][0].message).toContain('"dashboardPath" option');
         });
+    });
 
-        it('are reported from an ES module bundle, where __dirname is not defined', async () => {
+    describe('without the dashboardPath option', () => {
+        const load = (directoryName: string | undefined): Instance['mongodash']['serveDashboard'] => {
             const file = path.resolve(__dirname, '../../src/task-management/serveDashboard.ts');
             const { outputText } = ts.transpileModule(fs.readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS } });
-            const bundled = { exports: {} as Record<string, any> };
+            const loaded = { exports: {} as Record<string, any> };
             const requireFromSource = (id: string) => require(id.startsWith('.') ? path.resolve(path.dirname(file), id) : id);
-            new Function('module', 'exports', 'require', outputText)(bundled, bundled.exports, requireFromSource);
-            serveDashboard = bundled.exports.serveDashboard;
+            const globals = { module: loaded, exports: loaded.exports, require: requireFromSource, ...(directoryName && { __dirname: directoryName }) };
+            new Function(...Object.keys(globals), outputText)(...Object.values(globals));
+            return loaded.exports.serveDashboard;
+        };
 
-            const servedPath = dashboardPath;
+        const write = (file: string, content: string) => {
+            fs.mkdirSync(path.dirname(path.join(directory, file)), { recursive: true });
+            fs.writeFileSync(path.join(directory, file), content);
+        };
+
+        beforeEach(() => {
             dashboardPath = undefined;
-            expect(await pageStatuses()).toEqual([404, 404]);
+        });
+
+        it.each([
+            ['the installed package', 'dist/lib/task-management', 'dist/dashboard'],
+            ['the source code', 'src/task-management', 'dist/dashboard'],
+            ['a bundle with the files copied to the default place', 'app/out/server', 'app/dashboard'],
+        ])('serves the shipped files from %s', async (_name, codeDirectory, filesDirectory) => {
+            fs.rmSync(path.join(directory, 'dashboard'), { recursive: true });
+            write(`${filesDirectory}/index.html`, SHIPPED_PAGE);
+            write(`${filesDirectory}/favicon.ico`, 'shipped icon');
+            serveDashboard = load(path.join(directory, codeDirectory));
+
+            expect(await send('/dashboard')).toMatchObject({ status: 200, body: SHIPPED_PAGE });
+            expect(await send('/dashboard/favicon.ico')).toMatchObject({ status: 200, body: 'shipped icon' });
+            expect(onError).not.toHaveBeenCalled();
+        });
+
+        it.each([
+            ['its own directory at the default place', 'app/out/server', 'app/dashboard'],
+            ['its own build at the other default place', 'app/out/server', 'app/dist/dashboard'],
+            ['no __dirname (ES module)', undefined, 'app/dashboard'],
+        ])('serves no files of a bundled application with %s', async (_name, codeDirectory, filesDirectory) => {
+            write(`${filesDirectory}/index.html`, '<html><title>My admin</title></html>');
+            write(`${filesDirectory}/settings.json`, '{"apiKey":"fake"}');
+            serveDashboard = load(codeDirectory && path.join(directory, codeDirectory));
+
+            expect(await send('/dashboard/settings.json')).toMatchObject({ status: 404, body: 'not handled' });
+            expect(await send('/dashboard')).toMatchObject({ status: 404, body: 'not handled' });
+            expect(await send('/dashboard/')).toMatchObject({ status: 404, body: 'not handled' });
             expect((await send('/dashboard/api/info')).status).toBe(200);
             expect(onError).toHaveBeenCalledTimes(1);
-            expect(onError.mock.calls[0][0].message).toContain('found no dashboard files, so');
-
-            dashboardPath = servedPath;
-            expect((await send('/dashboard')).body).toBe('<html>UI</html>');
+            expect(onError.mock.calls[0][0].message).toContain('found no dashboard files, so it answers only API requests');
         });
     });
 });

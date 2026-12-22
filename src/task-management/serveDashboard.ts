@@ -88,7 +88,7 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
     }
 
     if (method === 'GET') {
-        const dashboardPath = options.dashboardPath || getDefaultDashboardPath();
+        const dashboardPath = options.dashboardPath || (await getDefaultDashboardPath());
         const file = dashboardPath && (await findDashboardFile(path.resolve(dashboardPath), pathname));
         if (file) return pipeFile(res, file);
         if (isPage(pathname)) reportMissingFiles(dashboardPath);
@@ -308,14 +308,28 @@ function pipeFile(res: ServerResponse, filePath: string): boolean {
     return true;
 }
 
+const PAGE_TITLE = '<title>Mongodash Task Management</title>';
+
+const isShippedDashboard = (directory: string): Promise<boolean> =>
+    fs.promises.readFile(path.join(directory, 'index.html'), 'utf8').then(
+        (page) => page.includes(PAGE_TITLE),
+        () => false,
+    );
+
 let cachedDashboardPath: string | undefined;
 
-function getDefaultDashboardPath(): string | undefined {
+/** In a bundle, `__dirname` is the directory of the bundle, so the same relative path can lead to files of the application. */
+async function getDefaultDashboardPath(): Promise<string | undefined> {
     // An ES module bundle has no `__dirname`.
-    if (!cachedDashboardPath && typeof __dirname !== 'undefined') {
-        // From `src/task-management`. From `dist/lib/task-management`, the files are in `../../dashboard`.
-        const devPath = path.resolve(__dirname, '../../dist/dashboard');
-        cachedDashboardPath = fs.existsSync(devPath) ? devPath : path.resolve(__dirname, '../../dashboard');
+    if (cachedDashboardPath || typeof __dirname === 'undefined') return cachedDashboardPath;
+
+    // The first is for `src/task-management`, the second for `dist/lib/task-management`.
+    for (const relativePath of ['../../dist/dashboard', '../../dashboard']) {
+        const directory = path.resolve(__dirname, relativePath);
+        if (await isShippedDashboard(directory)) {
+            cachedDashboardPath = directory;
+            break;
+        }
     }
     return cachedDashboardPath;
 }
