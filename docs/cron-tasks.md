@@ -5,12 +5,9 @@
 Usable even in scalable (multi-instance) applications thanks to task registration in MongoDB.
 Mongodash will ensure each task is processed by only one instance at a time.
 
-You can see a short history of recent task runs here or even [manually trigger a task](#manual-task-run) if you need to!
+The tasks are stored in the collection `cronTasks`. This name is fixed. You can see a short history of recent runs there, or even [manually trigger a task](#manual-task-run) if you need to!
 
 Also, check out the **[Dashboard](./dashboard.md)** for a visual interface to manage your tasks.
-```
-cronTasks
-```
 
 ## cronTask(taskId, interval, taskFunction) => Promise
 
@@ -30,6 +27,21 @@ cronTask('my-task-id', '5m 20s', async () => {
 
 That's it! Now the task will run every 5 minutes and 20 seconds!
 
+## When a task runs
+
+-   **The interval counts from the end of a run.** A task with the interval `5m` that takes 2 minutes starts every 7 minutes. Use a [CRON expression](#valid-values-for-interval-argument) if you need fixed times.
+-   **The first run** of a new task comes after the first interval, not right after the registration.
+-   **The time of the next run is stored in the database.** When you deploy a new interval, the task still waits for the time that is already stored. The new interval applies after that run. To apply it at once, run the task with [`scheduleCronTaskImmediately`](#schedulecrontaskimmediatelytaskid--promise).
+-   **Missed runs are not repeated one by one.** If no instance was running for a day, an overdue task runs once after the start.
+
+What you can rely on:
+
+| Situation | What happens |
+| :--- | :--- |
+| The task throws | It is not repeated. The next run comes at the usual time. The error goes to [`onError`](./error-handling.md#onerror). |
+| The process dies during a run | The run is repeated from the start when the lock of the task expires, 5 minutes later at most. So the task must be safe to run again. |
+| The process dies during a manual run | The manual run is lost. The next run comes at the scheduled time. |
+
 ## First task registration also starts the internal loop
 
 First task registration also starts the internal loop watching for a task to run.
@@ -39,7 +51,7 @@ This can be prevented by calling [`stopCronTasks()`](#stopcrontasks--void) or pa
 
 The interval can be specified in several formats:
 
-*   **Duration string**: supported by [parse-duration](https://www.npmjs.com/package/parse-duration)
+*   **Duration string**: supported by [@sapphire/duration](https://www.npmjs.com/package/@sapphire/duration)
     ```typescript
     "5m 20s"
     ```
@@ -83,7 +95,7 @@ import { scheduleCronTaskImmediately } from 'mongodash';
 scheduleCronTaskImmediately('my-task-id');
 ```
 
-The promise is rejected when `taskId` is not a string or when no such task is registered.
+The promise is rejected when `taskId` is not a string or when the database has no task with this id.
 
 ## runCronTask(taskId) => Promise
 
@@ -92,6 +104,8 @@ runCronTask(taskId) => Promise
 ```
 
 Run a task and return a promise. The promise is resolved as soon as the task is done. The main purpose of the function is to easily test the tasks in automated tests.
+
+The promise is rejected when the task throws, when the task is not registered in this process, or when it is running right now. The error of the task goes only to the promise, not to `onError`.
 
 If [`stopCronTasks()`](#stopcrontasks--void) is called before the task has started, the promise stays pending until `startCronTasks()` or another `runCronTask()` call starts the processing again.
 
@@ -112,6 +126,8 @@ stopCronTasks() => void
 ```
 
 Stop triggering registered tasks. Useful for automated tests, where is usually not desired to run tasks in the background. Calling stopCronTasks function before the first cronTask registration will prevent running any task. It also works while `init()` is still running, but a call made before `init()` has no effect.
+
+**It does not wait for anything.** It returns at once, and a task that is running at that moment continues to its end. If you close the database connection right after the call, such a task fails. For a clean shutdown, wait for your running tasks yourself before you close the connection.
 
 ```typescript
 import { stopCronTasks } from 'mongodash'; 
@@ -134,19 +150,26 @@ startCronTasks();
 ## Initialization options (optional)
 
 ```typescript
-import mongodash from 'mongodash';
+import { init } from 'mongodash';
 
-mongodash.init({
+await init({
     // database connection
-    uri: 'mongodb://mongodb0.example.com:27017',
+    uri: 'mongodb://mongodb0.example.com:27017/myDatabase',
 
     // true by default
     runCronTasks: false,
 
     // Maximum number of cron tasks this instance executes in parallel.
     // Default 1 (serial). See the "Parallel execution within one instance"
-    // section earlier on this page.
+    // section below.
     cronTaskConcurrency: 5,
+
+    // Run only some of the registered tasks on this instance.
+    // runCronTask() ignores this filter.
+    cronTaskFilter: ({ taskId }) => taskId !== 'nightly-report',
+
+    // Wraps every run, for example to set a correlation id
+    cronTaskCaller: (task) => task(),
 
     // valid only if CRON expressions used
     // see https://www.npmjs.com/package/cron-parser for valid options
@@ -173,7 +196,7 @@ Need to manually trigger a task outside the application? Mongodash Cron tasks al
 ### Distributed Locking
 The system handles concurrency by locking tasks in MongoDB.
 - **Default Lock Duration**: 5 minutes.
-- **Auto-Renewal**: For long-running tasks, the lock is automatically refreshed every 15 seconds to prevent other instances from picking up the task while it's still running.
+- **Auto-Renewal**: For long-running tasks, the lock is automatically refreshed every minute to prevent other instances from picking up the task while it's still running.
 
 ### Execution History
 The system maintains a brief execution history in the database:
@@ -187,16 +210,17 @@ independent cron tasks and a single long-running one would block the
 others, opt in to parallel execution:
 
 ```typescript
-await mongodash.init({
+await init({
     // ...
     cronTaskConcurrency: 5, // up to 5 cron tasks in flight on this instance
 });
 ```
 
-- A single task can **never** run twice in parallel, regardless of the
-  value. The per-task `lockedTill` lock guarantees that even within one
-  instance — and across instances — only one execution of a given
-  `taskId` is in flight at a time.
+- A single task does **not** run twice in parallel, regardless of the
+  value. The per-task `lockedTill` lock takes care of that within one
+  instance and across instances. The only exception is an instance that
+  cannot renew the lock for 5 minutes, for example because it lost the
+  database. Another instance can then start the task again.
 - `cronTaskConcurrency: 1` (the default) keeps the historical single-loop
   behaviour.
 - Raising the value only affects *different* tasks running at the same
@@ -210,15 +234,16 @@ parsing strings.
 
 | Code constant | When it fires | Payload |
 | :--- | :--- | :--- |
-| `CODE_CRON_TASK_STARTED` | Handler is about to be invoked. Also fired once during `init` to announce that cron processing has begun. | `{ taskId, code }` |
+| `CODE_CRON_TASK_STARTED` | Handler is about to be invoked. Also fired once during `init`, without `taskId`, to announce that cron processing has begun. | `{ taskId, code }` |
 | `CODE_CRON_TASK_FINISHED` | Handler returned without throwing. | `{ taskId, code, duration }` |
-| `CODE_CRON_TASK_FAILED` | Handler threw. The same error is also passed to `onError`. | `{ taskId, code, reason, duration }` |
+| `CODE_CRON_TASK_FAILED` | Handler threw. The same error is also passed to `onError`, or to the caller of `runCronTask()`. | `{ taskId, code, reason, duration }` |
 | `CODE_CRON_TASK_SCHEDULED` | The task has been scheduled for its next run. | `{ taskId, code, nextRunDate }` |
 
 ```typescript
-import { CODE_CRON_TASK_FAILED } from 'mongodash';
+import { init, CODE_CRON_TASK_FAILED } from 'mongodash';
 
-await mongodash.init({
+await init({
+    uri: '...',
     onInfo: (event) => {
         if (event.code === CODE_CRON_TASK_FAILED) {
             metrics.increment('cron.failed', { task: event.taskId });
@@ -260,8 +285,7 @@ user. The [dashboard](./dashboard.md) does this, so its search is plain text.
 
 ### getRegisteredCronTaskIds() => string[]
 
-Returns the IDs of tasks registered *on this instance* (useful when
-`runCronTasks: false` on some instances).
+Returns the IDs of tasks registered *on this instance*.
 
 ## Testing
 
@@ -282,8 +306,7 @@ it('processes pending invoices', async () => {
 
 `runCronTask(taskId)` enqueues the task and awaits its completion. It
 throws if called from inside another running cron task — use
-`scheduleCronTaskImmediately` / `triggerCronTask` for the "fire and
-forget" case.
+`scheduleCronTaskImmediately` for the "fire and forget" case.
 
 ### Disable the scheduler in tests
 
@@ -292,7 +315,7 @@ Two options:
 
 ```typescript
 // Option A: never auto-start. Tests trigger everything explicitly.
-await mongodash.init({ ..., runCronTasks: false });
+await init({ uri, runCronTasks: false });
 
 // Option B: stop after init. Useful for tests that register tasks and
 // then inspect state without running them.
@@ -303,6 +326,6 @@ startCronTasks(); // if a test needs it back
 ```
 
 Called before the first `cronTask()` registration, `stopCronTasks()`
-also prevents any task from starting later in the process.
+also prevents tasks from starting until you call `startCronTasks()`.
 
 See [**Testing overview**](./testing.md) for cross-subsystem test helpers.
