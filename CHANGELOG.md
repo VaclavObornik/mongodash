@@ -1,3 +1,21 @@
+## [2.10.7](https://github.com/VaclavObornik/mongodash/compare/v2.10.6...v2.10.7) (2026-12-22)
+
+Retry filter fixes ([#528](https://github.com/VaclavObornik/mongodash/pull/528)).
+
+- **Retrying, listing or counting by a source document id of `0`, `false` or
+  `''` ignored the id and selected every task.**
+- **A retry now refuses a blank filter value (`''` or `null`) instead of
+  ignoring it**, because ignoring it could retry more tasks than you asked for.
+  `retryReactiveTasks` throws an error with `statusCode` 400 in that case. If
+  your code forwards empty form fields to a retry, leave those fields out.
+  Listing and counting still treat a blank value as "no filter".
+- **The dashboard retry request refuses fields it does not know** (`400`), such
+  as a misspelled filter or `sourceDocFilter`, instead of ignoring them.
+- A task name listed twice in `retryReactiveTasks` is retried and counted once.
+- "Retry now" in the dashboard shows why a retry failed.
+- Docs: corrected the examples for sorting and for filtering by several source
+  ids.
+
 ## [2.10.6](https://github.com/VaclavObornik/mongodash/compare/v2.10.5...v2.10.6) (2026-12-22)
 
 Start and stop fixes for reactive and cron tasks ([#527](https://github.com/VaclavObornik/mongodash/pull/527)).
