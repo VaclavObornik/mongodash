@@ -2,6 +2,7 @@
     "include": [
         { "node-version": "26", "mongodb-version": "9", "mongodb-driver-version": "8.x" },
         { "node-version": "24", "mongodb-version": "7", "mongodb-driver-version": "8.x" },
+        { "node-version": "22", "mongodb-version": "8", "mongodb-driver-version": "8.x" },
         { "node-version": "26", "mongodb-version": "9", "mongodb-driver-version": "7.x" },
         { "node-version": "24", "mongodb-version": "8", "mongodb-driver-version": "7.x" },
         { "node-version": "20", "mongodb-version": "7", "mongodb-driver-version": "7.x" },
