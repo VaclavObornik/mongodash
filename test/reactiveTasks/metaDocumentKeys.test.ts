@@ -246,9 +246,7 @@ describe('Reactive tasks - names with special characters in the meta document', 
         });
     });
 
-    describe('reconciliation checkpoint of a collection with a dot in its name', () => {
-        const collection = 'shop.orders';
-
+    describe.each(['shop-orders', 'shop.orders'])('reconciliation checkpoint of the collection "%s"', (collection) => {
         async function interruptScanAfterFirstDocument(definition: TestTask[]) {
             await insertDocuments(3, collection);
             await deploy(definition, {

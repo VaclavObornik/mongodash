@@ -79,6 +79,7 @@ describe('Reactive Tasks Reconciliation', () => {
             { _id: REACTIVE_TASK_META_DOC_ID as any },
             {
                 $set: {
+                    [`tasks.${taskName}`]: { triggerConfig: { filter: {}, watchProjection: {} }, handlerVersion: 1 },
                     [`reconciliationState.${collection.collectionName}`]: {
                         lastId: 24,
                         taskNames: [taskName],

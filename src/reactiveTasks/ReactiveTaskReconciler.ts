@@ -212,11 +212,9 @@ export class ReactiveTaskReconciler {
             update.$unset[`reconciliation.${toMetaKey(task)}`] = '';
         }
         for (const { sourceCollection, tasks } of this.registry.getAllEntries()) {
-            const collectionName = sourceCollection.collectionName;
-            const collectionKey = toMetaKey(collectionName);
             // The new trigger config may select documents before the checkpoint of an interrupted scan.
-            if (collectionKey !== collectionName && taskNames.some((task) => tasks.has(task))) {
-                update.$unset[`reconciliationState.${collectionKey}`] = '';
+            if (taskNames.some((task) => tasks.has(task))) {
+                update.$unset[`reconciliationState.${toMetaKey(sourceCollection.collectionName)}`] = '';
             }
         }
         await this.globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, update, { upsert: true });
