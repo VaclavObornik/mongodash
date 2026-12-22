@@ -15,9 +15,10 @@ describe('reactiveTasks - filter values that start with a dollar sign', () => {
         { _id: 'nested', currency: { sign: '$' }, usd: '-', at: past },
         { _id: 'list', currency: ['$', '€'], usd: '-', at: past },
         { _id: 'number', currency: 5, usd: '-', at: past },
+        { _id: 'reference', currency: 'x', usd: '-', at: past, bank: { $ref: 'banks', $id: 'x' } },
     ];
     const allExcept = (...ids: string[]) => documents.map(({ _id }) => _id).filter((id) => !ids.includes(id));
-    const strings = ['dollar', 'euro', 'level', 'text', 'equalFields'];
+    const strings = ['dollar', 'euro', 'level', 'text', 'equalFields', 'reference'];
 
     describe('in the change stream', () => {
         let instance: ReturnType<typeof getNewInstance>;
@@ -43,6 +44,8 @@ describe('reactiveTasks - filter values that start with a dollar sign', () => {
             ['a lone $ inside a list', { currency: ['$', '€'] }, ['list']],
             ['a field path', { currency: '$usd' }, ['equalFields']],
             ['a field path in an operator', { currency: { $eq: '$usd' } }, ['equalFields']],
+            ['a path to the id of a DBRef', { currency: '$bank.$id' }, ['reference']],
+            ['a path to the id of a DBRef in $ne', { currency: { $ne: '$bank.$id' } }, allExcept('reference')],
             ['$literal', { currency: { $eq: { $literal: '$usd' } } }, ['text']],
             ['$literal in $in', { currency: { $in: [{ $literal: '$usd' }, '$'] } }, ['text', 'dollar']],
             ['a variable', { at: { $lte: '$$NOW' } }, allExcept('equalFields')],
@@ -66,6 +69,31 @@ describe('reactiveTasks - filter values that start with a dollar sign', () => {
             expect(processed.sort()).toEqual([...expected].sort());
         });
 
+        it('takes nothing as text that the server accepts as a path', async () => {
+            const parts = ['a', '0', '$', '.', ' ', '$id', '$ref', '$db', '$idx'];
+            const pairs = parts.flatMap((first) => parts.map((second) => first + second));
+            const strings = [...parts, ...pairs, ...pairs.flatMap((pair) => parts.map((part) => pair + part))].map((text) => `$${text}`);
+            const collection = instance.mongodash.getCollection('prices');
+
+            const isAccepted = async (text: string) => {
+                const pipeline = [{ $project: { text } }];
+                return collection
+                    .aggregate(pipeline)
+                    .toArray()
+                    .then(
+                        () => true,
+                        () => false,
+                    );
+            };
+            const accepted: string[] = [];
+            for (const text of strings) {
+                if (await isAccepted(text)) accepted.push(text);
+            }
+
+            expect(accepted).toContain('$a.$id');
+            expect(accepted.filter((text) => normalizeTaskFilter({ a: text }, 'tested')!.$eq[1] !== text)).toEqual([]);
+        });
+
         it('refuses an unknown variable, because it is most likely a typo', async () => {
             const registration = instance.mongodash.reactiveTask({
                 task: 'tested',
@@ -80,11 +108,13 @@ describe('reactiveTasks - filter values that start with a dollar sign', () => {
     describe('normal form', () => {
         const valueIn = (value: unknown) => (normalizeTaskFilter({ a: value }, 'tested') as { $eq: unknown[] }).$eq[1];
 
-        it.each(['$usd', '$price.usd', '$5.00', '$ 5', '$$NOW', '$$ROOT.usd', '$$unknown', '5 $', ''])('keeps %j', (text) => {
+        const computed = ['$usd', '$price.usd', '$5.00', '$ 5', '$owner.$id', '$a.b.$ref', '$owner.$db.x', '$$NOW', '$$ROOT.usd', '$$ROOT.$id', '$$unknown'];
+
+        it.each([...computed, '5 $', ''])('keeps %j', (text) => {
             expect(valueIn(text)).toBe(text);
         });
 
-        it.each(['$', '$$', '$$$', '$5.', '$.usd', '$a..b', '$a.$b', '$$ 5'])('takes %j as text', (text) => {
+        it.each(['$', '$$', '$$$', '$5.', '$.usd', '$a..b', '$a.$b', '$a.$', '$a.$idx', '$a.$id.', '$$ 5'])('takes %j as text', (text) => {
             expect(valueIn(text)).toEqual({ $literal: text });
         });
 

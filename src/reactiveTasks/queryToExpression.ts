@@ -107,7 +107,8 @@ const TYPE_NAMES = [
 
 const BSON_NUMBERS = ['Int32', 'Long', 'Double', 'Decimal128'];
 
-const FIELD_PATH = /^\$[^$.\0][^.\0]*(\.[^$.\0][^.\0]*)*$/;
+/** MongoDB allows the fields of a DBRef (`$id`, `$ref`, `$db`) in a path, but not as its first part. */
+const FIELD_PATH = /^\$[^$.\0][^.\0]*(\.(\$(id|ref|db)|[^$.\0][^.\0]*))*$/;
 /** Also an unknown one: the server then refuses it, so a typo in `'$$NOW'` does not turn into text. */
 const VARIABLE = /^\$\$[a-z\u0080-\uffff]/i;
 
