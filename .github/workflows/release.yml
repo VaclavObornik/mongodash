@@ -106,9 +106,6 @@ jobs:
 
     - name: Publish to NPM
       run: npm publish ./release/*.tgz
-      env:
-        # npm tries trusted publishing (OIDC) first; the token is used only when that fails.
-        NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
     - name: Tag the commit and create the GitHub release
       run: gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file release/notes.md
