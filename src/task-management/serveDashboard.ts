@@ -338,20 +338,23 @@ const isShippedDashboard = (directory: string): Promise<boolean> =>
         () => false,
     );
 
-let cachedDashboardPath: string | undefined;
-
 /** In a bundle, `__dirname` is the directory of the bundle, so the same relative path can lead to files of the application. */
-async function getDefaultDashboardPath(): Promise<string | undefined> {
+async function findDefaultDashboardPath(): Promise<string | undefined> {
     // An ES module bundle has no `__dirname`.
-    if (cachedDashboardPath || typeof __dirname === 'undefined') return cachedDashboardPath;
+    if (typeof __dirname === 'undefined') return undefined;
 
     // The first is for `src/task-management`, the second for `dist/lib/task-management`.
     for (const relativePath of ['../../dist/dashboard', '../../dashboard']) {
         const directory = path.resolve(__dirname, relativePath);
-        if (await isShippedDashboard(directory)) {
-            cachedDashboardPath = directory;
-            break;
-        }
+        if (await isShippedDashboard(directory)) return directory;
     }
-    return cachedDashboardPath;
+    return undefined;
+}
+
+let defaultDashboardPath: Promise<string | undefined> | undefined;
+
+/** The search runs once, also when it finds nothing: the files of a deployed application do not change. */
+function getDefaultDashboardPath(): Promise<string | undefined> {
+    if (!defaultDashboardPath) defaultDashboardPath = findDefaultDashboardPath();
+    return defaultDashboardPath;
 }

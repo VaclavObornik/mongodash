@@ -228,6 +228,16 @@ describe('dashboard files', () => {
             expect(onError).not.toHaveBeenCalled();
         });
 
+        it('searches for the shipped files once, also when it finds none', async () => {
+            write('app/dashboard/index.html', '<html><title>My admin</title></html>');
+            const readFile = jest.fn(fs.promises.readFile);
+            serveDashboard = load(path.join(directory, 'app/out/server'), { fs: { ...fs, promises: { ...fs.promises, readFile } } });
+
+            await Promise.all([send('/dashboard'), send('/dashboard/')]);
+            await send('/dashboard/settings.json');
+            expect(readFile).toHaveBeenCalledTimes(2);
+        });
+
         it('serves no file of another drive on Windows', async () => {
             const files = { 'C:\\app\\dashboard\\favicon.ico': 'icon', 'D:\\secret.txt': 'secret' } as Record<string, string>;
             const windowsFs = {
