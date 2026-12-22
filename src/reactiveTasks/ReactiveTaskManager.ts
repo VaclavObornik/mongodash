@@ -1,4 +1,5 @@
 import { Document, Filter, ObjectId } from 'mongodb';
+import { clientError } from '../clientError';
 import { processInBatches } from '../processInBatches';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import { PagedResult, PaginationOptions, ReactiveTaskQuery, ReactiveTaskRecord, ReactiveTaskStatsResult, ReactiveTaskStatus } from './ReactiveTaskTypes';
@@ -203,7 +204,7 @@ export class ReactiveTaskManager {
             // Validate exist
             for (const t of inputs) {
                 if (!this.registry.getTask(t)) {
-                    throw new Error(`Task '${t}' not found in registry.`);
+                    throw clientError(400, `Task '${t}' not found in registry.`);
                 }
             }
             return inputs;
