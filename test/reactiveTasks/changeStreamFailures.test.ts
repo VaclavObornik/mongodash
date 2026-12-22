@@ -211,6 +211,58 @@ describe('Reactive Tasks - failures of the change stream', () => {
         expect(openStreams()).toEqual([]);
     });
 
+    describe('late failures of the previous run', () => {
+        async function expectUndisturbed(openedStreams: number) {
+            expect(scheduler.leaderElector.isLeader).toBe(true);
+            await expectHandles('after the late failure');
+            expect(streams).toHaveLength(openedStreams);
+        }
+
+        beforeEach(() => {
+            scheduler.updateInternalOptions({ ...FAST, lockHeartbeatMs: 60_000, lockTtlMs: 180_000 });
+        });
+
+        it('keeps the new run when the old one fails to open its stream', async () => {
+            const gate = createGate();
+            const { command } = dbPrototype();
+            let helloCalls = 0;
+            sandbox.stub(dbPrototype(), 'command').callsFake(async function (this: unknown, ...args: any[]) {
+                if (args[0].hello === 1 && ++helloCalls === 2) await gate.pass();
+                return command.apply(this, args);
+            });
+            const starting = instance.mongodash.startReactiveTasks();
+            await gate.reached;
+            await instance.mongodash.stopReactiveTasks();
+            await startAndHandleOne();
+
+            gate.fail(new Error('late failure'));
+            await starting;
+
+            await expectUndisturbed(1);
+            expect(countMessage('Change Stream error.')).toBe(0);
+        });
+
+        it('keeps the new run when the recovery of the old one fails', async () => {
+            await startAndHandleOne();
+            const gate = createGate();
+            const updateOne = globals.updateOne.bind(globals);
+            sandbox.stub(globals, 'updateOne').callsFake((async (...args: any[]) => {
+                if (JSON.stringify(args[1]).includes('"reconciliationState":""')) await gate.pass();
+                return (updateOne as any)(...args);
+            }) as any);
+            const recovering = planner().handleStreamError(Object.assign(new Error('history lost'), { code: 286 }));
+            await gate.reached;
+            await instance.mongodash.stopReactiveTasks();
+            await instance.mongodash.startReactiveTasks();
+
+            gate.fail(new Error('late failure'));
+            await recovering;
+
+            await expectUndisturbed(2);
+            expect(errors.map(({ message }) => message)).toContain('late failure');
+        });
+    });
+
     describe('when the oplog no longer contains the saved position', () => {
         const COLLECTION_ID_IN_TOKEN = /(5A1004)(..)/;
 
@@ -302,7 +354,10 @@ describe('Reactive Tasks - failures of the change stream', () => {
         });
     });
 
-    it('does not save a token past an unplanned change when a flush outlives its stream', async () => {
+    it.each<[string, (flush: ReturnType<typeof createGate>) => void]>([
+        ['succeeds', (flush) => flush.open()],
+        ['fails', (flush) => flush.fail(new Error('planning failed late'))],
+    ])('replays an unplanned change when a flush outlives its stream and %s', async (_result, endLateFlush) => {
         await startAndHandleOne();
         const failing = createGate();
         const late = createGate();
@@ -331,9 +386,11 @@ describe('Reactive Tasks - failures of the change stream', () => {
         failing.fail(new Error('planning failed'));
         await late.reached;
         await waitUntil(() => streams.length === 2, { message: 'a new stream was opened' });
-        late.open();
+        endLateFlush(late);
 
         await waitUntil(() => handled.has('unplanned') && handled.has('next'), { message: 'both changes were handled' });
         expect(savedWhileUnplanned.filter((token) => token >= unplannedToken)).toEqual([]);
+        await expectHandles('after');
+        expect(streams).toHaveLength(2);
     });
 });
