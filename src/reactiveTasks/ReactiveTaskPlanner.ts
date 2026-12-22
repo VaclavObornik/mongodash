@@ -50,6 +50,12 @@ export interface PlannerCallbacks {
     onRequestRestart?: () => void;
 }
 
+/** The server cannot continue from the saved resume token: ChangeStreamFatalError (token not found) and ChangeStreamHistoryLost. */
+const RESUME_POINT_LOST_CODES: unknown[] = [280, 286];
+
+/** One start() of the planner. Late steps check their own run, so that they do not touch a newer one. */
+type PlannerRun = { stopped: boolean };
+
 /** Each stream has its own, so that a late flush of an old stream cannot affect a newer one. */
 interface StreamProgress {
     /** Token of the last event that was put in a batch. */
@@ -66,7 +72,7 @@ interface StreamProgress {
  * - Batches Change Stream events to reduce database load.
  * - Coordinates with `ReactiveTaskOps` to generate and execute task operations.
  * - Coordinates with `ReactiveTaskReconciler` to handle reconciliation when the stream is interrupted or history is lost.
- * - Handles critical errors like `ChangeStreamHistoryLost` (code 280) by triggering reconciliation.
+ * - Recovers from a lost oplog history (codes 280 and 286) with a full reconciliation.
  */
 export class ReactiveTaskPlanner {
     private changeStream: ChangeStream | null = null;
@@ -77,6 +83,10 @@ export class ReactiveTaskPlanner {
     private streamProgress: StreamProgress = { lastToken: null, flushFailed: false };
     private metaDocId = REACTIVE_TASK_META_DOC_ID;
     private lastClusterTime: number | null = null;
+
+    private currentRun: PlannerRun = { stopped: true };
+    /** Settles when no reconciliation is running; never rejects. */
+    private reconciliation: Promise<void> = Promise.resolve();
 
     private ops: ReactiveTaskOps;
     private reconciler: ReactiveTaskReconciler;
@@ -104,48 +114,34 @@ export class ReactiveTaskPlanner {
     }
 
     public async start(): Promise<void> {
-        this.stopRequested = false;
+        const run: PlannerRun = { stopped: false };
+        this.currentRun = run;
         this.onInfo({
             message: `Reactive task planner started.`,
             code: CODE_REACTIVE_TASK_PLANNER_STARTED,
         });
 
         // 0. Heal records written by pre-2.3.1 versions before anything polls.
-        await this.migrateLegacyTaskRecords();
+        await this.migrateLegacyTaskRecords(run);
 
         // 1. Check for schema/logic evolution (Filter changes, Version upgrades)
         await this.checkEvolutionStrategies();
 
-        // A stop() that arrives while the (potentially long) steps above are
-        // running must not be overtaken by this start: opening the stream now
-        // would leave it live after shutdown, with nothing left to close it.
-        if (this.stopRequested) {
-            debug(`[Scheduler ${this.instanceId}] Planner start aborted - stop requested during startup.`);
-            return;
-        }
+        await this.openStreamAndReconcile(run);
+    }
 
-        // 2. Start stream first to ensure we don't miss events during reconciliation
-        // We capture the time AFTER starting to ensure overlap with the stream.
-        // This prevents a gap where events occurring between "now" and "stream start" would be missed.
-        await this.startChangeStream();
+    private async openStreamAndReconcile(run: PlannerRun): Promise<void> {
+        // The stream goes first, so that no change is missed between the scan and the stream.
+        await this.startChangeStream(run);
 
-        // A stop() can also land while the stream is opening, i.e. after the
-        // check above. Closing here keeps that window from leaving a live
-        // stream behind with nothing left to close it.
-        if (this.stopRequested) {
-            debug(`[Scheduler ${this.instanceId}] Stop requested while the change stream was opening; closing it again.`);
-            await this.stopChangeStream();
-            return;
-        }
-
-        // Pass the current stream instance to reconcile. If stream fails/restarts, instance changes and reconcile aborts.
-        if (this.changeStream) {
-            await this.reconciler.reconcile(this.getIsStoppedTester());
-        }
+        const isStopped = this.getIsStoppedTester();
+        const scan = this.reconciliation.then(() => (isStopped() ? undefined : this.reconciler.reconcile(isStopped)));
+        this.reconciliation = scan.catch(() => undefined);
+        await scan;
     }
 
     public async stop(): Promise<void> {
-        this.stopRequested = true;
+        this.currentRun.stopped = true;
         await this.stopChangeStream();
         this.onInfo({
             message: `Reactive task planner stopped.`,
@@ -185,10 +181,9 @@ export class ReactiveTaskPlanner {
         await this.reconciler.performPeriodicCleanup(this.getIsStoppedTester());
     }
 
-    /** Set by stop(); lets the long leader-startup steps bail out early. */
-    private stopRequested = false;
+    private async startChangeStream(run: PlannerRun): Promise<void> {
+        if (run.stopped) return;
 
-    private async startChangeStream(): Promise<void> {
         if (this.changeStream) {
             await this.stopChangeStream();
         }
@@ -240,7 +235,7 @@ export class ReactiveTaskPlanner {
             debug(`[ReactiveTaskPlanner] Watching database: ${dbToWatch.databaseName}`);
 
             // stop() does not wait for a slow start, and by now the client may be closed.
-            if (this.stopRequested) return;
+            if (run.stopped) return;
 
             const stream = dbToWatch.watch(pipeline, streamOptions);
             this.changeStream = stream;
@@ -570,60 +565,44 @@ export class ReactiveTaskPlanner {
     }
 
     private async handleStreamError(error: MongoError): Promise<void> {
-        if (error.code === 280) {
-            try {
-                this.onError(
-                    new Error(`Critical error: Oplog history lost (ChangeStreamHistoryLost). Resetting Resume Token. Original error: ${error.message}`),
-                );
-                // Also clear the in-progress reconciliation checkpoint: a stale
-                // `reconciliationState` would make the recovery reconcile resume
-                // from `_id > lastId` and skip documents changed during the oplog
-                // gap. Oplog loss must trigger a complete rescan.
-                await this.globalsCollection.updateOne(
-                    { _id: this.metaDocId },
-                    { $unset: { 'streamState.resumeToken': '', reconciliation: '', reconciliationState: '' } },
-                );
-
-                this.onInfo({
-                    message: `Oplog lost, triggering reconciliation...`,
-                    code: CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED,
-                });
-
-                // Recovery must respect a shutdown just like start() does -
-                // otherwise a stop() racing this branch is overtaken and we
-                // reopen a stream (and keep reconciling) after the planner was
-                // torn down, with nothing left to close it.
-                if (this.stopRequested) {
-                    debug(`[Scheduler ${this.instanceId}] Oplog-loss recovery aborted - stop requested.`);
-                    return;
-                }
-
-                // Start stream first to capture new events
-                await this.startChangeStream();
-
-                if (this.stopRequested) {
-                    debug(`[Scheduler ${this.instanceId}] Stop requested while reopening the stream during oplog-loss recovery; closing it again.`);
-                    await this.stopChangeStream();
-                    return;
-                }
-
-                const currentStream = this.changeStream;
-                if (currentStream) {
-                    await this.reconciler.reconcile(() => this.changeStream !== currentStream || this.changeStream === null);
-                }
-            } catch (recoveryError) {
-                this.onError(recoveryError as Error);
-                // Fall back to the normal restart path (leader re-election) so the
-                // planner recovers instead of being left with a half-reset stream.
-                this.callbacks.onStreamError();
-                this.callbacks.onRequestRestart?.();
-            }
-        } else {
+        if (!RESUME_POINT_LOST_CODES.includes(error.code)) {
             this.onInfo({
                 message: `Change Stream error: ${error.message}`,
                 code: CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
                 error: error.message,
             });
+            this.callbacks.onRequestRestart?.();
+            return;
+        }
+
+        const run = this.currentRun;
+        try {
+            this.onError(new Error(`Critical error: Oplog history lost (ChangeStreamHistoryLost). Resetting Resume Token. Original error: ${error.message}`));
+
+            // Before the reset: the last flush saves a token, and a running scan saves its checkpoint.
+            await this.stopChangeStream();
+            await this.reconciliation;
+            if (run.stopped) return;
+
+            // Also clear the in-progress reconciliation checkpoint: a stale
+            // `reconciliationState` would make the recovery reconcile resume
+            // from `_id > lastId` and skip documents changed during the oplog
+            // gap. Oplog loss must trigger a complete rescan.
+            await this.globalsCollection.updateOne(
+                { _id: this.metaDocId },
+                { $unset: { 'streamState.resumeToken': '', reconciliation: '', reconciliationState: '' } },
+            );
+
+            this.onInfo({
+                message: `Oplog lost, triggering reconciliation...`,
+                code: CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED,
+            });
+
+            await this.openStreamAndReconcile(run);
+        } catch (recoveryError) {
+            this.onError(recoveryError as Error);
+            // Fall back to the normal restart path (leader re-election).
+            this.callbacks.onStreamError();
             this.callbacks.onRequestRestart?.();
         }
     }
@@ -636,7 +615,7 @@ export class ReactiveTaskPlanner {
      * collections - per-collection markers let a later leader finish the rest.
      * Best-effort: a failure is reported and must not stop the planner.
      */
-    private async migrateLegacyTaskRecords(): Promise<void> {
+    private async migrateLegacyTaskRecords(run: PlannerRun): Promise<void> {
         try {
             const metaDoc = (await this.globalsCollection.findOne({ _id: this.metaDocId })) as MetaDocument | null;
             const alreadyMigrated = new Set(metaDoc?.legacyMigratedCollections ?? []);
@@ -650,7 +629,7 @@ export class ReactiveTaskPlanner {
             for (const entry of pending) {
                 // A single updateMany cannot be interrupted, but a shutdown
                 // should not have to wait for every remaining collection.
-                if (this.stopRequested) {
+                if (run.stopped) {
                     debug(`[Scheduler ${this.instanceId}] Legacy migration interrupted by stop; will resume on next leader start.`);
                     break;
                 }

@@ -8,6 +8,7 @@ const { getConnectionString } = require('../../tools/testingDatabase');
 jest.setTimeout(30_000);
 
 const SOURCE = 'streamFailures';
+const FAST = { lockHeartbeatMs: 200, minPollMs: 10, maxPollMs: 50, jitterMs: 1, minBatchIntervalMs: 10, batchIntervalMs: 20 };
 
 function createGate() {
     let markReached!: () => void;
@@ -82,6 +83,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
     let infos: { code: string; message: string }[];
     let errors: Error[];
     let streams: ChangeStream[];
+    let wrapNext: (next: ChangeStream['next']) => Promise<any>;
 
     beforeEach(async () => {
         proxy = new CuttingProxy();
@@ -90,6 +92,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
         infos = [];
         errors = [];
         streams = [];
+        wrapNext = (next) => next();
         instance.setOnError((error) => errors.push(error));
         await instance.initInstance({
             uri: await proxy.start(),
@@ -97,14 +100,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
             onInfo: (info: any) => infos.push(info),
         });
         scheduler = instance.mongodash._scheduler;
-        scheduler.updateInternalOptions({
-            lockHeartbeatMs: 200,
-            minPollMs: 10,
-            maxPollMs: 50,
-            jitterMs: 1,
-            minBatchIntervalMs: 10,
-            batchIntervalMs: 20,
-        });
+        scheduler.updateInternalOptions(FAST);
         source = instance.mongodash.getCollection(SOURCE);
         globals = instance.mongodash.getCollection('_mongodash_globals');
         await instance.mongodash.reactiveTask({
@@ -116,10 +112,11 @@ describe('Reactive Tasks - failures of the change stream', () => {
             },
         });
 
-        const dbPrototype = Object.getPrototypeOf(instance.mongodash.getMongoClient().db());
-        const { watch } = dbPrototype;
-        sandbox.stub(dbPrototype, 'watch').callsFake(function (this: unknown, ...args: unknown[]) {
+        const { watch } = dbPrototype();
+        sandbox.stub(dbPrototype(), 'watch').callsFake(function (this: unknown, ...args: unknown[]) {
             const stream = watch.apply(this, args);
+            const next = stream.next.bind(stream);
+            stream.next = (...callback: unknown[]) => (callback.length ? next(...callback) : wrapNext(next));
             streams.push(stream);
             return stream;
         });
@@ -131,6 +128,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
         proxy.stop();
     });
 
+    const dbPrototype = () => Object.getPrototypeOf(instance.mongodash.getMongoClient().db());
     const planner = () => scheduler.taskPlannerInstance;
     const openStreams = () => streams.filter((stream) => !stream.closed);
     const readSavedToken = async () => (await globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))?.streamState?.resumeToken;
@@ -211,6 +209,97 @@ describe('Reactive Tasks - failures of the change stream', () => {
         await expectHandles('after');
         await instance.mongodash.stopReactiveTasks();
         expect(openStreams()).toEqual([]);
+    });
+
+    describe('when the oplog no longer contains the saved position', () => {
+        const COLLECTION_ID_IN_TOKEN = /(5A1004)(..)/;
+
+        async function forgetSavedPosition() {
+            const db = instance.mongodash.getMongoClient().db();
+            const { operationTime } = await db.command({ hello: 1 });
+            const probe = db.collection('tokenProbe');
+            await probe.insertOne({});
+            const stream = probe.watch([], { startAtOperationTime: operationTime });
+            const { _data } = (await stream.next())._id as { _data: string };
+            await stream.close();
+            const forgotten = { _data: _data.replace(COLLECTION_ID_IN_TOKEN, (_, prefix, byte) => prefix + (byte === 'FF' ? '00' : 'FF')) };
+            expect(forgotten._data).not.toBe(_data);
+            await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { 'streamState.resumeToken': forgotten } });
+        }
+
+        it.each([280, 286])('scans everything and goes on after error %i', async (code) => {
+            await startAndHandleOne();
+            await instance.mongodash.stopReactiveTasks();
+            await forgetSavedPosition();
+            await source.insertOne({ _id: 'missed' });
+            // A new server answers with 280, a server that already dropped old oplog entries with 286.
+            wrapNext = async (next) => {
+                try {
+                    return await next();
+                } catch (error: any) {
+                    if ([280, 286].includes(error.code)) Object.defineProperty(error, 'code', { value: code });
+                    throw error;
+                }
+            };
+
+            await instance.mongodash.startReactiveTasks();
+
+            await waitUntil(() => handled.has('missed'), { message: 'the missed change was handled' });
+            await expectHandles('after');
+            expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('Oplog history lost')]);
+        });
+
+        it('does not start again from a token saved by the last flush', async () => {
+            await startAndHandleOne();
+            scheduler.updateInternalOptions({ ...FAST, minBatchIntervalMs: 10_000, batchIntervalMs: 10_000 });
+            await source.insertOne({ _id: 'waiting' });
+            await waitUntil(() => planner().taskBatch.size === 1, { message: 'the change is waiting in the batch' });
+
+            await planner().handleStreamError(Object.assign(new Error('history lost'), { code: 286 }));
+
+            const [, options] = dbPrototype().watch.lastCall.args;
+            expect(streams).toHaveLength(2);
+            expect(options.resumeAfter).toBeUndefined();
+            await waitUntil(() => handled.has('waiting'), { message: 'the waiting change was handled' });
+        });
+
+        it('resets the scan progress only after the running scan has ended', async () => {
+            await instance.mongodash.startReactiveTasks();
+            await instance.mongodash.stopReactiveTasks();
+            await forgetSavedPosition();
+            await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $unset: { reconciliation: '' } });
+            await source.insertOne({ _id: 'existing' });
+            const gate = createGate();
+            const metaWrites: string[] = [];
+            const updateOne = globals.updateOne.bind(globals);
+            sandbox.stub(globals, 'updateOne').callsFake((async (...args: any[]) => {
+                const update = JSON.stringify(args[1]);
+                const isCheckpoint = update.includes('.lastId');
+                if (isCheckpoint && !metaWrites.length) await gate.pass();
+                const result = await (updateOne as any)(...args);
+                if (isCheckpoint) metaWrites.push('checkpoint');
+                if (update.includes('"reconciliationState":""')) metaWrites.push('reset');
+                return result;
+            }) as any);
+
+            wrapNext = async (next) => {
+                await gate.reached;
+                return next();
+            };
+
+            const starting = instance.mongodash.startReactiveTasks();
+            await gate.reached;
+            await waitUntil(() => errors.length > 0, { message: 'the loss was noticed' });
+            await waitUntil(() => streams[streams.length - 1].closed);
+            await source.findOne({});
+            await source.findOne({});
+            gate.open();
+            await starting;
+            await waitUntil(() => metaWrites.includes('reset'), { message: 'the progress was reset' });
+
+            expect(metaWrites.slice(0, 2)).toEqual(['checkpoint', 'reset']);
+            await waitUntil(() => handled.has('existing'), { message: 'the existing document was handled' });
+        });
     });
 
     it('does not save a token past an unplanned change when a flush outlives its stream', async () => {
