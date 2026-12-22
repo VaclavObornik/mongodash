@@ -49,6 +49,27 @@ describe('withLock - failure to release the lock', () => {
         expect(await locks.countDocuments()).toBe(0);
     });
 
+    it('keeps the result when the driver throws synchronously, as 4.1 does after the client was closed', async () => {
+        (locks.deleteOne as sinon.SinonStub).onFirstCall().throws(releaseError);
+
+        await expect(withLock('key', async () => 'result')).resolves.toBe('result');
+
+        expect(errors).toEqual([releaseError]);
+    });
+
+    it('throws the original error when the lock could not be acquired', async () => {
+        const acquireError = new Error('acquire failed');
+        for (const method of ['replaceOne', 'updateOne', 'findOneAndUpdate'] as const) {
+            sinon.stub(locks, method).rejects(acquireError);
+        }
+        const callback = sinon.spy(async () => {});
+
+        await expect(withLock('key', callback)).rejects.toBe(acquireError);
+
+        expect(callback.callCount).toBe(0);
+        expect(errors).toEqual([releaseError]);
+    });
+
     it('rejects when the callback rejects with undefined', async () => {
         (locks.deleteOne as sinon.SinonStub).restore();
 
