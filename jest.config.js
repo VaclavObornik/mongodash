@@ -9,7 +9,7 @@ module.exports = {
             diagnostics: false,
         }],
     },
-    testEnvironment: 'node',
+    testEnvironment: '<rootDir>/tools/jestEnvironment.js',
     testRunner: 'jest-circus/runner',
     testRegex: '/test/(?!testHelpers|\\.eslintrc).*\\.(ts|js)$',
     setupFilesAfterEnv: [],
