@@ -7,8 +7,7 @@ describe('createIntervalFunction', () => {
             const now = Date.now();
             const next = getNext();
             expect(next.getTime()).toBeGreaterThanOrEqual(now + 3600000);
-            // Allow small delta for execution time
-            expect(next.getTime()).toBeLessThan(now + 3600000 + 100);
+            expect(next.getTime()).toBeLessThanOrEqual(Date.now() + 3600000);
         });
 
         it('should throw for non-finite numbers', () => {
@@ -58,10 +57,11 @@ describe('createIntervalFunction', () => {
         it('should parse cron expression with CRON prefix and calculate interval', () => {
             // Every minute - next occurrence
             const getNext = createIntervalFunction('CRON * * * * *');
+            const now = Date.now();
             const next = getNext();
-            expect(next.getTime()).toBeGreaterThan(Date.now());
+            expect(next.getTime()).toBeGreaterThan(now);
             // Should be less than 60 seconds from now
-            expect(next.getTime() - Date.now()).toBeLessThanOrEqual(60 * 1000);
+            expect(next.getTime()).toBeLessThanOrEqual(Date.now() + 60 * 1000);
         });
 
         it('should respect referenceDate', () => {
@@ -87,8 +87,9 @@ describe('createIntervalFunction', () => {
         it('should be case insensitive for CRON prefix', () => {
             const getNext1 = createIntervalFunction('CRON * * * * *');
             const getNext2 = createIntervalFunction('cron * * * * *');
-            expect(getNext1().getTime()).toBeGreaterThan(Date.now());
-            expect(getNext2().getTime()).toBeGreaterThan(Date.now());
+            const now = Date.now();
+            expect(getNext1().getTime()).toBeGreaterThan(now);
+            expect(getNext2().getTime()).toBeGreaterThan(now);
         });
 
         it('should throw for invalid cron expression', () => {

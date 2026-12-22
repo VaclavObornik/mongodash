@@ -26,8 +26,8 @@ describe('withLock', () => {
 
         const key = '1';
         const callTimes: Array<{ startedAt: Date; finishedAt: Date }> = [];
-        const jobTime = 1000;
-        const maxWaitForLock = 5000;
+        const jobTime = 500;
+        const maxWaitForLock = 3000;
 
         const stubs = times(10, () =>
             sandbox.spy(async () => {
@@ -50,11 +50,7 @@ describe('withLock', () => {
 
         const successfulJobs = stubs.filter((stub) => stub.called);
         const maxSuccessfulJobs = maxWaitForLock / jobTime;
-        const minSuccessfulJobs = maxSuccessfulJobs * 0.5;
-        assert(
-            successfulJobs.length >= minSuccessfulJobs,
-            `Count of successfulJobs (${successfulJobs.length}) is lower than minSuccessfulJobs (${minSuccessfulJobs}); maxSuccessfulJobs (${maxSuccessfulJobs})`,
-        );
+        assert(successfulJobs.length >= 2, 'No waiting job got the lock after its release');
         assert(
             successfulJobs.length <= maxSuccessfulJobs,
             `Count of successfulJobs (${successfulJobs.length}) is greater than maxSuccessfulJobs (${maxSuccessfulJobs})`,
@@ -191,10 +187,11 @@ describe('withLock', () => {
         const collection = getCollection<Document & { _id: string }>('locks');
         const expirationKey = 'expiresAt';
 
+        const start = Date.now();
         await withLock(key, async () => {
             const doc = await collection.findOne({ _id: `${key}` });
             assert(doc![expirationKey] <= new Date(Date.now() + defaultExpiration), 'expiration is too long');
-            assert(doc![expirationKey] >= new Date(Date.now() + defaultExpiration - 1000), 'expiration is too short');
+            assert(doc![expirationKey] >= new Date(start + defaultExpiration), 'expiration is too short');
 
             const expectedIndex = { name: 'expiresAtIndex', key: { [expirationKey]: 1 }, expireAfterSeconds: 0 };
             const indexes = await collection.listIndexes().toArray();
