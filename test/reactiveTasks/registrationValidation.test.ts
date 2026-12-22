@@ -1,4 +1,5 @@
 import { ReactiveTaskRetryStrategy } from '../../src/reactiveTasks/ReactiveTaskRetryStrategy';
+import { validateTaskDefinition } from '../../src/reactiveTasks/validateTaskDefinition';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 describe('reactiveTasks - validation of the task options', () => {
@@ -29,8 +30,6 @@ describe('reactiveTasks - validation of the task options', () => {
 
     describe('refused values', () => {
         it.each<[string, Record<string, unknown>, RegExp]>([
-            ['a missing handler', { handler: undefined }, /'handler' must be a function/],
-            ['a handler that is not a function', { handler: {} }, /'handler' must be a function/],
             ['a missing name', { task: undefined }, /invalid 'task' name/],
             ['an empty name', { task: '' }, /invalid 'task' name/],
             ['a name that starts with a dollar sign', { task: '$paid' }, /invalid 'task' name/],
@@ -38,24 +37,19 @@ describe('reactiveTasks - validation of the task options', () => {
             ['a name that ends with a dot', { task: 'orders.' }, /invalid 'task' name/],
             ['a missing collection', { collection: undefined }, /'collection' must be/],
             ['a collection that is not an object', { collection: 5 }, /'collection' must be/],
-            ['an empty collection name', { collection: '' }, /'collection' must be/],
             ['a debounce of NaN', { debounce: NaN }, /'debounce' must be a non-negative number/],
             ['an infinite debounce', { debounce: Infinity }, /'debounce' must be a non-negative number/],
             ['a debounce of null', { debounce: null }, /'debounce'/],
-            ['a history limit of NaN', { executionHistoryLimit: NaN }, /'executionHistoryLimit' must be an integer/],
-            ['a fractional history limit', { executionHistoryLimit: 1.5 }, /'executionHistoryLimit' must be an integer/],
-            ['an infinite history limit', { executionHistoryLimit: Infinity }, /'executionHistoryLimit' must be an integer/],
-            ['an unknown deleteWhen', { cleanupPolicy: { deleteWhen: 'nevr' } }, /deleteWhen.*"nevr"/],
-            ['a cleanup policy that is not an object', { cleanupPolicy: 'never' }, /'cleanupPolicy' must be an object/],
-            ['a handler version of NaN', { evolution: { handlerVersion: NaN } }, /handlerVersion must be a non-negative integer/],
         ])('refuses %s', async (_name, options, message) => {
             await expect(register(options)).rejects.toThrow(message);
         });
     });
 
-    it('refuses a collection of another database, which it would never watch', async () => {
-        const collection = instance.mongodash.getMongoClient().db('mongodashOtherDatabase').collection('validated');
-        await expect(register({ collection })).rejects.toThrow(/'mongodashOtherDatabase'/);
+    // Older drivers refuse the name on their own, so the registration cannot be used here.
+    it('only reports an empty collection name', () => {
+        const mistakes: string[] = [];
+        validateTaskDefinition({ task: 'tested', collection: '', handler: async () => {} }, (mistake) => mistakes.push(mistake));
+        expect(mistakes).toEqual([expect.stringMatching(/'collection' is an empty name/)]);
     });
 
     it('accepts a collection of the default database', async () => {
@@ -68,6 +62,7 @@ describe('reactiveTasks - validation of the task options', () => {
             ['a name with dots', { task: 'orders.paid' }],
             ['a name with a dollar sign inside', { task: 'orders.usd$' }],
             ['no history', { executionHistoryLimit: 0 }],
+            ['the longest history', { executionHistoryLimit: 2 ** 31 }],
             ['a debounce of zero', { debounce: 0 }],
             ['the default cleanup policy written as undefined', { cleanupPolicy: { deleteWhen: undefined, keepFor: undefined } }],
             ['keeping the records forever', { cleanupPolicy: { keepFor: Infinity } }],

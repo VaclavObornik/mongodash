@@ -135,6 +135,7 @@ describe('reactiveTasks - filter values that start with a dollar sign', () => {
 
         it('refuses a lone $ where text can never match', () => {
             expect(() => normalizeTaskFilter({ a: { $type: '$' } }, 'tested')).toThrow(/\$type/);
+            expect(() => normalizeTaskFilter({ a: { $size: '$' } }, 'tested')).toThrow(/\$size/);
             expect(() => normalizeTaskFilter({ a: { $in: '$' } }, 'tested')).toThrow(/must be an array/);
         });
     });

@@ -1,5 +1,5 @@
 import { Collection, Document } from 'mongodb';
-import { queryToExpression } from './queryToExpression';
+import { OnMistake, queryToExpression, UnsupportedFieldOperatorError } from './queryToExpression';
 
 /** Valid in a query and in an aggregation expression, so only the operands show which one it is. */
 const SHARED_OPERATORS = ['$and', '$or', '$not'];
@@ -45,7 +45,7 @@ function markExpressions(node: unknown): unknown {
     for (const [key, value] of Object.entries(node)) {
         if (key === '$not') {
             if (Array.isArray(value) && value.length !== 1) {
-                throw new Error(`ReactiveTasks: '$not' takes exactly one condition.`);
+                throw new Error(`'$not' takes exactly one condition.`);
             }
             marked[key] = markExpressions(Array.isArray(value) ? value[0] : value);
         } else if (Array.isArray(value) && (key === '$and' || key === '$or' || key === '$nor')) {
@@ -78,7 +78,7 @@ function replaceNor(expression: unknown): unknown {
  * @param filter The filter object to normalize.
  * @param taskName The name of the task (for error context).
  */
-export function normalizeTaskFilter(filter: Document | undefined, taskName: string): Document | undefined {
+export function normalizeTaskFilter(filter: Document | undefined, taskName: string, onMistake: OnMistake = () => {}): Document | undefined {
     if (!filter) {
         return undefined;
     }
@@ -97,7 +97,7 @@ export function normalizeTaskFilter(filter: Document | undefined, taskName: stri
 
     let expression: unknown;
     try {
-        expression = replaceNor(queryToExpression(markExpressions(filter) as Document));
+        expression = replaceNor(queryToExpression(markExpressions(filter) as Document, onMistake));
     } catch (e) {
         throw new Error(`Task '${taskName}': Failed to convert the filter to an expression: ${(e as Error).message}`);
     }
@@ -107,6 +107,23 @@ export function normalizeTaskFilter(filter: Document | undefined, taskName: stri
     }
     // A bare `false` would be mistaken for a missing filter, which matches every document.
     return expression === false ? { $literal: false } : (expression as Document);
+}
+
+/**
+ * What 2.x has always made of a filter that is refused now, or null when 2.x refuses the filter too.
+ * The result does not do what the filter says, but it can be a valid expression, so an app that has such a filter must still start.
+ */
+export function translateWrongFilter(filter: Document): Document | null {
+    if (typeof filter !== 'object' || Array.isArray(filter)) {
+        return null;
+    }
+    try {
+        return queryToExpression(filter);
+    } catch (error) {
+        const operators = Object.keys(filter);
+        const isRefused = error instanceof UnsupportedFieldOperatorError && !operators.includes('$not');
+        return operators.every((key) => key.startsWith('$')) && !isRefused ? filter : null;
+    }
 }
 
 /**

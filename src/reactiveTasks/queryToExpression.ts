@@ -1,5 +1,11 @@
 import { Document, ObjectId } from 'mongodb';
+import { inspect } from 'util';
 import { isPlainObject } from '../prefixFilterKeys';
+
+/** Receives a mistake that 2.x has always accepted: what is wrong and what happens now. */
+export type OnMistake = (mistake: string) => void;
+
+export class UnsupportedFieldOperatorError extends Error {}
 
 /**
  * Converts a standard MongoDB query object into an Aggregation Expression.
@@ -12,7 +18,7 @@ import { isPlainObject } from '../prefixFilterKeys';
  *
  * THROWS error on unsupported operators (like $elemMatch, $all, $xyz) to avoid silent failures.
  */
-export function queryToExpression(query: Document): Document {
+export function queryToExpression(query: Document, onMistake: OnMistake = () => {}): Document {
     if (!query || Object.keys(query).length === 0) {
         return {};
     }
@@ -26,21 +32,21 @@ export function queryToExpression(query: Document): Document {
             // Logical Operators
             if (key === '$or' || key === '$and' || key === '$nor') {
                 if (!Array.isArray(value)) {
-                    throw new Error(`ReactiveTasks: Value for '${key}' must be an array.`);
+                    throw new Error(`Value for '${key}' must be an array.`);
                 }
-                const mapped = value.map((item) => queryToExpression(item));
+                const mapped = value.map((item) => queryToExpression(item, onMistake));
                 conditions.push({ [key]: mapped });
             } else if (key === '$not') {
-                conditions.push({ $not: [queryToExpression(value)] });
+                conditions.push({ $not: [queryToExpression(value, onMistake)] });
             } else if (key === '$expr') {
                 // If the user mixes $expr into a query, trust it (it's already an expression)
                 conditions.push(value);
             } else {
-                throw new Error(`ReactiveTasks: Top-level operator '${key}' is not supported in simple filter conversion. Use Aggregation syntax.`);
+                throw new Error(`Top-level operator '${key}' is not supported in simple filter conversion. Use Aggregation syntax.`);
             }
         } else {
             // Field condition
-            const fieldCondition = parseFieldCondition(key, value);
+            const fieldCondition = parseFieldCondition(key, value, onMistake);
             if (fieldCondition) {
                 conditions.push(fieldCondition);
             }
@@ -135,23 +141,38 @@ function quoteText(value: any): any {
     return isPlainObject(value) ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, quoteText(item)])) : value;
 }
 
-/** Refuses values that never match, or that fail on every document and so stop the shared change stream. */
+const REGEXP_OPERAND_RESULT: Record<string, string> = {
+    $ne: 'matches every document',
+    $gt: 'never matches',
+    $gte: 'never matches',
+    $lt: 'matches every document',
+    $lte: 'matches every document',
+    $in: 'never matches',
+    $nin: 'matches every document',
+};
+
+/** Refuses values that fail on every document and so stop the shared change stream, and reports those that only make no sense. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function checkOperand(field: string, op: string, value: any): void {
+function checkOperand(field: string, op: string, value: any, onMistake: OnMistake): void {
     if (isComputed(value)) {
         return;
     }
-    const refuse = (reason: string): never => {
-        throw new Error(`ReactiveTasks: Invalid value for '${op}' on field '${field}': ${reason}`);
-    };
+    const subject = `'${op}' on field '${field}'`;
+    if ((op === '$type' || op === '$size') && typeof value === 'string' && value.startsWith('$')) {
+        throw new Error(`Invalid value for ${subject}: ${inspect(value)}.`);
+    }
 
     switch (op) {
         case '$in':
         case '$nin':
             if (!Array.isArray(value)) {
-                refuse('it must be an array.');
-            } else if (value.length > 0 && value.every(parseRegExp)) {
-                refuse('regular expressions are not supported here. Use one $regex condition for each of them.');
+                throw new Error(`Invalid value for ${subject}: it must be an array.`);
+            }
+            if (value.length > 0 && value.every(parseRegExp)) {
+                onMistake(
+                    `${subject} does not support regular expressions, although find() does. ` +
+                        `The condition ${REGEXP_OPERAND_RESULT[op]} now. Use $or or $nor with one regular expression for the field in each condition.`,
+                );
             }
             break;
         case '$ne':
@@ -160,18 +181,21 @@ function checkOperand(field: string, op: string, value: any): void {
         case '$lt':
         case '$lte':
             if (parseRegExp(value)) {
-                refuse('a regular expression is not supported here.');
+                onMistake(`${subject} does not support a regular expression. The condition ${REGEXP_OPERAND_RESULT[op]} now.`);
             }
             break;
         case '$type':
             if (!TYPE_NAMES.includes(value)) {
-                refuse(`it must be one of ${TYPE_NAMES.join(', ')}. For more types use $or.`);
+                onMistake(
+                    `${subject} got ${inspect(value)}, but it supports only one type name: ${TYPE_NAMES.join(', ')}. ` +
+                        `find() also accepts 'number', type numbers and lists. The condition never matches now. For more types use $or.`,
+                );
             }
             break;
         case '$size': {
             const isCount = typeof value === 'number' ? Number.isInteger(value) && value >= 0 : typeof value === 'bigint';
             if (!isCount && !BSON_NUMBERS.includes(value?._bsontype)) {
-                refuse('it must be a non-negative integer.');
+                onMistake(`${subject} must be a non-negative integer, got ${inspect(value)}. The condition never matches now.`);
             }
             break;
         }
@@ -179,7 +203,7 @@ function checkOperand(field: string, op: string, value: any): void {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function parseFieldCondition(field: string, value: any): Document | null {
+function parseFieldCondition(field: string, value: any, onMistake: OnMistake): Document | null {
     const rawFieldPath = `$${field}`;
     const ifNullFieldPath = { $ifNull: [rawFieldPath, null] };
 
@@ -209,7 +233,7 @@ function parseFieldCondition(field: string, value: any): Document | null {
     if (isOperatorObject) {
         const fieldConditions: Document[] = [];
         for (const op of valueKeys) {
-            checkOperand(field, op, value[op]);
+            checkOperand(field, op, value[op], onMistake);
             const opVal = quoteText(value[op]);
 
             switch (op) {
@@ -271,8 +295,8 @@ function parseFieldCondition(field: string, value: any): Document | null {
                     break;
 
                 default:
-                    throw new Error(
-                        `ReactiveTasks: Operator '${op}' on field '${field}' is not supported in simple filter conversion. Use Aggregation syntax.`,
+                    throw new UnsupportedFieldOperatorError(
+                        `Operator '${op}' on field '${field}' is not supported in simple filter conversion. Use Aggregation syntax.`,
                     );
             }
         }
