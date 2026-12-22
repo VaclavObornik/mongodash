@@ -56,6 +56,7 @@ describe('serveDashboard Integration Tests', () => {
             end: endSpy,
             write: writeSpy,
             setHeader: setHeaderSpy,
+            hasHeader: () => false,
             statusCode: 404,
         };
 

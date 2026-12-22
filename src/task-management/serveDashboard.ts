@@ -36,7 +36,8 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
     const controller = new OperationalTaskController(scheduler);
 
     const { pathname, query } = parseRequestUrl(req.url || '');
-    const method = (req.method || 'GET').toUpperCase();
+    const requestMethod = (req.method || 'GET').toUpperCase();
+    const method = requestMethod === 'HEAD' ? 'GET' : requestMethod;
 
     // 1. Handle API Requests
     // We look for /api/ in the path. This supports mounting with prefixes.
@@ -251,13 +252,19 @@ async function getBody(req: IncomingMessage): Promise<Record<string, unknown>> {
     });
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function sendJson(res: ServerResponse, data: any): boolean {
-    if (!res.headersSent) {
-        res.statusCode = 200;
-    }
-    res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify(data));
+function setCommonHeaders(res: ServerResponse, contentType: string): void {
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+}
+
+const isHeadRequest = (res: ServerResponse): boolean => res.req?.method === 'HEAD';
+
+function sendJson(res: ServerResponse, data: unknown, statusCode = 200): boolean {
+    const body = JSON.stringify(data);
+    res.statusCode = statusCode;
+    setCommonHeaders(res, 'application/json');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end(isHeadRequest(res) ? undefined : body);
     return true;
 }
 
@@ -267,19 +274,17 @@ function sendError(res: ServerResponse, err: unknown): boolean {
     if (!isClientError) {
         onError(err as Error);
     }
-    res.statusCode = isClientError ? statusCode : 500;
-    res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({ error: isClientError ? err.message : 'Internal server error' }));
-    return true;
+    return sendJson(res, { error: isClientError ? err.message : 'Internal server error' }, isClientError ? statusCode : 500);
 }
 
 function pipeFile(res: ServerResponse, filePath: string): boolean {
-    if (!res.headersSent) {
-        res.statusCode = 200;
+    res.statusCode = 200;
+    setCommonHeaders(res, mimeTypes[path.extname(filePath).toLowerCase()] || 'application/octet-stream');
+    if (!res.hasHeader('Cache-Control')) res.setHeader('Cache-Control', 'no-cache');
+    if (isHeadRequest(res)) {
+        res.end();
+        return true;
     }
-    const ext = path.extname(filePath).toLowerCase();
-    const mime = mimeTypes[ext] || 'application/octet-stream';
-    res.setHeader('Content-Type', mime);
     const stream = fs.createReadStream(filePath);
     // .pipe() does not forward source errors; an unhandled 'error' on the read
     // stream (EMFILE, file removed after statSync, EACCES) would otherwise throw
