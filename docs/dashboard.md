@@ -214,7 +214,7 @@ app.use('/dashboard', cors({ origin: 'https://admin.example.com', credentials: t
 });
 ```
 
-If a reverse proxy adds the CORS headers, `serveDashboard` cannot see them and refuses the two requests from another site. Set the header in your application too, before the dashboard. Then remove it from the proxy for this path, because browsers refuse an answer that has the header twice:
+If a reverse proxy adds the CORS headers, `serveDashboard` cannot see them and refuses the two requests from another site. Set the header in your application too, before the dashboard. Then remove it from the proxy for the two POST requests of this path, because browsers refuse an answer that has the header twice. If the proxy answers the `OPTIONS` preflight itself, keep the header on that answer:
 
 ```typescript
 res.setHeader('Access-Control-Allow-Origin', 'https://admin.example.com');
