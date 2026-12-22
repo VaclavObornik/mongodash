@@ -4,7 +4,7 @@ import { createSandbox } from 'sinon';
 import { ReactiveTaskRepository } from '../../src/reactiveTasks/ReactiveTaskRepository';
 import { ReactiveTaskRetryStrategy } from '../../src/reactiveTasks/ReactiveTaskRetryStrategy';
 import { ReactiveTaskInternal, ReactiveTaskRecord } from '../../src/reactiveTasks/ReactiveTaskTypes';
-import { getNewInstance } from '../testHelpers';
+import { getNewInstance, waitUntil } from '../testHelpers';
 
 describe('ReactiveTaskRepository', () => {
     let instance: ReturnType<typeof getNewInstance>;
@@ -76,9 +76,6 @@ describe('ReactiveTaskRepository', () => {
 
             // Verify created
             expect(await tasksCollection.countDocuments()).toBe(10);
-
-            // Wait for debounce (scheduledAt) - not needed as we set scheduledAt to now
-            // await new Promise((resolve) => setTimeout(resolve, 150));
 
             // Simulate 5 concurrent workers trying to lock tasks
             const workers = Array.from({ length: 5 }, () => repository.findAndLockNextTask([taskDef], { visibilityTimeoutMs: 5000 }));
@@ -178,27 +175,18 @@ describe('ReactiveTaskRepository', () => {
             await tasksCollection.updateOne({ _id: taskId }, { $set: { status: 'processing_dirty', updatedAt: new Date() } });
 
             // 4. Finalize
-            await repository.finalizeTask(taskRecord!, new ReactiveTaskRetryStrategy({ type: 'fixed', interval: '1s', maxAttempts: 5 }), undefined, 100);
+            const debounceMs = 100;
+            await repository.finalizeTask(taskRecord!, new ReactiveTaskRetryStrategy({ type: 'fixed', interval: '1s', maxAttempts: 5 }), undefined, debounceMs);
 
-            // 5. Verify it is pending and scheduledAt is roughly NOW + debounce (not delayed by backoff)
+            // 5. Verify it is pending and nextRunAt is updatedAt + debounce (not delayed by backoff)
             const finalTask = await tasksCollection.findOne({ _id: taskId });
             expect(finalTask!.status).toBe('pending');
 
-            const now = Date.now();
-            const nextRunAt = finalTask!.nextRunAt!.getTime();
-            // nextRunAt should be updatedAt + debounce
-            // updatedAt was set in step 3 (roughly now).
-            // debounce is 100.
-            // So nextRunAt should be roughly now + 100.
-            expect(Math.abs(now + 100 - nextRunAt)).toBeLessThan(1000);
+            expect(finalTask!.nextRunAt!.getTime()).toBe(finalTask!.updatedAt.getTime() + debounceMs);
 
             // 6. Should be lockable again (after debounce)
-            // We need to wait for debounce
-            await new Promise((resolve) => setTimeout(resolve, 150));
-
-            const nextTask = await repository.findAndLockNextTask([taskDef], { visibilityTimeoutMs: 5000 });
-            expect(nextTask).not.toBeNull();
-            expect(nextTask!._id.toString()).toBe(taskId.toString());
+            const nextTask = await waitUntil(() => repository.findAndLockNextTask([taskDef], { visibilityTimeoutMs: 5000 }));
+            expect(nextTask._id.toString()).toBe(taskId.toString());
         });
     });
 });

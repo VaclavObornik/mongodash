@@ -3,7 +3,7 @@ import { find, noop, some } from 'lodash';
 import { Document } from 'mongodb';
 import * as sinon from 'sinon';
 import { createSandbox } from 'sinon';
-import { createReusableWaitableStub, getNewInstance, wait, waitUntil } from '../testHelpers';
+import { createReusableWaitableStub, getNewInstance, waitUntil } from '../testHelpers';
 import { assertMetricValue, getMetric, getMetricValue, GlobalsRegistryDoc } from '../testHelpersReactive';
 
 const debug = _debug('mongodash:reactiveTasks:monitoring:test');
@@ -27,6 +27,24 @@ describe('Reactive Task Monitoring', () => {
 
     const sandbox = createSandbox();
     afterEach(() => sandbox.verifyAndRestore());
+
+    async function scrape(scraped = instance) {
+        const registry = await scraped.mongodash.getPrometheusMetrics();
+        return (await registry?.getMetricsAsJSON()) ?? [];
+    }
+
+    /** Scrapes until the metric has a value for the labels, returns that value and the whole scrape. */
+    async function waitForMetricValue(name: string, labels: Record<string, string>, minValue = 0) {
+        return waitUntil(
+            async () => {
+                const json = await scrape();
+                const metric = find(json, { name });
+                const value = metric && getMetricValue(metric, labels, false)?.value;
+                return value !== undefined && value >= minValue && { json, value };
+            },
+            { message: `${name} ${JSON.stringify(labels)} >= ${minValue}` },
+        );
+    }
 
     it('should collect execution metrics', async () => {
         // ... (setup code unchanged)
@@ -68,51 +86,18 @@ describe('Reactive Task Monitoring', () => {
 
             // 2. Failure Task
             await collection.insertOne({ _id: 'docFail', shouldFail: true } as Document);
-            try {
-                await waitForNextCall(2000);
-            } catch {
-                // Expected to fail, ignored in test
-            }
+            await waitForNextCall(2000);
 
-            // Wait for metrics push and aggregation (poll with timeout)
-            const start = Date.now();
-            let lastError;
-            while (Date.now() - start < 5000) {
-                try {
-                    const registry = await instance.mongodash.getPrometheusMetrics();
-                    expect(registry).toBeDefined();
-                    const metricsJson = await registry!.getMetricsAsJSON();
+            await waitForMetricValue('reactive_tasks_duration_seconds', { task_name: 'monitoringTask', status: 'failed', le: '+Inf' }, 1);
+            const { json } = await waitForMetricValue('reactive_tasks_retries_total', { task_name: 'monitoringTask' }, 1);
 
-                    // Check success task
-                    // Histogram buckets are cumulative. '+Inf' bucket contains the total count.
-                    assertMetricValue(metricsJson, 'reactive_tasks_duration_seconds', { task_name: 'monitoringTask', status: 'success', le: '+Inf' }, 1);
+            // Histogram buckets are cumulative. '+Inf' bucket contains the total count.
+            assertMetricValue(json, 'reactive_tasks_duration_seconds', { task_name: 'monitoringTask', status: 'success', le: '+Inf' }, 1);
 
-                    // Check failed task
-                    const durationMetric = getMetric(metricsJson, 'reactive_tasks_duration_seconds');
-                    // Check +Inf value for failure count
-                    const failedValue = getMetricValue(durationMetric, { task_name: 'monitoringTask', status: 'failed', le: '+Inf' });
-                    // It is possible failedValue is undefined if the metric wasn't created yet or label mismatch,
-                    // but getMetricValue throws or returns undefined.
-                    if (!failedValue) throw new Error('Failed metric value not found');
-                    expect(failedValue.value).toBeGreaterThanOrEqual(1);
-
-                    // Check Retries (Counter)
-                    const retriesMetric = getMetric(metricsJson, 'reactive_tasks_retries_total');
-                    const retryValue = getMetricValue(retriesMetric, { task_name: 'monitoringTask' });
-                    expect(retryValue.value).toBeGreaterThanOrEqual(1);
-
-                    // Check Queue Depth/Lag presence
-                    expect(find(metricsJson, { name: 'reactive_tasks_queue_depth' })).toBeDefined();
-                    expect(find(metricsJson, { name: 'reactive_tasks_global_lag_seconds' })).toBeDefined();
-                    expect(find(metricsJson, { name: 'reactive_tasks_change_stream_lag_seconds' })).toBeDefined();
-
-                    return; // All assertions passed
-                } catch (e) {
-                    lastError = e;
-                    await new Promise((resolve) => setTimeout(resolve, 200));
-                }
-            }
-            throw lastError || new Error('Timeout waiting for metrics');
+            // Check Queue Depth/Lag presence
+            expect(find(json, { name: 'reactive_tasks_queue_depth' })).toBeDefined();
+            expect(find(json, { name: 'reactive_tasks_global_lag_seconds' })).toBeDefined();
+            expect(find(json, { name: 'reactive_tasks_change_stream_lag_seconds' })).toBeDefined();
         } finally {
             await instance.mongodash.stopReactiveTasks();
         }
@@ -151,7 +136,6 @@ describe('Reactive Task Monitoring', () => {
 
         // Strategy: Create task directly in DB with past ScheduledAt.
         await instance.mongodash.startReactiveTasks();
-        await new Promise((resolve) => setTimeout(resolve, 500)); // Allow initial cleanup to run
 
         const tasksCollection = instance.mongodash.getCollection<{
             task: string;
@@ -177,30 +161,12 @@ describe('Reactive Task Monitoring', () => {
             attempts: 0,
         });
 
-        // 2. Poll for metrics until we get a non-empty response (wait for leader election/collection)
-        let metricsJson: any = null;
-        const start = Date.now();
-        while (Date.now() - start < 3000) {
-            const registry = await instance.mongodash.getPrometheusMetrics();
-            if (registry) {
-                const json = await registry.getMetricsAsJSON();
-                if (some(json, { name: 'reactive_tasks_queue_depth' })) {
-                    metricsJson = json;
-                    break;
-                }
-            }
-            await new Promise((r) => setTimeout(r, 100));
-        }
+        const { json } = await waitForMetricValue('reactive_tasks_queue_depth', { task_name: 'lagTask', status: 'pending' });
+        assertMetricValue(json, 'reactive_tasks_queue_depth', { task_name: 'lagTask', status: 'pending' }, 1);
 
-        expect(metricsJson).toBeDefined();
-
-        // Queue Depth
-        assertMetricValue(metricsJson, 'reactive_tasks_queue_depth', { task_name: 'lagTask', status: 'pending' }, 1);
-
-        // Global Lag - should be around 5s
-        const lagMetric = getMetric(metricsJson, 'reactive_tasks_global_lag_seconds');
-        const lagValue = getMetricValue(lagMetric, { task_name: 'lagTask' });
-        expect(lagValue.value).toBeGreaterThanOrEqual(4);
+        // Global Lag - should be at least 5s
+        const lagValue = getMetricValue(getMetric(json, 'reactive_tasks_global_lag_seconds'), { task_name: 'lagTask' });
+        expect(lagValue.value).toBeGreaterThanOrEqual(5);
         await instance.mongodash.stopReactiveTasks();
     });
 
@@ -242,6 +208,7 @@ describe('Reactive Task Monitoring', () => {
         await instance.mongodash.reactiveTask({
             collection: instance.mongodash.getCollection('localTasks'),
             task: 'localTask',
+            debounce: 0,
             handler,
         });
 
@@ -252,19 +219,9 @@ describe('Reactive Task Monitoring', () => {
         // Ensure it runs
         await waitForNextCall(5000);
 
-        // Wait for metrics to be pushed (pushIntervalMs=1000)
-        await wait(1500);
-
-        // Verify metrics
-        const registry = await instance.mongodash.getPrometheusMetrics();
-        expect(registry).not.toBeNull();
-        const json = await registry!.getMetricsAsJSON();
-
-        const duration = getMetric(json, 'reactive_tasks_duration_seconds');
-
         // Check local task
         // Use +Inf bucket for histogram
-        expect(getMetricValue(duration, { task_name: 'localTask', le: '+Inf' })).toBeDefined();
+        const { json } = await waitForMetricValue('reactive_tasks_duration_seconds', { task_name: 'localTask', le: '+Inf' }, 1);
 
         // Check remote task (counter)
         assertMetricValue(json, 'reactive_tasks_retries_total', { task_name: 'remoteTask' }, 5);
@@ -289,6 +246,7 @@ describe('Reactive Task Monitoring', () => {
         await instance.mongodash.reactiveTask({
             collection: instance.mongodash.getCollection('instanceTask'),
             task: 'localInstanceTask',
+            debounce: 0,
             handler,
         });
         await instance.mongodash.startReactiveTasks();
@@ -297,12 +255,7 @@ describe('Reactive Task Monitoring', () => {
         await waitForNextCall(5000);
 
         // Scrape 'instance' (local)
-        const registry = await instance.mongodash.getPrometheusMetrics();
-        expect(registry).toBeDefined();
-        const json = await registry!.getMetricsAsJSON();
-
-        const duration = getMetric(json, 'reactive_tasks_duration_seconds');
-        expect(getMetricValue(duration, { task_name: 'localInstanceTask', le: '+Inf' })).toBeDefined();
+        await waitForMetricValue('reactive_tasks_duration_seconds', { task_name: 'localInstanceTask', le: '+Inf' }, 1);
 
         await instance.mongodash.stopReactiveTasks();
     });
@@ -342,8 +295,6 @@ describe('Reactive Task Monitoring', () => {
             { upsert: true },
         );
 
-        await wait(500); // Wait for things to settle
-
         // TEST: Scrape with 'any' mode. Even if we are a Follower (or Leader), we should get Aggregated results.
         const registry = await instance.mongodash.getPrometheusMetrics();
 
@@ -368,7 +319,6 @@ describe('Reactive Task Monitoring', () => {
         });
 
         await instance.mongodash.startReactiveTasks();
-        await wait(2000); // Wait for election
 
         const scheduler = (instance.mongodash as any)._scheduler;
         expect(scheduler.leaderElector.isLeader).toBe(true);
@@ -387,7 +337,6 @@ describe('Reactive Task Monitoring', () => {
     it('should NOT include Global Stats for Follower in instance mode', async () => {
         await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, pushIntervalMs: 100, scrapeMode: 'local' } });
         await instance.mongodash.startReactiveTasks();
-        await wait(500);
 
         const scheduler = (instance.mongodash as any)._scheduler;
         // Mock Not-Leader
@@ -412,32 +361,15 @@ describe('Reactive Task Monitoring', () => {
             handler: async (_context: any) => {},
         });
 
-        await instance.mongodash.startReactiveTasks();
+        const startedAt = Date.now();
+        await instance.mongodash.startReactiveTasks(); // the first reconciliation is over once it resolves
+        const reconciledBefore = Date.now();
 
-        // Wait for a reconciliation cycle (happens on start/timers)
-        await new Promise((r) => setTimeout(r, 200));
-
-        const registry = await instance.mongodash.getPrometheusMetrics();
-        const json = await registry!.getMetricsAsJSON();
-
+        const json = await scrape();
         const timestampMetric = getMetric(json, 'reactive_tasks_last_reconciliation_timestamp_seconds');
-        // Since no tasks run, it might be empty or have a value if reconciliation ran globally?
-        // Actually, MetricsCollector only records it if it's pushed from LeaderElector/Planner.
-        // LeaderElector emits onInfo/changes.
-        // Let's force a task to ensure some activity if needed, but reconciliation loop runs periodically.
-
-        // Actually, we need to check if values are present. If empty, maybe logic hasn't fired yet.
-        // Let's wait a bit more or verify if it defaults to empty.
-        // The metric is a Gauge.
-        // Let's assume it should be present.
-        // Check if value is reasonable (greater than 0)
         const val = getMetricValue(timestampMetric, {});
-        expect(val.value).toBeGreaterThan(0);
-
-        // Ensure it's roughly current (within last 30 seconds to cover startup delay)
-        const nowSeconds = Date.now() / 1000;
-        expect(val.value).toBeGreaterThan(nowSeconds - 30);
-        expect(val.value).toBeLessThanOrEqual(nowSeconds + 1);
+        expect(val.value).toBeGreaterThanOrEqual(startedAt / 1000);
+        expect(val.value).toBeLessThanOrEqual(reconciledBefore / 1000);
 
         await instance.mongodash.stopReactiveTasks();
     });
@@ -449,6 +381,7 @@ describe('Reactive Task Monitoring', () => {
         await instance.mongodash.reactiveTask({
             collection,
             task: 'mixedTask',
+            debounce: 0,
             handler: async (context: any) => {
                 const doc = await context.getDocument();
                 if (doc._id === 'f1') throw new Error('fail');
@@ -463,41 +396,9 @@ describe('Reactive Task Monitoring', () => {
         // 1 Fail
         await collection.insertOne({ _id: 'f1' } as Document);
 
-        // Poll for metrics
-        let json: any;
-        const start = Date.now();
-        while (Date.now() - start < 5000) {
-            const registry = await instance.mongodash.getPrometheusMetrics();
-            if (registry) {
-                json = await registry.getMetricsAsJSON();
-                const duration = getMetric(json, 'reactive_tasks_duration_seconds');
-                if (duration) {
-                    const s = getMetricValue(duration, { task_name: 'mixedTask', status: 'success', le: '+Inf' }, false);
-                    const f = getMetricValue(duration, { task_name: 'mixedTask', status: 'failed', le: '+Inf' }, false);
-                    if (s && f && s.value >= 1 && f.value >= 1) {
-                        break;
-                    }
-                }
-            }
-            await new Promise((r) => setTimeout(r, 100));
+        for (const status of ['success', 'failed']) {
+            await waitForMetricValue('reactive_tasks_duration_seconds', { task_name: 'mixedTask', status, le: '+Inf' }, 1);
         }
-
-        expect(json).toBeDefined();
-        const duration = getMetric(json, 'reactive_tasks_duration_seconds');
-
-        const successCount = getMetricValue(duration, {
-            task_name: 'mixedTask',
-            status: 'success',
-            le: '+Inf',
-        });
-        expect(successCount.value).toBeGreaterThanOrEqual(1);
-
-        const failedCount = getMetricValue(duration, {
-            task_name: 'mixedTask',
-            status: 'failed',
-            le: '+Inf',
-        });
-        expect(failedCount.value).toBeGreaterThanOrEqual(1);
 
         await instance.mongodash.stopReactiveTasks();
     });
@@ -505,8 +406,7 @@ describe('Reactive Task Monitoring', () => {
     // --- Deep Edge Case Tests ---
 
     it('should remove stale instances from registry document (leader only)', async () => {
-        const onErrorSpy = sinon.spy();
-        await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, pushIntervalMs: 500 }, onError: onErrorSpy });
+        await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, pushIntervalMs: 500 } });
 
         // Simulate stale data
         const globals = instance.mongodash.getCollection<GlobalsRegistryDoc>(GLOBAL_COLLECTION_NAME);
@@ -523,34 +423,18 @@ describe('Reactive Task Monitoring', () => {
         // Internals access
         const scheduler = (instance.mongodash as any)._scheduler;
 
-        // Wait for leadership
-        let attempts = 0;
-        while (!scheduler.leaderElector?.isLeader && attempts < 20) {
-            await new Promise((resolve) => setTimeout(resolve, 50));
-            attempts++;
-        }
-        expect(scheduler.leaderElector?.isLeader).toBe(true);
+        expect(scheduler.leaderElector.isLeader).toBe(true);
 
-        // Wait for prune cycle (interval 500ms, need at least one cycle after becoming leader)
-        await new Promise((resolve) => setTimeout(resolve, 2000));
-
-        if (onErrorSpy.called) {
-            console.error('Monitoring Error:', JSON.stringify(onErrorSpy.args, null, 2));
-        }
-
-        const doc = await globals.findOne({ _id: 'reactive_tasks_metrics_registry' });
-        console.log('DEBUG: Registry Doc:', JSON.stringify(doc, null, 2));
-        expect(doc).toBeDefined();
-        if (doc && doc.instances && Array.isArray(doc.instances)) {
-            const stale = find(doc.instances, { id: 'stale-1' });
-            expect(stale).toBeUndefined();
-
-            const fresh = find(doc.instances, { id: 'fresh-1' });
-            expect(fresh).toBeDefined();
-
-            const current = find(doc.instances, { id: (scheduler as any).instanceId });
-            expect(current).toBeDefined();
-        }
+        const isListed = (doc: GlobalsRegistryDoc, id: string) => some(doc.instances, { id });
+        const doc = await waitUntil(
+            async () => {
+                const registryDoc = await globals.findOne({ _id: 'reactive_tasks_metrics_registry' });
+                return registryDoc && isListed(registryDoc, scheduler.instanceId) && registryDoc;
+            },
+            { message: 'the leader pushed its metrics' },
+        );
+        expect(isListed(doc, 'stale-1')).toBe(false);
+        expect(isListed(doc, 'fresh-1')).toBe(true);
 
         await instance.mongodash.stopReactiveTasks();
     });
@@ -685,6 +569,7 @@ describe('Reactive Task Monitoring', () => {
         await instance.mongodash.reactiveTask({
             collection,
             task: 'retryAccuracyTask',
+            debounce: 0,
             handler,
             retryPolicy: { type: 'linear', interval: '10ms' },
         });
@@ -693,25 +578,8 @@ describe('Reactive Task Monitoring', () => {
 
         await collection.insertOne({ _id: 'r1' } as any);
 
-        // Poll for the expected retries metric value
-        let retriesValue = 0;
-        for (let i = 0; i < 50; i++) {
-            await wait(100);
-            const registry = await instance.mongodash.getPrometheusMetrics();
-            if (registry) {
-                const json = await registry.getMetricsAsJSON();
-                const retriesMetric = getMetric(json, 'reactive_tasks_retries_total');
-                if (retriesMetric) {
-                    const val = getMetricValue(retriesMetric, { task_name: 'retryAccuracyTask' }, false);
-                    if (val && val.value >= 2) {
-                        retriesValue = val.value;
-                        break;
-                    }
-                }
-            }
-        }
-
-        expect(retriesValue).toBe(2);
+        const { value } = await waitForMetricValue('reactive_tasks_retries_total', { task_name: 'retryAccuracyTask' }, 2);
+        expect(value).toBe(2);
 
         await instance.mongodash.stopReactiveTasks();
     });
@@ -741,25 +609,14 @@ describe('Reactive Task Monitoring', () => {
         // 3. Define tasks for both
         const collection = instance.mongodash.getCollection('e2eTask');
 
-        let handler1CallCount = 0;
-        const handler1 = async (_context: any) => {
-            handler1CallCount++;
-        };
-        await instance.mongodash.reactiveTask({ collection, task: 'e2eTask', handler: handler1 });
-
-        let handler2CallCount = 0;
-        const handler2 = async (_context: any) => {
-            handler2CallCount++;
-        };
-        await instance2.mongodash.reactiveTask({ collection: 'e2eTask', task: 'e2eTask', handler: handler2 });
+        await instance.mongodash.reactiveTask({ collection, task: 'e2eTask', handler: async () => {} });
+        await instance2.mongodash.reactiveTask({ collection: 'e2eTask', task: 'e2eTask', handler: async () => {} });
 
         // 4. Start both
         await instance.mongodash.startReactiveTasks();
         await instance2.mongodash.startReactiveTasks();
 
-        // 5. Wait for Leader Election
-        await wait(2000);
-
+        // 5. The first instance won the election, both took part in it
         const sched1 = (instance.mongodash as any)._scheduler;
         const sched2 = (instance2.mongodash as any)._scheduler;
 
@@ -778,38 +635,18 @@ describe('Reactive Task Monitoring', () => {
 
         // Wait for processing (poll for completion)
         const tasksCol = instance.mongodash.getCollection('e2eTask_tasks');
-        await new Promise<void>((resolve, reject) => {
-            const start = Date.now();
-            const interval = setInterval(async () => {
-                try {
-                    const count = await tasksCol.countDocuments({ status: 'completed' });
-                    if (count >= 2) {
-                        clearInterval(interval);
-                        resolve();
-                    } else if (Date.now() - start > 15000) {
-                        clearInterval(interval);
-                        // Use totalCalls as backup check
-                        const totalCalls = (handler1CallCount || 0) + (handler2CallCount || 0);
-                        if (totalCalls >= 2) {
-                            resolve();
-                            return;
-                        }
-                        reject(new Error('Timeout waiting for e2e tasks to complete'));
-                    }
-                } catch (e) {
-                    clearInterval(interval);
-                    reject(e);
-                }
-            }, 200);
-        });
-
-        // 7. Wait for metrics to be pushed (pushIntervalMs: 100)
-        await wait(500);
+        await waitUntil(async () => (await tasksCol.countDocuments({ status: 'completed' })) >= 2, { timeoutMs: 15000, message: 'both tasks completed' });
 
         // 8. Scrape Leader and verify VALUES
-        const leaderRegistry = await leaderInstance.mongodash.getPrometheusMetrics();
-        expect(leaderRegistry).toBeDefined();
-        const leaderJson = await leaderRegistry!.getMetricsAsJSON();
+        // The tasks may have run on the follower, which pushes its metrics every 100ms.
+        const leaderJson = await waitUntil(
+            async () => {
+                const json = await scrape(leaderInstance);
+                const duration = find(json, { name: 'reactive_tasks_duration_seconds' });
+                return some(duration?.values, (v) => v.value > 0) && json;
+            },
+            { message: 'the leader serves the durations of the tasks' },
+        );
 
         // Leader should have Global Stats
         const queueDepth = find(leaderJson, { name: 'reactive_tasks_queue_depth' });
@@ -817,14 +654,6 @@ describe('Reactive Task Monitoring', () => {
 
         const globalLag = find(leaderJson, { name: 'reactive_tasks_global_lag_seconds' });
         expect(globalLag).toBeDefined();
-
-        // Leader should have Duration metrics with actual values
-        const durationMetric = find(leaderJson, { name: 'reactive_tasks_duration_seconds' });
-        expect(durationMetric).toBeDefined();
-        // Verify there's at least one bucket with a count > 0 (checking +Inf is specific but verifying ANY activity is safer here)
-        const durationValues = (durationMetric as any).values;
-        const hasDurationData = some(durationValues, (v: any) => v.value > 0);
-        expect(hasDurationData).toBe(true);
 
         // 9. Scrape Follower and verify
         const followerJson = await waitUntil(
@@ -864,7 +693,6 @@ describe('Reactive Task Monitoring', () => {
         // And we are the only instance, so we are Leader.
 
         await instance.mongodash.startReactiveTasks();
-        await wait(2000); // Wait for election
 
         const scheduler = (instance.mongodash as any)._scheduler;
         expect(scheduler.leaderElector.isLeader).toBe(true);
@@ -892,9 +720,10 @@ describe('Reactive Task Monitoring', () => {
         // must return the previously-pushed global stats from the DB -
         // the whole point of the "cluster" mode contract documented in
         // docs/reactive-tasks/monitoring.md.
+        // The default push interval keeps the pushed stats fresh for two minutes.
         await instance.initInstance({
             globalsCollection: GLOBAL_COLLECTION_NAME,
-            monitoring: { enabled: true, scrapeMode: 'cluster', pushIntervalMs: 100 },
+            monitoring: { enabled: true, scrapeMode: 'cluster' },
         });
 
         await instance.mongodash.startReactiveTasks();
@@ -970,27 +799,9 @@ describe('Reactive Task Monitoring', () => {
             initialScheduledAt: initialTime,
         } as Document);
 
-        // Poll for the global lag metric
-        let foundMetric;
-        const start = Date.now();
-        while (Date.now() - start < 5000) {
-            const registry = await instance.mongodash.getPrometheusMetrics();
-            if (registry) {
-                const metricsJson = await registry.getMetricsAsJSON();
-                foundMetric = getMetric(metricsJson, 'reactive_tasks_global_lag_seconds');
-                if (foundMetric && getMetricValue(foundMetric, { task_name: 'lag_test_task' }, false)) {
-                    break;
-                }
-            }
-            await wait(500);
-        }
-
-        expect(foundMetric).toBeDefined();
-
-        const valueObj = getMetricValue(foundMetric!, { task_name: 'lag_test_task' }, false);
-        expect(valueObj).toBeDefined();
-        // Lag should be ~10 seconds (from dueAt), not 0 (from future nextRunAt)
-        expect(valueObj!.value).toBeGreaterThan(5);
+        // Lag should be at least 10 seconds (from dueAt), not 0 (from future nextRunAt)
+        const { value } = await waitForMetricValue('reactive_tasks_global_lag_seconds', { task_name: 'lag_test_task' });
+        expect(value).toBeGreaterThanOrEqual(10);
 
         await instance.mongodash.stopReactiveTasks();
     });

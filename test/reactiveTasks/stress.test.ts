@@ -1,6 +1,6 @@
 import _debug from 'debug';
 import { createSandbox } from 'sinon';
-import { getNewInstance, wait } from '../testHelpers';
+import { getNewInstance, wait, waitUntil } from '../testHelpers';
 
 const debug = _debug('mongodash:reactiveTasks:stress');
 
@@ -62,34 +62,15 @@ describe('Reactive Tasks - Stress Test', () => {
         }
         debug('Insertion complete.');
 
-        // 2. Wait for completion
-        // With concurrency=5 (default) and 5ms processing, it should take ~500ms + overhead.
-        // We give it plenty of time (30s) but poll for early finish.
-        const startTime = Date.now();
+        await waitUntil(() => handledCount >= TASK_COUNT, { timeoutMs: 30000, message: `all ${TASK_COUNT} tasks handled` });
 
-        while (handledCount < TASK_COUNT) {
-            if (Date.now() - startTime > 30000) {
-                break;
-            }
-            await wait(200);
-        }
+        const tasksCollection = instance.mongodash.getCollection('stressTasks_tasks');
+        await waitUntil(async () => (await tasksCollection.countDocuments({ status: 'completed' })) === TASK_COUNT, {
+            timeoutMs: 10000,
+            message: `all ${TASK_COUNT} tasks completed`,
+        });
 
-        const duration = Date.now() - startTime;
-        debug(`Processed ${handledCount}/${TASK_COUNT} tasks in ${duration}ms`);
-
-        // 3. Verify
         expect(handledCount).toBe(TASK_COUNT);
         expect(processedIds.size).toBe(TASK_COUNT);
-
-        // Verify DB status (Wait for finalization)
-        const tasksCollection = instance.mongodash.getCollection('stressTasks_tasks');
-        let completedCount = 0;
-        const dbStart = Date.now();
-        while (Date.now() - dbStart < 5000) {
-            completedCount = await tasksCollection.countDocuments({ status: 'completed' });
-            if (completedCount === TASK_COUNT) break;
-            await wait(100);
-        }
-        expect(completedCount).toBe(TASK_COUNT);
     }, 60000);
 });
