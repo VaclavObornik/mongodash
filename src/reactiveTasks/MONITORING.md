@@ -14,7 +14,6 @@ The monitoring behavior can be customized via the `monitoring` options object pa
 | :--- | :--- | :--- | :--- |
 | `enabled` | boolean | `true` | Enable/disable metrics collection. |
 | `pushIntervalMs` | number | `60000` (1m) | How often workers push local metrics to the global registry. |
-| `registry` | `prom-client.Registry` | `undefined` | Optional custom Prometheus registry instance. |
 | `scrapeMode` | `'cluster' \| 'local'` | `'cluster'` | Controls which instances return metrics when scraped. <br> **'cluster'**: All instances return full aggregated metrics incl. global stats. Use when scraping via Load Balancer (Heroku). <br> **'local'**: Returns local metrics for THIS instance. Leader also includes Global Stats. |
 | `readPreference` | `ReadPreference` | `'secondaryPreferred'` | Read preference for DB queries that compute global stats and fetch the registry doc. |
 
