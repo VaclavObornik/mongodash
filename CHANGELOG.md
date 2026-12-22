@@ -1,3 +1,38 @@
+## [2.10.10](https://github.com/VaclavObornik/mongodash/compare/v2.10.9...v2.10.10) (2026-12-23)
+
+Dashboard server fixes ([#533](https://github.com/VaclavObornik/mongodash/pull/533)).
+
+- **A page on another site could retry tasks or trigger cron tasks** through
+  the browser of a signed-in user. The two POST requests now need
+  `Content-Type: application/json` (otherwise `415`), and a request from
+  another site is refused (`403`) unless your application allows its origin
+  with CORS. The bundled page, scripts and servers that send JSON are not
+  affected. If a page on another site uses the dashboard API,
+  `Access-Control-Allow-Origin` with its origin must be set in your
+  application before it calls `serveDashboard`; a header that only a reverse
+  proxy adds is not enough. See
+  [the dashboard docs](https://vaclavobornik.github.io/mongodash/dashboard).
+- `retryReactiveTasks` refuses `_id: undefined` and
+  `sourceDocFilter: { _id: undefined }` instead of retrying every task. Other
+  fields with the value `undefined` count as left out, as before.
+- Retry and cron trigger work in Express 4 when only another body parser, such
+  as `express.urlencoded()`, runs before the dashboard. When the request body
+  was read before the dashboard and is not in `req.body`, the dashboard
+  answers `500` and reports it through `onError`; before, the request never
+  got an answer.
+- Lists of reactive tasks from several collections: the pages are in the right
+  order and no row is repeated or missing between pages, `limit: 0` returns
+  all records (before: none), and a negative `skip` is refused.
+- When the dashboard files are missing, for example in a bundled application,
+  `serveDashboard` reports it once through `onError` and still answers the API.
+  It no longer serves another `index.html` that happens to be in the default
+  directory. Bundles built as ES modules are supported.
+- Dashboard files are looked up without blocking the event loop, at most 8
+  directories deep. A file is closed when the client disconnects.
+- Responses forbid caching of API answers and type guessing
+  (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`), and `HEAD`
+  requests are answered.
+
 ## [2.10.9](https://github.com/VaclavObornik/mongodash/compare/v2.10.8...v2.10.9) (2026-12-22)
 
 Dashboard fixes ([#531](https://github.com/VaclavObornik/mongodash/pull/531)).
