@@ -31,13 +31,23 @@ const pagination = reactive({
   limit: 20
 })
 
-const statusOptions = ['pending', 'processing', 'completed', 'failed']
+// `processing_dirty` runs now too, so it is a part of "processing" in the filter and in the counts
+const statusGroups: Record<string, ReactiveTaskRecord['status'][]> = {
+  pending: ['pending'],
+  processing: ['processing', 'processing_dirty'],
+  completed: ['completed'],
+  failed: ['failed']
+}
+const statusOptions = Object.keys(statusGroups)
+
+const toShownStatus = (status: string) => statusOptions.find(option => statusGroups[option].some(stored => stored === status)) ?? status
+const toShownStatuses = (statuses: string) => [...new Set(statuses.split(',').filter(Boolean).map(toShownStatus))]
 
 // The list, the retry and its confirmation all use this filter
 const activeFilter = computed(() => ({
   task: filters.task || undefined,
   collection: filters.collection || undefined,
-  status: filters.statuses.length > 0 ? filters.statuses.join(',') : undefined,
+  status: filters.statuses.flatMap(status => statusGroups[status] ?? [status]).join(',') || undefined,
   errorMessage: filters.errorMessage || undefined,
   hasError: filters.hasError ? 'true' : undefined,
   sourceDocId: filters.sourceDocId || undefined
@@ -61,7 +71,7 @@ const ownsUrl = () => route.name === 'reactive'
 function initFiltersFromUrl() {
   filters.task = (route.query.task as string) || ''
   filters.collection = (route.query.collection as string) || ''
-  filters.statuses = [route.query.status].flat().flatMap(status => status ? status.split(',') : [])
+  filters.statuses = toShownStatuses([route.query.status].flat().join(','))
   filters.sourceDocId = (route.query.sourceDocId as string) || ''
   filters.errorMessage = (route.query.errorMessage as string) || ''
   filters.hasError = route.query.hasError === 'true'
@@ -215,8 +225,7 @@ watch(() => refreshState.trigger.value, () => {
 })
 
 function getStatusCount(status: string) {
-  const s = stats.value.statuses.find(x => x._id === status)
-  return s ? s.count : 0
+  return stats.value.statuses.filter(x => toShownStatus(x._id) === status).reduce((sum, x) => sum + x.count, 0)
 }
 </script>
 
@@ -299,7 +308,8 @@ function getStatusCount(status: string) {
               </div>
             </td>
             <td>
-              <span class="status-badge" :class="`status-${item.status}`">{{ item.status }}</span>
+              <span class="status-badge" :class="`status-${toShownStatus(item.status)}`">{{ toShownStatus(item.status) }}</span>
+              <span v-if="item.status === 'processing_dirty'" class="stat-badge warning rerun-badge" title="The source document has changed during this run, so the task runs once more afterwards">runs again</span>
             </td>
             <td>
               <div style="font-size:12px">
@@ -364,7 +374,7 @@ function getStatusCount(status: string) {
             <div class="filter-summary" style="background: #f8fafc; padding: 12px; border-radius: 6px; margin-top: 12px; font-size: 13px; border: 1px solid #e2e8f0;">
                <div v-if="retryConfirmation.filter.task"><strong>Task:</strong> {{ retryConfirmation.filter.task }}</div>
                <div v-if="retryConfirmation.filter.collection"><strong>Collection:</strong> {{ retryConfirmation.filter.collection }}</div>
-               <div v-if="retryConfirmation.filter.status"><strong>Statuses:</strong> {{ retryConfirmation.filter.status.split(',').join(', ') }}</div>
+               <div v-if="retryConfirmation.filter.status"><strong>Statuses:</strong> {{ toShownStatuses(retryConfirmation.filter.status).join(', ') }}</div>
                <div v-if="retryConfirmation.filter.sourceDocId"><strong>Source IDs:</strong> {{ retryConfirmation.filter.sourceDocId }}</div>
                <div v-if="retryConfirmation.filter.errorMessage"><strong>Error Message:</strong> "{{ retryConfirmation.filter.errorMessage }}"</div>
                <div v-if="retryConfirmation.filter.hasError"><strong>Has Error:</strong> Yes</div>
@@ -494,6 +504,12 @@ tbody tr:hover {
 .copy-btn.copied .check-icon {
   display: inline;
   color: #16a34a;
+}
+
+.rerun-badge {
+  display: inline-block;
+  margin-top: 4px;
+  white-space: nowrap;
 }
 
 .btn-action {
