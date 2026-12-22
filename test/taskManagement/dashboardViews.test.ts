@@ -317,6 +317,7 @@ interface SentRequest {
         it.each<[string, () => unknown, string, object]>([
             ['a status', () => reactive().toggleStatus('failed'), '/reactive?task=ship&status=failed', { task: 'ship', status: 'failed' }],
             ['the error flag', () => reactive().toggleHasError(), '/reactive?task=ship&hasError=true', { task: 'ship', hasError: 'true' }],
+            ['a removed filter', () => reactive().clearFilters(reactive().shownFilters.value), '/reactive', {}],
             [
                 'a text',
                 () => {
@@ -337,6 +338,41 @@ interface SentRequest {
             requests = [];
             await act(() => reactive().applyFilters());
             expect(requests).toEqual([]);
+        });
+    });
+
+    describe('the shown filters', () => {
+        const shown = () => reactive().shownFilters.value.map(({ label, value }: any) => `${label}: ${value}`);
+
+        it('list every filter of the URL, also an unknown status', async () => {
+            await open('/reactive?task=ship&collection=orders&status=failed,processing_dirty,done&sourceDocId=5&errorMessage=smtp&hasError=true');
+            expect(shown()).toEqual([
+                'Task: ship',
+                'Collection: orders',
+                'Status: failed',
+                'Status: processing',
+                'Unknown status: done',
+                'Source Doc ID: 5',
+                'Error contains: smtp',
+                'Has error: yes',
+            ]);
+            expect(reactive().shownFilters.value.filter(({ unknown }: any) => unknown)).toHaveLength(1);
+        });
+
+        it('are empty without a filter', async () => {
+            await open('/reactive?page=2');
+            expect(shown()).toEqual([]);
+        });
+
+        it('can be removed one by one', async () => {
+            await open('/reactive?task=ship&collection=orders&status=failed,done&sourceDocId=5&errorMessage=smtp&hasError=true');
+            while (shown().length > 0) {
+                const [first, ...others] = shown();
+                await act(() => reactive().clearFilters([reactive().shownFilters.value[0]]));
+                expect(shown()).toEqual(others);
+                expect(first).toBeDefined();
+            }
+            expect(currentUrl()).toBe('/reactive');
         });
     });
 });

@@ -73,6 +73,10 @@ const reactiveTasksByCollection = computed(() => {
 
 const route = useRoute()
 
+const isCronTaskSelected = computed(() => refreshState.cronTasks.value.some(task => task.id === route.query.filter))
+const isReactiveTaskSelected = computed(() =>
+  refreshState.reactiveTasks.value.some(task => task.name === route.query.task || task.collection === route.query.collection)
+)
 </script>
 
 <template>
@@ -115,7 +119,7 @@ const route = useRoute()
           <router-link
             to="/cron"
             class="sidebar-title-link"
-            :class="{ active: route.path === '/cron' && Object.keys(route.query).length === 0 }"
+            :class="{ active: route.path === '/cron' && !isCronTaskSelected }"
           >
             Cron Tasks
           </router-link>
@@ -143,7 +147,7 @@ const route = useRoute()
           <router-link
             to="/reactive"
             class="sidebar-title-link"
-            :class="{ active: route.path === '/reactive' && Object.keys(route.query).length === 0 }"
+            :class="{ active: route.path === '/reactive' && !isReactiveTaskSelected }"
           >
             Reactive Tasks
           </router-link>

@@ -77,6 +77,36 @@ function toggleHasError() {
   applyFilters()
 }
 
+interface ShownFilter {
+  label: string
+  value: string
+  unknown?: boolean
+  clear: () => void
+}
+
+const shownFilters = computed(() => ([
+  { label: 'Task', value: filters.task, clear: () => (filters.task = '') },
+  { label: 'Collection', value: filters.collection, clear: () => (filters.collection = '') },
+  ...filters.statuses.map(status => ({
+    label: status in statusGroups ? 'Status' : 'Unknown status',
+    value: status,
+    unknown: !(status in statusGroups),
+    clear: () => (filters.statuses = filters.statuses.filter(selected => selected !== status))
+  })),
+  { label: 'Source Doc ID', value: filters.sourceDocId, clear: () => (filters.sourceDocId = '') },
+  { label: 'Error contains', value: filters.errorMessage, clear: () => (filters.errorMessage = '') },
+  { label: 'Has error', value: filters.hasError ? 'yes' : '', clear: () => (filters.hasError = false) }
+] as ShownFilter[]).filter(({ value }) => value))
+
+const filterBar = ref<HTMLElement>()
+
+function clearFilters(cleared: ShownFilter[]) {
+  cleared.forEach(({ clear }) => clear())
+  applyFilters()
+  // The clicked button disappears, and the keyboard focus with it
+  filterBar.value?.focus()
+}
+
 // Browsers offer the clipboard only over HTTPS and on localhost
 const canCopy = Boolean(navigator.clipboard)
 
@@ -137,6 +167,23 @@ function getStatusCount(status: string) {
 <template>
   <div class="card" style="min-height: 400px;">
     <div v-if="loading" class="load-bar"></div>
+
+    <div ref="filterBar" class="filter-bar" role="group" aria-label="Active filters" tabindex="-1">
+      <span>Filters:</span>
+      <span v-if="shownFilters.length === 0">none</span>
+      <button
+        v-for="filter in shownFilters"
+        :key="filter.label + filter.value"
+        type="button"
+        class="filter-chip"
+        :class="{ unknown: filter.unknown }"
+        :title="filter.unknown ? 'No task has this status. Remove this filter' : 'Remove this filter'"
+        @click="clearFilters([filter])"
+      >
+        {{ filter.label }}: <strong>{{ filter.value }}</strong> <span aria-hidden="true">&times;</span>
+      </button>
+      <button v-if="shownFilters.length > 1" type="button" class="filter-clear-all" @click="clearFilters(shownFilters)">Clear all</button>
+    </div>
 
     <div v-if="loadError" class="load-error" role="alert"><strong>Failed to load the tasks.</strong> {{ loadError }}</div>
 
@@ -315,6 +362,46 @@ function getStatusCount(status: string) {
 .filter-toggle:focus-visible {
   outline-color: var(--text-primary);
   outline-offset: 3px;
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+  padding: 10px 16px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-color);
+  outline: none;
+}
+
+.filter-chip {
+  padding: 2px 10px;
+  font: inherit;
+  color: var(--text-primary);
+  background: #eff6ff;
+  border: 1px solid #dbeafe;
+  border-radius: 9999px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.filter-chip:hover { border-color: var(--primary-color); }
+
+.filter-chip.unknown {
+  background: #ffedd5;
+  border-color: #fdba74;
+}
+
+.filter-clear-all {
+  padding: 2px 4px;
+  font: inherit;
+  color: var(--primary-color);
+  background: none;
+  border: none;
+  cursor: pointer;
 }
 
 tbody tr:hover {
