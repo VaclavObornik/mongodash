@@ -31,7 +31,7 @@ updateUser(1, { nick: 'J' });
 
 The `withLock` function uses [busy wait](https://en.wikipedia.org/wiki/Busy_waiting) with a combination of sleep if the lock is occupied. The sleep time is determined by the [exponential backoff](https://en.wikipedia.org/wiki/Exponential_backoff) strategy.
 
-The key is always converted to a string internally, so `100` and `"100"` are considered as the same key.
+The key is always converted to a string internally, so `100` and `"100"` are considered as the same key. For the same reason, all calls with `undefined`, `null` or a plain object share one lock. Use a string, a number or an `ObjectId`.
 
 The lock is acquired for an amount of time (see expireIn option). If the callback lasts too long, the lock is prolonged automatically.
 
@@ -58,4 +58,8 @@ Versions before 2.11.2 compare only the clocks of the application servers. If yo
 
 ## Options
 
-(Documentation for options was not fully retrievable. Common options likely include `expireIn`.)
+| Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `maxWaitForLock` | `number` | `3000` | How long to wait for an occupied lock, in milliseconds. After that, the promise is rejected with [`LockAlreadyAcquiredError`](./error-handling.md). |
+| `startingDelay` | `number` | `50` | The first delay between two attempts, in milliseconds. The next delays are longer. |
+| `expireIn` | `number` | `15000` | After this time, in milliseconds, other callers can take over the lock of a process that crashed. While the callback runs, the lock is prolonged. It must be a positive finite number: with other values the lock protects nothing. |
