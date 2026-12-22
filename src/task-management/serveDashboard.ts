@@ -21,6 +21,7 @@ const mimeTypes: Record<string, string> = {
 };
 
 export interface ServeDashboardOptions {
+    /** Directory with the dashboard files. Needed when your application is bundled. Default: `dist/dashboard` of this package. */
     dashboardPath?: string;
     scheduler?: ReactiveTaskScheduler;
 }
@@ -33,14 +34,6 @@ export interface ServeDashboardOptions {
 export async function serveDashboard(req: IncomingMessage, res: ServerResponse, options: ServeDashboardOptions = {}): Promise<boolean> {
     const scheduler = options.scheduler || defaultScheduler;
     const controller = new OperationalTaskController(scheduler);
-
-    // Default dashboard path: inside dist/dashboard of the package
-    // When running from src..., it might be elsewhere, but we assume it's integrated.
-    // __dirname is .../src/task-management
-    let dashboardPath = options.dashboardPath;
-    if (!dashboardPath) {
-        dashboardPath = getResolvedDashboardPath();
-    }
 
     const { pathname, query } = parseRequestUrl(req.url || '');
     const method = (req.method || 'GET').toUpperCase();
@@ -94,8 +87,10 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
     }
 
     if (method === 'GET') {
-        const file = await findDashboardFile(path.resolve(dashboardPath), pathname);
+        const dashboardPath = options.dashboardPath || getDefaultDashboardPath();
+        const file = dashboardPath && (await findDashboardFile(path.resolve(dashboardPath), pathname));
         if (file) return pipeFile(res, file);
+        if (isPage(pathname)) reportMissingFiles(dashboardPath);
     }
 
     return false;
@@ -110,6 +105,8 @@ const isFile = (filePath: string): Promise<boolean> =>
         () => false,
     );
 
+const isPage = (pathname: string): boolean => pathname.endsWith('/') || !pathname.slice(pathname.lastIndexOf('/') + 1).includes('.');
+
 /** The mount path is not known, so the file is looked up by the end of the URL, from the longest match. */
 async function findDashboardFile(root: string, pathname: string): Promise<string | undefined> {
     const pathParts = pathname.split('/').filter(Boolean);
@@ -123,9 +120,22 @@ async function findDashboardFile(root: string, pathname: string): Promise<string
         }
     }
 
-    const isPage = !(pathParts[pathParts.length - 1] || '').includes('.') || pathname.endsWith('/');
     const index = path.join(root, 'index.html');
-    return isPage && (await isFile(index)) ? index : undefined;
+    return isPage(pathname) && (await isFile(index)) ? index : undefined;
+}
+
+let missingFilesReported = false;
+
+function reportMissingFiles(dashboardPath: string | undefined): void {
+    if (missingFilesReported) return;
+    missingFilesReported = true;
+    onError(
+        new Error(
+            `serveDashboard found no dashboard files${dashboardPath ? ` in "${dashboardPath}"` : ''}, so it answers only API requests. ` +
+                'If your application is bundled, copy the directory "node_modules/mongodash/dist/dashboard" and set its path in the "dashboardPath" option. ' +
+                'See https://vaclavobornik.github.io/mongodash/dashboard#bundled-applications',
+        ),
+    );
 }
 
 /** The CORS middleware of the application has already set the header when it runs before the dashboard. */
@@ -291,21 +301,12 @@ function pipeFile(res: ServerResponse, filePath: string): boolean {
 
 let cachedDashboardPath: string | undefined;
 
-function getResolvedDashboardPath(): string {
-    if (cachedDashboardPath) return cachedDashboardPath;
-
-    // In development (ts-node from src), __dirname is src/task-management.
-    // We want ../../dist/dashboard.
-    const devPath = path.resolve(__dirname, '../../dist/dashboard');
-
-    // In production (compiled JS in dist/lib), __dirname is dist/lib/task-management.
-    // ../../dist/dashboard would resolve to dist/dist/dashboard, which is wrong.
-    // We want ../../dashboard (which resolves to dist/dashboard).
-
-    if (fs.existsSync(devPath)) {
-        cachedDashboardPath = devPath;
-    } else {
-        cachedDashboardPath = path.resolve(__dirname, '../../dashboard');
+function getDefaultDashboardPath(): string | undefined {
+    // An ES module bundle has no `__dirname`.
+    if (!cachedDashboardPath && typeof __dirname !== 'undefined') {
+        // From `src/task-management`. From `dist/lib/task-management`, the files are in `../../dashboard`.
+        const devPath = path.resolve(__dirname, '../../dist/dashboard');
+        cachedDashboardPath = fs.existsSync(devPath) ? devPath : path.resolve(__dirname, '../../dashboard');
     }
     return cachedDashboardPath;
 }
