@@ -251,9 +251,10 @@ and needs analysis.
   approval. Renaming the workflow file or the repository breaks
   publishing (`ENEEDAUTH`) until the entry is created again. A new entry
   expires when no release goes through it within 2 days.
-- `NPM_TOKEN` is only a fallback: npm uses it when the OIDC exchange
-  fails. npm removes direct publishing with tokens in January 2027; after
-  that the secret and its line in the workflow can go.
+- Tokens cannot publish. There is no `NPM_TOKEN` secret, and the package's
+  "Publishing access" on npmjs.com is set to "Require two-factor
+  authentication and disallow bypass 2fa tokens". When trusted publishing
+  fails, fix the entry on npmjs.com; there is no fallback.
 - After a publish the job creates the tag `v<version>` on the released
   commit and a GitHub release with that version's `CHANGELOG.md` section.
   The compare links in `CHANGELOG.md` need these tags.
