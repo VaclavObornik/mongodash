@@ -132,6 +132,8 @@ export class LeaderElector {
         try {
             debug(`[Scheduler ${this.instanceId}] Trying to acquire lock on ${this.metaDocId} in ${this.globalsCollection.collectionName}`);
 
+            // Without $literal an id that starts with "$" would be read as a field path.
+            const instanceId = { $literal: this.instanceId };
             const updatePipeline = [
                 {
                     $set: {
@@ -142,10 +144,10 @@ export class LeaderElector {
                                         isLockExpired('lock.expiresAt'),
                                         { $eq: ['$lock.expiresAt', null] },
                                         { $eq: ['$lock', null] },
-                                        { $and: [{ $eq: ['$lock.instanceId', this.instanceId] }, { $lte: ['$lock.runId', this.runId] }] },
+                                        { $and: [{ $eq: ['$lock.instanceId', instanceId] }, { $lte: ['$lock.runId', this.runId] }] },
                                     ],
                                 },
-                                then: { ...lockExpirationFields('expiresAt', this.options.lockTtlMs), instanceId: this.instanceId, runId: this.runId },
+                                then: { ...lockExpirationFields('expiresAt', this.options.lockTtlMs), instanceId, runId: this.runId },
                                 else: '$lock',
                             },
                         },
