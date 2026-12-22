@@ -126,6 +126,8 @@ class TaskDocument implements Document {
     ) {}
 }
 
+type LockedRun = { task: Task; startedAt: Date };
+
 type EnforcedTask = {
     taskId: TaskId;
     resolve: () => void;
@@ -276,13 +278,18 @@ function getUnlockedFilter() {
     return { $or: [{ lockedTill: null }, { lockedTill: { $lt: new Date() } }] };
 }
 
+/** Every run puts its log entry first, so this matches only until another run takes the task over. */
+function getOwnRunFilter({ task, startedAt }: LockedRun) {
+    return { _id: task.taskId, 'runLog.0.startedAt': startedAt };
+}
+
 function getTasksToProcessFilter() {
     return {
         $and: [{ _id: { $in: Array.from(state.tasks.keys()).filter((taskId) => state.cronTaskFilter!({ taskId })) } }, getUnlockedFilter()],
     };
 }
 
-async function findATaskToRun(enforcedTask: EnforcedTask | null): Promise<Task | null> {
+async function findATaskToRun(enforcedTask: EnforcedTask | null): Promise<LockedRun | null> {
     let filter: Filter<TaskDocument>;
 
     if (enforcedTask) {
@@ -295,6 +302,7 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null): Promise<Task |
 
     debug('finding a task', JSON.stringify(filter, null, 2));
 
+    const startedAt = new Date();
     const result = await state.collection.findOneAndUpdate(
         filter,
         {
@@ -304,8 +312,8 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null): Promise<Task |
             },
             $push: {
                 runLog: {
-                    $each: [{ startedAt: new Date(), finishedAt: null, error: null }],
-                    $sort: { startedAt: -1 },
+                    $each: [{ startedAt, finishedAt: null, error: null }],
+                    $position: 0,
                     $slice: 5,
                 },
             },
@@ -331,28 +339,29 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null): Promise<Task |
         return null;
     }
 
+    const run: LockedRun = { task: state.tasks.get(document._id)!, startedAt };
+
     if (!enforcedTask && !state.runCronTasks) {
         // the stopCronTasks has been called during finding a task, rollback the lock
         // we update runImmediately back only if it was truthy before
         const runImmediatelyUpdate = document.runImmediately ? { runImmediately: true } : null;
-        await state.collection.updateOne(
-            { _id: document._id },
-            {
-                $set: {
-                    lockedTill: null,
-                    ...runImmediatelyUpdate,
-                },
-                $pop: { runLog: -1 }, // remove last runLog entry (0 index)
+        await state.collection.updateOne(getOwnRunFilter(run), {
+            $set: {
+                lockedTill: null,
+                ...runImmediatelyUpdate,
             },
-        );
+            $pop: { runLog: -1 }, // remove last runLog entry (0 index)
+        });
         return null;
     }
 
-    return state.tasks.get(document._id)!;
+    return run;
 }
 
-async function processTask(task: Task, enforcedTask: EnforcedTask | null) {
-    const stopContinuousLock = createContinuousLock(state.collection, task.taskId, 'lockedTill', lockTime);
+async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
+    const { task } = run;
+    const ownerFilter = getOwnRunFilter(run);
+    const stopContinuousLock = createContinuousLock(state.collection, task.taskId, 'lockedTill', lockTime, { ownerFilter });
 
     const processTheTask = async () => {
         debug(`processing task ${task.taskId} `);
@@ -384,19 +393,16 @@ async function processTask(task: Task, enforcedTask: EnforcedTask | null) {
             nextRunDate = await getNextRunDate(task.intervalFunction, { recoverFromInvalid: true });
             debug(`scheduling task ${task.taskId} to run in ${nextRunDate.getTime() - Date.now()} ms`);
 
-            await state.collection.updateOne(
-                { _id: task.taskId },
-                {
-                    $set: {
-                        runSince: nextRunDate,
-                        lockedTill: null,
-                        'runLog.0.error': taskError ? `${taskError} ` : null,
-                        'runLog.0.finishedAt': new Date(),
-                    },
+            const { matchedCount } = await state.collection.updateOne(ownerFilter, {
+                $set: {
+                    runSince: nextRunDate,
+                    lockedTill: null,
+                    'runLog.0.error': taskError ? `${taskError} ` : null,
+                    'runLog.0.finishedAt': new Date(),
                 },
-            );
+            });
 
-            nextRunScheduled = true;
+            nextRunScheduled = matchedCount > 0;
         } finally {
             if (enforcedTask) {
                 if (taskError) {
@@ -462,16 +468,16 @@ async function getWaitTimeByNextTask(): Promise<number> {
 async function runATask(poll: PollContext): Promise<void> {
     await initPromise;
     const enforcedTask = state.enforcedTasks.shift() || null;
-    let task: Task | null = null;
+    let run: LockedRun | null = null;
 
     try {
-        task = await findATaskToRun(enforcedTask);
-        if (!task) {
+        run = await findATaskToRun(enforcedTask);
+        if (!run) {
             debug('no pending task found');
             return;
         }
 
-        await processTask(task, enforcedTask);
+        await processTask(run, enforcedTask);
         // A task just completed - there may be another ready right now, so
         // poll again immediately instead of applying back-off.
         state.runner?.speedUp(CRON_SOURCE_NAME);
@@ -483,7 +489,7 @@ async function runATask(poll: PollContext): Promise<void> {
             onError(error as Error);
         }
     } finally {
-        if (!task && state.runner && state.runnerStarted && state.enforcedTasks.length === 0) {
+        if (!run && state.runner && state.runnerStarted && state.enforcedTasks.length === 0) {
             if (state.runCronTasks) {
                 const waitMs = await getWaitTimeByNextTask();
                 poll.setNextRunAt(Date.now() + waitMs);

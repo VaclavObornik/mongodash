@@ -1,0 +1,196 @@
+import * as assert from 'assert';
+import { Collection } from 'mongodb';
+import { createSandbox } from 'sinon';
+import { CODE_CRON_TASK_FINISHED, CODE_CRON_TASK_SCHEDULED } from '../src';
+import { createContinuousLock } from '../src/createContinuousLock';
+import { getNewInstance, Instance, waitUntil } from './testHelpers';
+
+interface TaskDocument {
+    _id: string;
+    runSince: Date;
+    runImmediately: boolean;
+    lockedTill: null | Date;
+    runLog: { startedAt: Date; finishedAt: Date | null; error: string | null }[];
+}
+
+jest.setTimeout(20_000);
+
+const TASK_ID = 'task';
+const LOCK_TIME_MS = 5 * 60 * 1000;
+const LOCK_RENEWAL_MS = LOCK_TIME_MS / 5;
+const distantFuture = () => new Date(Date.now() + 24 * 60 * 60 * 1000);
+
+function createGate() {
+    let markReached!: () => void;
+    let open!: () => void;
+    const reached = new Promise<void>((resolve) => (markReached = resolve));
+    const opened = new Promise<void>((resolve) => (open = resolve));
+    const pass = async () => {
+        markReached();
+        await opened;
+    };
+    return { reached, open, pass };
+}
+
+describe('cronTasks - lock ownership', () => {
+    const sandbox = createSandbox();
+    let first: Instance;
+    let second: Instance;
+    let firstInfoCodes: string[];
+    let collection: Collection<TaskDocument>;
+
+    beforeEach(async () => {
+        firstInfoCodes = [];
+        first = getNewInstance();
+        await first.initInstance({ runCronTasks: false, onInfo: (info: any) => firstInfoCodes.push(info.code) });
+        second = getNewInstance();
+        await second.initInstance({ runCronTasks: false }, true);
+        collection = first.mongodash.getCollection('cronTasks');
+    });
+
+    afterEach(async () => {
+        sandbox.restore();
+        await Promise.all([first.cleanUpInstance(), second.cleanUpInstance()]);
+    });
+
+    const getDocument = async () => (await collection.findOne({ _id: TASK_ID }))!;
+
+    async function expireLock() {
+        const { matchedCount } = await collection.updateOne(
+            { _id: TASK_ID, lockedTill: { $ne: null } },
+            { $set: { lockedTill: new Date(Date.now() - 60000) } },
+        );
+        assert.strictEqual(matchedCount, 1);
+    }
+
+    /** Takes the task over in the way mongodash 2.10.5 does. */
+    async function takeOverByOldVersion(): Promise<TaskDocument> {
+        const now = new Date(Date.now() + 1); // never the same millisecond as the start of the previous run
+        await collection.updateOne(
+            { _id: TASK_ID },
+            {
+                $set: { lockedTill: new Date(now.getTime() + LOCK_TIME_MS), runImmediately: false },
+                $push: { runLog: { $each: [{ startedAt: now, finishedAt: null, error: null }], $sort: { startedAt: -1 }, $slice: 5 } },
+            },
+        );
+        return getDocument();
+    }
+
+    it.each(['succeeds', 'fails'])('a run that lost its lock changes nothing when it %s', async (result) => {
+        const firstRun = createGate();
+        const secondRun = createGate();
+        await first.mongodash.cronTask(TASK_ID, distantFuture, async () => {
+            await firstRun.pass();
+            if (result === 'fails') throw new Error('late failure');
+        });
+        await second.mongodash.cronTask(TASK_ID, distantFuture, secondRun.pass);
+
+        const firstResult = first.mongodash.runCronTask(TASK_ID).then(
+            () => 'succeeds',
+            (error) => error.message === 'late failure' && 'fails',
+        );
+        await firstRun.reached;
+        await expireLock();
+        const secondResult = second.mongodash.runCronTask(TASK_ID);
+        await secondRun.reached;
+        const lockedBySecond = await getDocument();
+
+        firstRun.open();
+        assert.strictEqual(await firstResult, result);
+
+        assert.deepStrictEqual(await getDocument(), lockedBySecond);
+        await assert.rejects(first.mongodash.runCronTask(TASK_ID), /is locked right now/);
+        assert(!firstInfoCodes.includes(CODE_CRON_TASK_SCHEDULED), 'the lost run has not scheduled the next one');
+
+        secondRun.open();
+        await secondResult;
+        const { lockedTill, runLog } = await getDocument();
+        assert.strictEqual(lockedTill, null);
+        assert.strictEqual(runLog.length, 2);
+        assert(runLog[0].finishedAt, 'the second run is recorded');
+        assert.strictEqual(runLog[1].finishedAt, null);
+    });
+
+    it('a run whose lock expired finishes normally when nobody took the task over', async () => {
+        const run = createGate();
+        await first.mongodash.cronTask(TASK_ID, distantFuture, run.pass);
+        const result = first.mongodash.runCronTask(TASK_ID);
+        await run.reached;
+        await expireLock();
+        run.open();
+        await result;
+
+        const { lockedTill, runLog } = await getDocument();
+        assert.strictEqual(lockedTill, null);
+        assert(runLog[0].finishedAt);
+        assert(firstInfoCodes.includes(CODE_CRON_TASK_SCHEDULED));
+    });
+
+    it('a run that lost its lock does not renew the lock of the instance that took over', async () => {
+        const originalSetTimeout = globalThis.setTimeout;
+        const fasterRenewals = (callback: () => void, ms?: number) => originalSetTimeout(callback, ms === LOCK_RENEWAL_MS ? 10 : ms);
+        sandbox.stub(globalThis, 'setTimeout').callsFake(fasterRenewals as typeof setTimeout);
+
+        const run = createGate();
+        await first.mongodash.cronTask(TASK_ID, distantFuture, run.pass);
+        const result = first.mongodash.runCronTask(TASK_ID);
+        await run.reached;
+
+        const lockedByFirst = await getDocument();
+        await waitUntil(async () => (await getDocument()).lockedTill! > lockedByFirst.lockedTill!, { message: 'the lock is renewed' });
+
+        const updateOne = sandbox.spy(collection, 'updateOne');
+        const countRefusedUpdates = async () => (await Promise.all(updateOne.returnValues)).filter(({ matchedCount }) => matchedCount === 0).length;
+        const lockedByOldVersion = await takeOverByOldVersion();
+        const callsUntilTakeOver = updateOne.callCount;
+        await waitUntil(async () => (await countRefusedUpdates()) > 0 || updateOne.callCount > callsUntilTakeOver, { message: 'a renewal is attempted' });
+        await Promise.all(updateOne.returnValues);
+        assert.deepStrictEqual(await getDocument(), lockedByOldVersion);
+
+        run.open();
+        await result;
+        assert.deepStrictEqual(await getDocument(), lockedByOldVersion);
+        assert.strictEqual(await countRefusedUpdates(), 2, 'one renewal and the end of the run');
+        assert(firstInfoCodes.includes(CODE_CRON_TASK_FINISHED));
+    });
+
+    it('a cancelled run does not release the lock of the instance that took over', async () => {
+        const handler = sandbox.spy(async () => undefined);
+        await first.mongodash.cronTask(TASK_ID, distantFuture, handler);
+        await first.mongodash.scheduleCronTaskImmediately(TASK_ID);
+
+        let lockedByOldVersion: TaskDocument | undefined;
+        const findOneAndUpdate = collection.findOneAndUpdate.bind(collection);
+        sandbox.stub(collection, 'findOneAndUpdate').callsFake(async (...args: Parameters<typeof findOneAndUpdate>) => {
+            const result = await findOneAndUpdate(...args);
+            if (!lockedByOldVersion) {
+                first.mongodash.stopCronTasks();
+                lockedByOldVersion = await takeOverByOldVersion();
+            }
+            return result;
+        });
+        const updateOne = sandbox.spy(collection, 'updateOne');
+        const findRevert = () => updateOne.getCalls().find(({ args }) => '$pop' in args[1]);
+
+        first.mongodash.startCronTasks();
+        const revert = await waitUntil(findRevert, { intervalMs: 10, message: 'the cancelled run is reverted' });
+        await revert.returnValue;
+
+        assert.deepStrictEqual(await getDocument(), lockedByOldVersion);
+        assert(handler.notCalled);
+    });
+
+    it('createContinuousLock stops the renewals once ownerFilter does not match', async () => {
+        const locks: Collection<any> = first.mongodash.getCollection('continuousLocks');
+        const lockedTill = new Date(Date.now() + 60000);
+        await locks.insertOne({ _id: 'lock', lockedTill, owner: 'another' });
+
+        let stop!: () => Promise<void>;
+        await new Promise<void>((resolve) => {
+            stop = createContinuousLock(locks, 'lock', 'lockedTill', 50, { ownerFilter: { owner: 'me' }, onLockLost: resolve });
+        });
+        await stop();
+
+        assert.deepStrictEqual((await locks.findOne({ _id: 'lock' })).lockedTill, lockedTill);
+    });
+});
