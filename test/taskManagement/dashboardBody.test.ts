@@ -81,6 +81,18 @@ describe('dashboard request body read before serveDashboard', () => {
         expect(onError).not.toHaveBeenCalled();
     });
 
+    it('stays empty when the parser has read a request without a body', async () => {
+        middleware = async (req) => Object.assign(req, { body: (await read(req)).length ? undefined : {} });
+        expect(await trigger('')).toEqual({ status: 400, body: { error: 'taskId is required' } });
+        expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('is used when a parser set it without reading the request', async () => {
+        middleware = async (req) => Object.assign(req, { body: { taskId: 'nightly' } });
+        expect(await trigger('{"taskId":"other"}')).toEqual({ status: 200, body: { success: true } });
+        expect(await isTriggered()).toBe(true);
+    });
+
     it('is not waited for when the request has none', async () => {
         middleware = async (req) => Object.assign(req, { body: {} });
         expect(await trigger('')).toEqual({ status: 400, body: { error: 'taskId is required' } });
