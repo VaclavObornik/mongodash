@@ -114,7 +114,13 @@ describe('cronTasks - regressions / internal invariants', () => {
         finishTaskStub = updateOneStub.withArgs(
             sinon.match.any,
             sinon.match((update: UpdateFilter<TaskDocument>) =>
-                isEqual(paths(update), ['$set.runSince', '$set.lockedTill', '$set["runLog.0.error"]', '$set["runLog.0.finishedAt"]']),
+                isEqual(paths(update), [
+                    '$set.runSince',
+                    '$set.lockedTill',
+                    '$set["runLog.0.error"]',
+                    '$set["runLog.0.finishedAt"]',
+                    '$unset.lockedTillByServer',
+                ]),
             ),
         );
         finishTaskStub.wrappedMethod = updateOneStub.wrappedMethod;
@@ -125,7 +131,9 @@ describe('cronTasks - regressions / internal invariants', () => {
         // @ts-ignore
         prolongLockStub = updateOneStub.withArgs(
             sinon.match.any,
-            sinon.match((update: UpdateFilter<TaskDocument>) => isEqual(paths(update), ['$set.lockedTill'])),
+            sinon.match(
+                (update: UpdateFilter<TaskDocument>[]) => Array.isArray(update) && isEqual(Object.keys(update[0].$set!), ['lockedTill', 'lockedTillByServer']),
+            ),
         );
         prolongLockStub.wrappedMethod = updateOneStub.wrappedMethod;
 

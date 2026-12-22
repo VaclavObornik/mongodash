@@ -1,0 +1,274 @@
+import { get } from 'lodash';
+import { Collection, ObjectId } from 'mongodb';
+import { createSandbox } from 'sinon';
+import { createContinuousLock } from '../src/createContinuousLock';
+import { GlobalsCollection } from '../src/globalsCollection';
+import { LeaderElector } from '../src/reactiveTasks/LeaderElector';
+import { REACTIVE_TASK_META_DOC_ID } from '../src/reactiveTasks/ReactiveTaskTypes';
+import { getNewInstance, Instance, waitUntil } from './testHelpers';
+import { getServerTime, shiftClientClock } from './testHelpersClock';
+
+jest.setTimeout(15_000);
+
+const SKEW_MS = 10 * 60 * 1000; // longer than every lock below
+const PAST = new Date('2000-01-01');
+
+interface LockUnderTest {
+    collection: string;
+    documentId: string;
+    field: string;
+    ttlMs: number;
+    prepare?(): Promise<void>;
+    /** Tries to take the lock and keeps it until the end of the test. */
+    take(): Promise<boolean>;
+    /** Fields that 2.10.5 writes with the expiration. */
+    oldVersionFields: object;
+    /** The index for polling is on the plain field, so that has to pass too. */
+    needsPlainField?: boolean;
+}
+
+describe('locks and the clocks of the instances', () => {
+    const sandbox = createSandbox();
+    let instance: Instance;
+    let endOfTest: Promise<void>;
+    let finishTest: () => void;
+    let cleanUps: (() => Promise<unknown>)[];
+
+    beforeEach(async () => {
+        cleanUps = [];
+        endOfTest = new Promise((resolve) => (finishTest = resolve));
+        instance = getNewInstance();
+        await instance.initInstance({ runCronTasks: false, cronTaskConcurrency: 2 });
+    });
+
+    afterEach(async () => {
+        sandbox.restore();
+        finishTest();
+        await Promise.all(cleanUps.map((cleanUp) => cleanUp()));
+        await instance.cleanUpInstance();
+    });
+
+    const getCollection = (name: string): Collection<any> => instance.mongodash.getCollection(name) as Collection<any>;
+
+    /** Resolves with true once the holder runs, or with false when it was refused with the expected error. */
+    async function hold(run: (holder: () => Promise<void>) => Promise<void>, refusal: RegExp): Promise<boolean> {
+        return new Promise((resolve, reject) => {
+            const running = run(async () => {
+                resolve(true);
+                await endOfTest;
+            }).catch((error) => (refusal.test(error.message) ? resolve(false) : reject(error)));
+            cleanUps.push(() => running);
+        });
+    }
+
+    function getReactiveTask() {
+        const [{ repository, tasks }] = instance.mongodash._scheduler.getRegistry().getAllEntries();
+        const [task] = Array.from(tasks.values());
+        const claim = () => repository.findAndLockNextTask([task], { visibilityTimeoutMs: 60 * 1000 });
+        return { repository, task, claim };
+    }
+
+    let cronTaskHandler: () => Promise<void>;
+
+    const locks: Record<string, LockUnderTest> = {
+        withLock: {
+            collection: 'locks',
+            documentId: 'key',
+            field: 'expiresAt',
+            ttlMs: 15 * 1000,
+            take: () => hold((holder) => instance.mongodash.withLock('key', holder, { maxWaitForLock: 0 }), /already acquired/),
+            oldVersionFields: { lockId: new ObjectId() },
+        },
+        'cron task': {
+            collection: 'cronTasks',
+            documentId: 'task',
+            field: 'lockedTill',
+            ttlMs: 5 * 60 * 1000,
+            prepare: () =>
+                instance.mongodash.cronTask(
+                    'task',
+                    () => new Date('2100-01-01'),
+                    () => cronTaskHandler(),
+                ),
+            take: () =>
+                hold((holder) => {
+                    cronTaskHandler = holder;
+                    return instance.mongodash.runCronTask('task');
+                }, /is locked right now/),
+            oldVersionFields: {},
+        },
+        leader: {
+            collection: '_mongodash_globals',
+            documentId: REACTIVE_TASK_META_DOC_ID,
+            field: 'lock.expiresAt',
+            ttlMs: 30 * 1000,
+            take: async () => {
+                const callback = async () => undefined;
+                const elector = new LeaderElector(
+                    getCollection('_mongodash_globals') as GlobalsCollection,
+                    new ObjectId().toHexString(),
+                    { lockTtlMs: 30 * 1000, lockHeartbeatMs: 10 * 1000 },
+                    { onBecomeLeader: callback, onLoseLeader: callback, onHeartbeat: callback },
+                );
+                cleanUps.push(() => elector.stop());
+                await elector.start();
+                return elector.isLeader;
+            },
+            oldVersionFields: { 'lock.instanceId': 'another instance' },
+        },
+        'reactive task': {
+            collection: 'source_tasks',
+            documentId: 'record',
+            field: 'nextRunAt',
+            ttlMs: 60 * 1000,
+            prepare: async () => {
+                await instance.mongodash.reactiveTask({ collection: 'source', task: 'reactiveTask', handler: async () => undefined });
+                const record = { _id: 'record', task: 'reactiveTask', sourceDocId: 'doc', status: 'pending', attempts: 0, nextRunAt: PAST };
+                await getCollection('source_tasks').insertOne(record);
+            },
+            take: async () => Boolean(await getReactiveTask().claim()),
+            oldVersionFields: { status: 'processing', startedAt: new Date() },
+            needsPlainField: true,
+        },
+    };
+
+    describe.each(Object.entries(locks))('%s', (_name, lock) => {
+        const readField = async (field: string) => get(await getCollection(lock.collection).findOne({ _id: lock.documentId }), field);
+        const writeFields = (fields: object) => getCollection(lock.collection).updateOne({ _id: lock.documentId }, { $set: fields }, { upsert: true });
+        const takeByOldVersion = (expiration: Date) => writeFields({ [lock.field]: expiration, ...lock.oldVersionFields });
+
+        beforeEach(async () => {
+            await lock.prepare?.();
+        });
+
+        it('is refused to an instance whose clock is ahead', async () => {
+            expect(await lock.take()).toBe(true);
+
+            shiftClientClock(sandbox, SKEW_MS);
+            expect(await lock.take()).toBe(false);
+        });
+
+        it('stays with an instance whose clock is behind', async () => {
+            const clock = shiftClientClock(sandbox, -SKEW_MS);
+            expect(await lock.take()).toBe(true);
+
+            clock.restore();
+            expect(await lock.take()).toBe(false);
+        });
+
+        it('expires by the clock of the server', async () => {
+            const clock = shiftClientClock(sandbox, SKEW_MS);
+            expect(await lock.take()).toBe(true);
+            clock.restore();
+
+            await writeFields({ [`${lock.field}ByServer.serverTime`]: PAST });
+            expect(await lock.take()).toBe(!lock.needsPlainField);
+        });
+
+        it('expires when somebody moves the plain field to the past', async () => {
+            expect(await lock.take()).toBe(true);
+
+            await writeFields({ [lock.field]: PAST });
+            expect(await lock.take()).toBe(true);
+        });
+
+        it('stores the plain field by the clock of the instance, as 2.10.5 expects', async () => {
+            shiftClientClock(sandbox, SKEW_MS);
+            const takenAt = Date.now();
+            expect(await lock.take()).toBe(true);
+
+            const expiration = (await readField(lock.field)).getTime();
+            expect(expiration).toBeGreaterThanOrEqual(takenAt + lock.ttlMs);
+            expect(expiration).toBeLessThanOrEqual(Date.now() + lock.ttlMs);
+        });
+
+        describe('held by an instance of 2.10.5', () => {
+            it('stays with it when the clock of the server is ahead of both instances', async () => {
+                shiftClientClock(sandbox, -SKEW_MS);
+                await takeByOldVersion(new Date(Date.now() + lock.ttlMs));
+
+                expect(await lock.take()).toBe(false);
+            });
+
+            it('stays with it when it took the lock of a crashed newer instance', async () => {
+                await writeFields({ [lock.field]: PAST, [`${lock.field}ByServer`]: { value: PAST, serverTime: PAST } });
+                await takeByOldVersion(new Date(Date.now() + lock.ttlMs));
+
+                expect(await lock.take()).toBe(false);
+            });
+
+            it('is taken over once it expired', async () => {
+                await takeByOldVersion(new Date(Date.now() - 1000));
+
+                expect(await lock.take()).toBe(true);
+            });
+        });
+    });
+
+    it('the TTL index does not see the lock of an instance whose clock is behind as expired', async () => {
+        const startedAt = await getServerTime(instance.mongodash);
+        shiftClientClock(sandbox, -SKEW_MS);
+        expect(await locks.withLock.take()).toBe(true);
+
+        const { expiresAt } = await getCollection('locks').findOne({ _id: 'key' });
+        expect(expiresAt.getTime()).toBeGreaterThanOrEqual(startedAt + locks.withLock.ttlMs);
+    });
+
+    it.each([Infinity, NaN, '1000'])('withLock with expireIn %p still runs the callback', async (expireIn) => {
+        const result = await instance.mongodash.withLock('key', async () => 'done', { expireIn: expireIn as number });
+
+        expect(result).toBe('done');
+    });
+
+    it('the due time of a waiting reactive task follows the clock of the instance', async () => {
+        await locks['reactive task'].prepare!();
+        shiftClientClock(sandbox, SKEW_MS);
+        await getCollection('source_tasks').updateOne({}, { $set: { nextRunAt: new Date() } });
+
+        expect(await locks['reactive task'].take()).toBe(true);
+    });
+
+    describe('the server time is stored only while the lock is held', () => {
+        it('cron task', async () => {
+            await locks['cron task'].prepare!();
+            cronTaskHandler = async () => {
+                expect(await getCollection('cronTasks').findOne({})).toHaveProperty('lockedTillByServer');
+            };
+            await instance.mongodash.runCronTask('task');
+
+            expect(await getCollection('cronTasks').findOne({})).not.toHaveProperty('lockedTillByServer');
+        });
+
+        it.each(['finalized', 'deferred'])('%s reactive task', async (end) => {
+            await locks['reactive task'].prepare!();
+            const { repository, task, claim } = getReactiveTask();
+            const record = (await claim())!;
+            expect(record).toHaveProperty('nextRunAtByServer');
+
+            await (end === 'finalized' ? repository.finalizeTask(record, task.retryStrategy) : repository.deferTask(record, 1000));
+
+            expect(await getCollection('source_tasks').findOne({})).not.toHaveProperty('nextRunAtByServer');
+        });
+    });
+
+    it.each(['no option', 'ownerFilter', 'expectedInitialValue', 'ttlIndexed'])('a renewal writes the server time (%s)', async (option) => {
+        const collection = getCollection('renewals');
+        const lockTime = 100;
+        const startedAt = await getServerTime(instance.mongodash);
+        shiftClientClock(sandbox, -SKEW_MS);
+        const lockedTill = new Date();
+        await collection.insertOne({ _id: 'lock', lockedTill, owner: 'me' });
+        const options = { ownerFilter: { owner: 'me' }, expectedInitialValue: lockedTill, ttlIndexed: true };
+        const readLock = async () => (await collection.findOne({ _id: 'lock' }))!;
+
+        const stop = createContinuousLock(collection, 'lock', 'lockedTill', lockTime, { [option]: Reflect.get(options, option) });
+        const first = await waitUntil(async () => (await readLock()).lockedTillByServer, { intervalMs: 5, message: 'the first renewal' });
+        await waitUntil(async () => (await readLock()).lockedTillByServer.serverTime > first.serverTime, { intervalMs: 5, message: 'the second renewal' });
+        await stop();
+
+        const renewed = await readLock();
+        expect(first.serverTime.getTime()).toBeGreaterThanOrEqual(startedAt + lockTime);
+        expect(renewed.lockedTillByServer.value).toEqual(renewed.lockedTill);
+        expect(renewed.lockedTill > new Date(startedAt)).toBe(option === 'ttlIndexed');
+    });
+});

@@ -85,6 +85,8 @@ export interface MetaDocument {
     _id: string;
     lock?: {
         expiresAt: Date;
+        /** See lockExpirationFields(). */
+        expiresAtByServer?: { value: Date; serverTime: Date };
         instanceId: string;
         /** Which start of the instance took the lock. Missing when mongodash 2.10.5 or older took it. */
         runId?: string;

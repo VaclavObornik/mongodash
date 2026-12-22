@@ -1,4 +1,5 @@
 import { Collection, Document, Filter, UpdateFilter } from 'mongodb';
+import { isLockExpired, lockExpirationFields, serverFieldOf } from '../lockExpiration';
 import { CompatibleBulkWriteOptions, CompatibleFindOneAndUpdateOptions, CompatibleModifyResult, isDocumentRefused } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
@@ -85,7 +86,6 @@ export class ReactiveTaskRepository<T extends Document> {
 
     public async findAndLockNextTask(taskDefs: ReactiveTaskInternal<T>[], options: { visibilityTimeoutMs: number }): Promise<ReactiveTaskRecord<T> | null> {
         const now = new Date();
-        const nextRunAt = new Date(now.getTime() + options.visibilityTimeoutMs);
 
         const filter: Filter<ReactiveTaskRecord<T>> = {
             task: { $in: taskDefs.map((c) => c.task) },
@@ -93,16 +93,20 @@ export class ReactiveTaskRepository<T extends Document> {
             // Terminal records can carry a dated nextRunAt in a mixed-version
             // window (a pre-2.3.1 finalize cannot null it) - never re-claim them.
             status: { $nin: ['completed', 'failed'] },
+            // While a task is processed, nextRunAt is the expiration of its lock.
+            $or: [{ status: { $nin: ['processing', 'processing_dirty'] } }, { $expr: isLockExpired('nextRunAt') }],
         };
 
-        const update: UpdateFilter<ReactiveTaskRecord<T>> = {
-            $set: {
-                status: 'processing',
-                nextRunAt: nextRunAt,
-                startedAt: now,
+        const update: Document[] = [
+            {
+                $set: {
+                    status: 'processing',
+                    ...lockExpirationFields('nextRunAt', options.visibilityTimeoutMs),
+                    startedAt: now,
+                    attempts: { $add: [{ $ifNull: ['$attempts', 0] }, 1] },
+                },
             },
-            $inc: { attempts: 1 },
-        };
+        ];
 
         try {
             const result = await this.tasksCollection.findOneAndUpdate(filter, update, {
@@ -249,8 +253,10 @@ export class ReactiveTaskRepository<T extends Document> {
             ],
         };
 
+        const unlock = { $unset: serverFieldOf('nextRunAt') };
+
         try {
-            const result = await this.tasksCollection.updateOne(finalizeFilter, [{ $set: updateSet }, { $set: { executionHistory } }], options || {});
+            const result = await this.tasksCollection.updateOne(finalizeFilter, [{ $set: updateSet }, { $set: { executionHistory } }, unlock], options || {});
             return result.matchedCount > 0;
         } catch (writeError) {
             if (options?.session || !isDocumentRefused(writeError)) {
@@ -261,7 +267,7 @@ export class ReactiveTaskRepository<T extends Document> {
             // Without a stored outcome the task would run again after every visibility timeout, whatever maxAttempts says.
             const reason = cutText(getErrorText(writeError), 200);
             const lastError = getLastErrorUpdate(`The result of the run could not be stored: ${reason}`);
-            const result = await this.tasksCollection.updateOne(finalizeFilter, [{ $set: { ...updateSet, lastError, executionHistory: [] } }]);
+            const result = await this.tasksCollection.updateOne(finalizeFilter, [{ $set: { ...updateSet, lastError, executionHistory: [] } }, unlock]);
             return result.matchedCount > 0;
         }
     }
@@ -298,7 +304,8 @@ export class ReactiveTaskRepository<T extends Document> {
                 // dueAt: not changed
                 attempts: 0,
             },
-        });
+            $unset: { [serverFieldOf('nextRunAt')]: '' },
+        } as UpdateFilter<ReactiveTaskRecord<T>>);
 
         return result.matchedCount > 0;
     }

@@ -6,6 +6,7 @@ import { ConcurrentRunner, PollContext } from './ConcurrentRunner';
 import { createContinuousLock } from './createContinuousLock';
 import { getCollection } from './getCollection';
 import { initPromise } from './initPromise';
+import { isLockExpired, lockExpirationFields, serverFieldOf } from './lockExpiration';
 import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult } from './mongoCompatibility';
 import { onError } from './OnError';
 import { onInfo } from './OnInfo';
@@ -270,12 +271,8 @@ function ensureIndex() {
 
 const lockTime = 5 * 60 * 1000;
 
-function getLockDate() {
-    return new Date(Date.now() + lockTime);
-}
-
 function getUnlockedFilter() {
-    return { $or: [{ lockedTill: null }, { lockedTill: { $lt: new Date() } }] };
+    return { $expr: isLockExpired('lockedTill') };
 }
 
 /** Every run puts its log entry first, so this matches only until another run takes the task over. */
@@ -305,19 +302,17 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null): Promise<Locked
     const startedAt = new Date();
     const result = await state.collection.findOneAndUpdate(
         filter,
-        {
-            $set: {
-                lockedTill: getLockDate(),
-                runImmediately: false,
-            },
-            $push: {
-                runLog: {
-                    $each: [{ startedAt, finishedAt: null, error: null }],
-                    $position: 0,
-                    $slice: 5,
+        [
+            {
+                $set: {
+                    ...lockExpirationFields('lockedTill', lockTime),
+                    runImmediately: false,
+                    runLog: {
+                        $slice: [{ $concatArrays: [[{ startedAt, finishedAt: null, error: null }], { $ifNull: ['$runLog', []] }] }, 5],
+                    },
                 },
             },
-        },
+        ],
         {
             sort: {
                 runImmediately: -1, // prefer manual triggering
@@ -350,6 +345,7 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null): Promise<Locked
                 lockedTill: null,
                 ...runImmediatelyUpdate,
             },
+            $unset: { [serverFieldOf('lockedTill')]: '' },
             $pop: { runLog: -1 }, // remove last runLog entry (0 index)
         });
         return null;
@@ -400,6 +396,7 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
                     'runLog.0.error': taskError ? `${taskError} ` : null,
                     'runLog.0.finishedAt': new Date(),
                 },
+                $unset: { [serverFieldOf('lockedTill')]: '' },
             });
 
             nextRunScheduled = matchedCount > 0;
