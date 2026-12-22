@@ -1,4 +1,5 @@
 import { Document, Filter, ObjectId } from 'mongodb';
+import { blankToUndefined, refuseBlankFields } from '../blankFilter';
 import { clientError } from '../clientError';
 import { processInBatches } from '../processInBatches';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
@@ -160,6 +161,7 @@ export class ReactiveTaskManager {
         // 1. If 'task' is provided: target that task's collection.
         // 2. If 'task' is NOT provided: iterate all registered tasks and apply logic.
 
+        this.validateRetryQuery(query);
         const taskNames = this.resolveTaskNames(query.task);
 
         let totalModified = 0;
@@ -198,9 +200,21 @@ export class ReactiveTaskManager {
         return { modifiedCount: totalModified };
     }
 
+    private validateRetryQuery(query: ReactiveTaskQuery<Document>): void {
+        refuseBlankFields(query);
+        const { sourceDocFilter } = query;
+        if (sourceDocFilter === undefined) return;
+        if (typeof sourceDocFilter !== 'object' || Array.isArray(sourceDocFilter)) {
+            throw clientError(400, 'sourceDocFilter must be an object');
+        }
+        if (sourceDocFilter._id === null) {
+            throw clientError(400, 'sourceDocFilter._id must not be null');
+        }
+    }
+
     private resolveTaskNames(taskInput?: string | string[]): string[] {
-        if (taskInput) {
-            const inputs = Array.isArray(taskInput) ? taskInput : [taskInput];
+        if (taskInput !== undefined) {
+            const inputs = [...new Set(Array.isArray(taskInput) ? taskInput : [taskInput])];
             // Validate exist
             for (const t of inputs) {
                 if (!this.registry.getTask(t)) {
@@ -213,10 +227,20 @@ export class ReactiveTaskManager {
         return this.registry.getAllTasks().map((t) => t.task);
     }
 
+    /** For reading only: values from an empty form field mean "no filter" here. */
     private async resolveCollectionsAndQueries(
-        query: ReactiveTaskQuery<Document>,
+        requested: ReactiveTaskQuery<Document>,
         operation: string,
     ): Promise<Array<{ collection: ReturnType<ReactiveTaskRegistry['getEntry']>; mongoQuery: Filter<ReactiveTaskRecord<Document>> }>> {
+        const query: ReactiveTaskQuery<Document> = {
+            ...requested,
+            task: requested.task || undefined,
+            status: requested.status || undefined,
+            errorMessage: requested.errorMessage || undefined,
+            hasError: blankToUndefined(requested.hasError),
+            _id: blankToUndefined(requested._id),
+        };
+
         // Listing/Counting does NOT support complex sourceDocFilter currently
         if (this.isComplexSourceFilter(query.sourceDocFilter)) {
             throw new Error(`Operation '${operation}' does not support complex 'sourceDocFilter'. Use simple ID filter or 'retryTasks'.`);
@@ -265,7 +289,7 @@ export class ReactiveTaskManager {
     private buildDirectQuery(query: ReactiveTaskQuery<Document>): Filter<ReactiveTaskRecord<Document>> {
         const mongoQuery: Filter<ReactiveTaskRecord<Document>> = {};
 
-        if (query.task) {
+        if (query.task !== undefined) {
             if (Array.isArray(query.task)) {
                 mongoQuery.task = { $in: query.task };
             } else {
@@ -273,7 +297,7 @@ export class ReactiveTaskManager {
             }
         }
 
-        if (query.status) {
+        if (query.status !== undefined) {
             if (Array.isArray(query.status)) {
                 mongoQuery.status = { $in: query.status };
             } else {
@@ -283,7 +307,7 @@ export class ReactiveTaskManager {
 
         const lastErrorFilters: Filter<ReactiveTaskRecord<Document>>[] = [];
 
-        if (query.errorMessage) {
+        if (query.errorMessage !== undefined) {
             if (query.errorMessage instanceof RegExp) {
                 lastErrorFilters.push({ lastError: query.errorMessage });
             } else {
@@ -291,14 +315,13 @@ export class ReactiveTaskManager {
             }
         }
 
-        if (query.sourceDocFilter) {
-            // Should be simple filter here
-            if (query.sourceDocFilter._id) {
-                mongoQuery.sourceDocId = query.sourceDocFilter._id;
-            }
+        // Should be simple filter here
+        const sourceDocId = query.sourceDocFilter?._id;
+        if (sourceDocId !== undefined && sourceDocId !== null) {
+            mongoQuery.sourceDocId = sourceDocId;
         }
 
-        if (query._id) {
+        if (query._id !== undefined) {
             // Convert string _id to ObjectId if it's a valid 24-char hex string
             const id = query._id;
             if (typeof id === 'string' && /^[a-fA-F0-9]{24}$/.test(id)) {
