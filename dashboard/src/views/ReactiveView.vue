@@ -242,8 +242,8 @@ function getStatusCount(status: string) {
       <table>
         <thead>
           <tr>
-            <th v-if="!filters.task" style="width: 100px;">Task Name</th>
-            <th style="width: 120px;">
+            <th v-if="!filters.task" style="width: 100px; min-width: 90px;">Task Name</th>
+            <th style="width: 120px; min-width: 100px;">
               Source Doc ID
               <div style="margin-top: 4px" class="filter-input-wrapper">
                  <input type="text" v-model="filters.sourceDocId" @input="debouncedLoad" placeholder="Search ID..." class="filter-input">
@@ -274,7 +274,7 @@ function getStatusCount(status: string) {
               </div>
             </th>
             <th style="width: 60px; text-align: center;">Attempts</th>
-            <th style="text-align: left; width: 100px;">
+            <th class="actions-cell" style="text-align: left; width: 100px;">
                Actions
                <div style="margin-top: 4px; display: flex; justify-content: flex-start;">
                  <button class="btn btn-danger btn-action" @click="openRetryModal" :disabled="loading">
@@ -289,9 +289,9 @@ function getStatusCount(status: string) {
             <td :colspan="filters.task ? 6 : 7" style="text-align: center; color: var(--text-secondary);">{{ loading ? 'Loading…' : loadError ? 'No data' : 'No tasks found' }}</td>
           </tr>
           <tr v-for="item in items" :key="String(item._id)">
-            <td v-if="!filters.task" style="word-break: break-all;">
+            <td v-if="!filters.task" style="overflow-wrap: break-word;">
               <strong>{{ item.task }}</strong><br>
-              <small class="text-secondary">#{{ String(item._id).substring(0,8) }}...</small>
+              <small class="text-secondary" style="white-space: nowrap;">#{{ String(item._id).substring(0,8) }}...</small>
             </td>
             <td>
               <div style="display: inline-flex; align-items: center; gap: 2px;">
@@ -340,8 +340,8 @@ function getStatusCount(status: string) {
               </div>
             </td>
             <td>{{ item.attempts }}</td>
-            <td>
-              <button class="btn btn-secondary btn-action" @click="retrySingle(item.task, String(item._id))">Retry now</button>
+            <td class="actions-cell">
+              <button class="btn btn-secondary btn-action" style="white-space: nowrap;" @click="retrySingle(item.task, String(item._id))">Retry now</button>
             </td>
           </tr>
         </tbody>
@@ -437,6 +437,11 @@ tbody tr:hover {
   background-color: rgba(59, 130, 246, 0.04);
 }
 
+/* The sticky cell covers the scrolled ones, so it needs the same colors without transparency. */
+tbody tr:hover .actions-cell {
+  background-color: #f7fafe;
+}
+
 .loading-overlay {
   position: absolute;
   top: 0;
@@ -467,6 +472,15 @@ tbody tr:hover {
 
 .flash-active {
   animation: flash-highlight 0.5s ease-out;
+}
+
+.flash-active .actions-cell {
+  animation: flash-highlight-opaque 0.5s ease-out;
+}
+
+@keyframes flash-highlight-opaque {
+  0% { background-color: #ebf2fe; }
+  100% { background-color: var(--card-bg); }
 }
 
 @keyframes flash-highlight {
