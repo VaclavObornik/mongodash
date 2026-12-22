@@ -19,6 +19,8 @@ export interface LeaderElectorOptions {
     lockTtlMs: number;
     lockHeartbeatMs: number;
     metaDocId?: string;
+    /** Time of the server when this run started, so that a restarted process with a slow clock still counts as the newer one. */
+    startedAt?: Date;
 }
 
 /**
@@ -36,7 +38,7 @@ export class LeaderElector {
     // Unlike _isLeader, stays true after forceLoseLeader() or a failed renewal.
     private holdsLock = false;
     // Ids grow with every run, so an election write of a stopped run that lands late cannot take the lock from a newer run.
-    private readonly runId = new ObjectId().toHexString();
+    private readonly runId: string;
     private leaderTimer: NodeJS.Timeout | null = null;
     private metaDocId = REACTIVE_TASK_META_DOC_ID;
     // The election round currently in flight (if any). stop() awaits it so a
@@ -52,6 +54,8 @@ export class LeaderElector {
         private onError: OnError = defaultOnError,
     ) {
         this.metaDocId = options.metaDocId || this.metaDocId;
+        const startedAt = options.startedAt ?? new Date();
+        this.runId = startedAt.getTime().toString(16).padStart(12, '0') + new ObjectId().toHexString();
     }
 
     public get isLeader(): boolean {

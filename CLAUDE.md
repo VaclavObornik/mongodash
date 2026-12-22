@@ -109,20 +109,21 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
 8. **A cron run owns its task only while its entry is the first one in
    `runLog`.** Every claim puts its entry first, so the renewal, the finish
    and the revert filter by `runLog.0.startedAt` (`getOwnRunFilter`) and
-   change nothing once another instance took the task over. Instances with
-   2.10.5 add the entry too, so their takeover is noticed as well; a separate
-   token field would miss it.
+   change nothing once another instance took the task over. Older versions
+   add the entry too, so their takeover is noticed as well; a separate token
+   field would miss it.
 
 9. **The leader lock belongs to one run of an instance** (`lock.runId`), not
-   to the instance. Run ids grow: a newer run takes the lock of an older run
-   of the same instance at once, never the other way round. So the election
-   write of a stopped run may land at any time without harm to a newer run.
+   to the instance. Run ids start with the server time of the start and grow:
+   a newer run takes the lock of an older run of the same instance at once,
+   never the other way round. So the election write of a stopped run may land
+   at any time without harm to a newer run.
 
 10. **The server clock decides when a lock expires.** Use
     `src/lockExpiration.ts` to write or compare a lock expiration
     (`locks.expiresAt`, `lock.expiresAt`, `lockedTill`, `nextRunAt` of a task
     that is being processed), never `new Date()`. The plain field keeps the
-    client clock, because 2.10.5 and older write and compare only that one.
+    client clock, because older versions write and compare only that one.
     `<field>ByServer: { value, serverTime }` next to it holds the server time.
     It counts only while `value` equals the plain field, so a lock taken by an
     old instance falls back to the old rule, and any pair with an old instance
