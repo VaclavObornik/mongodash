@@ -71,6 +71,39 @@ describe('getErrorText', () => {
         expect(getErrorText(reason)).not.toMatch(/\n|\.ts|\s+at /);
     });
 
+    it.each([
+        ['a map', () => new Map([['first', error]]), "Map(1) { 'first' => TypeError: boom }"],
+        ['a set', () => new Set([error]), 'Set(1) { TypeError: boom }'],
+    ])('keeps the fields after an error in %s', (_, create, text) => {
+        expect(getErrorText({ inner: create(), after: { status: 500 }, last: 'kept' })).toBe(`{ inner: ${text}, after: { status: 500 }, last: 'kept' }`);
+    });
+
+    it.each([
+        ['at run (/app/some dir (old)/a.js:1:2)', ''],
+        ['at async Promise.all (index 0)', ''],
+        ['at Array.map (<anonymous>)', ''],
+        ['at eval (eval at run (/app/a.js:1:2), <anonymous>:3:4)', ''],
+        ['at file:///app/a.mjs:10:20', ''],
+        ['at new Foo [as bar] (node:internal/x:1:2)', ''],
+        ['at something unusual', ' }, last: 1 }'],
+    ])('removes the stack line %j', (line, lost) => {
+        const custom = new TypeError('boom');
+        custom.stack = `TypeError: boom\n    at first (/app/a.js:3:4)\n    ${line}`;
+
+        const text = getErrorText({ inner: new Map([['key', custom]]), last: 1 });
+
+        expect(text + lost).toBe("{ inner: Map(1) { 'key' => TypeError: boom }, last: 1 }");
+    });
+
+    it.each([0, 1])('does not cut a character in two (offset %i)', (offset) => {
+        const text = getErrorText('x'.repeat(offset) + '😀'.repeat(MAX_LENGTH));
+
+        expect(text.length).toBeGreaterThanOrEqual(MAX_LENGTH - 1);
+        expect(text.length).toBeLessThanOrEqual(MAX_LENGTH);
+        expect(Buffer.from(text).toString()).toBe(text);
+        expect(text.endsWith(`😀${CUT_MARK}`)).toBe(true);
+    });
+
     it('stays on one line', () => {
         const long = { first: 'a'.repeat(60), second: 'b'.repeat(60), nested: { third: 'c'.repeat(60), list: [1, 2, 3, 4, 5, 6, 7, 8] } };
 
