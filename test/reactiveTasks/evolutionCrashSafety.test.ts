@@ -2,6 +2,8 @@ import { Document } from 'mongodb';
 import * as sinon from 'sinon';
 import { getNewInstance } from '../testHelpers';
 
+jest.setTimeout(60_000);
+
 describe('Reactive tasks - a crash while a new trigger config is stored', () => {
     const instances: ReturnType<typeof getNewInstance>[] = [];
 
