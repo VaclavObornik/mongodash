@@ -75,6 +75,40 @@ interface SentRequest {
 
     afterEach(() => dashboard.unmount());
 
+    describe('tasks that run now and have to run again', () => {
+        it.each(['processing', 'processing_dirty', 'processing,processing_dirty', 'processing&status=processing_dirty'])(
+            'belong to "processing" in the filter (?status=%s)',
+            async (status) => {
+                await open(`/reactive?status=${status}`);
+                expect(reactive().filters.statuses).toEqual(['processing']);
+                expect(lastSent('GET', '/reactive/list').query.status).toBe('processing,processing_dirty');
+                expect(dashboard.router.currentRoute.value.query).toEqual({ status: 'processing' });
+
+                await reactive().openRetryModal();
+                expect(reactive().toShownStatuses(reactive().retryConfirmation.value.filter.status)).toEqual(['processing']);
+                await reactive().confirmRetryTasks();
+                await settled();
+                expect(lastSent('POST', '/reactive/retry').body).toEqual({ status: 'processing,processing_dirty' });
+            },
+        );
+
+        it('belong to "processing" in the count', async () => {
+            const statuses = [
+                { _id: 'processing_dirty', count: 2 },
+                { _id: 'failed', count: 4 },
+                { _id: 'processing', count: 3 },
+            ];
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(9, query, statuses));
+            await open('/reactive');
+            expect(['pending', 'processing', 'completed', 'failed'].map(reactive().getStatusCount)).toEqual([0, 5, 0, 4]);
+        });
+
+        it('keeps the other statuses of the URL', async () => {
+            await open('/reactive?status=failed,unknown');
+            expect(lastSent('GET', '/reactive/list').query.status).toBe('failed,unknown');
+        });
+    });
+
     it('refreshes the sidebar and the table after a cron task is triggered', async () => {
         let status = 'idle';
         answer = ({ method, path }) => {
