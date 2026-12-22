@@ -2,6 +2,20 @@ import { Collection, Document, Filter, FindOptions, ObjectId, ResumeToken, Times
 import type { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 
 /**
+ * A filter on documents of an unknown type. The driver's `Filter` accepts only an ObjectId as their `_id`.
+ */
+export interface UntypedDocumentFilter extends Document {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    _id?: any;
+    $and?: UntypedDocumentFilter[];
+    $or?: UntypedDocumentFilter[];
+    $nor?: UntypedDocumentFilter[];
+}
+
+/** Like the driver's `Filter`, but the `_id` can have any type when `T` does not say which one it has. */
+export type DocumentFilter<T> = Filter<T> | (unknown extends T ? UntypedDocumentFilter : unknown extends T['_id' & keyof T] ? UntypedDocumentFilter : never);
+
+/**
  * Represents the status of a task in the database.
  */
 export type ReactiveTaskStatus =
@@ -295,7 +309,7 @@ export interface ReactiveTask<T extends Document> {
      * Aggregation Expression (e.g. { $eq: ['$status', 'active'] }) OR Standard Query (e.g. { status: 'active' }).
      * Standard queries are automatically converted to Aggregation Expressions.
      */
-    filter?: Filter<T>;
+    filter?: DocumentFilter<T>;
     handler: ReactiveTaskHandler<T>;
     /** Time (ms) or interval description (e.g. "500ms", "1s") to postpone execution on change (Debouncing). Default: 1000ms */
     debounce?: number | string;
@@ -461,7 +475,7 @@ export interface ReactiveTaskQuery<T = unknown> {
      * - `{ _id: 'user-123' }` -> Find tasks for specific doc.
      * - `{ region: 'EU', active: true }` -> Find tasks for all active EU docs.
      */
-    sourceDocFilter?: Filter<T>;
+    sourceDocFilter?: DocumentFilter<T>;
 
     /** Search in lastError message (regex or text search) */
     errorMessage?: string | RegExp;
