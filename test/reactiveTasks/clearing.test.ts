@@ -24,6 +24,12 @@ describe('Reactive Tasks Clearing', () => {
 
     const findTask = (task: string, sourceDocId: string) => tasksCollection.findOne({ task, sourceDocId });
 
+    // Planning writes the records one by one, and a record that does not exist yet looks like a deleted one.
+    const waitForTasks = (sourceDocId: string, ...tasks: string[]) =>
+        waitUntil(async () => (await tasksCollection.countDocuments({ sourceDocId, task: { $in: tasks } })) === tasks.length, {
+            message: `${tasks.join(' and ')} planned`,
+        });
+
     async function runPeriodicCleanup(): Promise<void> {
         const reconciler = (instance.mongodash as any)._scheduler.taskPlanner.reconciler;
         reconciler.nextCleanupTime = 0;
@@ -73,7 +79,7 @@ describe('Reactive Tasks Clearing', () => {
         await instance.mongodash.startReactiveTasks();
 
         await sourceCollection.insertOne({ _id: 'doc1' as any, active: true });
-        await waitUntil(() => findTask(taskName, 'doc1'));
+        await waitForTasks('doc1', taskName);
 
         await sourceCollection.updateOne({ _id: 'doc1' as any }, { $set: { active: false } });
 
@@ -98,7 +104,7 @@ describe('Reactive Tasks Clearing', () => {
         await instance.mongodash.startReactiveTasks();
 
         await sourceCollection.insertOne({ _id: 'doc2' as any, active: true });
-        await waitUntil(() => findTask(taskName, 'doc2'));
+        await waitForTasks('doc2', taskName, clearedTask);
 
         await sourceCollection.updateOne({ _id: 'doc2' as any }, { $set: { active: false } });
 
@@ -128,7 +134,7 @@ describe('Reactive Tasks Clearing', () => {
         // The document has to be planned before it expires.
         const expiresAt = new Date(Date.now() + 3000);
         await sourceCollection.insertOne({ _id: 'doc3' as any, expiresAt });
-        await waitUntil(() => findTask(taskName, 'doc3'));
+        await waitForTasks('doc3', taskName);
 
         await cleanUpUntilDeleted(taskName, 'doc3');
     }, 10000);
@@ -152,7 +158,7 @@ describe('Reactive Tasks Clearing', () => {
             await instance.mongodash.startReactiveTasks();
 
             await sourceCollection.insertOne({ _id: 'srcDel1' as any, active: true });
-            await waitUntil(() => findTask(taskName, 'srcDel1'));
+            await waitForTasks('srcDel1', taskName);
 
             await sourceCollection.deleteOne({ _id: 'srcDel1' as any });
 
@@ -178,7 +184,7 @@ describe('Reactive Tasks Clearing', () => {
             await instance.mongodash.startReactiveTasks();
 
             await sourceCollection.insertOne({ _id: 'noFiltDel1' as any, active: true });
-            await waitUntil(() => findTask(taskName, 'noFiltDel1'));
+            await waitForTasks('noFiltDel1', taskName, clearedTask);
 
             await sourceCollection.updateOne({ _id: 'noFiltDel1' as any }, { $set: { active: false } });
 
@@ -206,7 +212,7 @@ describe('Reactive Tasks Clearing', () => {
             await instance.mongodash.startReactiveTasks();
 
             await sourceCollection.insertOne({ _id: 'neverDel1' as any, active: true });
-            await waitUntil(() => findTask(taskName, 'neverDel1'));
+            await waitForTasks('neverDel1', taskName, clearedTask);
 
             await sourceCollection.deleteOne({ _id: 'neverDel1' as any });
 
@@ -237,7 +243,7 @@ describe('Reactive Tasks Clearing', () => {
             await instance.mongodash.startReactiveTasks();
 
             await sourceCollection.insertOne({ _id: 'graceUp1' as any, active: true });
-            await waitUntil(() => findTask(taskName, 'graceUp1'));
+            await waitForTasks('graceUp1', taskName, clearedTask);
 
             // An old creation date must not count: the grace period starts with the last update.
             await tasksCollection.updateOne({ task: taskName }, { $set: { createdAt: new Date(0) } });
@@ -267,7 +273,7 @@ describe('Reactive Tasks Clearing', () => {
             await instance.mongodash.startReactiveTasks();
 
             await sourceCollection.insertOne({ _id: 'defBeh1' as any, active: true });
-            await waitUntil(() => findTask(taskName, 'defBeh1'));
+            await waitForTasks('defBeh1', taskName, clearedTask);
 
             // Older than the default grace period, so only the strategy can keep the record.
             await tasksCollection.updateOne({ task: taskName }, { $set: { createdAt: new Date(0), updatedAt: new Date(0) } });
@@ -323,7 +329,7 @@ describe('Reactive Tasks Clearing', () => {
             await instance.mongodash.startReactiveTasks();
 
             await sourceCollection.insertOne({ _id: 'docReal3' as any });
-            await waitUntil(() => findTask(taskName, 'docReal3'));
+            await waitForTasks('docReal3', taskName);
 
             await sourceCollection.deleteOne({ _id: 'docReal3' as any });
             await waitUntilPlanned();
