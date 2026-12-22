@@ -2,7 +2,7 @@ import _debug from 'debug';
 import { Document, MongoError } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR } from '../../src/reactiveTasks/ReactiveTaskTypes';
-import { createReusableWaitableStub, getNewInstance, wait } from '../testHelpers';
+import { createReusableWaitableStub, getNewInstance, waitUntil } from '../testHelpers';
 
 const debug = _debug('mongodash:reactiveTasks:resiliency');
 
@@ -26,6 +26,8 @@ describe('Reactive Tasks - Resiliency Test', () => {
             onError: (err) => console.error('Resiliency Test Error:', err),
             onInfo: onInfoStub,
         });
+        const scheduler = (instance.mongodash as any)._scheduler;
+        scheduler.updateInternalOptions({ lockHeartbeatMs: 2000 });
 
         const collection = instance.mongodash.getCollection('resiliencyTasks');
         const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (context: any) => {
@@ -44,12 +46,11 @@ describe('Reactive Tasks - Resiliency Test', () => {
 
         // 1. Verify normal operation
         await collection.insertOne({ _id: 'doc1', status: 'A' } as Document);
-        await waitForNextCall(2000);
+        await waitForNextCall();
 
         // 2. Simulate Change Stream Error
         // We need to access the dirty internals to mock the stream or trigger error
         // The Planner holds the stream.
-        const scheduler = (instance.mongodash as any)._scheduler;
         const planner = scheduler.taskPlanner;
 
         expect(planner).toBeDefined();
@@ -70,10 +71,7 @@ describe('Reactive Tasks - Resiliency Test', () => {
         // 3. Verify Error Handling
         // The `onStreamError` callback should be called.
         // It should log CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR
-        await wait(500);
-
-        const errorLogs = onInfoStub.getCalls().filter((call) => call.args[0].code === CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR);
-        expect(errorLogs.length).toBeGreaterThanOrEqual(1);
+        await waitUntil(() => onInfoStub.getCalls().some((call) => call.args[0].code === CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR));
 
         // 4. Verify Recovery
         // The error handler in `ReactiveTaskScheduler` calls `leaderElector.forceLoseLeader()`.
@@ -82,16 +80,14 @@ describe('Reactive Tasks - Resiliency Test', () => {
         // b) Wait for next election cycle
         // c) Re-acquire leader (start planner, recreate stream)
 
-        // Wait for re-election (minPollMs=200 + lockHeartbeatMs=10s might be too slow for test?)
-        // The internal options has lockTtlMs=30s.
-        // When forceLoseLeader is called, it should happen relatively fast.
+        // Re-election happens on the next heartbeat (lockHeartbeatMs).
 
         debug('Waiting for recovery...');
         // We can check if we can process another task.
+        await waitUntil(() => (planner as any).changeStream !== stream);
 
         await collection.insertOne({ _id: 'doc2', status: 'B' } as Document);
 
-        // This might take a few seconds for election to cycle
         await waitForNextCall(10000);
 
         // doc2 processed means we have a working leader and stream again!

@@ -47,6 +47,12 @@ describe('reactiveTasks - Retry Policy', () => {
         return { collection, handler, waitForNextCall };
     };
 
+    const waitForFailedTask = async (tasksCollectionName: string) => {
+        const tasksCollection = instance.mongodash.getCollection(tasksCollectionName);
+        await waitUntil(async () => (await tasksCollection.findOne({}))?.status === 'failed', { timeoutMs: 5000 });
+        return (await tasksCollection.findOne({}))!;
+    };
+
     it('should respect linear retry policy', async () => {
         const policy = { type: 'linear', interval: '200ms' };
         const { collection, waitForNextCall } = await setupTestTask('linear', policy);
@@ -77,15 +83,8 @@ describe('reactiveTasks - Retry Policy', () => {
         await waitForNextCall(); // 2
         await waitForNextCall(); // 3
 
-        const tasksCollection = instance.mongodash.getCollection(`retryTask_maxAttempts_tasks`);
-
-        // Wait a bit for finalization
-        await new Promise((r) => setTimeout(r, 200));
-
-        const task = await tasksCollection.findOne({});
-        expect(task).not.toBeNull();
-        expect(task!.status).toEqual('failed');
-        expect(task!.attempts).toEqual(3);
+        const task = await waitForFailedTask('retryTask_maxAttempts_tasks');
+        expect(task.attempts).toEqual(3);
     });
 
     it('should stop after maxDuration', async () => {
@@ -110,13 +109,9 @@ describe('reactiveTasks - Retry Policy', () => {
         // 2nd attempt invocation
         await waitForNextCall();
 
-        const tasksCollection = instance.mongodash.getCollection(`retryTask_maxDuration_tasks`);
-        await new Promise((r) => setTimeout(r, 200));
-
-        const task = await tasksCollection.findOne({});
-        expect(task!.status).toEqual('failed');
+        const task = await waitForFailedTask('retryTask_maxDuration_tasks');
         // Depending on timing, it might fail at attempt 2.
-        expect(task!.attempts).toBeGreaterThan(1);
+        expect(task.attempts).toBeGreaterThan(1);
     });
 
     it('should use default exponential policy when no policy is defined', async () => {
@@ -207,11 +202,17 @@ describe('reactiveTasks - Retry Policy', () => {
         // Wait for reconciliation and next failure
         // We need to wait for the task to be re-processed.
         await waitForNextCall();
-        // Wait for the SECOND failure to be finalized (a second history entry),
-        // not merely for the handler to have been called again.
-        await waitUntil(async () => ((await tasksCollection.findOne({}))?.executionHistory?.length ?? 0) >= 2, { timeoutMs: 10000, pollIntervalMs: 25 });
+        // Wait for a run that started after the data change was planned (that resets
+        // attempts), not for a retry of the first failure.
+        let task2: Document | null = null;
+        await waitUntil(
+            async () => {
+                task2 = await tasksCollection.findOne({ updatedAt: { $gt: task1!.updatedAt }, attempts: { $gt: 0 } });
+                return !!task2;
+            },
+            { timeoutMs: 10000, pollIntervalMs: 25 },
+        );
 
-        const task2 = await tasksCollection.findOne({});
         expect(task2).not.toBeNull();
         expect(task2!.firstErrorAt).toBeTruthy();
         // Should be the SAME firstErrorAt because resetRetriesOnDataChange is false
@@ -250,12 +251,8 @@ describe('reactiveTasks - Retry Policy', () => {
         expect(diff2).toBeGreaterThan(200); // Allow margin, expect ~300ms
 
         // Verify task failed after maxAttempts
-        const tasksCollection = instance.mongodash.getCollection('retryTask_series_tasks');
-        await new Promise((r) => setTimeout(r, 200));
-
-        const task = await tasksCollection.findOne({});
-        expect(task!.status).toEqual('failed');
-        expect(task!.attempts).toEqual(3);
+        const task = await waitForFailedTask('retryTask_series_tasks');
+        expect(task.attempts).toEqual(3);
     });
 
     it('should reuse last interval in series retry policy if attempts exceed intervals length', async () => {
@@ -294,12 +291,8 @@ describe('reactiveTasks - Retry Policy', () => {
         expect(diff3).toBeGreaterThan(200); // Margin for 300ms
 
         // Verify fail after 4 attempts
-        const tasksCollection = instance.mongodash.getCollection('retryTask_series_reuse_tasks');
-        await new Promise((r) => setTimeout(r, 200));
-
-        const task = await tasksCollection.findOne({});
-        expect(task!.status).toEqual('failed');
-        expect(task!.attempts).toEqual(4);
+        const task = await waitForFailedTask('retryTask_series_reuse_tasks');
+        expect(task.attempts).toEqual(4);
     });
 
     it('should use cron retry policy for scheduled retries', async () => {
@@ -322,11 +315,7 @@ describe('reactiveTasks - Retry Policy', () => {
         expect(elapsed).toBeLessThan(2500); // Allow margin for CI
 
         // Verify task failed after maxAttempts
-        const tasksCollection = instance.mongodash.getCollection('retryTask_cron_tasks');
-        await new Promise((r) => setTimeout(r, 200));
-
-        const task = await tasksCollection.findOne({});
-        expect(task!.status).toEqual('failed');
-        expect(task!.attempts).toEqual(2);
+        const task = await waitForFailedTask('retryTask_cron_tasks');
+        expect(task.attempts).toEqual(2);
     });
 });

@@ -108,18 +108,15 @@ describe('LeaderElector', () => {
         };
         const elector = createElector('inst1', callbacks, { lockHeartbeatMs: 100, lockTtlMs: 500 });
 
+        const getExpiration = async () => {
+            const metaDoc = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
+            return metaDoc!.lock!.expiresAt.getTime();
+        };
+
         await elector.start();
-        await wait(200); // Wait for start
 
-        const metaDoc1 = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
-        const expiresAt1 = metaDoc1?.lock?.expiresAt;
-
-        await wait(200); // Wait for heartbeat
-
-        const metaDoc2 = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
-        const expiresAt2 = metaDoc2?.lock?.expiresAt;
-
-        expect(expiresAt2.getTime()).toBeGreaterThan(expiresAt1.getTime());
+        const expiresAt1 = await getExpiration();
+        await waitUntil(async () => (await getExpiration()) > expiresAt1, { timeoutMs: 5000 });
         sinon.assert.called(callbacks.onHeartbeat);
 
         await elector.stop();
@@ -271,10 +268,9 @@ describe('LeaderElector', () => {
 
         // 2. Stop leader
         await currentLeader.stop();
-        await wait(500);
 
         // 3. Follower should become leader
-        expect(currentFollower.isLeader).toBe(true);
+        await waitUntil(() => currentFollower.isLeader, { timeoutMs: 5000 });
 
         await currentFollower.stop();
     });
@@ -342,7 +338,7 @@ describe('LeaderElector', () => {
         const elector = new LeaderElector(
             globalsCollection,
             'inst1',
-            { lockTtlMs: 1000, lockHeartbeatMs: 100, metaDocId: REACTIVE_TASK_META_DOC_ID },
+            { lockTtlMs: 30000, lockHeartbeatMs: 10000, metaDocId: REACTIVE_TASK_META_DOC_ID },
             {
                 onBecomeLeader: sandbox.stub().resolves(),
                 onLoseLeader: sandbox.stub().resolves(),
@@ -353,7 +349,6 @@ describe('LeaderElector', () => {
         );
 
         await elector.start();
-        await wait(200);
         expect(elector.isLeader).toBe(true);
 
         // Stub updateOne to fail (used in releaseLock)
