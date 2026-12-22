@@ -6,7 +6,7 @@ import { GlobalsCollection } from '../../src/globalsCollection';
 import { LeaderElector } from '../../src/reactiveTasks/LeaderElector';
 import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { waitUntil } from '../../src/testing';
-import { createReusableWaitableStub, getNewInstance, wait } from '../testHelpers';
+import { createReusableWaitableStub, getNewInstance } from '../testHelpers';
 
 const _debug = createDebug('mongodash:test:LeaderElector');
 
@@ -55,9 +55,6 @@ describe('LeaderElector', () => {
 
         await elector.start();
 
-        // Wait for leader acquisition
-        await wait(300);
-
         expect(elector.isLeader).toBe(true);
         sinon.assert.calledOnce(callbacks.onBecomeLeader);
 
@@ -70,11 +67,10 @@ describe('LeaderElector', () => {
     it('releases the lock and steps down when onBecomeLeader fails (no monopoly)', async () => {
         const onBecomeLeader = sandbox.stub().rejects(new Error('planner start failed'));
         const onLoseLeader = sandbox.stub().resolves();
-        // Long heartbeat so exactly one election attempt happens in the window.
+        // Long heartbeat so that start() makes the only election attempt.
         const elector = createElector('inst1', { onBecomeLeader, onLoseLeader }, { lockHeartbeatMs: 10000 });
 
         await elector.start();
-        await wait(300);
 
         expect(elector.isLeader).toBe(false);
         sinon.assert.calledOnce(onBecomeLeader);
@@ -123,15 +119,18 @@ describe('LeaderElector', () => {
     });
 
     it('should prevent another instance from acquiring lock while valid', async () => {
-        const elector1 = createElector('inst1');
-        const elector2 = createElector('inst2');
+        const elector1 = createElector('inst1', {}, { lockTtlMs: 30000, lockHeartbeatMs: 50 });
+        const elector2 = createElector('inst2', {}, { lockTtlMs: 30000, lockHeartbeatMs: 50 });
+        const findOneAndUpdate = sandbox.spy(globalsCollection, 'findOneAndUpdate');
+        const countAttemptsOf = (instanceId: string) => findOneAndUpdate.args.filter(([, update]) => JSON.stringify(update).includes(instanceId)).length;
 
         await elector1.start();
-        await wait(300);
         expect(elector1.isLeader).toBe(true);
 
         await elector2.start();
-        await wait(300);
+        // An elector runs its attempts one by one, so the first two are over once the third one starts.
+        await waitUntil(() => countAttemptsOf('inst2') >= 3);
+        expect(elector1.isLeader).toBe(true);
         expect(elector2.isLeader).toBe(false);
 
         const metaDoc = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
@@ -146,7 +145,6 @@ describe('LeaderElector', () => {
         const elector2 = createElector('inst2', {}, { lockTtlMs: 1000, lockHeartbeatMs: 200 });
 
         await elector1.start();
-        await wait(100);
         expect(elector1.isLeader).toBe(true);
 
         // Stop elector1 WITHOUT releasing lock (simulate crash)
@@ -168,7 +166,6 @@ describe('LeaderElector', () => {
         );
 
         await elector2.start();
-        await wait(300);
 
         expect(elector2.isLeader).toBe(true);
         const metaDoc = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
@@ -180,7 +177,6 @@ describe('LeaderElector', () => {
     it('should release lock on stop', async () => {
         const elector = createElector('inst1');
         await elector.start();
-        await wait(300);
         expect(elector.isLeader).toBe(true);
 
         await elector.stop();
@@ -219,7 +215,6 @@ describe('LeaderElector', () => {
     it('should force lose leader', async () => {
         const elector = createElector('inst1');
         await elector.start();
-        await wait(300);
         expect(elector.isLeader).toBe(true);
 
         elector.forceLoseLeader();
@@ -239,7 +234,6 @@ describe('LeaderElector', () => {
         sandbox.stub(globalsCollection, 'findOneAndUpdate').rejects(new Error('DB Error'));
 
         await elector.start();
-        await wait(300);
 
         sinon.assert.called(onError);
         expect(elector.isLeader).toBe(false);
@@ -249,14 +243,12 @@ describe('LeaderElector', () => {
     });
 
     it('should handle leader handover between two instances', async () => {
-        const elector1 = createElector('inst1');
-        const elector2 = createElector('inst2');
+        const elector1 = createElector('inst1', {}, { lockTtlMs: 30000 });
+        const elector2 = createElector('inst2', {}, { lockTtlMs: 30000 });
 
         // 1. Start both
         await elector1.start();
         await elector2.start();
-
-        await wait(500);
 
         // One should be leader
         const leader1 = elector1.isLeader;
@@ -278,17 +270,14 @@ describe('LeaderElector', () => {
     it('should respect lockTtlMs option', async () => {
         const ttl = 5000;
         const elector = createElector('inst1', {}, { lockTtlMs: ttl });
+        const startedAt = Date.now();
         await elector.start();
-        await wait(300);
 
         const metaDoc = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
-        const expiresAt = metaDoc?.lock?.expiresAt;
-        const now = new Date();
+        const expiresAt = metaDoc!.lock!.expiresAt.getTime();
 
-        // Check if expiry is roughly now + ttl
-        const diff = expiresAt.getTime() - now.getTime();
-        expect(diff).toBeGreaterThan(ttl - 1000); // Allow some buffer
-        expect(diff).toBeLessThanOrEqual(ttl + 1000);
+        expect(expiresAt).toBeGreaterThanOrEqual(startedAt + ttl);
+        expect(expiresAt).toBeLessThanOrEqual(Date.now() + ttl);
 
         await elector.stop();
     });
@@ -296,7 +285,6 @@ describe('LeaderElector', () => {
     it('should be idempotent on stop', async () => {
         const elector = createElector('inst1');
         await elector.start();
-        await wait(100);
 
         await elector.stop();
         await expect(elector.stop()).resolves.not.toThrow();
@@ -378,7 +366,6 @@ describe('LeaderElector', () => {
         );
 
         await elector.start();
-        await wait(300);
 
         // onHeartbeat should have been called and thrown, which should trigger onError
         sinon.assert.called(onError);
