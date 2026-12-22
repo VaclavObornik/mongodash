@@ -68,6 +68,24 @@ describe('dashboard request body read before serveDashboard', () => {
         expect(await isTriggered()).toBe(true);
     });
 
+    it('is read when a parser for another content type left an empty object, as in Express 4', async () => {
+        middleware = async (req) => Object.assign(req, { body: {} });
+        expect(await trigger()).toEqual({ status: 200, body: { success: true } });
+        expect(await isTriggered()).toBe(true);
+        expect(await trigger('{bad')).toEqual({ status: 400, body: { error: 'Invalid JSON body' } });
+    });
+
+    it('stays empty when the parser has read an empty object', async () => {
+        middleware = async (req) => Object.assign(req, { body: JSON.parse(String(await read(req))) });
+        expect(await trigger('{}')).toEqual({ status: 400, body: { error: 'taskId is required' } });
+        expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('is not waited for when the request has none', async () => {
+        middleware = async (req) => Object.assign(req, { body: {} });
+        expect(await trigger('')).toEqual({ status: 400, body: { error: 'taskId is required' } });
+    });
+
     it('is refused when it is text that is not JSON', async () => {
         middleware = async (req) => Object.assign(req, { body: String(await read(req)) });
         expect(await trigger('{bad')).toEqual({ status: 400, body: { error: 'Invalid JSON body' } });

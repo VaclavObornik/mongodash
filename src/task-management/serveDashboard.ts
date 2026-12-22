@@ -201,11 +201,15 @@ function parseBody(text: string): Record<string, unknown> {
     }
 }
 
+/** In Express 4, a parser for another content type sets `req.body` to `{}` and does not read the request. */
+const isLeftUnread = (req: IncomingMessage, body: unknown): boolean =>
+    typeof body === 'object' && body !== null && Object.keys(body).length === 0 && !req.readableDidRead;
+
 async function getBody(req: IncomingMessage): Promise<Record<string, unknown>> {
     // Set by a body parser of the application. A falsy value also means that the request was read.
     const { body } = req as { body?: unknown };
     if (typeof body === 'string' || Buffer.isBuffer(body)) return parseBody(body.toString());
-    if (body !== undefined) return (body || {}) as Record<string, unknown>;
+    if (body !== undefined && !isLeftUnread(req, body)) return (body || {}) as Record<string, unknown>;
 
     // The events below were already emitted for such a request, so waiting for them would never end.
     if (req.readableEnded) {
