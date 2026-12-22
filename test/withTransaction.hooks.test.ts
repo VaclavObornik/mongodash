@@ -117,4 +117,21 @@ describe('withTransaction - post-commit hook contract', () => {
         expect(await collection.countDocuments()).toBe(2);
         expect(errors).toEqual([expect.objectContaining({ message: expect.stringContaining('without active transaction') })]);
     });
+
+    it.each([[undefined], [null], [''], [0], [false]])('rejects and rolls back when the callback rejects with %p', async (value) => {
+        const { withTransaction, registerPostCommitHook } = mongodash;
+
+        const outcome = await withTransaction(async (session: ClientSession) => {
+            await collection.insertOne({}, { session });
+            registerPostCommitHook(session, hook('never'));
+            return Promise.reject(value);
+        }).then(
+            () => 'resolved',
+            (reason) => ({ reason }),
+        );
+
+        expect(outcome).toEqual({ reason: value });
+        expect(await collection.countDocuments()).toBe(0);
+        expect(hookCalls).toEqual([]);
+    });
 });

@@ -70,15 +70,16 @@ describe('withLock - failure to release the lock', () => {
         expect(errors).toEqual([releaseError]);
     });
 
-    it('rejects when the callback rejects with undefined', async () => {
+    it.each([[undefined], [null], [''], [0], [false]])('rejects when the callback rejects with %p', async (value) => {
         (locks.deleteOne as sinon.SinonStub).restore();
 
-        const outcome = await withLock('key', () => Promise.reject(undefined)).then(
+        const outcome = await withLock('key', () => Promise.reject(value)).then(
             () => 'resolved',
-            (error) => ['rejected', error],
+            (reason) => ({ reason }),
         );
 
-        expect(outcome).toEqual(['rejected', undefined]);
+        expect(outcome).toEqual({ reason: value });
         expect(errors).toEqual([]);
+        expect(await locks.countDocuments()).toBe(0);
     });
 });
