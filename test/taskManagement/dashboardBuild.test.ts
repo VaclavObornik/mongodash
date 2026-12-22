@@ -43,7 +43,9 @@ describe('Dashboard Build Verification', () => {
             throw new Error(`Dashboard build failed: ${error.message}\n${error.stdout}`);
         });
 
-        expect(fs.readFileSync(path.join(outDir, 'index.html'), 'utf8')).toContain('<div id="app">');
+        const page = fs.readFileSync(path.join(outDir, 'index.html'), 'utf8');
+        expect(page).toContain('<div id="app">');
+        expect(page).toContain('<title>Mongodash Task Management</title>');
         expect(snapshot(distDir)).toEqual(before);
     }, 60000);
 });
