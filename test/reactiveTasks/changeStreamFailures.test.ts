@@ -32,6 +32,7 @@ class CuttingProxy {
     private readonly sockets = new Set<Socket>();
     private readonly server: Server;
     private cutCommand: string | null = null;
+    private keepCutting = false;
 
     constructor() {
         this.server = createServer((client) => {
@@ -46,7 +47,7 @@ class CuttingProxy {
             }
             client.on('data', (data) => {
                 if (this.cutCommand && data.includes(this.cutCommand)) {
-                    this.cutCommand = null;
+                    if (!this.keepCutting) this.cutCommand = null;
                     close();
                     return;
                 }
@@ -66,6 +67,11 @@ class CuttingProxy {
         await waitUntil(() => this.cutCommand === null, { intervalMs: 10, message: `a connection was cut by ${command}` });
     }
 
+    cutEvery(command: string | null): void {
+        this.cutCommand = command;
+        this.keepCutting = command !== null;
+    }
+
     stop(): void {
         this.server.close();
         this.sockets.forEach((socket) => socket.destroy());
@@ -83,6 +89,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
     let infos: { code: string; message: string }[];
     let errors: Error[];
     let streams: ChangeStream[];
+    let addedStages: object[];
     let wrapNext: (next: ChangeStream['next']) => Promise<any>;
 
     beforeEach(async () => {
@@ -92,6 +99,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
         infos = [];
         errors = [];
         streams = [];
+        addedStages = [];
         wrapNext = (next) => next();
         instance.setOnError((error) => errors.push(error));
         await instance.initInstance({
@@ -113,8 +121,8 @@ describe('Reactive Tasks - failures of the change stream', () => {
         });
 
         const { watch } = dbPrototype();
-        sandbox.stub(dbPrototype(), 'watch').callsFake(function (this: unknown, ...args: unknown[]) {
-            const stream = watch.apply(this, args);
+        sandbox.stub(dbPrototype(), 'watch').callsFake(function (this: unknown, pipeline: unknown, options: unknown) {
+            const stream = watch.call(this, [...(pipeline as object[]), ...addedStages], options);
             const next = stream.next.bind(stream);
             stream.next = (...callback: unknown[]) => (callback.length ? next(...callback) : wrapNext(next));
             streams.push(stream);
@@ -153,6 +161,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
         await expectHandles('after');
 
         expect(countMessage('Change Stream error.')).toBeGreaterThanOrEqual(1);
+        expect(errors).toEqual([]);
     });
 
     it('restarts when the stream is over', async () => {
@@ -163,6 +172,66 @@ describe('Reactive Tasks - failures of the change stream', () => {
 
         expect(streams).toHaveLength(2);
         expect(countMessage('Change Stream error.')).toBe(1);
+        expect(errors).toEqual([]);
+    });
+
+    describe('when the stream keeps failing', () => {
+        const UNKNOWN_STAGE = [{ $noSuchStage: {} }];
+        const UNKNOWN_OPERATOR = [{ $match: { $expr: { $noSuchOperator: 1 } } }];
+
+        const errorMessages = () => errors.map(({ message }) => message);
+        const waitForRestarts = (count: number) => {
+            const target = streams.length + count;
+            return waitUntil(() => streams.length >= target, { message: `the planner restarted ${count} times` });
+        };
+
+        it('reports each cause once, and again after the stream has worked', async () => {
+            addedStages = UNKNOWN_STAGE;
+            await instance.mongodash.startReactiveTasks();
+            await waitForRestarts(4);
+            expect(errorMessages()).toEqual([expect.stringContaining('$noSuchStage')]);
+            expect((errors[0] as any).cause.code).toBeDefined();
+
+            addedStages = UNKNOWN_OPERATOR;
+            await waitForRestarts(4);
+            expect(errorMessages()).toEqual([expect.stringContaining('$noSuchStage'), expect.stringContaining('$noSuchOperator')]);
+
+            addedStages = [];
+            await waitForRestarts(1);
+            await expectHandles('recovered');
+            addedStages = UNKNOWN_STAGE;
+            await streams[streams.length - 1].close();
+            await waitForRestarts(4);
+            expect(errorMessages().slice(2)).toEqual([expect.stringContaining('$noSuchStage')]);
+        });
+
+        it('stops resuming a stream that is interrupted every time', async () => {
+            await startAndHandleOne();
+
+            proxy.cutEvery('getMore');
+            await waitUntil(() => errorMessages().some((message) => message.includes('keeps failing')), {
+                timeoutMs: 15000,
+                message: 'the interruptions were reported',
+            });
+            expect(streams.length).toBeGreaterThan(1);
+            expect(countMessage('Change Stream error.')).toBeLessThanOrEqual(streams.length);
+
+            proxy.cutEvery(null);
+            await expectHandles('after');
+        });
+
+        it('does not scan everything again when a stream without a position reports a lost one', async () => {
+            await instance.mongodash.startReactiveTasks();
+            await instance.mongodash.stopReactiveTasks();
+            await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $unset: { 'streamState.resumeToken': '' } });
+            wrapNext = () => Promise.reject(Object.assign(new Error('history lost'), { code: 286 }));
+
+            await instance.mongodash.startReactiveTasks();
+            await waitForRestarts(3);
+
+            expect(errorMessages()).toEqual([expect.stringContaining('keeps failing')]);
+            expect(countMessage('Oplog lost, triggering reconciliation...')).toBe(0);
+        });
     });
 
     it('does not report an error for a normal stop', async () => {

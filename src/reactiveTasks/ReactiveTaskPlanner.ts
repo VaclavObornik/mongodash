@@ -54,6 +54,9 @@ export interface PlannerCallbacks {
 /** The server cannot continue from the saved resume token: ChangeStreamFatalError (token not found) and ChangeStreamHistoryLost. */
 const RESUME_POINT_LOST_CODES: unknown[] = [280, 286];
 
+/** The driver resumes an interrupted stream at once and without a limit. After this many tries the planner restarts, which is paced. */
+const MAX_CLOSES_IN_A_ROW = 10;
+
 /** One start() of the planner. Late steps check their own run, so that they do not touch a newer one. */
 type PlannerRun = { stopped: boolean };
 
@@ -63,6 +66,8 @@ interface StreamProgress {
     lastToken: ResumeToken | null;
     /** Some events were not planned. Only a new stream replays them, so the saved token must not move past them. */
     flushFailed: boolean;
+    /** The stream was opened from a saved token or has worked, so there is a position that can be lost. */
+    hasPosition: boolean;
 }
 
 /**
@@ -81,7 +86,9 @@ export class ReactiveTaskPlanner {
     private batchFlushTimer: NodeJS.Timeout | null = null;
     private batchFirstEventTime: number | null = null;
     private isFlushing = false;
-    private streamProgress: StreamProgress = { lastToken: null, flushFailed: false };
+    private streamProgress: StreamProgress = { lastToken: null, flushFailed: false, hasPosition: false };
+    private streamFailuresInARow = 0;
+    private reportedFailureCauses = new Set<string>();
     private metaDocId = REACTIVE_TASK_META_DOC_ID;
     private lastClusterTime: number | null = null;
 
@@ -240,13 +247,7 @@ export class ReactiveTaskPlanner {
 
             const stream = dbToWatch.watch(pipeline, streamOptions);
             this.changeStream = stream;
-            this.streamProgress = { lastToken: null, flushFailed: false };
-
-            stream.on('resumeTokenChanged', () => {
-                if (this.isEmpty) {
-                    this.lastClusterTime = Date.now() / 1000;
-                }
-            });
+            this.streamProgress = { lastToken: null, flushFailed: false, hasPosition: Boolean(streamOptions.resumeAfter) };
             this.readChangeStream(stream).catch((error) => this.onError(error as Error));
         } catch (error) {
             this.onInfo({
@@ -257,6 +258,7 @@ export class ReactiveTaskPlanner {
             // A newer run may be working by now.
             if (run.stopped) return;
             this.callbacks.onStreamError();
+            this.reportRepeatedFailure(error as Error);
             this.callbacks.onRequestRestart?.();
         }
     }
@@ -267,27 +269,76 @@ export class ReactiveTaskPlanner {
      * drivers throw the error as an uncaught exception.
      */
     private async readChangeStream(stream: ChangeStream): Promise<void> {
-        let errorReported = false;
-        const reportError = () => {
-            if (this.changeStream !== stream || errorReported) return;
-            errorReported = true;
-            this.callbacks.onStreamError();
+        let closesInARow = 0;
+        let repliesSinceClose = 0;
+        const onWorking = () => {
+            closesInARow = 0;
+            this.streamProgress.hasPosition = true;
+            this.streamFailuresInARow = 0;
+            this.reportedFailureCauses.clear();
         };
         // The driver closes the cursor also when it is about to resume the stream; only next() tells if that worked.
-        stream.on('close', reportError);
+        stream.on('close', () => {
+            if (this.changeStream !== stream) return;
+            repliesSinceClose = 0;
+            closesInARow += 1;
+            if (closesInARow === 1) {
+                this.callbacks.onStreamError();
+            }
+            if (closesInARow === MAX_CLOSES_IN_A_ROW) {
+                this.handleStreamFailure(new Error('The change stream is interrupted every time it is resumed.'));
+            }
+        });
+        stream.on('resumeTokenChanged', () => {
+            if (this.changeStream !== stream) return;
+            if (this.isEmpty) {
+                this.lastClusterTime = Date.now() / 1000;
+            }
+            repliesSinceClose += 1;
+            // The first reply only opens the stream; reading can still fail.
+            if (repliesSinceClose > 1) {
+                onWorking();
+            }
+        });
 
         try {
             while (this.changeStream === stream) {
                 const change = (await stream.next()) as FilteredChangeStreamDocument;
                 if (this.changeStream !== stream) return;
-                errorReported = false;
+                onWorking();
                 this.enqueueTaskChange(change);
             }
         } catch (error) {
             if (this.changeStream !== stream) return;
-            reportError();
+            if (closesInARow === 0) {
+                this.callbacks.onStreamError();
+            }
             await this.handleStreamError(error as MongoError);
         }
+    }
+
+    private handleStreamFailure(error: Error): void {
+        this.onInfo({
+            message: `Change Stream error: ${error.message}`,
+            code: CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
+            error: error.message,
+        });
+        this.reportRepeatedFailure(error);
+        this.callbacks.onRequestRestart?.();
+    }
+
+    /** A single failure usually ends with the restart, so only a repeated one is an error. Each cause is reported once until the stream works again. */
+    private reportRepeatedFailure(error: Error & { code?: unknown }): void {
+        this.streamFailuresInARow += 1;
+        // Messages of network errors contain the number of the connection.
+        const cause = String(error.code ?? error.message.replace(/\d+/g, '#'));
+        if (this.streamFailuresInARow === 1 || this.reportedFailureCauses.has(cause)) return;
+        this.reportedFailureCauses.add(cause);
+        this.onError(
+            Object.assign(new Error(`The change stream keeps failing, so reactive tasks do not see new changes. Original error: ${error.message}`), {
+                cause: error,
+            }),
+        );
     }
 
     private async stopChangeStream(): Promise<void> {
@@ -571,13 +622,8 @@ export class ReactiveTaskPlanner {
     }
 
     private async handleStreamError(error: MongoError): Promise<void> {
-        if (!RESUME_POINT_LOST_CODES.includes(error.code)) {
-            this.onInfo({
-                message: `Change Stream error: ${error.message}`,
-                code: CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
-                error: error.message,
-            });
-            this.callbacks.onRequestRestart?.();
+        if (!RESUME_POINT_LOST_CODES.includes(error.code) || !this.streamProgress.hasPosition) {
+            this.handleStreamFailure(error);
             return;
         }
 
