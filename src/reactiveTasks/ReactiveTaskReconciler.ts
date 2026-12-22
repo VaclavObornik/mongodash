@@ -5,6 +5,7 @@ import { defaultOnError, OnError } from '../OnError';
 import { OnInfo } from '../OnInfo';
 import { processInBatches } from '../processInBatches';
 import { withLock } from '../withLock';
+import { toMetaKey } from './metaDocumentKeys';
 import { ReactiveTaskOps } from './ReactiveTaskOps';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import {
@@ -61,7 +62,7 @@ export class ReactiveTaskReconciler {
             // Filter tasks that need reconciliation
             const tasksToReconcile = new Set<string>();
             for (const task of entry.tasks.values()) {
-                if (!metaDoc?.reconciliation?.[task.task]) {
+                if (metaDoc?.reconciliation?.[toMetaKey(task.task)] !== true) {
                     tasksToReconcile.add(task.task);
                 } else {
                     debug(`[Scheduler ${this.instanceId}] Task ${task.task} is already reconciled. Skipping.`);
@@ -77,7 +78,7 @@ export class ReactiveTaskReconciler {
 
             // Check for existing checkpoint
             const collectionName = entry.sourceCollection.collectionName;
-            const checkpoint = metaDoc?.reconciliationState?.[collectionName];
+            const checkpoint = metaDoc?.reconciliationState?.[toMetaKey(collectionName)];
             let lastId: unknown = null;
             let resume = false;
 
@@ -125,7 +126,7 @@ export class ReactiveTaskReconciler {
                         // Update Checkpoint
                         if (ids.length > 0) {
                             const lastProcessedId = ids[ids.length - 1];
-                            const updatePath = `reconciliationState.${collectionName}`;
+                            const updatePath = `reconciliationState.${toMetaKey(collectionName)}`;
                             await this.globalsCollection.updateOne(
                                 { _id: REACTIVE_TASK_META_DOC_ID },
                                 {
@@ -154,7 +155,7 @@ export class ReactiveTaskReconciler {
                 // Mark processed tasks as reconciled AND remove checkpoint
                 const update: Document = {
                     $unset: {
-                        [`reconciliationState.${collectionName}`]: '',
+                        [`reconciliationState.${toMetaKey(collectionName)}`]: '',
                     },
                 };
                 for (const taskName of tasksToReconcile) {
@@ -169,7 +170,7 @@ export class ReactiveTaskReconciler {
                         );
                     }
                     update.$set = update.$set || {};
-                    update.$set[`reconciliation.${taskName}`] = true;
+                    update.$set[`reconciliation.${toMetaKey(taskName)}`] = true;
                 }
 
                 await this.globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, update, { upsert: true });
@@ -208,7 +209,15 @@ export class ReactiveTaskReconciler {
         if (taskNames.length === 0) return;
         const update: Document = { $unset: {} };
         for (const task of taskNames) {
-            update.$unset[`reconciliation.${task}`] = '';
+            update.$unset[`reconciliation.${toMetaKey(task)}`] = '';
+        }
+        for (const { sourceCollection, tasks } of this.registry.getAllEntries()) {
+            const collectionName = sourceCollection.collectionName;
+            const collectionKey = toMetaKey(collectionName);
+            // The new trigger config may select documents before the checkpoint of an interrupted scan.
+            if (collectionKey !== collectionName && taskNames.some((task) => tasks.has(task))) {
+                update.$unset[`reconciliationState.${collectionKey}`] = '';
+            }
         }
         await this.globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, update, { upsert: true });
     }
