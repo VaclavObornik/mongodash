@@ -122,6 +122,9 @@ Package resolution tricks:
 - `exports` map has both `.` and `./testing` with `types`/`import`/`default`.
 - `typesVersions` mirrors `./testing` for node10 compat (attw would fail
   otherwise).
+- Metrics client: two optional peers, `prom-client` (tried first) and its
+  successor `@prometheus-io/client` (Node >= 22). `loadPromClient` in
+  `MetricsCollector.ts` picks one; the public types still import `prom-client`.
 
 ## Build / ESM pitfalls
 
