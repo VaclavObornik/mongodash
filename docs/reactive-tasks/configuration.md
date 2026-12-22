@@ -16,29 +16,32 @@ you can use the following options:
 
 | Option | Type | Description |
 | :--- | :--- | :--- |
-| `task` | `string` | **Required**. Primary Unique Identifier. <br/> **⚠️ Do NOT change** after deployment, otherwise all existing tasks will be re-executed as new tasks (Double Execution risk). |
-| `collection` | `string` | **Required**. Name of the MongoDB collection to watch. |
+| `task` | `string` | **Required**. Primary Unique Identifier. It must not start with `$`, start or end with a dot, or contain two dots in a row. <br/> **⚠️ Do NOT change** after deployment, otherwise all existing tasks will be re-executed as new tasks (Double Execution risk). |
+| `collection` | `string \| Collection` | **Required**. The MongoDB collection to watch. It must be in the default database of the connection. |
 | `handler` | `(context) => Promise<void>` | **Required**. Async function to process the task. Use `context.getDocument()` to get the document. |
-| `filter` | `Document` | Standard Query (e.g., `{ status: 'pending' }`) OR Aggregation Expression (e.g., `{ $eq: ['$status', 'pending'] }`). Aggregation syntax unlocks powerful features like using `$$NOW` for time-based filtering. |
+| `filter` | `Document` | Standard Query (e.g., `{ status: 'pending' }`) OR Aggregation Expression (e.g., `{ $eq: ['$status', 'pending'] }`). Not every query operator is supported, and some behave differently than in `find()`. See [Filter syntax](./guides.md#filter-syntax). |
 | `watchProjection` | `Document` | MongoDB Projection. Task only re-triggers if the projected result changes. Supports inclusion `{ a: 1 }` and computed fields. Exclusion style (`{ a: 0 }`) is rejected, as are keys with `__proto__`, `constructor` or `prototype` path segments. |
-| `debounce` | `number \| string` | Debounce window (ms or duration string). Default: `1000`. Useful to group rapid updates. |
+| `debounce` | `number \| string` | How long to wait after a change (ms or duration string). Every further change starts the wait again. Default: `1000`. Useful to group rapid updates. |
 | `retryPolicy` | `RetryPolicy` | Configuration for retries on failure. See [Retry Policy](./policy-retry.md). |
 | `cleanupPolicy` | `CleanupPolicy` | Configuration for automatic cleanup of orphaned task records. See [Cleanup Policy](./policy-cleanup.md). |
 | `executionHistoryLimit` | `number` | Number of past execution entries to keep in `_tasks` doc. Default: `5`. |
 | `evolution` | `EvolutionConfig` | Configuration for handling task logic updates (versioning, reconciliation policies). See [Task Evolution](./evolution.md). |
 
+`reactiveTask` throws when a value can never work, for example when the `filter` has a mistyped operator. An unknown option is ignored and reported through [`onError`](../error-handling.md#onerror).
+
 ## Advanced Initialization
 
-You can customize the scheduler behavior via `mongodash.init`:
+You can customize the scheduler behavior via `init`:
 
 ```typescript
-await mongodash.init({
+await init({
     uri: '...',
     
-    // Instance ID: Unique identifier for this scheduler instance.
+    // Instance ID: Identifier for this scheduler instance.
     // Used for leader election, metrics aggregation, and debugging.
     // If not provided, a random ObjectId hex string will be generated.
-    instanceId: 'my-app-worker-1',
+    // It must be DIFFERENT in every running process, see below.
+    instanceId: `worker-${process.env.HOSTNAME}-${process.pid}`,
     
     // Concurrency: Number of parallel workers on the *current instance* (default: 5)
     // Total system concurrency = (reactiveTaskConcurrency * number of instances)
@@ -50,7 +53,7 @@ await mongodash.init({
     globalsCollection: 'my_custom_globals',
     
     // Filter: Run ONLY specific tasks on this instance (e.g. for scaling or time-based windows).
-    // This function is called regularly (every poll cycle) for every pending task.
+    // This function is called in every poll cycle for every registered task.
     // Example: Time-Based Filtering (e.g. only run 'nightly-job' during night hours)
     reactiveTaskFilter: ({ task }) => {
         if (task === 'nightly-job') {
@@ -82,10 +85,19 @@ await mongodash.init({
     },
     
     // Cleanup Interval: How often to run periodic cleanup of orphaned tasks.
-    // Accepts duration strings ('24h'), milliseconds, or cron expressions.
+    // Accepts duration strings ('24h'), milliseconds, or cron expressions ('CRON 0 3 * * *').
     // Default: '24h'
-    reactiveTaskCleanupInterval: '24h'
+    reactiveTaskCleanupInterval: '24h',
+
+    // Visibility Timeout: How long (in ms) a task stays locked when its process dies.
+    // After that, another worker runs the task again. While the handler runs,
+    // the lock is renewed, so a handler can take longer than this.
+    // Default: 60000 (1 minute)
+    visibilityTimeoutMs: 60000
 });
 ```
 
+> [!CAUTION]
+> **`instanceId` must be unique for every running process.** Two processes with the same `instanceId` cannot see each other: both become the leader, both read the change stream, and their metrics overwrite each other. Do not use a constant or only the name of the app. If you do not need readable names, leave the option out.
 
+The polling, the batching and the leader lock (30 seconds, renewed every 10 seconds) have no options.

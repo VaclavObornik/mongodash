@@ -45,8 +45,7 @@ it('should process user registration workflow', async () => {
 
     // 3. Assert the final state
     const emailTask = await emailTasks.findOne({ email: 'test@example.com' });
-    expect(emailTask).toBeDefined();
-    expect(emailTask.status).toBe('sent');
+    expect(emailTask?.status).toBe('sent');
 });
 ```
 
@@ -88,8 +87,8 @@ await waitUntilReactiveTasksIdle({
 
 ## `assertNoReactiveTaskErrors`
 
-Catches "silent failures" — tasks that threw and were logged but never
-propagated to the test as an assertion error.
+Catches "silent failures" — handlers that threw. The library handles these
+errors, so without this check the test does not see them.
 
 ### Features
 

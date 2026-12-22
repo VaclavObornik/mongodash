@@ -20,25 +20,25 @@ await reactiveTask({
 ```
 
 ## B. Async Statistics Recalculation
-Offload heavy calculations from the main request path. When a raw document changes, update the aggregated view in the background.
+Offload heavy calculations from the main request path. When a raw document changes, update the aggregated view in the background. A deleted review does not start the task, because tasks run only for documents that exist.
 
 ```typescript
 await reactiveTask({
     task: 'recalc-product-rating',
     collection: 'reviews',
-    debounce: '5s', // Re-calc at most once every 5 seconds per product
+    watchProjection: { productId: 1, rating: 1 }, // Ignore changes of other fields
+    debounce: '5s', // Run 5 seconds after the last change of the review
     
     handler: async (context) => {
-        // We only watched 'status', so we might need the full doc? 
-        // Or if we have the ID, that's enough for aggregation:
-        const { docId } = context; 
+        // The task belongs to one review, so read the product from it
+        const { productId } = await context.getDocument();
 
         // Calculate new average
-        const stats = await calculateAverageRating(docId);
+        const stats = await calculateAverageRating(productId);
         
         // Update product document
-        await db.collection('products').updateOne(
-            { _id: docId },
+        await getCollection('products').updateOne(
+            { _id: productId },
             { $set: { rating: stats.rating, reviewCount: stats.count } }
         );
     }
@@ -46,7 +46,7 @@ await reactiveTask({
 ```
 
 ## C. Pub-Sub (Event Bus)
-Use Reactive Tasks as a distributed Event Bus. By creating an events collection and watching only the `_id`, you effectively create a listener that triggers **only on new insertions**.
+Use Reactive Tasks as a distributed Event Bus. By creating an events collection and watching only the `_id`, you effectively create a listener that triggers **only once for each document**.
 
 ```typescript
 await reactiveTask({
@@ -54,7 +54,7 @@ await reactiveTask({
     collection: 'app_events',
     
     // TRICK: _id never changes. 
-    // This config ensures the handler ONLY runs when a new document is inserted.
+    // This config ensures that later changes of the document do not run the handler again.
     watchProjection: { _id: 1 }, 
     filter: { type: 'user-registered' },
     
