@@ -19,7 +19,9 @@ export async function mountDashboard(options: { url: string; modules: Record<str
     const { parse, compileScript } = dashboardRequire('vue/compiler-sfc');
     const views: Record<string, any> = {};
 
-    const loadedModules = new Map<string, any>();
+    const findFile = (directory: string, request: string) =>
+        [request, `${request}.ts`].map((name) => path.resolve(directory, name)).find((name) => fs.existsSync(name))!;
+    const loadedModules = new Map<string, any>(Object.entries(modules).map(([request, module]) => [findFile(path.join(srcDir, 'views'), request), module]));
     const load = (file: string): any => {
         if (loadedModules.has(file)) return loadedModules.get(file);
         const isView = file.endsWith('.vue');
@@ -29,11 +31,10 @@ export async function mountDashboard(options: { url: string; modules: Record<str
         const loaded: any = {};
         loadedModules.set(file, loaded);
         const requireModule = (request: string) => {
-            if (request in modules) return modules[request];
             if (request === 'vue') return vue;
             if (request === 'vue-router') return { ...vueRouter, createWebHashHistory: vueRouter.createMemoryHistory };
-            if (request.startsWith('../components/')) return {};
-            return load([request, `${request}.ts`].map((name) => path.resolve(path.dirname(file), name)).find((name) => fs.existsSync(name))!);
+            if (request.includes('/components/')) return {};
+            return load(findFile(path.dirname(file), request));
         };
         const run = new Function('require', 'exports', ...Object.keys(globals), ts.transpileModule(code, { compilerOptions }).outputText);
         run(requireModule, loaded, ...Object.values(globals));
@@ -67,6 +68,6 @@ export async function mountDashboard(options: { url: string; modules: Record<str
     await router.push(url);
     app.mount(createNode());
 
-    const store = modules['../store'] ?? load(path.join(srcDir, 'store.ts'));
+    const store = load(path.join(srcDir, 'store.ts'));
     return { router, views, store, unmount: () => app.unmount() as void };
 }

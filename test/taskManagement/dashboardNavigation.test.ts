@@ -84,7 +84,7 @@ describe('Dashboard navigation (view scripts with the real router, without a DOM
         await open('/cron');
         cronFilter().value = 'night';
         await router.push('/reactive?task=send-email');
-        await views['CronView.vue'].loadData();
+        await views['CronView.vue'].list.load();
         await settled('/reactive?task=send-email');
         await open('/cron');
         expect(cronFilter().value).toBe('');
