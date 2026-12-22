@@ -125,6 +125,19 @@ interface SentRequest {
         expect(alert).not.toHaveBeenCalled();
     });
 
+    it('never replaces newer counts of the sidebar with an older answer', async () => {
+        await open('/reactive');
+        const answers: Array<(databaseName: string) => void> = [];
+        answer = ({ path, query }) =>
+            path === '/info' ? new Promise((resolve) => answers.push((databaseName) => resolve({ ...emptyInfo, databaseName }))) : page(3, query);
+        const loads = [dashboard.store.fetchInfo(), dashboard.store.fetchInfo()];
+        answers[1]('newer');
+        await loads[1];
+        answers[0]('older');
+        await loads[0];
+        expect(dashboard.store.refreshState.databaseName.value).toBe('newer');
+    });
+
     it('says why a cron task was not triggered', async () => {
         await open('/cron');
         answer = () => Promise.reject(new Error('No task with id "gone" is registered.'));
