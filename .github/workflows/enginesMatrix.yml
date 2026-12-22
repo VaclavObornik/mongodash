@@ -56,3 +56,12 @@ jobs:
       - name: npm run test:simple
         run: npm run test:simple
 
+  engines-matrix:
+    name: engines-matrix
+    needs: [setup-matrix, engines-matix-tests]
+    # Without always() a failed matrix would skip this job, and GitHub counts a skipped required check as passed.
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: every matrix job must succeed
+        run: test "${{ needs.setup-matrix.result }} ${{ needs.engines-matix-tests.result }}" = "success success"
