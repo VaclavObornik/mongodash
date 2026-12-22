@@ -104,9 +104,44 @@ server.listen(3000);
 
 When a request is not valid, the dashboard API answers with a `4xx` status and a message that says what is wrong. For any other error it answers `500` with the message `Internal server error`. The original error goes to your [`onError`](./error-handling.md#onerror) handler.
 
+### Requests From Other Sites
+
+Two requests change something: `POST <mount path>/api/reactive/retry` and `POST <mount path>/api/cron/trigger`. A page on another site must not be able to send them for your logged-in user, so they have two rules:
+
+- The body is JSON and the request has the header `Content-Type: application/json`. Anything else gets a `415`.
+- A request that the browser marks as sent from another site (`Sec-Fetch-Site: cross-site`) gets a `403`, unless your application allows the origin of that page with CORS.
+
+| Sender | Result |
+| --- | --- |
+| The dashboard itself, also behind a reverse proxy or under a sub-path | works |
+| A script or a server (`curl`, `fetch` in Node.js) with the JSON header | works |
+| Your own page on another subdomain or port of the same site | works if your application allows that origin with CORS |
+| A page on another site that your application allows with CORS | works |
+| Any other page on another site | `403` |
+| Anyone without the JSON header, such as an HTML form | `415`, or `403` from another site |
+
+```bash
+curl -X POST https://example.com/dashboard/api/reactive/retry \
+    -H 'Content-Type: application/json' \
+    -d '{ "status": "failed" }'
+```
+
+To allow your own page on another origin, use CORS for the dashboard path. The CORS middleware must run before the dashboard and before your login check, because the browser asks for permission without the login:
+
+```typescript
+app.use('/dashboard', cors({ origin: 'https://admin.example.com', credentials: true }), requireAdmin, async (req, res, next) => {
+    const handled = await serveDashboard(req, res);
+    if (!handled) {
+        next();
+    }
+});
+```
+
+Do not allow every origin, for example with `cors()` without options. Then a page on any site can send these requests.
+
 ### Retry Requests
 
-The dashboard retries reactive tasks with `POST <mount path>/api/reactive/retry`. You can send the same request from your own tools. The JSON body is a filter. It selects the same tasks as `GET <mount path>/api/reactive/list` with the same parameters:
+The dashboard retries reactive tasks with `POST <mount path>/api/reactive/retry`. You can send the same request from your own tools, with the header `Content-Type: application/json`. The JSON body is a filter. It selects the same tasks as `GET <mount path>/api/reactive/list` with the same parameters:
 
 | Field | Selects tasks |
 | --- | --- |

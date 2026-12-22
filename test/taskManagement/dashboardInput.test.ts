@@ -33,7 +33,8 @@ describe('dashboard API input', () => {
     });
 
     async function call(path: string, body?: unknown): Promise<{ status: number; body: any }> {
-        const init = body === undefined ? {} : { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) };
+        const headers = { 'Content-Type': 'application/json' };
+        const init = body === undefined ? {} : { method: 'POST', headers, body: typeof body === 'string' ? body : JSON.stringify(body) };
         const response = await fetch(`http://127.0.0.1:${port}/dashboard/api${path}`, init);
         return { status: response.status, body: await response.json() };
     }
@@ -218,7 +219,9 @@ describe('dashboard API input', () => {
         it('does not report a client that disconnects mid-body', async () => {
             const socket = connect(port, '127.0.0.1');
             const received = new Promise<void>((resolve) => server.once('request', () => resolve()));
-            socket.write('POST /dashboard/api/cron/trigger HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{"taskId"');
+            socket.write(
+                'POST /dashboard/api/cron/trigger HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"taskId"',
+            );
             await received;
             socket.destroy();
 
