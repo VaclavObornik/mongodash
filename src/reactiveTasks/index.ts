@@ -277,6 +277,8 @@ export class ReactiveTaskScheduler {
         if (!helloResult.setName) {
             throw new Error('Reactive tasks can only be started when connected to a MongoDB Replica Set.');
         }
+        // Reading initPromise creates the indexes again when the registration failed to.
+        if (run.stopped) return;
 
         await Promise.all(this.registry.getAllEntries().map(({ repository }) => repository.initPromise));
         if (run.stopped) return;
