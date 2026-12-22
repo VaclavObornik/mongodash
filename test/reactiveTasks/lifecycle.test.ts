@@ -157,8 +157,8 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             holdFirst(dbPrototype(), 'command', gate, (command) => command.hello === 1);
         },
         'the task index creation': (gate) => {
-            const [task] = scheduler.getRegistry().getAllTasks();
-            Object.defineProperty(task, 'initPromise', { get: () => gate.pass(), configurable: true });
+            const [{ repository }] = scheduler.getRegistry().getAllEntries();
+            Object.defineProperty(repository, 'initPromise', { get: () => gate.pass(), configurable: true });
         },
         'the leader election': (gate) => {
             holdFirst(globals, 'findOneAndUpdate', gate);
@@ -351,6 +351,65 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
 
             gate.fail(new Error('late failure'));
             await waitUntil(() => errors.some((error) => error.message === 'late failure'));
+
+            await expectRunningOnce();
+            await expectHandles('after the late failure');
+        });
+    });
+
+    describe('retry after a failed start', () => {
+        it('starts once the database answers again', async () => {
+            const command = sandbox.stub(dbPrototype(), 'command').rejects(new Error('database down'));
+            await expect(instance.mongodash.startReactiveTasks()).rejects.toThrow('database down');
+            await expect(instance.mongodash.startReactiveTasks()).rejects.toThrow('database down');
+            expect(await getState()).toEqual(IDLE);
+
+            command.restore();
+            await instance.mongodash.startReactiveTasks();
+
+            await expectRunningOnce();
+            await expectHandles('after the retry');
+        });
+
+        it('starts once the task indexes can be created', async () => {
+            const tasks = instance.mongodash.getCollection('lifecycleOther_tasks');
+            const createIndex = sandbox.stub(tasks, 'createIndex').rejects(new Error('no primary'));
+            const other = createReusableWaitableStub();
+            const registration = instance.mongodash.reactiveTask({ collection: 'lifecycleOther', task: 'otherTask', debounce: 0, handler: other.stub });
+            await expect(registration).rejects.toThrow('no primary');
+            await expect(instance.mongodash.startReactiveTasks()).rejects.toThrow('no primary');
+            expect(await getState()).toEqual(IDLE);
+
+            createIndex.restore();
+            await instance.mongodash.startReactiveTasks();
+
+            await expectRunningOnce();
+            await instance.mongodash.getCollection<any>('lifecycleOther').insertOne({ _id: 'other' });
+            await other.waitForNextCall(10000);
+            const indexes = await tasks.indexes();
+            expect(indexes.map(({ name }) => name)).toEqual(expect.arrayContaining(['polling_idx', 'sourceDocId_1_task_1']));
+        });
+
+        it('leaves nothing running when the last step fails', async () => {
+            sandbox.stub(scheduler.concurrentRunner, 'start').onFirstCall().throws(new Error('workers failed')).callThrough();
+
+            await expect(instance.mongodash.startReactiveTasks()).rejects.toThrow('workers failed');
+            expect(await getState()).toEqual(IDLE);
+
+            await instance.mongodash.startReactiveTasks();
+            await expectRunningOnce();
+        });
+
+        it('does not stop a later run when a stopped start fails late', async () => {
+            const gate = createGate();
+            holdPoints['the replica set check'](gate);
+            const starting = instance.mongodash.startReactiveTasks();
+            await gate.reached;
+            await instance.mongodash.stopReactiveTasks();
+            await instance.mongodash.startReactiveTasks();
+
+            gate.fail(new Error('late failure'));
+            await expect(starting).rejects.toThrow('late failure');
 
             await expectRunningOnce();
             await expectHandles('after the late failure');

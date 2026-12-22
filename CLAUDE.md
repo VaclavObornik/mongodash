@@ -98,7 +98,8 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    and concurrent `stop()` calls all wait for the same shutdown. `stop()`
    waits for in-flight database work only for a bounded time
    (`waitForInFlight`, 2 s): anything that can resume later must check for
-   the stop itself and must not touch the components of a newer run.
+   the stop itself and must not touch the components of a newer run. A
+   failed `start()` stops itself, so that the next `start()` begins again.
 
 ## Public API surface
 

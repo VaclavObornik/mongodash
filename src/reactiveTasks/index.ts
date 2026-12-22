@@ -254,6 +254,12 @@ export class ReactiveTaskScheduler {
         run.launching = this.launch(run, this.concurrentRunner);
         try {
             await run.launching;
+        } catch (error) {
+            // A stopped run is already torn down, and stop() could hit a newer one.
+            if (!run.stopped) {
+                await this.stop().catch((stopError) => onError(stopError as Error));
+            }
+            throw error;
         } finally {
             run.launching = null;
         }
@@ -271,7 +277,7 @@ export class ReactiveTaskScheduler {
             throw new Error('Reactive tasks can only be started when connected to a MongoDB Replica Set.');
         }
 
-        await Promise.all(this.registry.getAllTasks().map((task) => task.initPromise));
+        await Promise.all(this.registry.getAllEntries().map(({ repository }) => repository.initPromise));
         if (run.stopped) return;
 
         for (const { tasksCollection } of this.registry.getAllEntries()) {

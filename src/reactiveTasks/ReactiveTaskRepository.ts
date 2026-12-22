@@ -25,14 +25,23 @@ import {
  * - Cleans up orphaned tasks.
  */
 export class ReactiveTaskRepository<T extends Document> {
-    readonly initPromise: Promise<void>;
+    private indexesPromise: Promise<void> | null = null;
 
     constructor(
         private tasksCollection: Collection<ReactiveTaskRecord<T>>,
         private onInfo: OnInfo = defaultOnInfo,
         private onError: OnError = defaultOnError,
-    ) {
-        this.initPromise = this.ensureIndexes();
+    ) {}
+
+    /** Resolves when the indexes exist. A failure is not kept: the next read tries again. */
+    public get initPromise(): Promise<void> {
+        if (!this.indexesPromise) {
+            this.indexesPromise = this.ensureIndexes().catch((err) => {
+                this.indexesPromise = null;
+                throw err;
+            });
+        }
+        return this.indexesPromise;
     }
 
     /**
