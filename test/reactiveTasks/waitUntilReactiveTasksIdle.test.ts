@@ -215,19 +215,19 @@ describe('waitUntilReactiveTasksIdle', () => {
                 handler: () => slowTaskGate,
             });
 
-            await startReactiveTasks();
-
-            // Insert docs
-            await fastCollection.insertOne({ _id: new ObjectId() });
-            const slowDoc = { _id: new ObjectId() };
-            await slowCollection.insertOne(slowDoc);
-
-            // Wait for tasks creation (approximate, since we have 2 collections)
-            // We can check the tasks collections which are likely test_idle_source_fast_tasks and test_idle_source_slow_tasks
-            const fastTasksCol = instance.mongodash.getCollection('test_idle_source_fast_tasks');
-            const slowTasksCol = instance.mongodash.getCollection('test_idle_source_slow_tasks');
-
             try {
+                await startReactiveTasks();
+
+                // Insert docs
+                await fastCollection.insertOne({ _id: new ObjectId() });
+                const slowDoc = { _id: new ObjectId() };
+                await slowCollection.insertOne(slowDoc);
+
+                // Wait for tasks creation (approximate, since we have 2 collections)
+                // We can check the tasks collections which are likely test_idle_source_fast_tasks and test_idle_source_slow_tasks
+                const fastTasksCol = instance.mongodash.getCollection('test_idle_source_fast_tasks');
+                const slowTasksCol = instance.mongodash.getCollection('test_idle_source_slow_tasks');
+
                 await waitForTaskRecord(fastTasksCol);
                 await waitForTaskRecord(slowTasksCol);
 

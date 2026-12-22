@@ -313,14 +313,18 @@ describe('ConcurrentRunner', () => {
             }
         });
 
-        await advance(20);
-        runner.speedUp('col1');
-        await advance(20);
-        expect(callCount).toBe(2);
-        releaseOlderPoll();
+        try {
+            await advance(20);
+            runner.speedUp('col1');
+            await advance(20);
+            expect(callCount).toBe(2);
+            releaseOlderPoll();
 
-        await advance(300);
-        expect(callCount).toBeGreaterThanOrEqual(3);
+            await advance(300);
+            expect(callCount).toBeGreaterThanOrEqual(3);
+        } finally {
+            releaseOlderPoll();
+        }
     });
 
     it('poll.setNextRunAt() from an older poll can still move the next poll earlier', async () => {
@@ -352,6 +356,7 @@ describe('ConcurrentRunner', () => {
             await advance(300);
             expect(callCount).toBeGreaterThanOrEqual(3);
         } finally {
+            releaseOlderPoll();
             releaseNewerPoll();
         }
     });

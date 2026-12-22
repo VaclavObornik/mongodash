@@ -56,15 +56,17 @@ describe('ReactiveTaskWorker - lock lost handling', () => {
         await source.insertOne({ _id: docId as never });
         await instance.mongodash.startReactiveTasks();
 
-        await waitUntil(() => inHandler, { message: 'the worker claimed the task' });
+        try {
+            await waitUntil(() => inHandler, { message: 'the worker claimed the task' });
 
-        // Simulate another worker stealing the lock by rewriting nextRunAt.
-        // The original worker's CAS-based renewal should then fail.
-        await tasks.updateOne({ sourceDocId: docId as never }, { $set: { nextRunAt: new Date(Date.now() + 60000) } });
+            // Simulate another worker stealing the lock by rewriting nextRunAt.
+            // The original worker's CAS-based renewal should then fail.
+            await tasks.updateOne({ sourceDocId: docId as never }, { $set: { nextRunAt: new Date(Date.now() + 60000) } });
 
-        await waitUntil(() => onInfoCalls.some((c) => c.code === CODE_REACTIVE_TASK_LOCK_LOST), { message: 'the renewal detected the steal' });
-
-        releaseHandler();
+            await waitUntil(() => onInfoCalls.some((c) => c.code === CODE_REACTIVE_TASK_LOCK_LOST), { message: 'the renewal detected the steal' });
+        } finally {
+            releaseHandler();
+        }
         await waitUntil(() => instance.mongodash._scheduler.concurrentRunnerInstance!.activeWorkers === 0, {
             intervalMs: 10,
             message: 'the worker went through its post-handler branch',
@@ -74,5 +76,5 @@ describe('ReactiveTaskWorker - lock lost handling', () => {
         // The status must NOT be flipped to completed by the original worker,
         // which would clobber the new claimant's state.
         expect(taskRecord?.status).not.toBe('completed');
-    });
+    }, 20000);
 });

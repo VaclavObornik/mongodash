@@ -224,10 +224,7 @@ describe('Reactive Task Observability Metrics', () => {
             visibilityTimeoutMs: 1000,
         });
 
-        let taskStartedResolve: () => void = noop;
-        const taskStartedPromise = new Promise<void>((r) => {
-            taskStartedResolve = r;
-        });
+        let taskStarted = false;
         let releaseHandler: () => void = noop;
         const handlerGate = new Promise<void>((r) => {
             releaseHandler = r;
@@ -238,7 +235,7 @@ describe('Reactive Task Observability Metrics', () => {
             collection,
             task: 'lockLostObsTask',
             handler: async () => {
-                taskStartedResolve();
+                taskStarted = true;
                 await handlerGate;
             },
         });
@@ -250,7 +247,7 @@ describe('Reactive Task Observability Metrics', () => {
             await collection.insertOne({ _id: 'lock-lost-trigger' } as Document);
 
             // Wait for the handler to begin executing
-            await taskStartedPromise;
+            await waitUntil(() => taskStarted, { message: 'the handler started' });
 
             // Overwrite nextRunAt in the tasks document so the CAS renewal sees
             // a value different from the one it wrote and fires onLockLost.

@@ -84,53 +84,55 @@ describe('withLock', () => {
         });
 
         // wait for the lock to be acquired
-        await lockAcquiredPromise;
+        await Promise.race([lockAcquiredPromise, promise]);
 
-        const collection = getCollection('locks');
-        const replaceOne = collection.replaceOne.bind(collection);
-        let slowestAttempt = 0;
-        sandbox.stub(collection, 'replaceOne').callsFake(async (...args) => {
-            const attemptStart = Date.now();
-            try {
-                return await replaceOne(...args);
-            } finally {
-                slowestAttempt = Math.max(slowestAttempt, Date.now() - attemptStart);
-            }
-        });
+        try {
+            const collection = getCollection('locks');
+            const replaceOne = collection.replaceOne.bind(collection);
+            let slowestAttempt = 0;
+            sandbox.stub(collection, 'replaceOne').callsFake(async (...args) => {
+                const attemptStart = Date.now();
+                try {
+                    return await replaceOne(...args);
+                } finally {
+                    slowestAttempt = Math.max(slowestAttempt, Date.now() - attemptStart);
+                }
+            });
 
-        const startingDelay = 50;
-        const start = new Date();
-        let caughtError: any;
-        await assert.rejects(async () => {
-            try {
-                await withLock(
-                    key,
-                    async () => {
-                        /* noop */
-                    },
-                    { maxWaitForLock: time, startingDelay },
-                );
-            } catch (err) {
-                caughtError = err;
-                throw err;
-            }
-        }, /The lock is already acquired./);
+            const startingDelay = 50;
+            const start = new Date();
+            let caughtError: any;
+            await assert.rejects(async () => {
+                try {
+                    await withLock(
+                        key,
+                        async () => {
+                            /* noop */
+                        },
+                        { maxWaitForLock: time, startingDelay },
+                    );
+                } catch (err) {
+                    caughtError = err;
+                    throw err;
+                }
+            }, /The lock is already acquired./);
 
-        const end = new Date();
-        const realWait = end.getTime() - start.getTime();
-        debug(`start at ${start.toISOString()}, end at ${end.toISOString()}, difference ${realWait}`);
-        const tolerance = 100;
+            const end = new Date();
+            const realWait = end.getTime() - start.getTime();
+            debug(`start at ${start.toISOString()}, end at ${end.toISOString()}, difference ${realWait}`);
+            const tolerance = 100;
 
-        // withLock gives up early when another attempt, expected to last as long as the previous one, would not fit into maxWaitForLock
-        assert(realWait >= time - startingDelay - slowestAttempt - tolerance, `The wait time was not long enough (${realWait}).`);
+            // withLock gives up early when another attempt, expected to last as long as the previous one, would not fit into maxWaitForLock
+            assert(realWait >= time - startingDelay - slowestAttempt - tolerance, `The wait time was not long enough (${realWait}).`);
 
-        assert.strictEqual(caughtError instanceof LockAlreadyAcquiredError, true);
-        assert.strictEqual(isLockAlreadyAcquiredError(caughtError), true);
-        assert.strictEqual(isLockAlreadyAcquiredError(caughtError, key), true);
-        assert.strictEqual(isLockAlreadyAcquiredError(caughtError, 'anotherKey'), false);
-
-        releaseLock!();
-        await promise;
+            assert.strictEqual(caughtError instanceof LockAlreadyAcquiredError, true);
+            assert.strictEqual(isLockAlreadyAcquiredError(caughtError), true);
+            assert.strictEqual(isLockAlreadyAcquiredError(caughtError, key), true);
+            assert.strictEqual(isLockAlreadyAcquiredError(caughtError, 'anotherKey'), false);
+        } finally {
+            releaseLock!();
+            await promise;
+        }
     });
 
     it('should acquire lock immediately', async () => {
