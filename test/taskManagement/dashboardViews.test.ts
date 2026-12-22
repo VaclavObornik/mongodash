@@ -183,6 +183,67 @@ interface SentRequest {
             expect(view().total.value).toBe(2);
         });
 
+        it('ignores an older answer while a newer request is pending', async () => {
+            await open(url);
+            const answers: Array<(total: number) => void> = [];
+            answer = ({ query }) => new Promise((resolve) => answers.push((total) => resolve(page(total, query))));
+            const loads = [view().loadData(), view().loadData()];
+            answers[0](1);
+            await loads[0];
+            expect(view().total.value).toBe(3);
+            expect(view().loading.value).toBe(true);
+            answers[1](2);
+            await loads[1];
+            expect(view().total.value).toBe(2);
+        });
+
+        it('ignores the failure of an older request', async () => {
+            await open(url);
+            const answers: Array<{ resolve: (value: unknown) => void; reject: (error: Error) => void }> = [];
+            answer = () => new Promise((resolve, reject) => answers.push({ resolve, reject }));
+            const loads = [view().loadData(), view().loadData()];
+            answers[1].resolve(page(2, {}));
+            await loads[1];
+            answers[0].reject(new Error('Service Unavailable'));
+            await loads[0];
+            expect(view().loadError.value).toBe('');
+            expect(view().total.value).toBe(2);
+        });
+
+        it('loads once more when a refresh is asked for during a request, so the answer is newer than the action', async () => {
+            await open(url);
+            const answers: Array<(total: number) => void> = [];
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : new Promise((resolve) => answers.push((total) => resolve(page(total, query)))));
+            const load = view().loadData();
+            void dashboard.store.refreshAll();
+            await vue.nextTick();
+            expect(answers).toHaveLength(1);
+            answers[0](1);
+            await waitUntil(() => answers.length === 2, { pollIntervalMs: 5 });
+            expect(view().total.value).toBe(1);
+            expect(view().loading.value).toBe(true);
+            answers[1](2);
+            await load;
+            expect(view().total.value).toBe(2);
+            expect(view().loading.value).toBe(false);
+        });
+
+        it('shows every answer when the timer is faster than the server', async () => {
+            await open(url);
+            const answers: Array<(total: number) => void> = [];
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : new Promise((resolve) => answers.push((total) => resolve(page(total, query)))));
+            for (const total of [1, 2]) {
+                void dashboard.store.refreshAll({ background: true });
+                await waitUntil(() => answers.length === total, { pollIntervalMs: 5 });
+                void dashboard.store.refreshAll({ background: true });
+                await vue.nextTick();
+                answers[total - 1](total);
+                await waitUntil(() => !view().loading.value, { pollIntervalMs: 5 });
+                expect(view().total.value).toBe(total);
+            }
+            expect(answers).toHaveLength(2);
+        });
+
         it('goes to the last page when the current one is gone', async () => {
             let total = 41;
             answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(total, query));

@@ -124,7 +124,11 @@ function nextPage() {
 }
 
 watch(() => refreshState.trigger.value, () => {
-    loadData()
+    loadData('refresh')
+})
+
+watch(() => refreshState.backgroundTrigger.value, () => {
+    loadData('background')
 })
 
 onMounted(() => {
