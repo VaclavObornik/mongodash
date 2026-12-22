@@ -72,20 +72,20 @@ onUnmounted(() => {
     <div v-if="loadError" class="load-error" role="alert"><strong>Failed to load the cron tasks.</strong> {{ loadError }}</div>
 
     <div class="table-responsive">
-      <table>
+      <table class="list-table">
         <thead>
           <tr>
-            <th style="min-width: 140px; padding: 8px 4px;">
+            <th style="width: 25%;">
               Task ID
               <div style="margin-top: 4px" class="filter-input-wrapper">
                  <input type="text" v-model="filter" placeholder="Search ID..." class="filter-input" @input="applyFiltersSoon">
                  <button v-if="filter" class="filter-clear-btn" @click="filter = ''; applyFilters()" title="Clear">&times;</button>
               </div>
             </th>
-            <th style="min-width: 100px;">Status</th>
-            <th style="white-space: nowrap">Next Run</th>
-            <th style="min-width: 180px;">Last Run Status</th>
-            <th class="actions-cell" style="text-align: left; min-width: 80px;">Actions</th>
+            <th style="width: 15%;">Status</th>
+            <th style="width: 20%;">Next Run</th>
+            <th>Last Run Status</th>
+            <th class="actions-cell" style="width: 130px;">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -121,7 +121,7 @@ onUnmounted(() => {
                 <div v-else-if="item.lastRun.error" class="error-text" :title="item.lastRun.error">
                   Failed at {{ formatDateTime(item.lastRun.finishedAt) }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small>
                   <div class="text-secondary"><LiveTimeAgo :date="item.lastRun.finishedAt" /></div>
-                  <div>{{ item.lastRun.error }}</div>
+                  <div class="error-message">{{ item.lastRun.error }}</div>
                 </div>
                 <div v-else>
                   Success: {{ formatDateTime(item.lastRun.finishedAt) }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small>
