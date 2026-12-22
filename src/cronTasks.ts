@@ -31,12 +31,17 @@ export interface InitOptions {
     cronTaskFilter: CronTaskFilter;
 }
 
+/** Runs before init() connects to the database, so that init() below can tell a stopCronTasks() called meanwhile. */
+export function beginInit(): void {
+    state.runCronTasks = true;
+}
+
 export function init(options: InitOptions): void {
     if (state.runner) {
         throw new Error('Cron tasks are already running');
     }
 
-    state.runCronTasks = options.runCronTasks;
+    state.runCronTasks = state.runCronTasks && options.runCronTasks;
     // endDate is rejected earlier by init()'s validatePureOptions.
     state.cronExpressionParserOptions = options.cronExpressionParserOptions;
     state.cronTaskCaller = options.cronTaskCaller;

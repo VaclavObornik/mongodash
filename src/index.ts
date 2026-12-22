@@ -1,7 +1,7 @@
 import { Collection } from 'mongodb';
-import { init as initCronTasks, InitOptions as CronTasksInitOptions } from './cronTasks';
-import { getCollection, init as initGetCollection, InitOptions as GetCollectionInitOptions, reset as getCollectionReset } from './getCollection';
-import { init as initMongoClient, InitOptions as GetMongoClientInitOptions } from './getMongoClient';
+import { beginInit as beginCronTasksInit, InitOptions as CronTasksInitOptions, init as initCronTasks } from './cronTasks';
+import { getCollection, InitOptions as GetCollectionInitOptions, reset as getCollectionReset, init as initGetCollection } from './getCollection';
+import { InitOptions as GetMongoClientInitOptions, init as initMongoClient } from './getMongoClient';
 import { GlobalsCollection } from './globalsCollection';
 import { rejectInitPromise, resolveInitPromise } from './initPromise';
 import { defaultOnError, OnError, setGlobalOnError } from './OnError';
@@ -35,6 +35,7 @@ export { getMongoClient } from './getMongoClient';
 export { OnError } from './OnError';
 export { processInBatches, ProcessInBatchesOptions, ProcessInBatchesResult } from './processInBatches';
 export {
+    _scheduler,
     CODE_REACTIVE_TASK_CLEANUP,
     CODE_REACTIVE_TASK_DEFER_IGNORED,
     CODE_REACTIVE_TASK_FAILED,
@@ -65,7 +66,6 @@ export {
     startReactiveTasks,
     stopReactiveTasks,
     TaskConditionFailedError,
-    _scheduler,
 } from './reactiveTasks';
 export { OperationalTaskController, serveDashboard } from './task-management';
 export * from './testing';
@@ -102,6 +102,7 @@ export async function init(options: InitOptions): Promise<void> {
         throw new Error('init method can be called only once.');
     }
     initCalled = true;
+    beginCronTasksInit();
 
     try {
         await initInternal(options);
