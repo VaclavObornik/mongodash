@@ -115,7 +115,7 @@ describe('paging of getReactiveTasks', () => {
             await expect(list({ sort: { field: 'sourceDocId', direction } })).rejects.toThrow(/invalid sort direction/i);
         });
 
-        it.each([{ skip: -1 }, { limit: 5, skip: -5 }])('refuses %p', async (pagination) => {
+        it.each([{ skip: -1 }, { limit: 5, skip: -5 }, { skip: -0.5 }, { skip: -Infinity }])('refuses %p', async (pagination) => {
             await expect(list(pagination)).rejects.toThrow('skip must not be negative');
         });
     });
