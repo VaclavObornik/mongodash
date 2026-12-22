@@ -3,7 +3,7 @@ import _debug from 'debug';
 import { isEqual, times } from 'lodash';
 import { Document } from 'mongodb';
 import { createSandbox } from 'sinon';
-import { getNewInstance, wait } from './testHelpers';
+import { getNewInstance, wait, waitUntil } from './testHelpers';
 
 const debug = _debug('mongodash:withLockTests');
 
@@ -70,21 +70,37 @@ describe('withLock', () => {
     }, 7000);
 
     it.each([100, 500, 1000])('should throw if the lock cannot be acquired in a %i ms', async (time) => {
-        const { withLock, isLockAlreadyAcquiredError, LockAlreadyAcquiredError } = instance.mongodash;
+        const { withLock, getCollection, isLockAlreadyAcquiredError, LockAlreadyAcquiredError } = instance.mongodash;
         const key = `key-${time}`;
 
         let lockAcquiredResolver: () => void;
         const lockAcquiredPromise = new Promise<void>((resolve) => {
             lockAcquiredResolver = resolve;
         });
+        let releaseLock: () => void;
+        const lockHeldPromise = new Promise<void>((resolve) => {
+            releaseLock = resolve;
+        });
 
         const promise = withLock(key, async () => {
             lockAcquiredResolver();
-            await wait(time * 2);
+            await lockHeldPromise;
         });
 
         // wait for the lock to be acquired
         await lockAcquiredPromise;
+
+        const collection = getCollection('locks');
+        const replaceOne = collection.replaceOne.bind(collection);
+        let slowestAttempt = 0;
+        sandbox.stub(collection, 'replaceOne').callsFake(async (...args) => {
+            const attemptStart = Date.now();
+            try {
+                return await replaceOne(...args);
+            } finally {
+                slowestAttempt = Math.max(slowestAttempt, Date.now() - attemptStart);
+            }
+        });
 
         const startingDelay = 50;
         const start = new Date();
@@ -109,30 +125,30 @@ describe('withLock', () => {
         debug(`start at ${start.toISOString()}, end at ${end.toISOString()}, difference ${realWait}`);
         const tolerance = 100;
 
-        // we need to be confusing here, because depends on the computer speed
-        // basically, the wait time is at least time - startingDelay - tolerance
-        // and at most time + exact startingDelay + tolerance (randomness 1-1.2) + processing time
-        assert(realWait >= time - startingDelay - tolerance, `The wait time was not long enough (${realWait}).`);
+        // withLock gives up early when another attempt, expected to last as long as the previous one, would not fit into maxWaitForLock
+        assert(realWait >= time - startingDelay - slowestAttempt - tolerance, `The wait time was not long enough (${realWait}).`);
 
         assert.strictEqual(caughtError instanceof LockAlreadyAcquiredError, true);
         assert.strictEqual(isLockAlreadyAcquiredError(caughtError), true);
         assert.strictEqual(isLockAlreadyAcquiredError(caughtError, key), true);
         assert.strictEqual(isLockAlreadyAcquiredError(caughtError, 'anotherKey'), false);
 
+        releaseLock!();
         await promise;
     });
 
     it('should acquire lock immediately', async () => {
         const { withLock } = instance.mongodash;
         const key = 2;
+        const startingDelay = 2000;
         const start = new Date();
         await withLock(
             key,
             async () => {
                 const timeDiff = Date.now() - start.getTime();
-                assert(timeDiff < 500, `It taken too long to acquire lock: ${timeDiff}`);
+                assert(timeDiff < startingDelay, `The lock was not acquired by the first attempt: ${timeDiff}`);
             },
-            { maxWaitForLock: 5000, startingDelay: 1000 },
+            { maxWaitForLock: 5000, startingDelay },
         );
     });
 
@@ -151,14 +167,15 @@ describe('withLock', () => {
             }
         }, /Some error!!!/);
 
+        const startingDelay = 2000;
         const start = new Date();
         await withLock(
             key,
             async () => {
                 const timeDiff = Date.now() - start.getTime();
-                assert(timeDiff < 300, `It taken too long to acquire lock: ${timeDiff}`);
+                assert(timeDiff < startingDelay, `The lock was not acquired by the first attempt: ${timeDiff}`);
             },
-            { maxWaitForLock: 5000, startingDelay: 1000 },
+            { maxWaitForLock: 5000, startingDelay },
         );
 
         assert.strictEqual(caughtError instanceof LockAlreadyAcquiredError, false);
@@ -221,16 +238,10 @@ describe('withLock', () => {
         await withLock(
             key,
             async () => {
-                const docStart = await collection.findOne({ _id: key });
-                const startExpiration = docStart!.expiresAt.getTime();
+                const getExpiration = async () => (await collection.findOne({ _id: key }))!.expiresAt.getTime();
+                const startExpiration = await getExpiration();
 
-                // Wait for prolong (occurs at expireIn / 5 = 60ms)
-                await wait(200);
-
-                const docMid = await collection.findOne({ _id: key });
-                const midExpiration = docMid!.expiresAt.getTime();
-
-                assert(midExpiration > startExpiration, `Lock was not prolonged: ${midExpiration} <= ${startExpiration}`);
+                await waitUntil(async () => (await getExpiration()) > startExpiration, { message: 'Lock was not prolonged' });
             },
             { expireIn },
         );
