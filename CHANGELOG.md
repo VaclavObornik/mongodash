@@ -1,3 +1,29 @@
+## [2.10.9](https://github.com/VaclavObornik/mongodash/compare/v2.10.8...v2.10.9) (2026-12-22)
+
+Dashboard fixes ([#531](https://github.com/VaclavObornik/mongodash/pull/531)).
+Only the bundled page changed; the API is the same.
+
+- **The task counts did not agree.** A task that will run again after its
+  current run (`processing_dirty`) was counted in the sidebar but not in the
+  table header, and the "processing" filter did not show it. The filter and
+  both counts now include it, and the row has a "runs again" badge.
+- The counts in the sidebar stayed old after a retry or after "Run Now". Every
+  action now refreshes the whole page.
+- In a narrow window the table cut off the action buttons. The Actions column
+  now stays in view.
+- When loading failed, the page said "No tasks found" and opened an alert, with
+  auto refresh a new one every few seconds. It now shows the error in the page
+  and keeps the last data. While loading, an empty table says "Loading…".
+- A slow older answer could replace a newer one.
+- When the current page of the table disappeared, for example after retries,
+  the table stayed empty. It now goes to the last page.
+- A running cron task was shown as "Success" with an empty duration, and a
+  running reactive task showed the end of its lock as the next run. Both now
+  say "Running now". The error of a failed cron task is shown in the row, not
+  only in a tooltip.
+- The copy button is hidden where the browser has no clipboard (plain HTTP),
+  because it did nothing there.
+
 ## [2.10.8](https://github.com/VaclavObornik/mongodash/compare/v2.10.7...v2.10.8) (2026-12-22)
 
 Reactive task correctness fixes ([#530](https://github.com/VaclavObornik/mongodash/pull/530)).
