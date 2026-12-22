@@ -173,7 +173,7 @@ Need to manually trigger a task outside the application? Mongodash Cron tasks al
 ### Distributed Locking
 The system handles concurrency by locking tasks in MongoDB.
 - **Default Lock Duration**: 5 minutes.
-- **Auto-Renewal**: For long-running tasks, the lock is automatically refreshed every 15 seconds to prevent other instances from picking up the task while it's still running.
+- **Auto-Renewal**: For long-running tasks, the lock is automatically refreshed every minute to prevent other instances from picking up the task while it's still running.
 
 ### Execution History
 The system maintains a brief execution history in the database:
