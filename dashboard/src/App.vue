@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router'
 import { refreshState, setAutoRefresh, setTimezone, setLocale, fetchInfo } from './store'
 import LiveTimeAgo from './components/LiveTimeAgo.vue'
 import ModalDialog from './components/ModalDialog.vue'
+import NoticeArea from './components/NoticeArea.vue'
 
 function parseDate(d: Date | string | undefined): Date | null {
   if (!d) return null
@@ -113,6 +114,7 @@ const isReactiveTaskSelected = computed(() =>
         </div>
       </div>
     </header>
+    <NoticeArea />
     <div class="layout">
       <aside class="sidebar">
         <div class="sidebar-section">

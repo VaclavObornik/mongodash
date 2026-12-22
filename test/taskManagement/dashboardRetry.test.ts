@@ -253,13 +253,12 @@ describe('retry of reactive tasks from the dashboard', () => {
         let pendingRequests: number;
         let retryBodies: unknown[];
         let retryResponse: Response | undefined;
-        let alert: jest.Mock;
+        let notices: { value: { kind: string; text: string }[] };
 
         const open = async (url: string) => {
             pendingRequests = 0;
             retryBodies = [];
             retryResponse = undefined;
-            alert = jest.fn();
             const dashboardFetch = async (path: string, init: RequestInit) => {
                 if (init.method === 'POST') retryBodies.push(JSON.parse(init.body as string));
                 pendingRequests++;
@@ -275,13 +274,12 @@ describe('retry of reactive tasks from the dashboard', () => {
                 globals: {
                     window: { location: { pathname: '/dashboard' } },
                     fetch: dashboardFetch,
-                    alert,
                     console: { ...console, error: jest.fn() },
                     setTimeout: () => undefined,
                 },
             });
             unmount = dashboard.unmount;
-            store = dashboard.store;
+            ({ store, notices } = dashboard);
             await waitUntil(() => dashboard.views['ReactiveView.vue'], { intervalMs: 5 });
             view = dashboard.views['ReactiveView.vue'];
             await settled();
@@ -289,6 +287,7 @@ describe('retry of reactive tasks from the dashboard', () => {
 
         const settled = () => waitUntil(() => pendingRequests === 0 && !view.loading.value, { intervalMs: 5 });
 
+        const shownNotices = () => notices.value.map(({ kind, text }) => [kind, text]);
         const sidebarCount = (name: string) => store.refreshState.reactiveTasks.value.reduce((sum: number, task: any) => sum + task.stats[name], 0);
 
         const confirm = async () => {
@@ -323,7 +322,7 @@ describe('retry of reactive tasks from the dashboard', () => {
             expect(await retried()).toEqual(shown);
             expect(sidebarCount('pending')).toBe(count);
             expect(view.stats.value.statuses).toEqual(expect.arrayContaining([{ _id: 'pending', count }]));
-            expect(alert.mock.calls).toEqual([[`Retry triggered for ${count} tasks`]]);
+            expect(shownNotices()).toEqual([['success', `Retry triggered for ${count} ${count === 1 ? 'task' : 'tasks'}`]]);
         });
 
         it('retries everything only after an explicit confirmation when no filter is selected', async () => {
@@ -361,12 +360,10 @@ describe('retry of reactive tasks from the dashboard', () => {
             expect(await retried()).toEqual(['charge/p1']);
             expect(sidebarCount('pending')).toBe(1);
             expect(sidebarCount('failed')).toBe(2);
-            expect(alert).not.toHaveBeenCalled();
+            expect(shownNotices()).toEqual([]);
 
             await view.retrySingle('unregistered', _id);
-            expect(alert).toHaveBeenCalledTimes(1);
-            expect(alert.mock.calls[0][0]).toContain('Failed to trigger retry');
-            expect(alert.mock.calls[0][0]).toContain("Task 'unregistered' not found in registry.");
+            expect(shownNotices()).toEqual([['error', "Failed to trigger retry: Task 'unregistered' not found in registry."]]);
         });
 
         it('shows why a retry was refused', async () => {
@@ -374,9 +371,7 @@ describe('retry of reactive tasks from the dashboard', () => {
             await view.openRetryModal();
             retryResponse = new Response(JSON.stringify({ error: emptyFilterError }), { status: 400 });
             await confirm();
-            expect(alert).toHaveBeenCalledTimes(1);
-            expect(alert.mock.calls[0][0]).toContain('Failed to trigger retry');
-            expect(alert.mock.calls[0][0]).toContain('The filter is empty.');
+            expect(shownNotices()).toEqual([['error', `Failed to trigger retry: ${emptyFilterError}`]]);
         });
     });
 });

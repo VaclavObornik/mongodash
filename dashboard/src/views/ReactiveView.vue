@@ -3,6 +3,7 @@ import { ref, reactive, computed } from 'vue'
 import { api } from '../api'
 import { refreshState, refreshAll, formatDateTime } from '../store'
 import { queryText, useList } from '../useList'
+import { showError, showSuccess } from '../notices'
 import type { FacetStats, GetReactiveTasksResponse, ReactiveTaskRecord } from '@shared/types'
 import LiveTimeAgo from '../components/LiveTimeAgo.vue'
 import ModalDialog from '../components/ModalDialog.vue'
@@ -115,9 +116,7 @@ function copyToClipboard(text: string, event: Event) {
   navigator.clipboard.writeText(text).then(() => {
     btn.classList.add('copied')
     setTimeout(() => btn.classList.remove('copied'), 1500)
-  }).catch(err => {
-    console.error('Failed to copy:', err)
-  })
+  }).catch(err => showError('Failed to copy the id', err))
 }
 
 const retryConfirmation = ref<{ filter: typeof activeFilter.value; retryAll: boolean; total: number } | null>(null)
@@ -130,8 +129,7 @@ async function openRetryModal() {
     const matching = await api.reactive.list({ ...filter, limit: 1 })
     retryConfirmation.value = { filter, retryAll, total: matching.total }
   } catch (err) {
-    console.error(err)
-    alert(`Failed to count the tasks: ${(err as Error).message}`)
+    showError('Failed to count the tasks', err)
   }
 }
 
@@ -141,11 +139,10 @@ async function confirmRetryTasks() {
   retryConfirmation.value = null
   try {
     const res = await api.reactive.retry(retryAll ? { all: true } : filter)
-    alert(`Retry triggered for ${res.modifiedCount} tasks`)
+    showSuccess(`Retry triggered for ${res.modifiedCount} ${res.modifiedCount === 1 ? 'task' : 'tasks'}`)
     refreshAll()
   } catch (err) {
-    console.error(err)
-    alert(`Failed to trigger retry: ${(err as Error).message}`)
+    showError('Failed to trigger retry', err)
   }
 }
 
@@ -154,8 +151,7 @@ async function retrySingle(task: string, id: string) {
         await api.reactive.retry({ task, _id: id })
         refreshAll()
     } catch (err) {
-        console.error(err)
-        alert(`Failed to trigger retry: ${(err as Error).message}`)
+        showError('Failed to trigger retry', err)
     }
 }
 

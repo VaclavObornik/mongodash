@@ -20,6 +20,14 @@ const getApiBase = () => {
 
 const API_BASE = getApiBase();
 
+function readApiError(text: string): string | undefined {
+    try {
+        return JSON.parse(text).error;
+    } catch {
+        return undefined;
+    }
+}
+
 async function fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> {
     const res = await fetch(API_BASE + url, {
         ...options,
@@ -31,7 +39,7 @@ async function fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> 
 
     if (!res.ok) {
         const text = await res.text();
-        throw new Error(`API Error ${res.status}: ${text}`);
+        throw new Error(readApiError(text) ?? `API Error ${res.status}: ${text}`);
     }
 
     return res.json();
