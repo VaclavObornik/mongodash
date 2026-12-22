@@ -4,7 +4,7 @@ import * as path from 'path';
 import { clientError } from '../clientError';
 import { onError } from '../OnError';
 import { _scheduler as defaultScheduler, ReactiveTaskScheduler } from '../reactiveTasks/index';
-import { buildReactiveTaskQuery, OperationalTaskController, parseFlag } from './OperationalTaskController';
+import { buildRetryQuery, OperationalTaskController, parseFlag } from './OperationalTaskController';
 import { parseRequestUrl } from './parseRequestUrl';
 import { RetryReactiveTasksRequest } from './types';
 
@@ -60,6 +60,7 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
 
             if (method === 'POST' && apiPath === '/api/reactive/retry') {
                 const body = await getBody(req);
+                requireKnownFields(body);
                 requireFilterOrAll(scheduler, body);
                 const result = await controller.retryReactiveTasks(body);
                 return sendJson(res, result);
@@ -134,10 +135,30 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
     return false;
 }
 
+const retryFields: Record<keyof RetryReactiveTasksRequest, true> = {
+    task: true,
+    collection: true,
+    status: true,
+    errorMessage: true,
+    hasError: true,
+    sourceDocId: true,
+    _id: true,
+    all: true,
+};
+
+/** An ignored field, such as a misspelled filter, would retry more tasks than requested. */
+function requireKnownFields(body: RetryReactiveTasksRequest): void {
+    const known = Object.keys(retryFields);
+    const unknown = Object.keys(body).filter((field) => !known.includes(field));
+    if (unknown.length > 0) {
+        throw clientError(400, `Unknown field: ${unknown.join(', ')}. Use only: ${known.join(', ')}`);
+    }
+}
+
 /** Only for HTTP: in code, `retryReactiveTasks({})` is already an explicit way to retry everything. */
 function requireFilterOrAll(scheduler: ReactiveTaskScheduler, body: RetryReactiveTasksRequest): void {
     const all = parseFlag('all', body.all);
-    const hasFilter = Object.keys(buildReactiveTaskQuery(scheduler, body)).length > 0;
+    const hasFilter = Object.keys(buildRetryQuery(scheduler, body)).length > 0;
     if (all && hasFilter) {
         throw clientError(400, 'Send either a filter or "all": true, not both');
     }

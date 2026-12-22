@@ -1,4 +1,3 @@
-import { Document, Filter } from 'mongodb';
 import { CronTaskRecord as BackendCronTaskRecord } from '../cronTasks';
 import { ReactiveTaskRecord as BackendReactiveTaskRecord } from '../reactiveTasks/ReactiveTaskTypes';
 
@@ -66,8 +65,6 @@ export interface GetReactiveTasksResponse {
 export interface RetryReactiveTasksRequest extends ReactiveTaskRecordFilter {
     /** Retries every task. Required over HTTP when there is no filter, not allowed together with one. */
     all?: boolean;
-    // We accept a loosely typed filter that can be passed to the backend
-    sourceDocFilter?: Filter<Document>;
 }
 
 export interface RetryReactiveTasksResponse {
