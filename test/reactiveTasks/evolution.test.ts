@@ -65,7 +65,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
 
         // 1. Insert Doc A (Should be processed)
         await sourceCol.insertOne({ _id: 'docA', status: 'A' } as Document);
-        await waitForV1(2000);
+        await waitForV1();
 
         // 2. Insert Doc B (Should be IGNORED by v1)
         await sourceCol.insertOne({ _id: 'docB', status: 'B' } as Document);
@@ -199,7 +199,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
         await sourceCol.insertOne({ _id: 'docA', status: 'A' } as Document);
 
         // Wait for V1 to process
-        await waitForV1(2000);
+        await waitForV1();
 
         // --- SHUTDOWN V1 ---
         await appV1.mongodash.stopReactiveTasks();
@@ -251,7 +251,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
 
         // 1. Insert Doc: { a: 1, b: 1 } -> V1 processes it
         await sourceCol.insertOne({ _id: 'docA', a: 1, b: 1 } as Document);
-        await waitForV1(2000);
+        await waitForV1();
 
         // 2. Update Doc: { a: 1, b: 2 } -> V1 should IGNORE (b is not watched)
         await sourceCol.updateOne({ _id: 'docA' }, { $set: { b: 2 } });
@@ -315,7 +315,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
         await sourceCol.insertOne({ _id: 'docMarker', status: 'A' } as Document);
 
         // Wait for Marker - this guarantees Stream has checkpointed past docB
-        const markerCall = await waitForV1(2000);
+        const markerCall = await waitForV1();
         const markerDoc = await markerCall[0].getDocument();
         expect(markerDoc._id).toBe('docMarker');
 

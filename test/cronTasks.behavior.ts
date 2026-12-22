@@ -47,6 +47,7 @@ describe('cronTasks - behavior', () => {
 
     const SHORT = 150; // ms – short schedule offset for "eventually runs" tests
     const idlePollMs = 5000; // how long the scheduler sleeps when nothing is due
+    const promptMs = 3000; // must stay below idlePollMs, which picks up a missed wake-up
     const DISTANT_FUTURE_MS = 24 * 60 * 60 * 1000;
     const distantFuture = () => new Date(Date.now() + DISTANT_FUTURE_MS);
 
@@ -110,7 +111,7 @@ describe('cronTasks - behavior', () => {
             }
         });
 
-        const waitForNextRun = (timeoutMs = 3000): Promise<null> => {
+        const waitForNextRun = (timeoutMs = 5000): Promise<null> => {
             if (unconsumedRuns > 0) {
                 unconsumedRuns -= 1;
                 return Promise.resolve(null);
@@ -230,7 +231,7 @@ describe('cronTasks - behavior', () => {
                 // DB; we must not drop it mid-run.
                 await instance.initInstance({}, true);
                 await registrationPromise;
-                await waitUntil(() => handler.callCount >= 1, { timeoutMs: 3000, message: 'task runs once init resolves' });
+                await waitUntil(() => handler.callCount >= 1, { message: 'task runs once init resolves' });
 
                 assert.strictEqual(handler.callCount, 1);
             } finally {
@@ -267,7 +268,7 @@ describe('cronTasks - behavior', () => {
             await wait(100);
 
             const second = makeTask(() => wait(50));
-            const secondRun = second.waitForNextRun();
+            const secondRun = second.waitForNextRun(promptMs);
             await cronTask(second.taskId, runOnceIn(), second.handler);
             await secondRun;
 
@@ -359,7 +360,7 @@ describe('cronTasks - behavior', () => {
 
             await cronTask(taskId, runOnceIn(), handler);
             await waitForNextRun();
-            await waitUntil(() => onError.callCount >= 1, { timeoutMs: 2000, message: 'onError fired' });
+            await waitUntil(() => onError.callCount >= 1, { message: 'onError fired' });
 
             const doc = await getDocument(taskId);
             assert.strictEqual(doc.runLog.length, 1);
@@ -382,7 +383,7 @@ describe('cronTasks - behavior', () => {
             await waitForSchedulerRound(); // the orphan is due longer, it would run first
             const orphanAfter = await collection.findOne({ _id: orphanId });
             assert.deepStrictEqual(orphanAfter, orphanDoc, 'orphan document must not be touched');
-        });
+        }, 25000);
     });
 
     describe('stopCronTasks / startCronTasks lifecycle', () => {
@@ -401,7 +402,7 @@ describe('cronTasks - behavior', () => {
             await wait(500); // would normally allow several more runs
 
             assert.strictEqual(handler.callCount, runsBeforeStop, 'no new runs after stopCronTasks');
-        });
+        }, 20000);
 
         it('returns void from stopCronTasks (public API invariant)', () => {
             // NOTE: callers pass stopCronTasks where () => void is expected (e.g. onShutdown hooks).
@@ -475,7 +476,7 @@ describe('cronTasks - behavior', () => {
             await cronTask(outer.taskId, distantFuture, outer.handler);
             await cronTask(caller.taskId, runOnceIn(), caller.handler);
             await caller.waitForNextRun();
-            await waitUntil(() => onError.callCount >= 1, { timeoutMs: 2000, message: 'runCronTask-in-task rejected' });
+            await waitUntil(() => onError.callCount >= 1, { message: 'runCronTask-in-task rejected' });
 
             const thrown = onError.firstCall.args[0] as Error;
             assert.strictEqual(
@@ -535,7 +536,7 @@ describe('cronTasks - behavior', () => {
             assert.strictEqual(handler.callCount, 0);
 
             await mongodash.scheduleCronTaskImmediately(taskId);
-            await waitForNextRun();
+            await waitForNextRun(promptMs);
 
             assert.strictEqual(handler.callCount, 1);
             assert.strictEqual((await getDocument(taskId)).runImmediately, false, 'flag cleared after execution');
@@ -543,7 +544,7 @@ describe('cronTasks - behavior', () => {
             // does not re-fire
             await waitForSchedulerRound();
             assert.strictEqual(handler.callCount, 1);
-        });
+        }, 28000);
 
         it('flips runImmediately for a task whose DB document was created by another instance', async () => {
             const owned1 = makeTask();

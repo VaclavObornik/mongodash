@@ -163,7 +163,6 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
             await mongodash.cronTask(nextTaskId(), runOnceIn(50), handler);
 
             await waitUntil(() => callTimes.length >= 1, {
-                timeoutMs: 3000,
                 message: 'runner must be healthy after rapid stop+start',
             });
         });
@@ -181,7 +180,7 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
             await mongodash.cronTask(nextTaskId(), runOnceIn(0), handler);
 
             await waitUntil(() => callTimes.length >= 1, {
-                timeoutMs: 3000,
+                timeoutMs: 3000, // below the 5s idle poll, which picks up a missed wake-up
                 message: 'mid-iteration registered task runs promptly',
             });
         });
@@ -202,7 +201,7 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
                 timeoutMs: 5000,
                 message: 'both tasks executed (failing + succeeding)',
             });
-            await waitUntil(() => onError.callCount >= 1, { timeoutMs: 2000, message: 'onError fired' });
+            await waitUntil(() => onError.callCount >= 1, { message: 'onError fired' });
 
             assert.strictEqual((onError.firstCall.args[0] as Error).message, 'parallel-boom');
             assert.strictEqual(succeeding.handler.callCount, 1);

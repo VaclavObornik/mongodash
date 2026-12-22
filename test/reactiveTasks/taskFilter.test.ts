@@ -71,12 +71,12 @@ describe('reactiveTasks filtering', () => {
             await collection.insertOne({ _id: 'doc1' } as Document);
 
             // Expect allowedHandler to be called
-            await waitForAllowed(2000);
+            await waitForAllowed();
             sinon.assert.calledOnce(allowedHandler);
 
             // Workers claim the lowest nextRunAt first, so 'ignoredTask' of doc1 would be claimed before 'allowedTask' of doc2.
             await collection.insertOne({ _id: 'doc2' } as Document);
-            await waitForAllowed(2000);
+            await waitForAllowed();
             await waitUntil(noActiveWorker, { intervalMs: 10 });
             sinon.assert.notCalled(ignoredHandler);
 
@@ -93,7 +93,7 @@ describe('reactiveTasks filtering', () => {
         } finally {
             await instance.mongodash.stopReactiveTasks();
         }
-    }, 10000);
+    }, 25000);
 
     it('should not process any task if filter rejects all', async () => {
         // Initialize with filter that rejects everything

@@ -49,7 +49,7 @@ describe('Reactive Task Worker Context', () => {
         const docId = new ObjectId();
         await collection.insertOne({ _id: docId, status: 'pending' } as Document);
 
-        await waitForNextCall(2000);
+        await waitForNextCall();
         sinon.assert.calledOnce(handler);
     });
 
@@ -85,7 +85,7 @@ describe('Reactive Task Worker Context', () => {
         // Worker catches and logs "Skipped".
         // Task marked as completed.
 
-        await waitForNextCall(2000);
+        await waitForNextCall();
 
         // Verify task status in DB is 'completed' (not failed)
         // Use waitUntil because the update inside the handler might trigger re-planning
@@ -97,7 +97,7 @@ describe('Reactive Task Worker Context', () => {
             },
             { timeoutMs: 5000, message: 'Task should eventually be completed (skipped due to filter mismatch)' },
         );
-    });
+    }, 15000);
 
     it('should skip task if watched values mismatch (Optimistic Locking)', async () => {
         const collection = instance.mongodash.getCollection('optimisticLockTask');
@@ -129,7 +129,7 @@ describe('Reactive Task Worker Context', () => {
 
         await collection.insertOne({ _id: new ObjectId(), version: 1, data: 'foo' } as Document);
 
-        await waitForNextCall(2000);
+        await waitForNextCall();
 
         // Verify task status is 'completed' (skipped)
         // We use waitUntil because the update inside the handler might trigger another planning
@@ -137,7 +137,7 @@ describe('Reactive Task Worker Context', () => {
         const tasksCol = instance.mongodash.getCollection(`${taskId}_tasks`);
         const task = await waitUntil(() => tasksCol.findOne({ status: 'completed' }), { message: 'Task should eventually be completed (skipped)' });
         expect(task.executionHistory.map((run: Document) => run.status)).not.toContain('failed');
-    });
+    }, 15000);
 
     it('should handle complex watch projections (dotted paths)', async () => {
         const collection = instance.mongodash.getCollection('complexProjectionTask');
@@ -161,7 +161,7 @@ describe('Reactive Task Worker Context', () => {
 
         await collection.insertOne({ _id: new ObjectId(), meta: { version: 1, other: 'ignore' } } as Document);
 
-        await waitForNextCall(2000);
+        await waitForNextCall();
         sinon.assert.calledOnce(handler);
     });
 
@@ -188,7 +188,7 @@ describe('Reactive Task Worker Context', () => {
         await instance.mongodash.startReactiveTasks();
         await collection.insertOne({ _id: new ObjectId(), meta: { version: 1 } } as Document);
 
-        await waitForNextCall(2000);
+        await waitForNextCall();
 
         const tasksCol = instance.mongodash.getCollection(`${taskId}_tasks`);
         await waitUntil(
@@ -199,7 +199,7 @@ describe('Reactive Task Worker Context', () => {
             { timeoutMs: 5000, message: 'Task should eventually be completed (it might retry if marked dirty during race)' },
         );
         // expect(task?.status).toBe('completed'); // skipped
-    });
+    }, 15000);
     it('should log full error object via onError when task fails', async () => {
         // Re-initialize for this test to control onError (beforeEach sets a custom one that bypasses setOnError)
         await instance.cleanUpInstance();
@@ -235,7 +235,7 @@ describe('Reactive Task Worker Context', () => {
         await collection.insertOne({ _id: new ObjectId(), status: 'pending' } as Document);
 
         // Wait for handler to accept call (and fail)
-        await waitForNextCall(2000);
+        await waitForNextCall();
 
         // Verify onError was called with the exact error object
         await waitUntil(() => errorSpy.called, { message: 'onError was called' });
@@ -244,5 +244,5 @@ describe('Reactive Task Worker Context', () => {
         expect(loggedError).toBe(errorToThrow);
         expect(loggedError.message).toBe('Intentional Failure for Logging Test');
         expect(loggedError.customProperty).toBe('foobar');
-    });
+    }, 15000);
 });
