@@ -92,6 +92,14 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    tradeoff: cross-correlate with `stream_errors` / `flush_failures`
    counters to tell "real flapping" from restart-driven transitions.
 
+7. **Reactive `stop()` can arrive at any point of `start()`.** `launch()`
+   (`reactiveTasks/index.ts`) checks `run.stopped` after its awaits, so a new
+   await there needs the check too. `start()` waits for a stop in progress,
+   and concurrent `stop()` calls all wait for the same shutdown. `stop()`
+   waits for in-flight database work only for a bounded time
+   (`waitForInFlight`, 2 s): anything that can resume later must check for
+   the stop itself and must not touch the components of a newer run.
+
 ## Public API surface
 
 Keep this list in sync when adding/removing exports:
