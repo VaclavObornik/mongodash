@@ -1,0 +1,292 @@
+import { createServer, Server } from 'http';
+import { AddressInfo } from 'net';
+import { getNewInstance, Instance, waitUntil } from '../testHelpers';
+import { canMountDashboard, mountDashboard, vue } from '../testHelpersDashboard';
+
+const all = ['charge/p1', 'charge/p2', 'charge/p3', 'charge/p4', 'crm/o1', 'crm/o2', 'crm/o3', 'email/o1', 'email/o2', 'email/o3'];
+const failed = ['charge/p1', 'crm/o1', 'email/o1'];
+const emptyFilterError = 'The filter is empty. To retry every reactive task, including the completed ones, send {"all": true}';
+
+describe('retry of reactive tasks from the dashboard', () => {
+    let instance: Instance;
+    let mongodash: Instance['mongodash'];
+    let server: Server;
+    let origin: string;
+    let onError: jest.Mock;
+
+    beforeEach(async () => {
+        instance = getNewInstance();
+        mongodash = instance.mongodash;
+        onError = jest.fn();
+        instance.setOnError(onError);
+        await instance.initInstance({ runCronTasks: false, onInfo: () => undefined });
+
+        const record = (task: string, sourceDocId: string, lastError: string | null = null) => ({
+            task,
+            sourceDocId,
+            lastError,
+            status: lastError ? 'failed' : 'completed',
+            nextRunAt: null,
+            updatedAt: new Date(0),
+        });
+        for (const [task, collection] of [
+            ['charge', 'payments'],
+            ['email', 'orders'],
+            ['crm', 'orders'],
+        ]) {
+            await mongodash.reactiveTask({ task, collection, filter: {}, handler: async () => undefined });
+        }
+        await mongodash
+            .getCollection('payments_tasks')
+            .insertMany([record('charge', 'p1', 'Timeout after 5s'), record('charge', 'p2'), record('charge', 'p3'), record('charge', 'p4')]);
+        await mongodash
+            .getCollection('orders_tasks')
+            .insertMany([
+                record('email', 'o1', 'Timeout after 10s'),
+                record('email', 'o2'),
+                record('email', 'o3'),
+                record('crm', 'o1', 'Rejected'),
+                record('crm', 'o2'),
+                record('crm', 'o3'),
+            ]);
+
+        server = createServer((req, res) => mongodash.serveDashboard(req, res));
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+        origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    });
+
+    afterEach(async () => {
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+        await instance.cleanUpInstance();
+        expect(onError).not.toHaveBeenCalled();
+    });
+
+    const names = (records: any[]): string[] => records.map(({ task, sourceDocId }) => `${task}/${sourceDocId}`).sort();
+
+    const retried = async () => {
+        const changed = ['payments_tasks', 'orders_tasks'].map((name) =>
+            mongodash
+                .getCollection(name)
+                .find({ updatedAt: { $gt: new Date(0) } })
+                .toArray(),
+        );
+        return names((await Promise.all(changed)).flat());
+    };
+
+    async function call(path: string, body?: unknown): Promise<{ status: number; body: any }> {
+        const response = await fetch(`${origin}/dashboard/api${path}`, body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) });
+        return { status: response.status, body: await response.json() };
+    }
+
+    const listUrl = (filter: Record<string, unknown>) => {
+        const params = Object.entries(filter).flatMap(([name, value]) => [value].flat().map((item) => [name, String(item)]));
+        return `/reactive/list?${new URLSearchParams(params)}`;
+    };
+
+    describe('HTTP API', () => {
+        it.each<[Record<string, unknown>, string[]]>([
+            [{ task: 'charge' }, ['charge/p1', 'charge/p2', 'charge/p3', 'charge/p4']],
+            [{ task: ['charge', 'crm'], status: 'failed' }, ['charge/p1', 'crm/o1']],
+            [{ collection: 'payments' }, ['charge/p1', 'charge/p2', 'charge/p3', 'charge/p4']],
+            [{ collection: 'payments', status: 'failed' }, ['charge/p1']],
+            [{ collection: 'unknown' }, []],
+            [{ task: 'charge', collection: 'payments' }, ['charge/p1', 'charge/p2', 'charge/p3', 'charge/p4']],
+            [{ task: 'charge', collection: 'orders' }, []],
+            [{ task: ['charge', 'crm'], collection: 'orders' }, ['crm/o1', 'crm/o2', 'crm/o3']],
+            [{ status: 'failed' }, failed],
+            [{ status: 'failed,pending' }, failed],
+            [{ status: 'failed, completed' }, all],
+            [{ status: ['failed', 'completed'] }, all],
+            [{ hasError: true }, failed],
+            [{ hasError: 'true' }, failed],
+            [{ hasError: false }, all.filter((name) => !failed.includes(name))],
+            [{ hasError: 'false', collection: 'payments' }, ['charge/p2', 'charge/p3', 'charge/p4']],
+            [{ task: 'charge', hasError: true }, ['charge/p1']],
+            [{ errorMessage: 'timeout' }, ['charge/p1', 'email/o1']],
+            [{ errorMessage: 'timeout', hasError: true }, ['charge/p1', 'email/o1']],
+            [{ errorMessage: 'timeout', hasError: false }, []],
+            [{ sourceDocId: 'o1' }, ['crm/o1', 'email/o1']],
+            [{ sourceDocId: 'o1', collection: 'payments' }, []],
+        ])('lists and retries the same tasks for %j', async (filter, expected) => {
+            const list = await call(listUrl(filter));
+            expect(names(list.body.items)).toEqual(expected);
+            expect(list.body.total).toBe(expected.length);
+
+            expect(await call('/reactive/retry', filter)).toEqual({ status: 200, body: { modifiedCount: expected.length } });
+            expect(await retried()).toEqual(expected);
+        });
+
+        it('lists and retries the same task for a record id', async () => {
+            const { _id } = (await mongodash.getCollection('orders_tasks').findOne({ task: 'crm', sourceDocId: 'o2' }))!;
+            expect(names((await call(listUrl({ _id }))).body.items)).toEqual(['crm/o2']);
+            expect(await call('/reactive/retry', { _id })).toEqual({ status: 200, body: { modifiedCount: 1 } });
+            expect(await retried()).toEqual(['crm/o2']);
+        });
+
+        it.each([[{}], [{ all: false }], [{ task: '', status: null, hasError: '' }], [{ taskId: 'charge' }], [[]]])(
+            'rejects %j as an empty filter',
+            async (body) => {
+                expect(await call('/reactive/retry', body)).toEqual({ status: 400, body: { error: emptyFilterError } });
+                expect(await retried()).toEqual([]);
+            },
+        );
+
+        it('retries everything when asked for it explicitly', async () => {
+            expect(await call('/reactive/retry', { all: true })).toEqual({ status: 200, body: { modifiedCount: 10 } });
+            expect(await retried()).toEqual(all);
+        });
+
+        it.each([{ status: 'failed' }, { hasError: false }, { collection: 'unknown' }])('rejects "all" together with %j', async (filter) => {
+            const expected = { status: 400, body: { error: 'Send either a filter or "all": true, not both' } };
+            expect(await call('/reactive/retry', { all: true, ...filter })).toEqual(expected);
+            expect(await retried()).toEqual([]);
+        });
+
+        it.each([
+            [{ hasError: 'yes' }, 'hasError must be true or false'],
+            [{ hasError: { $ne: null } }, 'hasError must be true or false'],
+            [{ all: 1 }, 'all must be true or false'],
+            [{ collection: { $ne: null } }, 'collection must be a string'],
+            [{ task: 'unknown', collection: 'orders' }, "Task 'unknown' not found in registry."],
+        ])('rejects %j', async (body, error) => {
+            expect(await call('/reactive/retry', body)).toEqual({ status: 400, body: { error } });
+            expect(await retried()).toEqual([]);
+        });
+
+        it('rejects an unclear hasError in the list', async () => {
+            expect(await call('/reactive/list?hasError=1')).toEqual({ status: 400, body: { error: 'hasError must be true or false' } });
+        });
+    });
+
+    describe('programmatic API', () => {
+        it('still retries everything for an empty filter', async () => {
+            expect(await mongodash.retryReactiveTasks({})).toEqual({ modifiedCount: 10 });
+            expect(await retried()).toEqual(all);
+        });
+
+        it('still retries everything for an empty filter in the controller', async () => {
+            const controller = new mongodash.OperationalTaskController(mongodash._scheduler);
+            expect(await controller.retryReactiveTasks({})).toEqual({ modifiedCount: 10 });
+            expect(await retried()).toEqual(all);
+        });
+
+        it.each([/^timeout/i, '^timeout'])('combines errorMessage %s with hasError', async (errorMessage) => {
+            expect(await mongodash.countReactiveTasks({ errorMessage, hasError: true })).toBe(2);
+            expect(await mongodash.countReactiveTasks({ errorMessage, hasError: false })).toBe(0);
+            expect(await mongodash.retryReactiveTasks({ errorMessage, hasError: true })).toEqual({ modifiedCount: 2 });
+            expect(await retried()).toEqual(['charge/p1', 'email/o1']);
+        });
+    });
+
+    (canMountDashboard ? describe : describe.skip)('view', () => {
+        let view: any;
+        let unmount: () => void;
+        let pendingRequests: number;
+        let retryBodies: unknown[];
+        let retryResponse: Response | undefined;
+        let alert: jest.Mock;
+
+        const open = async (url: string) => {
+            pendingRequests = 0;
+            retryBodies = [];
+            retryResponse = undefined;
+            alert = jest.fn();
+            const dashboardFetch = async (path: string, init: RequestInit) => {
+                if (init.method === 'POST') retryBodies.push(JSON.parse(init.body as string));
+                pendingRequests++;
+                try {
+                    return (init.method === 'POST' && retryResponse) || (await fetch(origin + path, init));
+                } finally {
+                    pendingRequests--;
+                }
+            };
+            const dashboard = await mountDashboard({
+                url,
+                modules: { '../store': { refreshState: { trigger: vue.ref(0) } } },
+                globals: {
+                    window: { location: { pathname: '/dashboard' } },
+                    fetch: dashboardFetch,
+                    alert,
+                    console: { ...console, error: jest.fn() },
+                    setTimeout: () => undefined,
+                },
+            });
+            unmount = dashboard.unmount;
+            await waitUntil(() => dashboard.views['ReactiveView.vue'], { intervalMs: 5 });
+            view = dashboard.views['ReactiveView.vue'];
+            await settled();
+        };
+
+        const settled = () => waitUntil(() => pendingRequests === 0 && !view.loading.value, { intervalMs: 5 });
+
+        const confirm = async () => {
+            await view.confirmRetryTasks();
+            await settled();
+        };
+
+        afterEach(() => unmount());
+
+        it.each<[string, Record<string, unknown>, number]>([
+            ['collection=payments', { collection: 'payments' }, 4],
+            ['hasError=true', { hasError: 'true' }, 3],
+            ['collection=payments&status=failed', { collection: 'payments', status: 'failed' }, 1],
+            ['task=charge&hasError=true', { task: 'charge', hasError: 'true' }, 1],
+            ['status=failed,pending', { status: 'failed,pending' }, 3],
+            ['status=failed&status=pending', { status: 'failed,pending' }, 3],
+            ['status=failed', { status: 'failed' }, 3],
+            ['errorMessage=timeout&hasError=true', { errorMessage: 'timeout', hasError: 'true' }, 2],
+            ['sourceDocId=o1&task=crm', { sourceDocId: 'o1', task: 'crm' }, 1],
+        ])('retries exactly the tasks in the table for ?%s', async (query, request, count) => {
+            await open(`/reactive?${query}`);
+            const shown = names(view.items.value);
+            expect(shown).toHaveLength(count);
+            expect(view.hasActiveFilters.value).toBe(true);
+
+            await view.openRetryModal();
+            expect(view.retryConfirmation.value).toEqual({ filter: request, retryAll: false, total: count });
+            expect(await retried()).toEqual([]);
+
+            await confirm();
+            expect(retryBodies).toEqual([request]);
+            expect(await retried()).toEqual(shown);
+            expect(alert.mock.calls).toEqual([[`Retry triggered for ${count} tasks`]]);
+        });
+
+        it('retries everything only after an explicit confirmation when no filter is selected', async () => {
+            await open('/reactive');
+            expect(view.hasActiveFilters.value).toBe(false);
+
+            await view.openRetryModal();
+            expect(view.retryConfirmation.value).toMatchObject({ retryAll: true, total: 10 });
+            expect(await retried()).toEqual([]);
+
+            await confirm();
+            expect(retryBodies).toEqual([{ all: true }]);
+            expect(await retried()).toEqual(all);
+        });
+
+        it('confirms the current filter before the debounced table shows it, and keeps it', async () => {
+            await open('/reactive');
+            view.filters.errorMessage = 'timeout';
+            await view.openRetryModal();
+            expect(view.total.value).toBe(10);
+            expect(view.retryConfirmation.value).toEqual({ filter: { errorMessage: 'timeout' }, retryAll: false, total: 2 });
+
+            view.filters.errorMessage = '';
+            await confirm();
+            expect(retryBodies).toEqual([{ errorMessage: 'timeout' }]);
+            expect(await retried()).toEqual(['charge/p1', 'email/o1']);
+        });
+
+        it('shows why a retry was refused', async () => {
+            await open('/reactive?status=failed');
+            await view.openRetryModal();
+            retryResponse = new Response(JSON.stringify({ error: emptyFilterError }), { status: 400 });
+            await confirm();
+            expect(alert).toHaveBeenCalledTimes(1);
+            expect(alert.mock.calls[0][0]).toContain('Failed to trigger retry');
+            expect(alert.mock.calls[0][0]).toContain('The filter is empty.');
+        });
+    });
+});
