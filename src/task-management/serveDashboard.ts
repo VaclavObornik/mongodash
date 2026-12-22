@@ -3,9 +3,10 @@ import { IncomingMessage, ServerResponse } from 'http';
 import * as path from 'path';
 import { clientError } from '../clientError';
 import { onError } from '../OnError';
-import { ReactiveTaskScheduler, _scheduler as defaultScheduler } from '../reactiveTasks/index';
-import { OperationalTaskController } from './OperationalTaskController';
+import { _scheduler as defaultScheduler, ReactiveTaskScheduler } from '../reactiveTasks/index';
+import { buildReactiveTaskQuery, OperationalTaskController, parseFlag } from './OperationalTaskController';
 import { parseRequestUrl } from './parseRequestUrl';
+import { RetryReactiveTasksRequest } from './types';
 
 const mimeTypes: Record<string, string> = {
     '.html': 'text/html',
@@ -59,6 +60,7 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
 
             if (method === 'POST' && apiPath === '/api/reactive/retry') {
                 const body = await getBody(req);
+                requireFilterOrAll(scheduler, body);
                 const result = await controller.retryReactiveTasks(body);
                 return sendJson(res, result);
             }
@@ -130,6 +132,18 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
     }
 
     return false;
+}
+
+/** Only for HTTP: in code, `retryReactiveTasks({})` is already an explicit way to retry everything. */
+function requireFilterOrAll(scheduler: ReactiveTaskScheduler, body: RetryReactiveTasksRequest): void {
+    const all = parseFlag('all', body.all);
+    const hasFilter = Object.keys(buildReactiveTaskQuery(scheduler, body)).length > 0;
+    if (all && hasFilter) {
+        throw clientError(400, 'Send either a filter or "all": true, not both');
+    }
+    if (!all && !hasFilter) {
+        throw clientError(400, 'The filter is empty. To retry every reactive task, including the completed ones, send {"all": true}');
+    }
 }
 
 async function getBody(req: IncomingMessage): Promise<Record<string, unknown>> {
