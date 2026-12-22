@@ -145,4 +145,95 @@ describe('MetricsCollector - pushes slower than the push interval', () => {
         await settle();
         expect(writes).toHaveLength(2);
     });
+
+    describe('last push on stop', () => {
+        it('starts after the running push and only once', async () => {
+            await startWithSlowFirstWrite();
+
+            const stopping = collector.stop();
+            await settle();
+            expect(writes).toHaveLength(1);
+
+            writes[0].finish();
+            await settle();
+            expect(writes).toHaveLength(2);
+
+            writes[1].finish();
+            await stopping;
+            await collector.stop();
+            expect(writes).toHaveLength(2);
+        });
+
+        it('waits for the running handlers', async () => {
+            collector.start();
+            await settle();
+            writes[0].finish();
+            await settle();
+            let finishHandlers!: () => void;
+
+            const stopping = collector.stop(new Promise<void>((resolve) => (finishHandlers = resolve)));
+            clock.tick(3 * PUSH_INTERVAL_MS);
+            await settle();
+            expect(writes).toHaveLength(1);
+
+            finishHandlers();
+            await settle();
+            expect(writes).toHaveLength(2);
+            writes[1].finish();
+            await stopping;
+        });
+
+        it.each([
+            ['the collector was not started', {}, false],
+            ['metrics are not saved to the database', { scrapeMode: 'local' }, true],
+        ])('does not happen when %s', async (_name, monitoring, started) => {
+            collector = createCollector(pendingWrite, monitoring);
+            if (started) collector.start();
+
+            await collector.stop();
+
+            expect(writes).toHaveLength(0);
+        });
+
+        it('does not report a client that is already closed', async () => {
+            collector.start();
+            await settle();
+            writes[0].finish();
+            await settle();
+
+            const stopping = collector.stop();
+            await settle();
+            const error = new Error('Client must be connected before running operations');
+            error.name = 'MongoNotConnectedError';
+            writes[1].fail(error);
+            await stopping;
+
+            expect(errors).toEqual([]);
+        });
+
+        it('reports another failure', async () => {
+            collector.start();
+            await settle();
+            writes[0].finish();
+            await settle();
+
+            const stopping = collector.stop();
+            await settle();
+            writes[1].fail(new Error('not authorized'));
+            await stopping;
+
+            expect(errors.map(({ message }) => message)).toEqual(['not authorized']);
+        });
+
+        it('is given up with the running push and stays silent afterwards', async () => {
+            await startWithSlowFirstWrite();
+
+            await collector.stop();
+            writes[0].fail(new Error('connection closed'));
+            await settle();
+
+            expect(writes).toHaveLength(1);
+            expect(errors).toEqual([]);
+        });
+    });
 });
