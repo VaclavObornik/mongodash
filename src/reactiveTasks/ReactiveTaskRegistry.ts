@@ -7,7 +7,8 @@ import { compileWatchProjection } from './compileWatchProjection';
 import { findMetaKeyCollision } from './metaDocumentKeys';
 import { ReactiveTaskRepository } from './ReactiveTaskRepository';
 import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
-import { CODE_REACTIVE_TASK_INITIALIZED, EvolutionConfig, ReactiveTask, ReactiveTaskInternal, ReactiveTaskRecord } from './ReactiveTaskTypes';
+import { CODE_REACTIVE_TASK_INITIALIZED, EvolutionConfig, ReactiveTask, ReactiveTaskInternal, ReactiveTaskRecord, RetryPolicy } from './ReactiveTaskTypes';
+import { findUnknownOptions, validateTaskDefinition } from './validateTaskDefinition';
 import { findInvalidExpressionError, normalizeTaskFilter } from './validateTaskFilter';
 const debug = _debug('mongodash:ReactiveTaskRegistry');
 
@@ -57,6 +58,8 @@ export class ReactiveTaskRegistry {
         }
         this.refuseCollidingName('Task', taskDef.task, [...this.tasksByIdentifiers.keys()]);
 
+        validateTaskDefinition(taskDef);
+
         const normalizedFilter = normalizeTaskFilter(taskDef.filter, taskDef.task);
         let watchExpression: Document | string;
         try {
@@ -69,9 +72,6 @@ export class ReactiveTaskRegistry {
         let debounceMs = 1000;
         if (taskDef.debounce !== undefined) {
             if (typeof taskDef.debounce === 'number') {
-                if (taskDef.debounce < 0) {
-                    throw new Error(`Task '${taskDef.task}': 'debounce' must be a non-negative number.`);
-                }
                 debounceMs = taskDef.debounce;
             } else {
                 const parsed = new Duration(taskDef.debounce).offset;
@@ -88,40 +88,7 @@ export class ReactiveTaskRegistry {
             this.validateEvolutionConfig(taskDef.task, taskDef.evolution);
         }
 
-        const sourceCollectionName = typeof taskDef.collection === 'string' ? taskDef.collection : taskDef.collection.collectionName;
-        const tasksCollectionName = sourceCollectionName + '_tasks';
-        this.refuseCollidingName(
-            'Collection',
-            sourceCollectionName,
-            this.getAllEntries().map((entry) => entry.sourceCollection.collectionName),
-        );
-
-        if (!this.map.has(sourceCollectionName)) {
-            const tasksCollection = getCollection<ReactiveTaskRecord<Document>>(tasksCollectionName);
-            const repository = new ReactiveTaskRepository(tasksCollection, this.onInfo, this.onError);
-            const entry: TaskMapEntry = {
-                sourceCollection: getCollection<Document>(sourceCollectionName),
-                tasks: new Map<string, ReactiveTaskInternal<Document>>(),
-                tasksCollection,
-                repository,
-            };
-            // store in both directions for easy lookup
-            this.map.set(sourceCollectionName, entry);
-            this.map.set(tasksCollectionName, entry);
-        }
-
-        const collectionsMapEntry = this.map.get(sourceCollectionName)!;
-
-        let retryPolicy = taskDef.retryPolicy;
-
-        if (!retryPolicy) {
-            // Default policy: Exponential backoff
-            retryPolicy = {
-                type: 'exponential',
-                min: '10s',
-                max: '1d',
-            };
-        }
+        const retryPolicy: RetryPolicy = { ...(taskDef.retryPolicy || { type: 'exponential', min: '10s', max: '1d' }) };
 
         if (retryPolicy.resetRetriesOnDataChange === undefined) {
             retryPolicy.resetRetriesOnDataChange = true;
@@ -149,12 +116,38 @@ export class ReactiveTaskRegistry {
             keepForMs = parsed;
         }
 
+        const retryStrategy = new ReactiveTaskRetryStrategy(retryPolicy);
+
+        const sourceCollectionName = typeof taskDef.collection === 'string' ? taskDef.collection : taskDef.collection.collectionName;
+        const tasksCollectionName = sourceCollectionName + '_tasks';
+        this.refuseCollidingName(
+            'Collection',
+            sourceCollectionName,
+            this.getAllEntries().map((entry) => entry.sourceCollection.collectionName),
+        );
+
+        if (!this.map.has(sourceCollectionName)) {
+            const tasksCollection = getCollection<ReactiveTaskRecord<Document>>(tasksCollectionName);
+            const repository = new ReactiveTaskRepository(tasksCollection, this.onInfo, this.onError);
+            const entry: TaskMapEntry = {
+                sourceCollection: getCollection<Document>(sourceCollectionName),
+                tasks: new Map<string, ReactiveTaskInternal<Document>>(),
+                tasksCollection,
+                repository,
+            };
+            // store in both directions for easy lookup
+            this.map.set(sourceCollectionName, entry);
+            this.map.set(tasksCollectionName, entry);
+        }
+
+        const collectionsMapEntry = this.map.get(sourceCollectionName)!;
+
         const internalTask: ReactiveTaskInternal<Document> = {
             ...taskDef,
             filter: normalizedFilter,
             debounceMs,
             executionHistoryLimit: taskDef.executionHistoryLimit ?? 5,
-            retryStrategy: new ReactiveTaskRetryStrategy(retryPolicy),
+            retryStrategy,
             sourceCollection: collectionsMapEntry.sourceCollection,
             tasksCollection: collectionsMapEntry.tasksCollection,
             initPromise: collectionsMapEntry.repository.initPromise,
@@ -167,6 +160,11 @@ export class ReactiveTaskRegistry {
 
         collectionsMapEntry.tasks.set(taskDef.task, internalTask);
         this.tasksByIdentifiers.set(taskDef.task, internalTask);
+
+        const unknownOptions = findUnknownOptions(taskDef);
+        if (unknownOptions.length > 0) {
+            this.onError(new Error(`Task '${taskDef.task}': unknown options are ignored: ${unknownOptions.join(', ')}. Check the spelling.`));
+        }
 
         // The task is already stored: an app can call startReactiveTasks() without awaiting its registrations.
         const expressionCheck = this.refuseInvalidExpressions(internalTask, collectionsMapEntry, watchExpression);
@@ -239,7 +237,7 @@ export class ReactiveTaskRegistry {
     private validateEvolutionConfig(taskName: string, config: EvolutionConfig) {
         debug(`[DEBUG] Validating config for ${taskName}:`, config);
         if (typeof config.handlerVersion !== 'undefined') {
-            if (typeof config.handlerVersion !== 'number' || config.handlerVersion < 0) {
+            if (typeof config.handlerVersion !== 'number' || Number.isNaN(config.handlerVersion) || config.handlerVersion < 0) {
                 debug(`[DEBUG] Validation failed for handlerVersion: ${config.handlerVersion}`);
                 throw new Error(`ReactiveTask [${taskName}]: evolution.handlerVersion must be a non-negative integer.`);
             }

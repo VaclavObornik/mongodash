@@ -7,6 +7,9 @@ const { Duration } = require('@sapphire/duration');
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const CronExpressionParser = (cronParserPkg as any).default || (cronParserPkg as any).CronExpressionParser;
 
+/** A number is in milliseconds, as everywhere else in the task options. */
+const toMs = (value: number | string): number => (typeof value === 'number' ? value : new Duration(value).offset);
+
 export class ReactiveTaskRetryStrategy {
     constructor(public readonly policy: RetryPolicy) {
         // Validate policy at construction time
@@ -26,10 +29,9 @@ export class ReactiveTaskRetryStrategy {
         }
 
         if (policy.type === 'exponential') {
-            const minVal = policy.min !== undefined && policy.min !== null ? String(policy.min) : undefined;
-            this.validateDuration('min', minVal);
+            this.validateDuration('min', policy.min);
             if (policy.max !== undefined && policy.max !== null) {
-                this.validateDuration('max', String(policy.max));
+                this.validateDuration('max', policy.max);
             }
         }
 
@@ -56,12 +58,12 @@ export class ReactiveTaskRetryStrategy {
         }
     }
 
-    private validateDuration(fieldName: string, value: string | undefined): void {
-        if (!value) {
+    private validateDuration(fieldName: string, value: string | number | undefined): void {
+        if (!value && value !== 0) {
             throw new Error(`Retry policy requires '${fieldName}' to be specified.`);
         }
-        const parsed = new Duration(value).offset;
-        if (parsed === null || parsed === undefined || Number.isNaN(parsed)) {
+        const parsed = toMs(value);
+        if (!Number.isFinite(parsed)) {
             throw new Error(`Invalid duration format for '${fieldName}': '${value}'. Use formats like '100ms', '1s', '5m', '1h'.`);
         }
         if (parsed < 0) {
@@ -80,14 +82,14 @@ export class ReactiveTaskRetryStrategy {
         const now = new Date();
 
         if (this.policy.type === 'fixed') {
-            const delay = new Duration(this.policy.interval).offset || 0;
+            const delay = toMs(this.policy.interval) || 0;
             return new Date(now.getTime() + delay);
         } else if (this.policy.type === 'linear') {
-            const interval = new Duration(this.policy.interval).offset || 0;
+            const interval = toMs(this.policy.interval) || 0;
             return new Date(now.getTime() + interval * attempts);
         } else if (this.policy.type === 'exponential') {
-            const min = new Duration(String(this.policy.min)).offset || 0;
-            const max = new Duration(String(this.policy.max)).offset || Infinity;
+            const min = toMs(this.policy.min) || 0;
+            const max = toMs(this.policy.max ?? Infinity) || Infinity;
             const factor = this.policy.factor ?? 2;
             // min * (factor ^ (attempts - 1))?
             // Standard exp backoff:
@@ -110,7 +112,7 @@ export class ReactiveTaskRetryStrategy {
             // Fail attempt 2 -> wait 5m (index 1)
             // Fail attempt 3 -> wait 5m (index 1 - clamp)
             const index = Math.min(Math.max(0, attempts - 1), intervals.length - 1);
-            const delay = new Duration(intervals[index]).offset || 0;
+            const delay = toMs(intervals[index]) || 0;
             return new Date(now.getTime() + delay);
         } else if (this.policy.type === 'cron') {
             // Cron expression was validated in constructor, so this should not fail
@@ -137,7 +139,7 @@ export class ReactiveTaskRetryStrategy {
 
         // Check Max Duration
         if (this.policy.maxDuration && firstErrorAt) {
-            const maxDurationMs = new Duration(this.policy.maxDuration).offset || 0;
+            const maxDurationMs = toMs(this.policy.maxDuration) || 0;
             const elapsed = Date.now() - firstErrorAt.getTime();
             if (elapsed > maxDurationMs) {
                 return true;
