@@ -271,4 +271,12 @@ describe('locks and the clocks of the instances', () => {
         expect(renewed.lockedTillByServer.value).toEqual(renewed.lockedTill);
         expect(renewed.lockedTill > new Date(startedAt)).toBe(option === 'ttlIndexed');
     });
+
+    it('a renewal cannot compare the value of a lock with a TTL index', () => {
+        const options = { expectedInitialValue: new Date(), ttlIndexed: true };
+
+        expect(() => createContinuousLock(getCollection('renewals'), 'lock', 'lockedTill', 100, options)).toThrow(
+            'expectedInitialValue cannot be used with ttlIndexed',
+        );
+    });
 });
