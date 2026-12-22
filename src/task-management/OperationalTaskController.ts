@@ -2,6 +2,7 @@ import { ReactiveTaskScheduler } from '../reactiveTasks/index';
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore
 import { Document, ObjectId } from 'mongodb';
+import { blankToUndefined, refuseBlankFields } from '../blankFilter';
 import { clientError } from '../clientError';
 import { CronTaskQuery, getCronTasksList, scheduleCronTaskImmediately } from '../cronTasks';
 import { getMongoClient } from '../getMongoClient';
@@ -34,7 +35,7 @@ const requireStringOrList = (name: string, value: unknown): string | string[] =>
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 export function parseFlag(name: string, value: unknown): boolean | undefined {
-    if (value === undefined || value === null || value === '') return undefined;
+    if (value === undefined) return undefined;
     if (value === true || value === 'true') return true;
     if (value === false || value === 'false') return false;
     throw clientError(400, `${name} must be true or false`);
@@ -59,48 +60,61 @@ function createSmartIdFilter(sourceDocId: string) {
     return { _id: { $in: candidates } };
 }
 
-/** The list and the retry must select the same records, so both build their query here. No key is set for an empty filter. */
-export function buildReactiveTaskQuery(scheduler: ReactiveTaskScheduler, filter: ReactiveTaskRecordFilter): ReactiveTaskQuery<Document> {
+/** Shared by the list and the retry, so that both select the same records. */
+function buildReactiveTaskQuery(scheduler: ReactiveTaskScheduler, filter: ReactiveTaskRecordFilter): ReactiveTaskQuery<Document> {
     const query: ReactiveTaskQuery<Document> = {};
 
-    if (filter.task) {
+    if (filter.task !== undefined) {
         query.task = requireStringOrList('task', filter.task);
     }
-    if (filter.collection) {
+    if (filter.collection !== undefined) {
         const collection = requireString('collection', filter.collection);
         const allTasks = scheduler.getRegistry().getAllTasks();
         const inOtherCollections = new Set(allTasks.filter((t) => t.sourceCollection.collectionName !== collection).map((t) => t.task));
-        const candidates = query.task ? [query.task].flat() : allTasks.map((t) => t.task);
+        const candidates = query.task === undefined ? allTasks.map((t) => t.task) : [query.task].flat();
         query.task = candidates.filter((task) => !inOtherCollections.has(task));
     }
-    if (filter.status) {
+    if (filter.status !== undefined) {
         query.status = [requireStringOrList('status', filter.status)]
             .flat()
             .flatMap((status) => status.split(','))
             .map((status) => status.trim()) as ReactiveTaskStatus[];
     }
-    if (filter.errorMessage) {
+    if (filter.errorMessage !== undefined) {
         query.errorMessage = escapeRegExp(requireString('errorMessage', filter.errorMessage));
     }
     const hasError = parseFlag('hasError', filter.hasError);
     if (hasError !== undefined) {
         query.hasError = hasError;
     }
-    if (filter.sourceDocId) {
+    if (filter.sourceDocId !== undefined) {
         query.sourceDocFilter = createSmartIdFilter(filter.sourceDocId);
     }
-    if (filter._id) {
+    if (filter._id !== undefined) {
         query._id = requireStringOrList('_id', filter._id);
     }
 
     return query;
 }
 
+export function buildRetryQuery(scheduler: ReactiveTaskScheduler, filter: ReactiveTaskRecordFilter): ReactiveTaskQuery<Document> {
+    refuseBlankFields(filter);
+    return buildReactiveTaskQuery(scheduler, filter);
+}
+
 export class OperationalTaskController {
     constructor(private scheduler: ReactiveTaskScheduler) {}
 
     public async getReactiveTasks(params: ReactiveTaskRecordFilter & { limit?: number; skip?: number }) {
-        const query = buildReactiveTaskQuery(this.scheduler, params);
+        const query = buildReactiveTaskQuery(this.scheduler, {
+            task: params.task || undefined,
+            collection: params.collection || undefined,
+            status: params.status || undefined,
+            errorMessage: params.errorMessage || undefined,
+            hasError: blankToUndefined(params.hasError),
+            sourceDocId: blankToUndefined(params.sourceDocId),
+            _id: blankToUndefined(params._id),
+        });
 
         // Resolved once so the empty short-circuit below and the real query
         // cannot drift apart. Clamped, because this endpoint has no built-in
@@ -142,7 +156,7 @@ export class OperationalTaskController {
     }
 
     public async retryReactiveTasks(body: ReactiveTaskRecordFilter) {
-        const result = await this.scheduler.getTaskManager().retryTasks(buildReactiveTaskQuery(this.scheduler, body));
+        const result = await this.scheduler.getTaskManager().retryTasks(buildRetryQuery(this.scheduler, body));
         onInfo({
             message: `Manual intervention via Dashboard: Retry tasks matching ${JSON.stringify(body)}`,
             code: CODE_MANUAL_TRIGGER,
