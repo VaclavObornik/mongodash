@@ -33,9 +33,17 @@ const pagination = reactive({
 
 const statusOptions = ['pending', 'processing', 'completed', 'failed']
 
-const hasActiveFilters = computed<boolean>(() => {
-  return !!(filters.task || filters.collection || filters.statuses.length > 0 || filters.errorMessage || filters.hasError || filters.sourceDocId)
-})
+// The list, the retry and its confirmation all use this filter
+const activeFilter = computed(() => ({
+  task: filters.task || undefined,
+  collection: filters.collection || undefined,
+  status: filters.statuses.length > 0 ? filters.statuses.join(',') : undefined,
+  errorMessage: filters.errorMessage || undefined,
+  hasError: filters.hasError ? 'true' : undefined,
+  sourceDocId: filters.sourceDocId || undefined
+}))
+
+const hasActiveFilters = computed<boolean>(() => Object.values(activeFilter.value).some(value => value !== undefined))
 
 const paginationInfo = computed(() => {
   if (total.value === 0) return 'Showing 0-0 of 0'
@@ -53,7 +61,7 @@ const ownsUrl = () => route.name === 'reactive'
 function initFiltersFromUrl() {
   filters.task = (route.query.task as string) || ''
   filters.collection = (route.query.collection as string) || ''
-  filters.statuses = route.query.status ? (route.query.status as string).split(',') : []
+  filters.statuses = [route.query.status].flat().flatMap(status => status ? status.split(',') : [])
   filters.sourceDocId = (route.query.sourceDocId as string) || ''
   filters.errorMessage = (route.query.errorMessage as string) || ''
   filters.hasError = route.query.hasError === 'true'
@@ -97,12 +105,7 @@ async function loadData() {
     const res = await api.reactive.list({
       limit: pagination.limit,
       skip: pagination.page * pagination.limit,
-      task: filters.task || undefined,
-      collection: filters.collection || undefined,
-      status: filters.statuses.length > 0 ? filters.statuses.join(',') : undefined,
-      errorMessage: filters.errorMessage || undefined,
-      hasError: filters.hasError ? 'true' : undefined,
-      sourceDocId: filters.sourceDocId || undefined
+      ...activeFilter.value
     })
     items.value = res.items
     total.value = res.total
@@ -134,27 +137,32 @@ function copyToClipboard(text: string, event: Event) {
   })
 }
 
-const showRetryModal = ref(false)
+const retryConfirmation = ref<{ filter: typeof activeFilter.value; retryAll: boolean; total: number } | null>(null)
 
-function openRetryModal() {
-  if (!hasActiveFilters.value) return
-  showRetryModal.value = true
+async function openRetryModal() {
+  const filter = activeFilter.value
+  const retryAll = !hasActiveFilters.value
+  try {
+    // Not `total`: the table may still show the previous filter
+    const matching = await api.reactive.list({ ...filter, limit: 1 })
+    retryConfirmation.value = { filter, retryAll, total: matching.total }
+  } catch (err) {
+    console.error(err)
+    alert(`Failed to count the tasks: ${(err as Error).message}`)
+  }
 }
 
 async function confirmRetryTasks() {
-  showRetryModal.value = false
+  if (!retryConfirmation.value) return
+  const { filter, retryAll } = retryConfirmation.value
+  retryConfirmation.value = null
   try {
-    const res = await api.reactive.retry({
-      task: filters.task || undefined,
-      status: filters.statuses.length > 0 ? filters.statuses.join(',') : undefined,
-      errorMessage: filters.errorMessage || undefined,
-      sourceDocId: filters.sourceDocId || undefined
-    })
+    const res = await api.reactive.retry(retryAll ? { all: true } : filter)
     alert(`Retry triggered for ${res.modifiedCount} tasks`)
     loadData()
   } catch (err) {
     console.error(err)
-    alert('Failed to trigger retry')
+    alert(`Failed to trigger retry: ${(err as Error).message}`)
   }
 }
 
@@ -261,8 +269,8 @@ onMounted(() => {
             <th style="text-align: left; width: 100px;">
                Actions
                <div style="margin-top: 4px; display: flex; justify-content: flex-start;">
-                 <button class="btn btn-danger btn-action" @click="openRetryModal" :disabled="loading || !hasActiveFilters">
-                   Retry Matching
+                 <button class="btn btn-danger btn-action" @click="openRetryModal" :disabled="loading">
+                   {{ hasActiveFilters ? 'Retry Matching' : 'Retry All' }}
                  </button>
                </div>
             </th>
@@ -341,25 +349,32 @@ onMounted(() => {
     </div>
 
     <!-- Retry Confirmation Modal -->
-    <div v-if="showRetryModal" class="modal-overlay" @click.self="showRetryModal = false">
+    <div v-if="retryConfirmation" class="modal-overlay" @click.self="retryConfirmation = null">
       <div class="modal">
         <div class="modal-header">
-          <h3>Confirm Retry</h3>
-          <button class="modal-close" @click="showRetryModal = false">&times;</button>
+          <h3>{{ retryConfirmation.retryAll ? 'Retry All Tasks' : 'Confirm Retry' }}</h3>
+          <button class="modal-close" @click="retryConfirmation = null">&times;</button>
         </div>
         <div class="modal-body">
-          <p>Are you sure you want to retry all tasks matching the current filter?</p>
-          <div class="filter-summary" style="background: #f8fafc; padding: 12px; border-radius: 6px; margin-top: 12px; font-size: 13px; border: 1px solid #e2e8f0;">
-             <div v-if="filters.task"><strong>Task:</strong> {{ filters.task }}</div>
-             <div v-if="filters.collection"><strong>Collection:</strong> {{ filters.collection }}</div>
-             <div v-if="filters.statuses.length"><strong>Statuses:</strong> {{ filters.statuses.join(', ') }}</div>
-             <div v-if="filters.sourceDocId"><strong>Source IDs:</strong> {{ filters.sourceDocId }}</div>
-             <div v-if="filters.errorMessage"><strong>Error Message:</strong> "{{ filters.errorMessage }}"</div>
-             <div v-if="filters.hasError"><strong>Has Error:</strong> Yes</div>
-          </div>
+          <template v-if="retryConfirmation.retryAll">
+            <p>No filter is selected. <strong>Every reactive task will run again, including the completed ones.</strong> This cannot be undone.</p>
+            <p style="margin-top: 12px;">Tasks to retry: <strong>{{ retryConfirmation.total }}</strong></p>
+          </template>
+          <template v-else>
+            <p>Are you sure you want to retry all tasks matching the current filter?</p>
+            <div class="filter-summary" style="background: #f8fafc; padding: 12px; border-radius: 6px; margin-top: 12px; font-size: 13px; border: 1px solid #e2e8f0;">
+               <div v-if="retryConfirmation.filter.task"><strong>Task:</strong> {{ retryConfirmation.filter.task }}</div>
+               <div v-if="retryConfirmation.filter.collection"><strong>Collection:</strong> {{ retryConfirmation.filter.collection }}</div>
+               <div v-if="retryConfirmation.filter.status"><strong>Statuses:</strong> {{ retryConfirmation.filter.status.split(',').join(', ') }}</div>
+               <div v-if="retryConfirmation.filter.sourceDocId"><strong>Source IDs:</strong> {{ retryConfirmation.filter.sourceDocId }}</div>
+               <div v-if="retryConfirmation.filter.errorMessage"><strong>Error Message:</strong> "{{ retryConfirmation.filter.errorMessage }}"</div>
+               <div v-if="retryConfirmation.filter.hasError"><strong>Has Error:</strong> Yes</div>
+            </div>
+            <p style="margin-top: 12px;">Matching tasks: <strong>{{ retryConfirmation.total }}</strong></p>
+          </template>
           <div class="modal-actions" style="display:flex; justify-content: flex-end; gap: 12px; margin-top: 20px;">
-            <button class="btn btn-secondary" @click="showRetryModal = false">Cancel</button>
-            <button class="btn btn-danger" @click="confirmRetryTasks">Retry now</button>
+            <button class="btn btn-secondary" @click="retryConfirmation = null">Cancel</button>
+            <button class="btn btn-danger" @click="confirmRetryTasks">{{ retryConfirmation.retryAll ? 'Retry all tasks' : 'Retry now' }}</button>
           </div>
         </div>
       </div>
