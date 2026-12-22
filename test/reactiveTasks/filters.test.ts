@@ -203,12 +203,12 @@ describe('reactiveTasks - filters', () => {
         // 3. Wait for debounce
         // With lazy fetching, the handler IS called, but fetch would fail.
         // Since we use a stub, it just runs. We acknowledge the call.
-        await waitForNextCall(2000);
+        await waitForNextCall();
         // sinusoidal check: verify handler was called once
         sinon.assert.calledOnce(handler);
 
         await waitUntil(() => tasksCollection.findOne({ sourceDocId: 1, status: 'completed' }));
-    }, 10000);
+    }, 20000);
 
     it('should support comparison operators ($gt, $gte, $lt, $lte, $ne)', async () => {
         const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('comparison', {

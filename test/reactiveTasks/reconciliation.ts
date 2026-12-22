@@ -44,8 +44,8 @@ describe('Reactive Tasks Reconciliation', () => {
 
         // 4. Verify tasks are processed
         // We expect doc1 and doc3 to be processed
-        await waitForNextCall(2000); // Wait for first
-        await waitForNextCall(2000); // Wait for second
+        await waitForNextCall(); // Wait for first
+        await waitForNextCall(); // Wait for second
 
         const tasksCollection = instance.mongodash.getCollection('recon_startup_tasks');
         const tasks = await tasksCollection.find().toArray();

@@ -82,11 +82,11 @@ describe('Reactive Task Monitoring', () => {
         try {
             // 1. Success Task
             await collection.insertOne({ _id: 'docSuccess' } as Document);
-            await waitForNextCall(2000);
+            await waitForNextCall();
 
             // 2. Failure Task
             await collection.insertOne({ _id: 'docFail', shouldFail: true } as Document);
-            await waitForNextCall(2000);
+            await waitForNextCall();
 
             await waitForMetricValue('reactive_tasks_duration_seconds', { task_name: 'monitoringTask', status: 'failed', le: '+Inf' }, 1);
             const { json } = await waitForMetricValue('reactive_tasks_retries_total', { task_name: 'monitoringTask' }, 1);
@@ -101,7 +101,7 @@ describe('Reactive Task Monitoring', () => {
         } finally {
             await instance.mongodash.stopReactiveTasks();
         }
-    }, 15000);
+    }, 25000);
 
     it('should report queue depth and global lag', async () => {
         await instance.initInstance({

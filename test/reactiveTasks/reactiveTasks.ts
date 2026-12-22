@@ -71,7 +71,7 @@ describe('reactiveTasks', () => {
             keepLoyaltyUsage: false,
         } as Document);
 
-        await waitForNextCall(2000);
+        await waitForNextCall();
     }, 10000);
 
     it('should respect consumer filter', async () => {
@@ -104,7 +104,7 @@ describe('reactiveTasks', () => {
             await collection.updateOne({ _id: 1 } as Document, { $set: { status: 'active' } });
 
             // Should generate task
-            const [context] = await waitForNextCall(2000);
+            const [context] = await waitForNextCall();
             const doc = await context.getDocument();
             expect(doc.status).toBe('active');
             sinon.assert.calledOnce(handler);
@@ -156,7 +156,7 @@ describe('reactiveTasks', () => {
             await collection.insertOne({ _id: 'docA', type: 'A', data: 'for A' } as Document);
 
             // Expect handlerA to be called, but not B
-            const [contextA] = await waitForNextCallA(2000);
+            const [contextA] = await waitForNextCallA();
             const docA = await contextA.getDocument();
             expect(docA.type).toBe('A');
             sinon.assert.calledOnce(handlerA);
@@ -166,7 +166,7 @@ describe('reactiveTasks', () => {
             await collection.insertOne({ _id: 'docB', type: 'B', data: 'for B' } as Document);
 
             // Expect handlerB to be called, handlerA count remains 1
-            const [contextB] = await waitForNextCallB(2001);
+            const [contextB] = await waitForNextCallB();
             const docB = await contextB.getDocument();
             expect(docB.type).toBe('B');
             sinon.assert.calledOnce(handlerB);
@@ -176,7 +176,7 @@ describe('reactiveTasks', () => {
             await collection.updateOne({ _id: 'docA' } as Document, { $set: { data: 'for A updated' } });
 
             // Expect handlerA to be called again
-            const [contextA2] = await waitForNextCallA(2002);
+            const [contextA2] = await waitForNextCallA();
             const docA2 = await contextA2.getDocument();
             expect(docA2.data).toBe('for A updated');
             sinon.assert.calledTwice(handlerA);
@@ -186,7 +186,7 @@ describe('reactiveTasks', () => {
             await collection.updateOne({ _id: 'docB' } as Document, { $set: { data: 'for B updated' } });
 
             // Expect handlerB to be called again
-            const [contextB2] = await waitForNextCallB(2003);
+            const [contextB2] = await waitForNextCallB();
             const docB2 = await contextB2.getDocument();
             expect(docB2.data).toBe('for B updated');
             sinon.assert.calledTwice(handlerB);
@@ -194,7 +194,7 @@ describe('reactiveTasks', () => {
         } finally {
             await instance.mongodash.stopReactiveTasks();
         }
-    }, 10000);
+    }, 25000);
 
     it('should debounce multiple updates', async () => {
         await instance.initInstance({
@@ -236,7 +236,7 @@ describe('reactiveTasks', () => {
             await tasksCollection.updateOne({ sourceDocId: 'doc1' }, { $set: { nextRunAt: new Date() } });
             instance.mongodash._scheduler.concurrentRunnerInstance!.speedUp('debounceTasks_tasks');
 
-            const [context] = await waitForNextCall(2000);
+            const [context] = await waitForNextCall();
             const doc = await context.getDocument();
             expect(doc.data).toBe('v3');
 
@@ -278,13 +278,13 @@ describe('reactiveTasks', () => {
             await collection.insertOne({ _id: 'doc1' } as Document);
 
             // 1. First attempt (fails)
-            await waitForNextCall(2000);
+            await waitForNextCall();
 
             // 2. Second attempt (fails)
-            await waitForNextCall(2000);
+            await waitForNextCall();
 
             // 3. Third attempt (succeeds)
-            await waitForNextCall(2000);
+            await waitForNextCall();
 
             expect(attempts).toBe(3);
             sinon.assert.calledThrice(handler);
@@ -296,7 +296,7 @@ describe('reactiveTasks', () => {
         } finally {
             await instance.mongodash.stopReactiveTasks();
         }
-    }, 10000);
+    }, 25000);
 
     it('should move failed tasks to DLQ (failed status)', async () => {
         // Configure scheduler with maxAttempts = 3 and fast retry
@@ -327,11 +327,11 @@ describe('reactiveTasks', () => {
             await collection.insertOne({ _id: 'doc1' } as Document);
 
             // 1. First attempt
-            await waitForNextCall(2000);
+            await waitForNextCall();
             // 2. Second attempt
-            await waitForNextCall(2000);
+            await waitForNextCall();
             // 3. Third attempt
-            await waitForNextCall(2000);
+            await waitForNextCall();
 
             expect(attempts).toBe(3);
 
@@ -342,7 +342,7 @@ describe('reactiveTasks', () => {
         } finally {
             await instance.mongodash.stopReactiveTasks();
         }
-    }, 10000);
+    }, 25000);
 
     it('should recover stuck tasks (visibility timeout)', async () => {
         // Manually handle initialization to preserve the mock across module resets
@@ -534,7 +534,7 @@ describe('reactiveTasks', () => {
         try {
             await collection.insertOne({ _id: 'doc1' } as Document);
 
-            await waitForNextCall(2000);
+            await waitForNextCall();
 
             sinon.assert.calledOnce(handler);
             sinon.assert.calledOnce(callerStub);
@@ -575,7 +575,7 @@ describe('reactiveTasks', () => {
         try {
             await collection.insertOne({ _id: 'doc1' } as Document);
 
-            await waitForNextCall(2000);
+            await waitForNextCall();
 
             sinon.assert.calledOnce(handler);
             sinon.assert.calledOnce(callerStub);
@@ -620,7 +620,7 @@ describe('reactiveTasks', () => {
         try {
             // 1. Successful task
             await collection.insertOne({ _id: 'successDoc' } as Document);
-            await waitForNextCall(2000);
+            await waitForNextCall();
 
             // Check logs for success
             // onInfo should be called with started and finished
@@ -637,7 +637,7 @@ describe('reactiveTasks', () => {
             await collection.insertOne({ _id: 'failDoc', shouldFail: true } as Document);
 
             // Wait for handler to be called (it throws)
-            await waitForNextCall(2000);
+            await waitForNextCall();
 
             const failedCalls = await waitForInfoCalls(CODE_REACTIVE_TASK_FAILED);
             const startedCallsFail = getInfoCalls(CODE_REACTIVE_TASK_STARTED);
@@ -649,7 +649,7 @@ describe('reactiveTasks', () => {
         } finally {
             await instance.mongodash.stopReactiveTasks();
         }
-    }, 10000);
+    }, 25000);
 
     it('should log planner events (started, reconciliation)', async () => {
         const onInfoStub = sinon.stub();

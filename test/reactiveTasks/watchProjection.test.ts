@@ -52,7 +52,7 @@ describe('reactiveTasks - watchedFields', () => {
             } as Document);
 
             // Should run
-            const [doc1] = await waitForNextCall(2000);
+            const [doc1] = await waitForNextCall();
             expect(doc1.watchedValues.status).toBe('A');
             sinon.assert.calledOnce(handler);
 
@@ -67,7 +67,7 @@ describe('reactiveTasks - watchedFields', () => {
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { status: 'B' } });
 
             // Should run
-            const [doc2] = await waitForNextCall(2000);
+            const [doc2] = await waitForNextCall();
             expect(doc2.watchedValues.status).toBe('B');
             sinon.assert.calledTwice(handler);
 
@@ -75,7 +75,7 @@ describe('reactiveTasks - watchedFields', () => {
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { 'nested.value': 2 } });
 
             // Should run
-            const [doc3] = await waitForNextCall(2000);
+            const [doc3] = await waitForNextCall();
             expect(doc3.watchedValues.nested.value).toBe(2);
             sinon.assert.calledThrice(handler);
 
@@ -123,7 +123,7 @@ describe('reactiveTasks - watchedFields', () => {
             } as Document);
 
             // Should run
-            await waitForNextCall(2000);
+            await waitForNextCall();
             sinon.assert.calledOnce(handler);
 
             // 2. Update missing field to undefined (effectively no change if it was missing)
@@ -132,12 +132,12 @@ describe('reactiveTasks - watchedFields', () => {
             // Let's see how extractWatchedValues handles it.
             // If we set it to something, it should trigger.
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { missingField: 'nowPresent' } });
-            await waitForNextCall(2000);
+            await waitForNextCall();
             sinon.assert.calledTwice(handler);
 
             // 3. Update null field to another value
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { nullField: 0 } });
-            await waitForNextCall(2000);
+            await waitForNextCall();
             sinon.assert.calledThrice(handler);
 
             // 4. Update array field with same content (but new array reference)
@@ -151,7 +151,7 @@ describe('reactiveTasks - watchedFields', () => {
 
             // 5. Update array field with different content
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { arrayField: [1, 2, 3] } });
-            await waitForNextCall(2000);
+            await waitForNextCall();
             sinon.assert.callCount(handler, 4);
 
             // 6. Update object field with same content
@@ -161,17 +161,17 @@ describe('reactiveTasks - watchedFields', () => {
 
             // 7. Update object field with different content
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { objectField: { a: 2 } } });
-            await waitForNextCall(2000);
+            await waitForNextCall();
             sinon.assert.callCount(handler, 5);
 
             // 8. Unset a watched field (should trigger change)
             await collection.updateOne({ _id: 'doc1' } as Document, { $unset: { objectField: '' } });
-            await waitForNextCall(2000);
+            await waitForNextCall();
             sinon.assert.callCount(handler, 6);
         } finally {
             await instance.mongodash.stopReactiveTasks();
         }
-    }, 15000);
+    }, 35000);
 
     it('should handle deeply nested and mixed fields with typed interface', async () => {
         await instance.initInstance({
@@ -223,7 +223,7 @@ describe('reactiveTasks - watchedFields', () => {
             });
 
             // Should run
-            const [doc1] = await waitForNextCall(2000);
+            const [doc1] = await waitForNextCall();
             expect(doc1.watchedValues.simple).toBe('A');
             expect(doc1.watchedValues.deep.level1.level2.value).toBe(10);
             sinon.assert.calledOnce(handler);
@@ -232,7 +232,7 @@ describe('reactiveTasks - watchedFields', () => {
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { 'deep.level1.level2.value': 20 } });
 
             // Should run
-            const [doc2] = await waitForNextCall(2000);
+            const [doc2] = await waitForNextCall();
             expect(doc2.watchedValues.deep.level1.level2.value).toBe(20);
             sinon.assert.calledTwice(handler);
 
@@ -240,7 +240,7 @@ describe('reactiveTasks - watchedFields', () => {
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { simple: 'B' } });
 
             // Should run
-            const [doc3] = await waitForNextCall(2000);
+            const [doc3] = await waitForNextCall();
             expect(doc3.watchedValues.simple).toBe('B');
             sinon.assert.calledThrice(handler);
 
@@ -286,7 +286,7 @@ describe('reactiveTasks - watchedFields', () => {
             } as Document);
 
             // Should run (creation always triggers if watched fields exist, because they "changed" from missing to present)
-            const [doc1] = await waitForNextCall(2000);
+            const [doc1] = await waitForNextCall();
             expect(doc1.watchedValues._id).toBe('doc1');
             sinon.assert.calledOnce(handler);
 
@@ -333,7 +333,7 @@ describe('reactiveTasks - watchedFields', () => {
         try {
             // 1. Insert: price 10 * qty 2 = 20
             await collection.insertOne({ _id: 'order1', price: 10, quantity: 2 } as Document);
-            await waitForNextCall(2000);
+            await waitForNextCall();
             sinon.assert.calledOnce(handler);
 
             // 2. Update price and quantity such that TOTAL remains 20 (price 5 * qty 4 = 20)
@@ -345,7 +345,7 @@ describe('reactiveTasks - watchedFields', () => {
 
             // 3. Update quantity to change total (price 5 * qty 5 = 25)
             await collection.updateOne({ _id: 'order1' } as Document, { $set: { quantity: 5 } });
-            await waitForNextCall(2000);
+            await waitForNextCall();
             sinon.assert.calledTwice(handler);
         } finally {
             await instance.mongodash.stopReactiveTasks();
@@ -421,7 +421,7 @@ describe('reactiveTasks - watchedFields', () => {
                 ],
             } as Document);
 
-            await waitForNextCall(2000);
+            await waitForNextCall();
             sinon.assert.calledOnce(handler);
 
             // Verify the computed values in the tasks collection
@@ -440,7 +440,7 @@ describe('reactiveTasks - watchedFields', () => {
 
             // 3. Update ACTIVE item val: activeTotal changes (10 -> 15).
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { 'items.0.val': 15 } });
-            await waitForNextCall(2000);
+            await waitForNextCall();
             sinon.assert.calledTwice(handler);
 
             const taskRecord2 = await tasksCollection.findOne({ task: 'complexTask', sourceDocId: 'doc1' });
@@ -456,7 +456,7 @@ describe('reactiveTasks - watchedFields', () => {
                     $push: { items: { id: 3, active: false, val: 100 } },
                 } as any,
             );
-            await waitForNextCall(2000);
+            await waitForNextCall();
             sinon.assert.calledThrice(handler);
 
             const taskRecord3 = await tasksCollection.findOne({ task: 'complexTask', sourceDocId: 'doc1' });

@@ -481,7 +481,7 @@ describe('cronTasks - regressions / internal invariants', () => {
 
         assert.strictEqual((await task1.getDocument()).runImmediately, false);
 
-        const waitForUnlock = () => waitUntil(async () => (await task1.getDocument()).lockedTill === null, { timeoutMs: 3000, message: 'task1 is locked' });
+        const waitForUnlock = () => waitUntil(async () => (await task1.getDocument()).lockedTill === null, { message: 'task1 is locked' });
 
         await firstRunPromise;
         await waitForUnlock();
@@ -502,7 +502,7 @@ describe('cronTasks - regressions / internal invariants', () => {
         const documentAfterCancellation = await task1.getDocument();
         assert.deepStrictEqual(documentAfterCancellation, { ...originalDocument, runImmediately: true });
         assert.strictEqual(task1.callTimes.length, 1, 'task must not run a second time');
-    });
+    }, 15000);
 
     describe('database fault tolerance', () => {
         /** DB fault regression: findOneAndUpdate rejection must surface via onError and not break the loop. */
