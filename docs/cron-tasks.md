@@ -83,6 +83,8 @@ import { scheduleCronTaskImmediately } from 'mongodash';
 scheduleCronTaskImmediately('my-task-id');
 ```
 
+The promise is rejected when `taskId` is not a string or when no such task is registered.
+
 ## runCronTask(taskId) => Promise
 
 ```typescript
@@ -247,6 +249,9 @@ for (const task of page.items) {
     console.log(task._id, task.status, task.lastRun?.error);
 }
 ```
+
+`filter` is a regular expression. Escape the text first if it comes from a
+user. The [dashboard](./dashboard.md) does this, so its search is plain text.
 
 `status` can be `'idle'`, `'running'` (lock held), `'scheduled'`
 (manual trigger pending), or `'failed'` (last run errored).
