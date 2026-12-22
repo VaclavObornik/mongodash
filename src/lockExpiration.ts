@@ -10,9 +10,10 @@ export interface LockExpirationOptions {
 
 /** Fields of a lock taken or renewed now, for update pipelines. */
 export function lockExpirationFields(field: string, lockTimeMs: number, options?: LockExpirationOptions): Document {
-    const clientTime = new Date(Date.now() + lockTimeMs);
+    const now = Date.now();
+    const clientTime = new Date(now + lockTimeMs);
     // Infinity, NaN and strings never gave a working lock, but $add would make the update fail.
-    const serverTime = Number.isNaN(clientTime.getTime()) ? clientTime : { $add: ['$$NOW', lockTimeMs] };
+    const serverTime = Number.isNaN(clientTime.getTime()) ? clientTime : { $add: ['$$NOW', clientTime.getTime() - now] };
     const value = options?.ttlIndexed ? { $max: [clientTime, serverTime] } : clientTime;
     return { [field]: value, [serverFieldOf(field)]: { value, serverTime } };
 }
