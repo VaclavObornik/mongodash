@@ -281,6 +281,8 @@ export class ReactiveTaskScheduler {
         if (run.stopped) return;
 
         await this.registry.waitForExpressionChecks();
+        if (run.stopped) return;
+
         await Promise.all(this.registry.getAllEntries().map(({ repository }) => repository.initPromise));
         if (run.stopped) return;
 
