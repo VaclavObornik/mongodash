@@ -19,7 +19,7 @@ npm install mongodash
 
 Requirements:
 - MongoDB server 7, 8 or 9. Reactive tasks and `withTransaction` need a replica set or a sharded cluster.
-- MongoDB Node.js driver 4.1 or newer (tested with 4.1, 6.x, 7.x and 8.x). Driver 8 needs mongodash 2.10.0 or newer.
+- MongoDB Node.js driver 4.1 or newer (tested with 4.1, 5.x, 6.x, 7.x and 8.x). Driver 8 needs mongodash 2.10.0 or newer.
 - Node.js 20 or newer. Driver 8 itself needs Node.js 22.24 or newer.
 
 Initialization
