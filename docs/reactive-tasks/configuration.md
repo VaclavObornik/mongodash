@@ -16,7 +16,7 @@ you can use the following options:
 
 | Option | Type | Description |
 | :--- | :--- | :--- |
-| `task` | `string` | **Required**. Primary Unique Identifier. It must not start with `$`, start or end with a dot, or contain two dots in a row. <br/> **⚠️ Do NOT change** after deployment, otherwise all existing tasks will be re-executed as new tasks (Double Execution risk). |
+| `task` | `string` | **Required**. Primary Unique Identifier. <br/> **⚠️ Do NOT change** after deployment, otherwise all existing tasks will be re-executed as new tasks (Double Execution risk). |
 | `collection` | `string \| Collection` | **Required**. The MongoDB collection to watch. It must be in the default database of the connection. |
 | `handler` | `(context) => Promise<void>` | **Required**. Async function to process the task. Use `context.getDocument()` to get the document. |
 | `filter` | `Document` | Standard Query (e.g., `{ status: 'pending' }`) OR Aggregation Expression (e.g., `{ $eq: ['$status', 'pending'] }`). Not every query operator is supported, and some behave differently than in `find()`. See [Filter syntax](./guides.md#filter-syntax). |

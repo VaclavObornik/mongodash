@@ -31,10 +31,8 @@ describe('reactiveTasks - validation of the task options', () => {
     describe('refused values', () => {
         it.each<[string, Record<string, unknown>, RegExp]>([
             ['a missing name', { task: undefined }, /invalid 'task' name/],
-            ['an empty name', { task: '' }, /invalid 'task' name/],
-            ['a name that starts with a dollar sign', { task: '$paid' }, /invalid 'task' name/],
-            ['a name with an empty part', { task: 'orders..paid' }, /invalid 'task' name/],
-            ['a name that ends with a dot', { task: 'orders.' }, /invalid 'task' name/],
+            ['a name that is a number', { task: 5 }, /invalid 'task' name/],
+            ['a name with a null character', { task: 'a\0b' }, /invalid 'task' name/],
             ['a missing collection', { collection: undefined }, /'collection' must be/],
             ['a collection that is not an object', { collection: 5 }, /'collection' must be/],
             ['a debounce of NaN', { debounce: NaN }, /'debounce' must be a non-negative number/],
@@ -61,6 +59,8 @@ describe('reactiveTasks - validation of the task options', () => {
         it.each<[string, Record<string, unknown>]>([
             ['a name with dots', { task: 'orders.paid' }],
             ['a name with a dollar sign inside', { task: 'orders.usd$' }],
+            ['a name that starts with a dollar sign', { task: '$paid' }],
+            ['a name with an empty part', { task: 'orders..paid' }],
             ['no history', { executionHistoryLimit: 0 }],
             ['the longest history', { executionHistoryLimit: 2 ** 31 }],
             ['a debounce of zero', { debounce: 0 }],
