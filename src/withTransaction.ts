@@ -4,7 +4,7 @@
 // If TransactionOptions is unused, I should remove it.
 import { ClientSession } from 'mongodb';
 import { getMongoClient } from './getMongoClient';
-import { getCurrentTransaction } from './mongoCompatibility';
+import { getCurrentTransaction, isTransactionAborted } from './mongoCompatibility';
 import { onError } from './OnError';
 
 export type PostCommitHook = () => void | Promise<void>;
@@ -62,7 +62,8 @@ export async function withTransaction<T>(callback: (session: ClientSession) => P
             returnValue = await callback(clientSession);
         });
 
-        const hooks = postCommitHooks.get(clientSession)!;
+        // An abort that did not go through the method of this session is visible only here.
+        const hooks = postCommitHooks.get(clientSession)!.filter(({ transaction }) => !isTransactionAborted(transaction));
 
         if (hooks.length > 0) {
             const results = await Promise.allSettled(hooks.map(async ({ hook }) => hook()));

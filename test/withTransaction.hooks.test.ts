@@ -77,7 +77,7 @@ describe('withTransaction - post-commit hook contract', () => {
     });
 
     describe('when the callback ends a transaction and goes on with the session', () => {
-        type Step = 'abort' | 'commit' | 'start' | 'read' | 'abortAgain' | string;
+        type Step = 'abort' | 'commit' | 'start' | 'read' | 'abortAgain' | 'abortByPrototype' | string;
 
         /** Every other step inserts a document and registers a hook with the name of the step. */
         async function run(steps: Step[]) {
@@ -88,6 +88,7 @@ describe('withTransaction - post-commit hook contract', () => {
                 start: (session) => session.startTransaction(),
                 read: (session) => collection.findOne({}, { session }),
                 abortAgain: async (session) => session.abortTransaction().catch(() => {}),
+                abortByPrototype: (session) => Object.getPrototypeOf(session).abortTransaction.call(session),
             };
             await withTransaction(async (session: ClientSession) => {
                 for (const step of steps) {
@@ -110,6 +111,8 @@ describe('withTransaction - post-commit hook contract', () => {
             ],
             [['first', 'commit', 'start', 'second', 'abort'], ['first']],
             [['first', 'abort', 'read'], []],
+            [['first', 'abortByPrototype'], []],
+            [['first', 'abortByPrototype', 'start', 'second'], ['second']],
             [['first', 'commit', 'read'], ['first']],
             [['first', 'commit', 'abortAgain'], ['first']],
         ])('%j runs only the hooks of the committed parts', async (steps, committed) => {
