@@ -40,5 +40,17 @@ describe('mongoCompatibility', () => {
             const packageEJSON = {};
             expect(loadWithModules({}, { EJSON: packageEJSON })).toBe(packageEJSON);
         });
+
+        it('should explain what is missing when neither the driver nor the bson package provides EJSON', () => {
+            jest.isolateModules(() => {
+                jest.doMock('mongodb', () => ({}));
+                jest.doMock('bson', () => {
+                    throw new Error("Cannot find module 'bson'");
+                });
+                expect(() => require('../src/mongoCompatibility')).toThrow('mongodash needs the "bson" package');
+            });
+            jest.dontMock('mongodb');
+            jest.dontMock('bson');
+        });
     });
 });

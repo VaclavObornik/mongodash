@@ -32,7 +32,7 @@ export interface CompatibleModifyResult<T extends Document = Document> {
  */
 export type CompatibleBulkWriteOptions = BulkWriteOptions;
 
-/** Seconds since epoch. `Timestamp#t` is missing in drivers v4 and v5, `getHighBits()` in v8. */
+/** Seconds since epoch. Older bson has no `Timestamp#t`, bson 8 has no `getHighBits()`. */
 export function getTimestampSeconds(timestamp: { t?: number; getHighBits?(): number }): number {
     return timestamp.t ?? timestamp.getHighBits!();
 }
@@ -41,8 +41,21 @@ interface CompatibleEJSON {
     stringify(value: unknown, options?: { relaxed?: boolean }): string;
 }
 
+function loadEJSON(): CompatibleEJSON {
+    const driverBson = (mongodb as { BSON?: { EJSON: CompatibleEJSON } }).BSON;
+    if (driverBson) {
+        return driverBson.EJSON;
+    }
+    // The try block marks this require as optional for bundlers, so they do not fail when bson is not resolvable.
+    try {
+        return require('bson').EJSON;
+    } catch {
+        throw new Error('mongodash needs the "bson" package when used with a mongodb driver older than 4.9.');
+    }
+}
+
 /**
  * EJSON from the driver's own bson copy: bson rejects values created by another major version.
- * Early v4 drivers do not re-export BSON.
+ * Drivers older than 4.9 do not re-export BSON.
  */
-export const EJSON: CompatibleEJSON = (mongodb as { BSON?: { EJSON: CompatibleEJSON } }).BSON?.EJSON ?? require('bson').EJSON;
+export const EJSON: CompatibleEJSON = loadEJSON();
