@@ -61,6 +61,17 @@ const GLOBAL_STATS_STALE_MULTIPLIER = 2;
 
 const DEFAULT_PUSH_INTERVAL = 60000;
 
+/** The server ends a registry write that takes longer than this many push intervals. */
+const MAX_WRITE_INTERVALS = 5;
+
+/** Above MAX_WRITE_INTERVALS, so that a write ended by the server is not reported twice. */
+const HUNG_PUSH_INTERVALS = 7;
+
+/** A shorter push interval counts as this long for the two limits above, so that a brief stall is not an error. */
+const MIN_LIMIT_INTERVAL_MS = 1000;
+
+const MAX_INT32 = 2 ** 31 - 1;
+
 /**
  * Shape returned by `Registry.getMetricsAsJSON()` and consumed by
  * `AggregatorRegistry.aggregate()`. Used for both local-instance
@@ -303,6 +314,14 @@ export class MetricsCollector {
         }
 
         this.ticksDuringPush++;
+        const hungAfterMs = HUNG_PUSH_INTERVALS * this.limitIntervalMs;
+        if (this.ticksDuringPush === Math.ceil(hungAfterMs / this.options.pushIntervalMs)) {
+            this.onError(new Error(`A push of reactive task metrics has been running for ${hungAfterMs} ms. This instance saves no metrics until it ends.`));
+        }
+    }
+
+    private get limitIntervalMs(): number {
+        return Math.max(this.options.pushIntervalMs, MIN_LIMIT_INTERVAL_MS);
     }
 
     /** One push at a time: an older write landing last would replace newer metrics. */
@@ -591,7 +610,10 @@ export class MetricsCollector {
                 });
             }
 
-            await this.globalsCollection.updateOne({ _id: REGISTRY_DOC_ID }, pipeline, { upsert: true });
+            await this.globalsCollection.updateOne({ _id: REGISTRY_DOC_ID }, pipeline, {
+                upsert: true,
+                maxTimeMS: Math.min(Math.ceil(MAX_WRITE_INTERVALS * this.limitIntervalMs), MAX_INT32),
+            });
         } catch (e) {
             const closedWhileStopping = !this.pushInterval && isClientClosedError(e);
             if (!this.stopped && !closedWhileStopping) {

@@ -1,3 +1,4 @@
+import { CommandStartedEvent } from 'mongodb';
 import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
@@ -92,5 +93,18 @@ describe('metrics saved when reactive tasks stop', () => {
         await instance.mongodash.stopReactiveTasks();
 
         expect(errors).toEqual([]);
+    });
+
+    it('are written with a time limit', async () => {
+        await init();
+        const limits: number[] = [];
+        instance.mongodash.getMongoClient().on('commandStarted', ({ commandName, command }: CommandStartedEvent) => {
+            if (commandName === 'update' && command.updates[0].q._id === METRICS_DOC_ID) limits.push(command.maxTimeMS);
+        });
+
+        await instance.mongodash.startReactiveTasks();
+        await instance.mongodash.stopReactiveTasks();
+
+        expect(limits).toEqual([300000, 300000]);
     });
 });
