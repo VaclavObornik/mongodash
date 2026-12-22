@@ -215,7 +215,7 @@ function debounce(fn: Function, delay: number) {
   }
 }
 
-const debouncedLoad = debounce(loadData, 500)
+const debouncedLoad = debounce(() => loadData(), 500)
 
 watch(filters, () => {
   pagination.page = 0
@@ -224,7 +224,11 @@ watch(filters, () => {
 
 
 watch(() => refreshState.trigger.value, () => {
-    loadData()
+    loadData('refresh')
+})
+
+watch(() => refreshState.backgroundTrigger.value, () => {
+    loadData('background')
 })
 
 function getStatusCount(status: string) {

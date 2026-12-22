@@ -44,7 +44,7 @@ describe('Dashboard navigation (view scripts with the real router, without a DOM
             url: '/',
             modules: {
                 '../api': { api: { cron: { list: respond }, reactive: { list: respond } } },
-                '../store': { refreshState: { trigger: refreshTrigger } },
+                '../store': { refreshState: { trigger: refreshTrigger, backgroundTrigger: vue.ref(0) } },
             },
         }));
         await settled('/reactive');

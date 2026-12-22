@@ -53,6 +53,7 @@ const timezoneSuffix = computed(() => timezone.value === 'utc' ? 'UTC' : 'LT');
 
 export const refreshState = {
     trigger: ref(0),
+    backgroundTrigger: ref(0),
     autoRefresh: ref(initialAutoRefresh > 0),
     intervalSeconds: ref(initialAutoRefresh > 0 ? initialAutoRefresh : 10),
     lastRefresh: ref(new Date()),
@@ -88,9 +89,9 @@ export async function fetchInfo() {
     }
 }
 
-/** Reloads the counts in the sidebar and the tables of the open views. */
-export async function refreshAll() {
-    refreshState.trigger.value++;
+/** Reloads the counts in the sidebar and the tables of the open views. `background` is for the timer: a table that is still loading is left alone. */
+export async function refreshAll({ background = false } = {}) {
+    (background ? refreshState.backgroundTrigger : refreshState.trigger).value++;
     refreshState.lastRefresh.value = new Date();
     await fetchInfo();
 }
@@ -156,7 +157,7 @@ export function formatDateTime(date: Date | string | number): string {
 
 function startTimer() {
     stopTimer();
-    intervalId = setInterval(refreshAll, refreshState.intervalSeconds.value * 1000);
+    intervalId = setInterval(() => refreshAll({ background: true }), refreshState.intervalSeconds.value * 1000);
 }
 
 function stopTimer() {
