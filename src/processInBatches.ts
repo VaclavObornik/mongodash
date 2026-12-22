@@ -10,6 +10,9 @@ export interface ProcessInBatchesResult {
     operationsPerformed: number;
 }
 
+/** Newer drivers set no limit, and a reply of 16 MB can carry half a million small documents. */
+const MAX_DOCUMENTS_IN_REPLY = 1000;
+
 export async function processInBatches<TDoc extends Document, TOp>(
     collection: Collection<TDoc>,
     queryOrPipeline: Filter<TDoc> | Document[],
@@ -19,7 +22,10 @@ export async function processInBatches<TDoc extends Document, TOp>(
 ): Promise<ProcessInBatchesResult> {
     const { batchSize = 1000, shouldStop } = options;
 
-    const cursor = Array.isArray(queryOrPipeline) ? collection.aggregate<TDoc>(queryOrPipeline) : collection.find<TDoc>(queryOrPipeline);
+    const cursorOptions = { batchSize: MAX_DOCUMENTS_IN_REPLY };
+    const cursor = Array.isArray(queryOrPipeline)
+        ? collection.aggregate<TDoc>(queryOrPipeline, cursorOptions)
+        : collection.find<TDoc>(queryOrPipeline, cursorOptions);
 
     let batch: TOp[] = [];
     let processedDocuments = 0;
