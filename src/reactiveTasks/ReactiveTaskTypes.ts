@@ -339,7 +339,7 @@ export interface ReactiveTaskSchedulerOptions {
     monitoring?: {
         /**
          * Enable/disable metrics collection.
-         * Default: true
+         * Default: true. `@prometheus-io/client` is used only when this is set to `true` explicitly.
          */
         enabled?: boolean;
         /**
