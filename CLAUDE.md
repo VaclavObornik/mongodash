@@ -153,6 +153,12 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    A `close` event does not mean the end: the driver may be resuming the
    stream. Only a rejected `next()` does.
 
+12. **The planner's memory is bounded by its reader.** One flush runs at a
+   time; at most `MAX_WAITING_BATCHES` × `batchSize` documents wait for it.
+   Then `readChangeStream` stops calling `next()` until the running flush
+   ends. Do not read the stream anywhere else and do not queue flushes per
+   event: a backlog after a bulk write is otherwise loaded into memory.
+
 ## Public API surface
 
 Keep this list in sync when adding/removing exports:
