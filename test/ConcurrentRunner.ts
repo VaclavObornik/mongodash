@@ -1,19 +1,22 @@
 import { ConcurrentRunner } from '../src/ConcurrentRunner';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const advance = (ms: number) => jest.advanceTimersByTimeAsync(ms);
 
 describe('ConcurrentRunner', () => {
     let runner: ConcurrentRunner;
     let tasks: string[] = [];
 
     beforeEach(() => {
+        jest.useFakeTimers();
         tasks = [];
     });
 
     afterEach(async () => {
-        if (runner) {
-            await runner.stop();
-        }
+        const stopped = runner?.stop();
+        await jest.runOnlyPendingTimersAsync();
+        await stopped;
+        jest.useRealTimers();
     });
 
     it('should run tasks periodically', async () => {
@@ -26,7 +29,7 @@ describe('ConcurrentRunner', () => {
             callCount++;
         });
 
-        await sleep(50);
+        await advance(50);
         expect(callCount).toBeGreaterThan(1);
         expect(tasks[0]).toBe('col1');
     });
@@ -52,8 +55,8 @@ describe('ConcurrentRunner', () => {
         runner.speedUp('col2');
         runner.speedUp('col3');
 
-        await sleep(200);
-        expect(maxRunning).toBeLessThanOrEqual(2);
+        await advance(200);
+        expect(maxRunning).toBe(2);
     });
 
     it.each([[-3], [NaN], [1.9]])('clamps a misconfigured concurrency (%p) to at least one worker', async (concurrency) => {
@@ -65,7 +68,7 @@ describe('ConcurrentRunner', () => {
             callCount++;
         });
 
-        await sleep(50);
+        await advance(50);
         // Without the clamp, negative/NaN would spawn zero workers and callCount stays 0.
         expect(callCount).toBeGreaterThan(0);
     });
@@ -79,7 +82,7 @@ describe('ConcurrentRunner', () => {
             callCount++;
         });
 
-        await sleep(50);
+        await advance(50);
         expect(callCount).toBe(0);
     });
 
@@ -93,11 +96,11 @@ describe('ConcurrentRunner', () => {
             callCount++;
         });
 
-        await sleep(50); // Let it run once
+        await advance(50); // Let it run once
         const initialCount = callCount;
 
         runner.speedUp('col1');
-        await sleep(10); // Should run almost immediately
+        await advance(10); // Should run almost immediately
 
         expect(callCount).toBeGreaterThan(initialCount);
     });
@@ -112,13 +115,13 @@ describe('ConcurrentRunner', () => {
         });
 
         // Wait enough time for backoff to increase significantly
-        await sleep(300);
+        await advance(300);
 
         const countBeforeSpeedUp = callCount;
         runner.speedUp('col1');
-        await sleep(60); // Should run immediately and then again after minPollMs (50ms)
+        await advance(60); // Should run immediately and then again after minPollMs (50ms)
 
-        expect(callCount).toBeGreaterThan(countBeforeSpeedUp);
+        expect(callCount).toBe(countBeforeSpeedUp + 2);
     });
 
     it('should continue running tasks if work is found', async () => {
@@ -134,7 +137,7 @@ describe('ConcurrentRunner', () => {
             }
         });
 
-        await sleep(50); // Should process all 5 items very quickly, much faster than minPollMs * 5
+        await advance(50); // Should process all 5 items very quickly, much faster than minPollMs * 5
         expect(workItems).toBe(0);
     });
 
@@ -150,7 +153,7 @@ describe('ConcurrentRunner', () => {
             }
         });
 
-        await sleep(50);
+        await advance(50);
         // Should continue processing despite the error
         expect(callCount).toBeGreaterThan(1);
     });
@@ -167,10 +170,10 @@ describe('ConcurrentRunner', () => {
             tasks.push(name);
         });
 
-        await sleep(20);
+        await advance(20);
         runner.registerSource('col1', { minPollMs: 10, maxPollMs: 100, jitterMs: 0 });
 
-        await sleep(50);
+        await advance(50);
         expect(tasks).toContain('col1');
     });
 
@@ -183,13 +186,13 @@ describe('ConcurrentRunner', () => {
             callCount++;
         });
 
-        await sleep(20); // Let it run once
+        await advance(20); // Let it run once
         const initialCount = callCount;
 
         // Should not crash or affect anything
         runner.speedUp('unknown-collection');
 
-        await sleep(50);
+        await advance(50);
         // Should not have triggered an extra run for col1 (still sleeping)
         expect(callCount).toBe(initialCount);
     });
@@ -206,7 +209,7 @@ describe('ConcurrentRunner', () => {
         runner.start(callback);
         runner.start(callback); // Second call should be ignored
 
-        await sleep(50);
+        await advance(50);
         expect(callCount).toBeGreaterThan(0);
         // Hard to test exact worker count without internal access, but we verify it doesn't crash
     });
@@ -242,7 +245,7 @@ describe('ConcurrentRunner', () => {
 
         // Cycle 1: one poll + worker enters sleep with prolonged nextRunAt.
         runner.start(callback);
-        await sleep(30);
+        await advance(30);
         expect(callCount).toBeGreaterThanOrEqual(1);
 
         // Stop mid-sleep. Source metadata (nextRunAt ~= now + 1000) persists.
@@ -255,7 +258,7 @@ describe('ConcurrentRunner', () => {
         // iteration would compute timeToWait from the stale 1000ms value
         // and sleep ~950ms, missing our 100ms assertion window.
         runner.start(callback);
-        await sleep(100);
+        await advance(100);
 
         expect(callCount).toBeGreaterThan(callsAfterRestart);
     });
@@ -275,7 +278,7 @@ describe('ConcurrentRunner', () => {
             }
         });
 
-        await sleep(200);
+        await advance(200);
         expect(callCount).toBeGreaterThanOrEqual(2);
     });
 
@@ -289,7 +292,7 @@ describe('ConcurrentRunner', () => {
             poll.setNextRunAt(Date.now() + 1000);
         });
 
-        await sleep(200);
+        await advance(200);
         expect(callCount).toBe(1);
     });
 
@@ -310,13 +313,13 @@ describe('ConcurrentRunner', () => {
             }
         });
 
-        await sleep(20);
+        await advance(20);
         runner.speedUp('col1');
-        await sleep(20);
+        await advance(20);
         expect(callCount).toBe(2);
         releaseOlderPoll();
 
-        await sleep(300);
+        await advance(300);
         expect(callCount).toBeGreaterThanOrEqual(3);
     });
 
@@ -340,13 +343,13 @@ describe('ConcurrentRunner', () => {
         });
 
         try {
-            await sleep(20);
+            await advance(20);
             runner.speedUp('col1');
-            await sleep(20);
+            await advance(20);
             expect(callCount).toBe(2);
             releaseOlderPoll();
 
-            await sleep(300);
+            await advance(300);
             expect(callCount).toBeGreaterThanOrEqual(3);
         } finally {
             releaseNewerPoll();
