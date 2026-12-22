@@ -112,6 +112,11 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    2.10.5 add the entry too, so their takeover is noticed as well; a separate
    token field would miss it.
 
+9. **The leader lock belongs to one run of an instance** (`lock.runId`), not
+   to the instance. Run ids grow: a newer run takes the lock of an older run
+   of the same instance at once, never the other way round. So the election
+   write of a stopped run may land at any time without harm to a newer run.
+
 ## Public API surface
 
 Keep this list in sync when adding/removing exports:
