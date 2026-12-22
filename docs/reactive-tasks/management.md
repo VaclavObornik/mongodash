@@ -24,7 +24,7 @@ const failedTasks = await getReactiveTasks({
 // list with pagination
 const page1 = await getReactiveTasks(
     { task: 'send-welcome-email' }, 
-    { limit: 50, skip: 0, sort: { nextRunAt: -1 } }
+    { limit: 50, skip: 0, sort: { field: 'nextRunAt', direction: -1 } }
 );
 
 // Advanced: Helper to find task by the SOURCE document id
@@ -41,7 +41,7 @@ const orderTasks = await getReactiveTasks({
 > `{ isVip: true }`) throws here — only `retryReactiveTasks` resolves complex
 > source filters (it scans the source collection in batches). To list/count by a
 > source-document property, first resolve the ids yourself, then pass them as
-> `sourceDocFilter: { _id: [...] }`.
+> `sourceDocFilter: { _id: { $in: ids } }`.
 
 ## Counting Tasks
 
@@ -87,6 +87,13 @@ await retryReactiveTasks({
 ```
 
 A task must match all the fields you send. For example, `{ status: 'pending', hasError: true }` selects the tasks that wait for another attempt after an error.
+
+A blank value (`''` or `null`), for example from an empty form field, lists and counts everything, but `retryReactiveTasks` refuses it with an error: a retry never selects more tasks than you wrote down.
+
+In `sourceDocFilter: { _id: ... }`, the values `0`, `false` and `''` are ids like any other.
+
+> [!WARNING]
+> Check that an id is set before you retry by it. `{ task: 'sync-order', sourceDocFilter: { _id: undefined } }` retries **all** tasks of `sync-order`.
 
 > [!WARNING]
 > `retryReactiveTasks({})` has no filter, so it retries **every** reactive task, including the completed ones. The [dashboard API](../dashboard.md#retry-requests) refuses an empty filter and needs `{ "all": true }` for this.
