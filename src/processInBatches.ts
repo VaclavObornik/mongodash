@@ -25,35 +25,43 @@ export async function processInBatches<TDoc extends Document, TOp>(
     let processedDocuments = 0;
     let operationsPerformed = 0;
 
-    while (await cursor.hasNext()) {
-        if (shouldStop && shouldStop()) {
-            break;
-        }
+    try {
+        while (await cursor.hasNext()) {
+            if (shouldStop && shouldStop()) {
+                break;
+            }
 
-        const doc = (await cursor.next()) as TDoc;
-        if (!doc) continue;
+            const doc = (await cursor.next()) as TDoc;
+            if (!doc) continue;
 
-        processedDocuments++;
-        const result = await transform(doc);
+            processedDocuments++;
+            const result = await transform(doc);
 
-        if (result !== null && result !== undefined) {
-            if (Array.isArray(result)) {
-                batch.push(...result);
-            } else {
-                batch.push(result);
+            if (result !== null && result !== undefined) {
+                if (Array.isArray(result)) {
+                    batch.push(...result);
+                } else {
+                    batch.push(result);
+                }
+            }
+
+            if (batch.length >= batchSize) {
+                await executeBatch(batch);
+                operationsPerformed += batch.length;
+                batch = [];
             }
         }
 
-        if (batch.length >= batchSize) {
+        if (batch.length > 0) {
             await executeBatch(batch);
             operationsPerformed += batch.length;
-            batch = [];
         }
-    }
-
-    if (batch.length > 0) {
-        await executeBatch(batch);
-        operationsPerformed += batch.length;
+    } finally {
+        try {
+            await cursor.close();
+        } catch {
+            // The server ends an idle cursor by itself, so this must not replace the outcome above.
+        }
     }
 
     return { processedDocuments, operationsPerformed };
