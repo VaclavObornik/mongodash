@@ -13,8 +13,10 @@ describe('LeaderElector - runs of the same instance', () => {
     let instance: Instance;
     let globalsCollection: GlobalsCollection;
     let electors: LeaderElector[];
+    let errors: Error[];
 
     beforeEach(async () => {
+        errors = [];
         electors = [];
         instance = getNewInstance();
         await instance.initInstance({ runCronTasks: false });
@@ -34,6 +36,8 @@ describe('LeaderElector - runs of the same instance', () => {
             INSTANCE_ID,
             { lockTtlMs: 30000, lockHeartbeatMs },
             { onBecomeLeader: callback, onLoseLeader: callback, onHeartbeat: callback },
+            () => undefined,
+            (error) => errors.push(error),
         );
         electors.push(elector);
         return elector;
@@ -77,15 +81,35 @@ describe('LeaderElector - runs of the same instance', () => {
         expect(await readLock()).toBeUndefined();
     });
 
-    it('a run that could not be numbered can start again', async () => {
-        const elector = createElector();
-        const findOneAndUpdate = sandbox.stub(globalsCollection, 'findOneAndUpdate').rejects(new Error('no primary'));
-        await expect(elector.start()).rejects.toThrow('no primary');
+    it('a run without a number writes no lock and tries again at the next heartbeat', async () => {
+        const findOneAndUpdate = globalsCollection.findOneAndUpdate.bind(globalsCollection);
+        const steps: string[] = [];
+        sandbox.stub(globalsCollection, 'findOneAndUpdate').callsFake((async (...args: Parameters<typeof findOneAndUpdate>) => {
+            steps.push(Array.isArray(args[1]) ? 'election' : 'numbering');
+            if (steps.length <= 2) throw new Error('no primary');
+            return findOneAndUpdate(...args);
+        }) as any);
+        const elector = createElector({ lockHeartbeatMs: 20 });
 
-        findOneAndUpdate.restore();
+        await elector.start();
+        expect(errors.map(({ message }) => message)).toEqual(['no primary']);
+        expect(elector.isLeader).toBe(false);
+        expect(await readLock()).toBeUndefined();
+
+        await waitUntil(() => elector.isLeader, { intervalMs: 5, message: 'the instance leads' });
+        expect(steps.slice(0, 4)).toEqual(['numbering', 'numbering', 'numbering', 'election']);
+        expect(errors).toHaveLength(2);
+        await waitUntil(() => steps.length > 5, { intervalMs: 5, message: 'the next heartbeats' });
+        expect(steps.slice(4)).not.toContain('numbering');
+    });
+
+    it('an elector that starts again gets a new number', async () => {
+        const elector = createElector();
+        await elector.start();
+        await elector.stop();
         await elector.start();
 
-        expect(elector.isLeader).toBe(true);
+        expect((await readLock())!.runId).toBe(2);
     });
 
     it.each([

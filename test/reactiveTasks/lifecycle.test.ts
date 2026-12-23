@@ -366,6 +366,25 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
         });
     });
 
+    it('starts also when the numbering of the leader run fails at first, and leads later', async () => {
+        scheduler.updateInternalOptions({ ...FAST_OPTIONS, lockHeartbeatMs: 50 });
+        const findOneAndUpdate = globals.findOneAndUpdate.bind(globals);
+        let failures = 0;
+        sandbox.stub(globals, 'findOneAndUpdate').callsFake((async (...args: Parameters<typeof findOneAndUpdate>) => {
+            if (!Array.isArray(args[1]) && failures < 2) throw new Error(`no primary ${++failures}`);
+            return findOneAndUpdate(...args);
+        }) as any);
+
+        await instance.mongodash.startReactiveTasks();
+        expect(errors.map(({ message }) => message)).toEqual(['no primary 1']);
+        expect(scheduler.leaderElector.isLeader).toBe(false);
+
+        await waitUntil(() => scheduler.leaderElector.isLeader && openStreams.size === 1, { intervalMs: 5, message: 'the instance leads' });
+        expect(errors.map(({ message }) => message)).toEqual(['no primary 1', 'no primary 2']);
+        await expectRunningOnce();
+        await expectHandles('after the failures');
+    });
+
     describe('retry after a failed start', () => {
         it('starts once the database answers again', async () => {
             const command = sandbox.stub(dbPrototype(), 'command').rejects(new Error('database down'));
@@ -374,18 +393,6 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             expect(await getState()).toEqual(IDLE);
 
             command.restore();
-            await instance.mongodash.startReactiveTasks();
-
-            await expectRunningOnce();
-            await expectHandles('after the retry');
-        });
-
-        it('starts once the leader run can be numbered', async () => {
-            const findOneAndUpdate = sandbox.stub(globals, 'findOneAndUpdate').rejects(new Error('no primary'));
-            await expect(instance.mongodash.startReactiveTasks()).rejects.toThrow('no primary');
-            expect(await getState()).toEqual(IDLE);
-
-            findOneAndUpdate.restore();
             await instance.mongodash.startReactiveTasks();
 
             await expectRunningOnce();
