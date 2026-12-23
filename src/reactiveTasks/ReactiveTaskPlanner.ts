@@ -196,6 +196,9 @@ export class ReactiveTaskPlanner {
             };
 
             if (!streamOptions.resumeAfter) {
+                // The changes since the last scan are unknown without a position of the stream, for example when no stream has ever worked.
+                await this.globalsCollection.updateOne({ _id: this.metaDocId }, { $unset: { reconciliation: '' } });
+
                 // get current server time to guarantee we get any operation from the current time
                 // even if the watch operation took a time, since it is async and we don't have
                 // any guaranty at what point we start listening

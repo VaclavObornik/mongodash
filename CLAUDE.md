@@ -376,7 +376,8 @@ Flaky CI jobs: `gh run rerun <run-id> --failed` is the friend.
   via `WeakMap` keyed on the projection object — reuse the same projection
   object instance across calls to hit the cache.
 - **Reconciliation**: `ReactiveTaskReconciler.ts`. Runs on planner start
-  and after oplog loss (error 280). Uses `processInBatches` to scan source
+  after oplog loss (error 280), and when no resume token is stored: a task
+  counts as reconciled only together with a position of the stream. Uses `processInBatches` to scan source
   collections and plan tasks for each match.
 - **Metrics**: `MetricsCollector.ts`. `cluster` vs `local` scrape modes.
   Leader pushes global stats to `reactive_tasks_metrics_registry` doc so
