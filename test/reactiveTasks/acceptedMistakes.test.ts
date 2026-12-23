@@ -88,6 +88,27 @@ describe('reactiveTasks - mistakes that 2.x has always accepted', () => {
         expect(reported[0]).toMatch(/ now[ ,.:].*Version 3\.0 will refuse it\.$/);
     });
 
+    it('runs a task whose name is a number', async () => {
+        const other = getNewInstance();
+        const messages: string[] = [];
+        other.setOnError((error) => messages.push(error.message));
+        await other.initInstance({ runCronTasks: false, onInfo: () => {} });
+        other.mongodash.configureForTesting();
+        const runs: unknown[] = [];
+        const handler = async ({ docId }: { docId: unknown }) => {
+            runs.push(docId);
+        };
+        try {
+            await other.mongodash.reactiveTask({ task: 5, collection: 'numbered', handler } as any);
+            await other.mongodash.getCollection<any>('numbered').insertOne({ _id: 'doc' });
+            await other.mongodash.startReactiveTasks();
+            await waitUntil(() => runs.length === 1, { message: 'the task ran' });
+        } finally {
+            await other.cleanUpInstance();
+        }
+        expect(messages).toEqual([expect.stringMatching(/'task' must be a string, got 5/)]);
+    });
+
     describe('only reported', () => {
         const report = async (getOptions: (mongodash: typeof instance.mongodash) => Record<string, unknown>): Promise<string> => {
             const other = getNewInstance();

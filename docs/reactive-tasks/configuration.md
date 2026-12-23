@@ -47,7 +47,8 @@ Some mistakes break only the task that has them. Older versions accepted them wi
 | `executionHistoryLimit` that is not an integer | The task never finishes, and its handler runs again and again. |
 | `handler` that is not a function | Every run fails. |
 | `collection` from another database | The task runs for the collection of the same name in the default database. |
-| `collection` with an empty name | The task never runs. |
+| `collection` with an empty name, or a value without a name | The task never runs. |
+| `task` that is not a string | It is used as it is. |
 
 ## Advanced Initialization
 

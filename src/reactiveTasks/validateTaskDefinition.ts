@@ -37,14 +37,18 @@ const DELETE_WHEN: Record<CleanupDeleteWhen, true> = { sourceDocumentDeleted: tr
 export function validateTaskDefinition(taskDef: ReactiveTask<Document>, onMistake: OnMistake): void {
     const { task, collection, handler, debounce, executionHistoryLimit, cleanupPolicy, evolution } = taskDef;
 
-    if (typeof task !== 'string' || task.includes('\0')) {
+    if (task === undefined || task === null || String(task).includes('\0')) {
         throw new Error(`Reactive task: invalid 'task' name: ${inspect(task)}. It must be a string without null characters.`);
     }
+    if (typeof task !== 'string') {
+        onMistake(`'task' must be a string, got ${inspect(task)}. It is used as it is now.`);
+    }
 
-    if (collection === '') {
-        onMistake(`'collection' is an empty name. The task never runs now.`);
-    } else if (!collection || (typeof collection !== 'string' && typeof collection !== 'object')) {
+    if (collection === undefined || collection === null) {
         throw new Error(`Task '${task}': 'collection' must be a collection name or a Collection.`);
+    }
+    if (!(typeof collection === 'string' ? collection : collection.collectionName)) {
+        onMistake(`'collection' must be a collection name or a Collection, got ${inspect(collection, { depth: 0 })}. The task never runs now.`);
     }
     if (typeof handler !== 'function') {
         onMistake(`'handler' must be a function, got ${inspect(handler)}. Every run of the task fails now.`);
