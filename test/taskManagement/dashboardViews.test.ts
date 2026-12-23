@@ -953,6 +953,23 @@ interface SentRequest {
             expect(currentUrl()).toBe('/cron?filter=nightly');
         });
 
+        it('finds a task whose id is contained in more than 500 other ids', async () => {
+            const others = Array.from({ length: 600 }, (_, i) => ({ _id: `report-${i}`, status: 'idle', isRegistered: true, lastRun: null }));
+            const tasks = [...others, { _id: 'report', status: 'failed', isRegistered: true, lastRun: finished }];
+            answer = ({ path, query }) => {
+                const matching = tasks.filter(({ _id }) => _id.includes(query.filter ?? ''));
+                const items = matching.slice(Number(query.skip), Number(query.skip) + Number(query.limit));
+                return path === '/info' ? emptyInfo : { items, total: matching.length };
+            };
+            await open('/cron?detail=report');
+            expect(textOf(all('dd', dialog())[0])).toBe('report');
+            expect(
+                sent('GET', '/cron/list')
+                    .filter(({ query }) => query.limit === '500')
+                    .map(({ query }) => query.skip),
+            ).toEqual(['0', '500']);
+        });
+
         it('opens by a click on the row and by its link', async () => {
             await open('/cron');
             await act(() => all('tbody tr:nth-child(2) td')[1].click());
