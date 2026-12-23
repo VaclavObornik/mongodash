@@ -44,9 +44,13 @@ Mongodash will ensure only one execution process step into the callback.
 
 ## Clocks
 
-A lock expires only when two clocks say so: the clock of the MongoDB server and the clock of the application server that wants the lock. One wrong clock therefore cannot let a second caller in. It can only delay the moment when another process takes over the lock of a process that crashed. This is true for `withLock`, cron tasks, reactive tasks and the leader of reactive tasks.
+A lock expires only when two clocks say so: the clock of the MongoDB server and the clock of the application server that wants the lock. One wrong clock therefore cannot let a second caller in. This is true for `withLock`, cron tasks, reactive tasks and the leader of reactive tasks.
 
-There is one exception. MongoDB deletes expired locks of `withLock` on its own, and it looks only at its own clock. If that clock jumps ahead by more than four fifths of `expireIn` (12 seconds by default), MongoDB can delete a lock that is still held. This can happen when a member of the replica set with a wrong clock becomes the primary, so keep the clocks of the members synchronised.
+A wrong clock can delay the moment when another process takes over the lock of a process that crashed. The delay is about as long as the clocks differ: with a difference of one hour, it can take an hour longer. The lock of `withLock` is free sooner when the clock of the MongoDB server is ahead, because MongoDB deletes expired locks about once a minute.
+
+A holder must also reach MongoDB to renew its lock. If the database does not respond for longer than the lock time, a caller that asks for the lock for the first time during that outage can get it, although the holder still runs. Callers that were already waiting do not get it.
+
+There is one more exception. MongoDB deletes expired locks of `withLock` on its own, and it looks only at its own clock. If that clock jumps ahead by more than four fifths of `expireIn` (12 seconds by default), MongoDB can delete a lock that is still held. This can happen when a member of the replica set with a wrong clock becomes the primary, so keep the clocks of the members synchronised.
 
 Versions before 2.10.NEXT compare only the clocks of the application servers. If you upgrade one instance after another, those clocks matter until all instances are upgraded.
 
