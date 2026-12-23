@@ -28,6 +28,7 @@ import {
     StaticInterval,
     UntypedDocumentFilter,
 } from '../src';
+import * as testing from '../src/testing';
 import { assertNoReactiveTaskErrors, waitUntilReactiveTasksIdle, WhitelistRule } from '../src/testing';
 
 /** A consumer that emits declarations needs a name for every type that a public signature uses. */
@@ -54,6 +55,8 @@ export type ImportableTypes = [
     StaticInterval,
     UntypedDocumentFilter,
 ];
+/** The same for a consumer that uses only `mongodash/testing`. */
+export type ImportableTestingTypes = [testing.AnyIdDocumentFilter<Order>, testing.DocumentFilter<Order>, testing.UntypedDocumentFilter];
 
 interface Order {
     _id: string;
