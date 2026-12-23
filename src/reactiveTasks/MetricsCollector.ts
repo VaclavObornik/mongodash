@@ -161,6 +161,8 @@ export class MetricsCollector {
     private ticksDuringPush = 0;
     private hangReported = false;
     private stopped = false;
+    private stopRequested = false;
+    private collectingForPush = false;
     private readonly runNumber = ++lastRunNumber;
     private queueMetricsPromise: Promise<void> | null = null;
 
@@ -348,6 +350,7 @@ export class MetricsCollector {
 
     /** @param workersDone Running handlers still record metrics, so the last push waits for them. */
     public async stop(workersDone?: Promise<unknown>): Promise<void> {
+        this.stopRequested = true;
         const wasPushing = this.pushInterval !== undefined;
         clearInterval(this.pushInterval);
         this.pushInterval = undefined;
@@ -569,7 +572,7 @@ export class MetricsCollector {
             // registry document so follower-served scrapes in cluster
             // mode return a complete metrics view. Non-leaders write
             // only their local metrics.
-            const globalStatsToPush = this.leaderElector.isLeader ? await this.getGlobalStatsAsJson() : null;
+            const globalStatsToPush = this.leaderElector.isLeader ? await this.collectGlobalStatsForPush() : null;
             await this.publishMetricsToGlobalRegistry(localMetrics, globalStatsToPush);
         } catch (e) {
             this.onError(e as Error);
@@ -633,13 +636,28 @@ export class MetricsCollector {
     // Global Stats Collection (Leader Only)
     // ========================================================================
 
+    private async collectGlobalStatsForPush(): Promise<MetricsJson | null> {
+        this.collectingForPush = true;
+        try {
+            return await this.getGlobalStatsAsJson();
+        } finally {
+            this.collectingForPush = false;
+        }
+    }
+
+    /** During a stop the client may be closing, and a push that hangs was already reported. */
+    private reportCollectionError(error: Error): void {
+        if (this.stopRequested || (this.collectingForPush && this.hangReported)) return;
+        this.onError(error);
+    }
+
     private async collectIfLeader(collectFn: () => Promise<void>): Promise<void> {
         if (!this.leaderElector.isLeader) return;
 
         try {
             await collectFn();
         } catch (e) {
-            this.onError(e as Error);
+            this.reportCollectionError(e as Error);
         }
     }
 
@@ -684,7 +702,7 @@ export class MetricsCollector {
                 } catch (e) {
                     // Leave this collection's previous values in place: they are
                     // stale, but erasing them would be worse than not updating.
-                    this.onError(e as Error);
+                    this.reportCollectionError(e as Error);
                     return;
                 }
 
@@ -728,7 +746,7 @@ export class MetricsCollector {
                 setValue(new Date(metaDoc.lastReconciledAt).getTime() / 1000);
             }
         } catch (e) {
-            this.onError(e as Error);
+            this.reportCollectionError(e as Error);
         }
     }
 
@@ -744,7 +762,7 @@ export class MetricsCollector {
                 setValue(lagSeconds);
             }
         } catch (e) {
-            this.onError(e as Error);
+            this.reportCollectionError(e as Error);
         }
     }
 

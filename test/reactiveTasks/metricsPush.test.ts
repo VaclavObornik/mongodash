@@ -289,6 +289,49 @@ describe('MetricsCollector - pushes slower than the push interval', () => {
         });
     });
 
+    describe('errors while the leader collects the metrics of all instances', () => {
+        const failure = new Error('connection closed');
+        let failCollection: () => void;
+
+        beforeEach(() => {
+            const statistics = new Promise((_resolve, reject) => (failCollection = () => reject(failure)));
+            statistics.catch(() => undefined);
+            collector = new MetricsCollector(
+                'instance',
+                { getAllEntries: () => [{ repository: { getStatistics: () => statistics }, tasks: new Map() }] } as any,
+                { updateOne: pendingWrite, findOne: () => statistics } as any,
+                { isLeader: true } as any,
+                { enabled: true, pushIntervalMs: PUSH_INTERVAL_MS },
+                (error) => errors.push(error),
+            );
+        });
+
+        it('are reported while the collector runs', async () => {
+            collector.start();
+            await settle();
+
+            failCollection();
+            await settle();
+
+            expect(errors.length).toBeGreaterThan(0);
+            expect(new Set(errors)).toEqual(new Set([failure]));
+        });
+
+        it('are not reported once a stop was asked for', async () => {
+            collector.start();
+            await settle();
+            const stopping = collector.stop();
+            await settle();
+
+            failCollection();
+            await settle();
+            writes.splice(0).forEach(({ finish }) => finish());
+            await stopping;
+
+            expect(errors).toEqual([]);
+        });
+    });
+
     it('reports a regular push that fails on a closed client', async () => {
         collector.start();
         await settle();
