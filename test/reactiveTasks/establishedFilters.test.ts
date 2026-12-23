@@ -109,6 +109,14 @@ describe('reactiveTasks - the stored form of a filter', () => {
         const filter = { a: { $options: '' }, $expr: { $expr: { $eq: ['$b', 1] } } };
         expect(translateTaskFilter(filter, 'tested').established).toEqual({ filter: { $expr: { $eq: ['$b', 1] } }, mistakes: [] });
     });
+
+    it('is kept when $in has no list and MongoDB may skip it because of the condition next to it', () => {
+        const isNeverTrue = { $eq: ['x', 'y'] };
+        expect(translateTaskFilter({ a: { $in: 'x' }, $expr: isNeverTrue }, 'tested').established?.filter).toEqual({
+            $and: [{ $in: [{ $ifNull: ['$a', null] }, 'x'] }, isNeverTrue],
+        });
+        expect(() => translateTaskFilter({ a: { $in: 'x' } }, 'tested')).toThrow(/must be an array/);
+    });
 });
 
 describe('reactiveTasks - a check of the filter that fails for another reason', () => {
