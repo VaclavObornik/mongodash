@@ -168,7 +168,7 @@ export class ReactiveTaskRepository<T extends Document> {
         debounceMs = 1000,
         executionStats?: { durationMs: number },
         executionHistoryLimit = 5,
-        options?: { session?: import('mongodb').ClientSession },
+        { session, wasSkipped = false }: { session?: import('mongodb').ClientSession; wasSkipped?: boolean } = {},
     ): Promise<boolean> {
         const isError = !!error;
         const errorMessage = getErrorText(error);
@@ -235,6 +235,11 @@ export class ReactiveTaskRepository<T extends Document> {
             updateSet.attempts = { $cond: { if: { $eq: ['$status', 'processing_dirty'] }, then: 0, else: '$attempts' } };
         }
 
+        if (wasSkipped) {
+            // No run has seen the document, so the next leader whose filter selects it plans it again.
+            updateSet.lastObservedValues = { $cond: { if: { $eq: ['$status', 'processing_dirty'] }, then: '$lastObservedValues', else: null } };
+        }
+
         const durationMs = executionStats?.durationMs ?? 0;
         const historyEntry = {
             at: new Date(),
@@ -279,10 +284,14 @@ export class ReactiveTaskRepository<T extends Document> {
         const unlock = { $unset: serverFieldOf('nextRunAt') };
 
         try {
-            const result = await this.tasksCollection.updateOne(finalizeFilter, [{ $set: updateSet }, { $set: { executionHistory } }, unlock], options || {});
+            const result = await this.tasksCollection.updateOne(
+                finalizeFilter,
+                [{ $set: updateSet }, { $set: { executionHistory } }, unlock],
+                session ? { session } : {},
+            );
             return result.matchedCount > 0;
         } catch (writeError) {
-            if (options?.session || !isDocumentRefused(writeError)) {
+            if (session || !isDocumentRefused(writeError)) {
                 throw writeError;
             }
             this.onError(writeError as Error);

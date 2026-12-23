@@ -183,6 +183,8 @@ The library performs a **runtime check** when you call `await context.getDocumen
 
     If any of these conditions fail, `getDocument` throws a `TaskConditionFailedError`. If you let the error leave your handler, the worker **skips** the task and marks it as `completed`. It is not a failure, and there is no retry.
 
+    A skipped task does not count as a run. When the document matches your `filter` again later, the task runs, also when the watched fields have the same values as before.
+
 **Why is this important?**
 *   **Race Conditions**: Imagine a "Back-In-Stock" task triggered when `inventory > 0`. If the item sells out immediately (`inventory` returns to `0`) *while* the task is waiting in the queue, this check prevents sending a false notification.
 *   **Optimistic Concurrency**: If the data changed significantly (e.g. `status` changed from `paid` to `refunded`) between trigger and execution, the task is skipped to effectively "cancel" the stale operation. If the new state matches the filter, the task runs again for it.

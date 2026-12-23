@@ -150,6 +150,7 @@ export class ReactiveTaskWorker {
         let throttledUntil: Date | undefined;
 
         let isManuallyFinalized = false;
+        let wasSkipped = false;
         let lockLost = false;
         /** Duration of a transactional markCompleted() whose success sample is not recorded yet. */
         let pendingSuccessSample: number | null = null;
@@ -193,7 +194,7 @@ export class ReactiveTaskWorker {
                 taskDef.debounceMs,
                 { durationMs: duration },
                 taskDef.executionHistoryLimit,
-                session ? { session } : undefined,
+                { session, wasSkipped },
             );
 
             if (!finalized && !lockLost) {
@@ -230,6 +231,7 @@ export class ReactiveTaskWorker {
                 const query = (queryConditions.length > 1 ? { $and: queryConditions } : queryConditions[0]) as Filter<Document>;
                 const sourceDoc = await taskDef.sourceCollection.findOne(query, options);
 
+                wasSkipped = !sourceDoc;
                 if (!sourceDoc) {
                     throw new TaskConditionFailedError();
                 }
