@@ -1,7 +1,7 @@
 import { Collection, Document, MongoClient } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
-import { getNewInstance, Instance, waitUntil } from '../testHelpers';
+import { getNewInstance, Instance, wait, waitUntil } from '../testHelpers';
 import { FaultyProxy } from '../testHelpersProxy';
 const { getConnectionString } = require('../../tools/testingDatabase');
 
@@ -9,8 +9,8 @@ jest.setTimeout(60_000);
 
 const SOURCE = 'hungPlanner';
 const TASK = 'hungPlannerTask';
-// A leader gives up after a silence of 2.2 s.
-const LOCK = { lockTtlMs: 2500, lockHeartbeatMs: 300 };
+const HANG_LIMIT_MS = 2200;
+const LOCK = { lockTtlMs: 2500, lockHeartbeatMs: 300, hangLimitMs: HANG_LIMIT_MS };
 const LONGER_THAN_THE_LIMIT_MS = 4000;
 const GIVES_UP = 'gives up the lead';
 
@@ -181,29 +181,32 @@ describe('Reactive Tasks - a leader that gets no reply from MongoDB', () => {
         expect((await globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))!.lock.instanceId).toBe(second.scheduler.instanceId);
     });
 
-    async function startWithHangingCleanup() {
+    async function startWithHangingCleanup(options: Document = {}) {
         const getNextCleanupDate = (date?: Date) => new Date((date?.getTime() ?? 0) + 24 * 60 * 60 * 1000);
         await source.insertOne({ _id: 'existing' });
-        const instance = await createInstance({ isBehindProxy: true, getNextCleanupDate });
+        const instance = await createInstance({ isBehindProxy: true, getNextCleanupDate, ...options });
         const isPeriodicCleanup = (data: Buffer) => data.includes('$lookup') && instance.count('Reconciliation complete.') > 0;
         const silenced = proxy.silenceNext(isPeriodicCleanup);
-        await instance.start();
+        const starting = instance.start();
         await silenced;
-        return instance;
+        return { ...instance, starting };
     }
 
     it('gives the lock of a hanging cleanup back when it stops', async () => {
         const locks = client.db().collection('locks');
-        const { stop } = await startWithHangingCleanup();
+        const { stop, starting, count } = await startWithHangingCleanup({ hangLimitMs: 60_000 });
         expect(await locks.countDocuments()).toBe(1);
 
         await stop();
+        await starting;
 
+        expect(count(GIVES_UP)).toBe(0);
         await waitUntil(async () => (await locks.countDocuments()) === 0, { message: 'the lock was released' });
     });
 
     it('gives the lock of a hanging cleanup back, so that the next planner can clean up', async () => {
-        const { count } = await startWithHangingCleanup();
+        const { count, starting } = await startWithHangingCleanup();
+        await starting;
 
         await waitUntil(async () => (await globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))!.lastCleanupAt, {
             timeoutMs: 20_000,
@@ -234,22 +237,51 @@ describe('Reactive Tasks - a leader that gets no reply from MongoDB', () => {
         expect(errors).toEqual([]);
     });
 
-    it('keeps the lead during one long operation, as long as the server works on it', async () => {
+    it('gives a slow operation more time with every try', async () => {
         const { scheduler, start, count } = await createInstance();
         const [{ repository, tasksCollection }] = scheduler.registry.getAllEntries();
         await tasksCollection.insertOne({ sourceDocId: 'any', task: 'other', status: 'completed', nextRunAt: null });
-        sandbox.stub(repository, 'migrateLegacyScheduledFields').callsFake(async () => {
-            const wait = { $function: { body: `function () { sleep(${LONGER_THAN_THE_LIMIT_MS}); return true; }`, args: [], lang: 'js' } };
+        const migrate = sandbox.stub(repository, 'migrateLegacyScheduledFields').callsFake(async () => {
+            const wait = { $function: { body: `function () { sleep(${1.5 * HANG_LIMIT_MS}); return true; }`, args: [], lang: 'js' } };
             await tasksCollection.findOne({ $expr: wait });
             return 0;
         });
-        const began = Date.now();
 
         await start();
+        await waitUntil(() => count('Reconciliation complete.') > 0, { timeoutMs: 30_000, message: 'the start was finished' });
 
-        expect(Date.now() - began).toBeGreaterThan(LONGER_THAN_THE_LIMIT_MS);
-        expect(count(GIVES_UP)).toBe(0);
-        expect(count('Reactive task planner started.')).toBe(1);
+        expect(count(GIVES_UP)).toBe(migrate.callCount - 1);
+        expect(migrate.callCount).toBeGreaterThan(1);
+        await expectHandles('after');
+    });
+
+    it('doubles the limit only for trouble that comes back soon', async () => {
+        const { scheduler, start, count } = await createInstance();
+        await start();
+        let silentMs = 0;
+        sandbox.stub(Object.getPrototypeOf(scheduler.taskPlanner), 'silentMs').get(() => silentMs);
+        const now = process.uptime();
+        const uptime = sandbox.stub(process, 'uptime').returns(now);
+        const planners: unknown[] = [scheduler.taskPlanner];
+        const waitForNextPlanner = async () => {
+            await waitUntil(() => !planners.includes(scheduler.taskPlanner), { timeoutMs: 20_000, message: 'the next planner leads' });
+            planners.push(scheduler.taskPlanner);
+        };
+        const beSilentFor = async (ms: number) => {
+            silentMs = ms;
+            await waitUntil(() => count(GIVES_UP) === planners.length, { timeoutMs: 20_000, message: `the leader gave up after ${ms} ms` });
+            silentMs = 0;
+            await waitForNextPlanner();
+        };
+
+        await beSilentFor(HANG_LIMIT_MS);
+        silentMs = 2 * HANG_LIMIT_MS - 1;
+        await wait(3 * LOCK.lockHeartbeatMs);
+        expect(count(GIVES_UP)).toBe(1);
+
+        uptime.returns(now + (21 * HANG_LIMIT_MS) / 1000);
+        await beSilentFor(2 * HANG_LIMIT_MS);
+        await beSilentFor(2 * HANG_LIMIT_MS);
     });
 
     it('keeps the lead during a long scan whose batches go on', async () => {
@@ -269,21 +301,5 @@ describe('Reactive Tasks - a leader that gets no reply from MongoDB', () => {
         expect(count(GIVES_UP)).toBe(0);
         expect(count('Reactive task planner started.')).toBe(1);
         await waitUntil(() => handled.length === LONGER_THAN_THE_LIMIT_MS / BATCH_MS, { message: 'all the tasks ran' });
-    });
-
-    it('waits ten times longer when the server does not tell what it is working on', async () => {
-        const { scheduler } = await createInstance();
-        await scheduler.start();
-        const { taskPlanner } = scheduler;
-        const db = instances[0].mongodash.getMongoClient().db();
-        sandbox.stub(Object.getPrototypeOf(db), 'aggregate').throws(new Error('not authorized'));
-        const uptime = process.uptime();
-        const stubbedUptime = sandbox.stub(process, 'uptime').returns(uptime);
-        taskPlanner.backgroundReplies.noteReply();
-
-        stubbedUptime.returns(uptime + 5);
-        expect(await taskPlanner.isHung(1000)).toBe(false);
-        stubbedUptime.returns(uptime + 10);
-        expect(await taskPlanner.isHung(1000)).toBe(true);
     });
 });

@@ -1,27 +1,35 @@
-import { CommandStartedEvent, Document } from 'mongodb';
+import { CommandStartedEvent, Document, MongoClient } from 'mongodb';
 import { getNewInstance, waitUntil } from '../testHelpers';
+
+const { getConnectionString } = require('../../tools/testingDatabase');
 
 describe('Reactive tasks - a client that reads from secondaries', () => {
     jest.setTimeout(30_000);
 
+    const clientOptions = { readPreference: 'secondaryPreferred', monitorCommands: true } as const;
     let instance: ReturnType<typeof getNewInstance>;
-    afterEach(() => instance.cleanUpInstance());
+    let clientOfApp: MongoClient;
 
-    it('reads the documents and the records from the primary, because a secondary may not have the change yet', async () => {
+    beforeEach(async () => {
+        clientOfApp = await new MongoClient(getConnectionString(), clientOptions).connect();
+    });
+    afterEach(() => Promise.all([instance.cleanUpInstance(), clientOfApp.close()]));
+
+    it.each(['its own', 'a given'])('reads the documents and the state only from the primary, with %s globalsCollection', async (kind) => {
         instance = getNewInstance();
-        const clientOptions = { readPreference: 'secondaryPreferred', monitorCommands: true };
+        const globalsCollection = kind === 'a given' ? clientOfApp.db().collection('_mongodash_globals') : undefined;
         // The queries behind the metrics have their own option.
         const monitoring = { enabled: false };
-        await instance.initInstance({ runCronTasks: false, onInfo: () => {}, monitoring, clientOptions, collectionFactory: null } as any);
+        await instance.initInstance({ runCronTasks: false, onInfo: () => {}, monitoring, clientOptions, globalsCollection, collectionFactory: null } as any);
         const { mongodash } = instance;
-        const client = mongodash.getMongoClient();
-        const dbName = client.db().databaseName;
         const reads: { command: string; mode?: string }[] = [];
-        client.on('commandStarted', ({ commandName, command, databaseName }: CommandStartedEvent) => {
-            const isChangeStream = command.pipeline?.some((stage: Document) => stage.$changeStream);
-            if (!['find', 'aggregate'].includes(commandName) || databaseName !== dbName || isChangeStream) return;
-            reads.push({ command: `${commandName} ${command[commandName]}`, mode: command.$readPreference?.mode });
-        });
+        for (const client of [mongodash.getMongoClient(), clientOfApp]) {
+            client.on('commandStarted', ({ commandName, command, databaseName }: CommandStartedEvent) => {
+                const isChangeStream = command.pipeline?.some((stage: Document) => stage.$changeStream);
+                if (!['find', 'aggregate'].includes(commandName) || databaseName !== clientOfApp.db().databaseName || isChangeStream) return;
+                reads.push({ command: `${commandName} ${command[commandName]}`, mode: command.$readPreference?.mode });
+            });
+        }
         const handled: unknown[] = [];
         await mongodash.getCollection<any>('items').insertOne({ _id: 'before the start', n: 1 });
 

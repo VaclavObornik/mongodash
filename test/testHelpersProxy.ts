@@ -19,7 +19,7 @@ export class FaultyProxy {
 
     constructor() {
         this.server = createServer((client) => {
-            const upstream = connect(Number(this.target.port), this.target.hostname);
+            const upstream = connect(Number(this.target.port || 27017), this.target.hostname);
             const close = () => {
                 client.destroy();
                 upstream.destroy();
@@ -54,7 +54,11 @@ export class FaultyProxy {
     /** Returns the connection string of the proxy. */
     public async start(): Promise<string> {
         await new Promise<void>((resolve) => this.server.listen(0, '127.0.0.1', resolve));
-        return `mongodb://127.0.0.1:${(this.server.address() as AddressInfo).port}${this.target.pathname}?directConnection=true`;
+        const uri = new URL(this.target.href);
+        uri.host = `127.0.0.1:${(this.server.address() as AddressInfo).port}`;
+        uri.searchParams.delete('replicaSet');
+        uri.searchParams.set('directConnection', 'true');
+        return uri.href;
     }
 
     public stop(): void {

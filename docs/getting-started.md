@@ -21,7 +21,7 @@ Requirements:
 - MongoDB server 7, 8 or 9.
   - Reactive tasks need a replica set. They do not work on a sharded cluster: `startReactiveTasks()` throws there. A single server works when you start it as a replica set with one member.
   - `withTransaction` needs a replica set or a sharded cluster.
-  - Reactive tasks always read from the primary, also with `readPreference=secondaryPreferred` in the connection string. A secondary may not have the newest change yet.
+  - Reactive tasks read documents and their own records from the primary, also with `readPreference=secondaryPreferred` in the connection string. A secondary may not have the newest change yet.
   - Cron tasks, `withLock` and the rest work with every type of deployment.
 - MongoDB Node.js driver 4.1 or newer (tested with 4.1, 5.x, 6.x, 7.x and 8.x). Driver 8 needs mongodash 2.10.0 or newer.
 - Node.js 20 or newer. Driver 8 itself needs Node.js 22.24 or newer.

@@ -81,6 +81,26 @@ describe('ReactiveTaskOps.executePlanningPipeline duplicate-key handling', () =>
         expect(onTaskPlanned).toHaveBeenCalledWith('src_tasks', 1000);
     });
 
+    it.each<[string, Error, number]>([
+        ['a collision', Object.assign(new Error('E11000 duplicate key'), { code: 11000, keyPattern: PLANNING_KEY_PATTERN }), 0],
+        ['a missing index', Object.assign(new Error('Cannot find index to verify that join fields will be unique'), { code: 51183 }), 1],
+    ])('does not try again after %s when the planner was given up meanwhile', async (_, error, recreations) => {
+        let isGivenUp = recreations === 0;
+        const recreateIndexes = jest.fn(async () => {
+            isGivenUp = true;
+        });
+        const entry = { ...makeEntry(() => ({ toArray: () => Promise.reject(error) })), repository: { recreateIndexes } };
+        const ops = new ReactiveTaskOps({ getEntry: () => entry } as never, jest.fn());
+
+        const outcome = await ops.executePlanningPipeline('src', [1], undefined, () => isGivenUp).catch((reason) => reason);
+
+        // A collision is harmless, so nobody has to know about it.
+        expect(outcome).toBe(recreations > 0 ? error : undefined);
+
+        expect(entry.sourceCollection.aggregate).toHaveBeenCalledTimes(1);
+        expect(recreateIndexes).toHaveBeenCalledTimes(recreations);
+    });
+
     it('rethrows a non-duplicate-key error', async () => {
         const entry = makeEntry(() => ({
             toArray: async () => {

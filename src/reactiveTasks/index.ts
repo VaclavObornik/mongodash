@@ -3,6 +3,7 @@ import { Document } from 'mongodb';
 import type { Registry } from 'prom-client';
 import { ConcurrentRunner } from '../ConcurrentRunner';
 import { getMongoClient } from '../getMongoClient';
+import { getRealTime } from '../getRealTime';
 import { GlobalsCollection } from '../globalsCollection';
 import { initPromise } from '../initPromise';
 import { omitUndefined } from '../omitUndefined';
@@ -29,8 +30,8 @@ import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 const debug = _debug('mongodash:reactiveTasks');
 
-/** A busy server can need a second or two for a reply. */
-const MIN_HANG_LIMIT_MS = 2000;
+/** A leader that lasted this many hang limits had other trouble than the one before it. */
+const LONG_LEAD = 10;
 
 // Re-export types for backward compatibility
 export {
@@ -136,6 +137,8 @@ export class ReactiveTaskScheduler {
     private internalOptions = {
         lockTtlMs: 30000,
         lockHeartbeatMs: 10000,
+        /** Much longer than any reply should take, because nobody can tell a slow operation from a lost reply. */
+        hangLimitMs: 5 * 60 * 1000,
         minPollMs: 200,
         maxPollMs: 10000,
         jitterMs: 100,
@@ -317,7 +320,8 @@ export class ReactiveTaskScheduler {
         // An election round can outlive stop(), so its callbacks must not touch the planner of a later run.
         let taskPlanner = this.createPlanner();
         this.taskPlanner = taskPlanner;
-        const hangLimitMs = Math.max(this.internalOptions.lockTtlMs - this.internalOptions.lockHeartbeatMs, MIN_HANG_LIMIT_MS);
+        let { hangLimitMs } = this.internalOptions;
+        let leadsSince = 0;
 
         const leaderElector = new LeaderElector(
             globalsCollection,
@@ -345,6 +349,7 @@ export class ReactiveTaskScheduler {
                         taskPlanner = this.createPlanner();
                         this.taskPlanner = taskPlanner;
                     }
+                    leadsSince = getRealTime();
                     taskPlanner.start();
                 },
                 onLoseLeader: async () => {
@@ -353,12 +358,15 @@ export class ReactiveTaskScheduler {
                 },
                 onHeartbeat: async () => {
                     await taskPlanner.onHeartbeat();
-                    if (!(await taskPlanner.isHung(hangLimitMs)) || run.stopped) return;
+                    if (taskPlanner.silentMs < hangLimitMs || run.stopped) return;
 
                     onInfo({
                         message: `The leader has been waiting for a reply of MongoDB for too long. It gives up the lead and does not wait for that reply any more.`,
                         code: CODE_REACTIVE_TASK_LEADER_LOCK_LOST,
                     });
+                    // It can have been a slow operation. Then the next planner needs more time for it, or this would repeat for ever.
+                    const hasLedLong = getRealTime() - leadsSince > LONG_LEAD * hangLimitMs;
+                    hangLimitMs = 2 * (hasLedLong ? this.internalOptions.hangLimitMs : hangLimitMs);
                     taskPlanner.abandon();
                     leaderElector.resign().catch((error) => onError(error as Error));
                 },

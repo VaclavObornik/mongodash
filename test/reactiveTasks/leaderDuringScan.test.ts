@@ -194,7 +194,6 @@ describe('Reactive Tasks - leadership during a long scan', () => {
             await gate.pass();
             return true;
         });
-        sandbox.stub(ReactiveTaskPlanner.prototype, 'isOperationRunning').resolves(true);
         const starting = start();
         await gate.reached;
 
