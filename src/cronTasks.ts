@@ -388,6 +388,8 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
         isStarted = true;
         debug(`processing task ${task.taskId} `);
         let taskError: Error | null = null;
+        let nextRunDate: Date;
+        let nextRunScheduled = false;
 
         const start = new Date();
         try {
@@ -406,12 +408,6 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
             onInfo({ message: `Cron task '${task.taskId}' failed in ${duration} ms.`, taskId: task.taskId, code: CODE_CRON_TASK_FAILED, reason, duration });
             taskError = err;
         }
-        await finishRun(taskError);
-    };
-
-    const finishRun = async (taskError: Error | null) => {
-        let nextRunDate: Date;
-        let nextRunScheduled = false;
 
         try {
             await stopContinuousLock(); // to avoid possibility of lock after the following document update
@@ -459,15 +455,11 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
     try {
         await state.cronTaskCaller!(processTheTask);
     } catch (err) {
+        // A task that has not started keeps its due time, so it runs again once this lock expires.
+        await stopContinuousLock();
         const callerError = toFailure(err);
-        if (isStarted) {
-            await stopContinuousLock();
-            onError(callerError);
-        } else {
-            // Nothing else would release the lock and settle runCronTask().
-            await finishRun(callerError);
-            if (enforcedTask) onError(callerError);
-        }
+        onError(callerError);
+        if (!isStarted) enforcedTask?.reject(callerError);
     }
 }
 
