@@ -60,6 +60,8 @@ function simplifyOperator(operator: string, operands: unknown): unknown {
             return simplifyLogic(operator, list);
         case '$not':
             return simplifyNot(first);
+        case '$expr':
+            return operands;
         case '$cond': {
             const test = Array.isArray(operands) ? toCondition(first) : undefined;
             return typeof test === 'boolean' ? list[test ? 1 : 2] : { $cond: operands };
