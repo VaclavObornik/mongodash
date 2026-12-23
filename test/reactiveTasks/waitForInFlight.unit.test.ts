@@ -37,15 +37,15 @@ describe('waitForInFlight', () => {
     });
 
     describe('when the scheduler stops its workers', () => {
-        function stopWorkers(handlersEndAt: number | null, workersEnd: Promise<void>): Promise<void> {
+        function stopWorkers(tasksEndAt: number | null, workersEnd: Promise<void>): Promise<void> {
             const scheduler = new ReactiveTaskScheduler() as any;
             const worker = {
-                lastHandlerEndedAt: 0,
+                lastTaskEndedAt: 0,
                 refuseNewTasks: () => undefined,
-                waitForHandlers: async () => {
-                    if (handlersEndAt === null) return;
-                    await endAt(handlersEndAt);
-                    worker.lastHandlerEndedAt = Date.now();
+                waitForTasks: async () => {
+                    if (tasksEndAt === null) return;
+                    await endAt(tasksEndAt);
+                    worker.lastTaskEndedAt = Date.now();
                 },
             };
             scheduler.worker = worker;
@@ -57,11 +57,11 @@ describe('waitForInFlight', () => {
             expect(await measure(stopWorkers(null, never))).toBeCloseTo(2000, -2);
         });
 
-        it('waits until the outcome of a long handler is stored', async () => {
+        it('waits for a poll that ends soon after a long task', async () => {
             expect(await measure(stopWorkers(10_000, endAt(11_000)))).toBeCloseTo(11_000, -2);
         });
 
-        it('gives up on the outcome 2 s after the handler', async () => {
+        it('gives up on a hanging poll 2 s after a long task', async () => {
             expect(await measure(stopWorkers(10_000, never))).toBeCloseTo(12_000, -2);
         });
     });

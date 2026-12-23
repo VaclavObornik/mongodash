@@ -459,15 +459,15 @@ export class ReactiveTaskScheduler {
         debug(`[Scheduler ${this.instanceId}] Stopped.`);
     }
 
-    /** Waits for the running handlers without a limit, but for the database only for a bounded time. */
+    /** Waits without a limit until the running tasks have stored their outcome, but for a hanging poll only for a bounded time. */
     private async stopWorkers(limit: StopLimit): Promise<void> {
         const worker = this.worker;
         const workersEnd = this.concurrentRunner!.stop();
         await waitForInFlight(workersEnd, limit);
         if (!worker) return;
         worker.refuseNewTasks();
-        await worker.waitForHandlers();
-        limit.extendFrom(worker.lastHandlerEndedAt);
+        await worker.waitForTasks();
+        limit.extendFrom(worker.lastTaskEndedAt);
         await waitForInFlight(workersEnd, limit);
     }
 
@@ -509,6 +509,10 @@ export async function reactiveTask<T extends Document = Document>(taskDef: React
     await scheduler.addTask(taskDef);
 }
 
+/**
+ * Resolves when the running handlers have ended and their outcomes are stored, however long that takes.
+ * Everything else that waits for the database gets 2 seconds together.
+ */
 export async function stopReactiveTasks(): Promise<void> {
     await scheduler.stop();
 }

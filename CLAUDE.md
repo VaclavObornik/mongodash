@@ -185,13 +185,14 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    "ChangeStream is closed". A wrong filter, a missing privilege or a
    temporary error must never cost the position.
 
-15. **`stop()` waits without a limit only for running handlers.** Every
-   database call in the stop path is bounded by `waitForInFlight` with the
-   one `StopLimit` of that stop, which starts again when a handler ends,
-   because its outcome must still be stored. A poll can therefore answer
-   after the stop: the worker gives the claimed task back (`refuseNewTasks`),
-   and a late `ConcurrentRunner` worker belongs to its own run, so it cannot
-   join the next one.
+15. **`stop()` waits without a limit only for running tasks**: the handler
+   and the write of its outcome, because a task without a stored outcome runs
+   again. Every other database call in the stop path is bounded by
+   `waitForInFlight` with the one `StopLimit` of that stop, which starts again
+   when the last task ends (the last metrics push follows). A poll can answer
+   after the stop: then the worker gives the claimed task back
+   (`refuseNewTasks`), and a late `ConcurrentRunner` worker belongs to its own
+   run, so it cannot join the next one.
 
 ## Public API surface
 

@@ -1,12 +1,13 @@
-import { Collection } from 'mongodb';
+import { Collection, MongoClient } from 'mongodb';
 import { createSandbox } from 'sinon';
-import { getNewInstance, waitUntil } from '../testHelpers';
+import { getNewInstance, wait, waitUntil } from '../testHelpers';
 import { FaultyProxy } from '../testHelpersProxy';
+const { getConnectionString } = require('../../tools/testingDatabase');
 
 jest.setTimeout(60_000);
 
 const SOURCE = 'boundedStop';
-const CONCURRENCY = 3;
+const CONCURRENCY = 4;
 // The steps share one limit of 2 s. Two waits in a row would take 4 s.
 const STOP_LIMIT_MS = 4000;
 
@@ -19,7 +20,7 @@ describe('Reactive Tasks - a stop while the server does not answer', () => {
     let tasks: Collection<any>;
     let handled: string[];
     let errors: Error[];
-    let handlerBody: () => Promise<void>;
+    let handlerBody: (context: any) => Promise<void>;
 
     beforeEach(async () => {
         proxy = new FaultyProxy();
@@ -37,9 +38,9 @@ describe('Reactive Tasks - a stop while the server does not answer', () => {
             collection: SOURCE,
             task: 'boundedStopTask',
             debounce: 0,
-            handler: async ({ docId }) => {
-                await handlerBody();
-                handled.push(String(docId));
+            handler: async (context) => {
+                await handlerBody(context);
+                handled.push(String(context.docId));
             },
         });
         await instance.mongodash.startReactiveTasks();
@@ -101,13 +102,13 @@ describe('Reactive Tasks - a stop while the server does not answer', () => {
         };
         await source.insertOne({ _id: 'slow' });
         await isRunning;
-        const waitForHandlers = sandbox.spy(scheduler.worker, 'waitForHandlers');
+        const waitForTasks = sandbox.spy(scheduler.worker, 'waitForTasks');
         const { StopLimit } = require('../../src/reactiveTasks/waitForInFlight');
         const extendFrom = sandbox.spy(StopLimit.prototype, 'extendFrom');
         const events: string[] = [];
 
         const stopping = instance.mongodash.stopReactiveTasks().then(() => events.push('stopped'));
-        await waitUntil(() => waitForHandlers.called, { timeoutMs: 15000, message: 'the limit for the database has passed' });
+        await waitUntil(() => waitForTasks.called, { timeoutMs: 15000, message: 'the limit for the database has passed' });
         events.push('handler ends');
         const handlerEndsAt = Date.now();
         finishHandler();
@@ -117,6 +118,66 @@ describe('Reactive Tasks - a stop while the server does not answer', () => {
         expect(extendFrom.lastCall.args[0]).toBeGreaterThanOrEqual(handlerEndsAt);
         expect(handled).toContain('slow');
         expect((await tasks.findOne({ sourceDocId: 'slow' })).status).toBe('completed');
+    });
+
+    describe('while the server needs 4 s for every write of an outcome', () => {
+        const WRITE_MS = 4000;
+        let slowWrites: number;
+
+        beforeEach(() => {
+            slowWrites = 0;
+            const { updateOne } = tasks;
+            sandbox.stub(tasks, 'updateOne').callsFake((async (...args: any[]) => {
+                slowWrites++;
+                await wait(WRITE_MS);
+                return (updateOne as any).apply(tasks, args);
+            }) as any);
+        });
+
+        it.each<[string, Record<string, string>]>([
+            ['every handler that has ended', { succeeds: 'completed 1', fails: 'pending 1', 'is deferred': 'pending 0' }],
+            // On its own: this handler runs until the write ends, which gives the others the time they need.
+            ['a handler that completes in a transaction', { 'completes in a transaction': 'completed 1' }],
+        ])('stores the outcome of %s', async (_name, outcomes) => {
+            const { withTransaction } = instance.mongodash;
+            handlerBody = async ({ docId, deferCurrent, markCompleted }) => {
+                if (docId === 'fails') throw new Error('handler failed');
+                if (docId === 'is deferred') deferCurrent(60 * 60 * 1000);
+                if (docId === 'completes in a transaction') await withTransaction((session) => markCompleted({ session }));
+            };
+            const ids = Object.keys(outcomes);
+            await source.insertMany(ids.map((_id) => ({ _id })));
+            await waitUntil(() => slowWrites === ids.length, { timeoutMs: 15000, message: 'every outcome is being written' });
+
+            await instance.mongodash.stopReactiveTasks();
+            await instance.mongodash.getMongoClient().close();
+
+            const client = await new MongoClient(getConnectionString()).connect();
+            const records = await client.db().collection(`${SOURCE}_tasks`).find().toArray();
+            await client.close();
+            expect(Object.fromEntries(records.map(({ sourceDocId, status, attempts }) => [sourceDocId, `${status} ${attempts}`]))).toEqual({
+                before: 'completed 1',
+                ...outcomes,
+            });
+            expect(errors.filter(({ message }) => message !== 'handler failed')).toEqual([]);
+        });
+
+        it('waits for the outcome, but not for a poll that hangs next to it', async () => {
+            const { findOneAndUpdate } = tasks;
+            let hangingPolls = 0;
+            sandbox.stub(tasks, 'findOneAndUpdate').callsFake((async (...args: any[]) => {
+                const result: any = await (findOneAndUpdate as any).apply(tasks, args);
+                if (result.value) return result;
+                hangingPolls++;
+                return new Promise(() => undefined);
+            }) as any);
+            await source.insertOne({ _id: 'succeeds' });
+            await waitUntil(() => slowWrites === 1 && hangingPolls === CONCURRENCY - 1, { timeoutMs: 15000, message: 'one worker writes, the others poll' });
+
+            expect(await measureStop()).toBeLessThan(WRITE_MS + STOP_LIMIT_MS);
+
+            expect((await tasks.findOne({ sourceDocId: 'succeeds' })).status).toBe('completed');
+        });
     });
 
     it('does not let a worker with a late poll join the next run', async () => {
