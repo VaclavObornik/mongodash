@@ -143,6 +143,27 @@ describe('Reactive Tasks - a leader that gets no reply from MongoDB', () => {
         expect(errors).toEqual([]);
     });
 
+    it('does not plan with an old config when the reply to a deletion comes late', async () => {
+        const { scheduler, start, count } = await createInstance({ isBehindProxy: true });
+        await start();
+        await expectHandles('before');
+        const silenced = proxy.silenceNext('$lookup');
+        await client
+            .db()
+            .collection(SOURCE)
+            .bulkWrite([{ deleteOne: { filter: { _id: 'before' as any } } }, { insertOne: { document: { _id: 'new' as any } } }]);
+        await silenced;
+        const hungPlanner = scheduler.taskPlanner;
+        await waitUntil(() => handled.includes('new'), { timeoutMs: 20_000, message: 'the next planner has planned the change' });
+        const executePlanningPipeline = sandbox.spy(hungPlanner.ops, 'executePlanningPipeline');
+
+        proxy.wake();
+        await hungPlanner.runningFlush;
+
+        expect(count(GIVES_UP)).toBe(1);
+        expect(executePlanningPipeline.callCount).toBe(0);
+    });
+
     it('lets another instance lead', async () => {
         // The first instance does not run for the leadership again.
         const onGivingUp = () => (first.scheduler.leaderElector.options.lockHeartbeatMs = 60_000);
