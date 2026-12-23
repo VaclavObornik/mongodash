@@ -119,18 +119,20 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    never the other way round. So the election write of a stopped run may land
    at any time without harm to a newer run.
 
-10. **The server clock decides when a lock expires.** Use
-    `src/lockExpiration.ts` to write or compare a lock expiration
-    (`locks.expiresAt`, `lock.expiresAt`, `lockedTill`, `nextRunAt` of a task
-    that is being processed), never `new Date()`. The plain field keeps the
-    client clock, because older versions write and compare only that one.
-    `<field>ByServer: { value, serverTime }` next to it holds the server time.
-    It counts only while `value` equals the plain field, so a lock taken by an
-    old instance falls back to the old rule, and any pair with an old instance
-    behaves like two old ones. `expiresAt` of `withLock` is also never in the
-    past of the server, because its TTL index would delete a held lock.
-    Due times (`runSince`, `nextRunAt` of a waiting task) stay on the client
-    clock: a wrong clock there only shifts the start.
+10. **A lock expires only when two clocks say so**: the server and the
+    asking instance. Use `src/lockExpiration.ts` to write or compare a lock
+    expiration (`locks.expiresAt`, `lock.expiresAt`, `lockedTill`,
+    `nextRunAt` of a task that is being processed), never `new Date()`.
+    The plain field holds the client time, the only one that older versions
+    know. `<field>ByServer: { value, serverTime }` next to it holds the
+    server time. It counts only while `value` equals the plain field, so any
+    pair with an old instance behaves like two old ones. The client time is
+    the time of the request: with `$$NOW` alone, a request that waited out a
+    database stall would take the lock before its holder can renew it.
+    `expiresAt` of `withLock` is also never in the past of the server,
+    because its TTL index would delete a held lock. Due times (`runSince`,
+    `nextRunAt` of a waiting task) stay on the client clock: a wrong clock
+    there only shifts the start.
 
 ## Public API surface
 
