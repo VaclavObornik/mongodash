@@ -175,6 +175,8 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    A failed start must release the lock (`LeaderElector.resign`): an
    instance that cannot start its planner must not keep the leadership. An
    election round that began before the release ignores its own result.
+   A round also waits for the last `onLoseLeader()` before it starts the
+   planner, so there are never two planners at once.
 
 14. **A finished scan is worth nothing without a stream position.** The first
    stream stores `streamState.startOperationTime` before it opens and before

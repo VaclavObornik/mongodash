@@ -44,6 +44,8 @@ export class LeaderElector {
     // leadership acquired concurrently with shutdown is observed and released.
     private currentLoopPromise: Promise<void> | null = null;
     private lastResignation: Promise<void> | null = null;
+    /** The last onLoseLeader(); never rejects. */
+    private losing: Promise<void> | null = null;
 
     constructor(
         private globalsCollection: GlobalsCollection,
@@ -114,23 +116,24 @@ export class LeaderElector {
      */
     public forceLoseLeader(): void {
         if (!this._isLeader) return;
-        this._isLeader = false;
         // Fire-and-forget: we are sync and the caller does not await.
-        this.callbacks.onLoseLeader().catch((err) => this.onError(err as Error));
+        void this.loseLeadership();
+    }
+
+    private loseLeadership(): Promise<void> {
+        this._isLeader = false;
+        this.losing = this.callbacks.onLoseLeader().catch((err) => this.onError(err as Error));
+        return this.losing;
     }
 
     /** Gives up the leadership and the lock, so that another instance can take over at once. */
     public async resign(): Promise<void> {
         await waitForInFlight(this.currentLoopPromise);
         if (this._isLeader) {
-            this._isLeader = false;
-            await this.callbacks.onLoseLeader().catch((err) => this.onError(err as Error));
+            await this.loseLeadership();
         }
-        // A round in between may have made this instance the leader again.
-        if (!this._isLeader) {
-            this.lastResignation = this.releaseLock();
-            await this.lastResignation;
-        }
+        this.lastResignation = this.releaseLock();
+        await this.lastResignation;
     }
 
     private async runLeaderElectionLoop(): Promise<void> {
@@ -202,6 +205,9 @@ export class LeaderElector {
             // A client with promoteValues: false returns numbers as objects.
             this.holdsLock = lock?.instanceId === this.instanceId && Number(lock.runId) === this.runId;
 
+            // The planner must not start again while it is still stopping.
+            if (!this._isLeader) await this.losing;
+
             // stop() may have run while this findOneAndUpdate was in flight. Do
             // not transition into leadership during shutdown (that would start
             // the planner as it is being torn down); release the lock if this
@@ -225,21 +231,15 @@ export class LeaderElector {
                         // planning cluster-wide. Release the lock so another instance
                         // can take over, clean up any partial start, and surface the
                         // error. The next heartbeat re-attempts acquisition fresh.
-                        this._isLeader = false;
-                        try {
-                            await this.callbacks.onLoseLeader();
-                        } catch (loseErr) {
-                            this.onError(loseErr as Error);
-                        }
+                        await this.loseLeadership();
                         await this.releaseLock();
                         throw err;
                     }
                 }
             } else {
                 if (this._isLeader) {
-                    this._isLeader = false;
                     this.onInfo({ message: `Leader lock lost.`, code: CODE_REACTIVE_TASK_LEADER_LOCK_LOST });
-                    await this.callbacks.onLoseLeader();
+                    await this.loseLeadership();
                 }
             }
         } catch (error) {
@@ -249,8 +249,7 @@ export class LeaderElector {
             }
 
             if (this._isLeader) {
-                this._isLeader = false;
-                await this.callbacks.onLoseLeader();
+                await this.loseLeadership();
             }
         }
     }
