@@ -95,19 +95,13 @@ A regular expression such as `/^\$usd/` is a pattern. Only when the pattern itse
 > [!CAUTION]
 > **An expression that fails for one document stops all reactive tasks**, because they share one change stream. For example, `{ $gt: [{ $size: '$tags' }, 0] }` fails when `tags` is not an array.
 
-This also happens when a document is **deleted**, even if every document has the field: there is no document any more, so all fields are missing. Always write expressions that work without the field and with a value of another type:
+It also fails for a document without `tags`. Always write expressions that work without the field and with a value of another type:
 
 ```typescript
 filter: { $gt: [{ $size: arrayOf('$tags') }, 0] }
 ```
 
 A filter written as a query with plain values is safe: `{ tags: { $size: 1 } }` does not match a document without `tags`, and it does not fail. A value from the document can fail: `{ status: { $in: '$tags' } }` needs an array in `tags`. Write `{ $in: ['$status', arrayOf('$tags')] }` instead. Inside `$nor` or next to an expression, `reactiveTask` refuses such a query.
-
-> [!CAUTION]
-> **An expression must accept a document without the field.** An expression
-> that fails on one document, such as `{ $size: '$tags' }` on a document without
-> `tags`, stops the change stream for all tasks, not only for this one. Give the
-> field a default value, e.g. `{ $size: { $ifNull: ['$tags', []] } }`.
 
 ## Execution Model & Guarantees
 
