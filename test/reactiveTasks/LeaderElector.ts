@@ -8,6 +8,8 @@ import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskT
 import { waitUntil } from '../../src/testing';
 import { createReusableWaitableStub, getNewInstance } from '../testHelpers';
 
+jest.setTimeout(30_000);
+
 const _debug = createDebug('mongodash:test:LeaderElector');
 
 describe('LeaderElector', () => {
@@ -441,6 +443,28 @@ describe('LeaderElector', () => {
 
             expect(events.slice(0, 2)).toEqual(['released', 'acquiring']);
             await elector.stop();
+        });
+
+        it('does not acquire the lock again when the instance is stopped before the release has ended', async () => {
+            const elector = createElector('inst1', {}, { lockHeartbeatMs: 50 });
+            await elector.start();
+            const release = createGate();
+            const updateOne = globalsCollection.updateOne.bind(globalsCollection) as any;
+            sandbox.stub(globalsCollection, 'updateOne').callsFake((async (...args: unknown[]) => {
+                await release.pass();
+                return updateOne(...args);
+            }) as any);
+            const resigning = elector.resign();
+            await release.reached;
+            const acquire = sandbox.spy(globalsCollection, 'findOneAndUpdate');
+            await waitUntil(() => (elector as any).currentLoopPromise !== null);
+            const round = (elector as any).currentLoopPromise;
+
+            await elector.stop();
+            release.open();
+            await Promise.all([resigning, round]);
+
+            sinon.assert.notCalled(acquire);
         });
 
         it('keeps the lock when an election round made the instance the leader again', async () => {

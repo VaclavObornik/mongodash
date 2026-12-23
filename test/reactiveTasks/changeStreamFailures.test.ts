@@ -399,6 +399,17 @@ describe('Reactive Tasks - failures of the change stream', () => {
             await waitUntil(() => handled.has('waiting'), { message: 'the waiting change was handled' });
         });
 
+        it('reports the next loss again when the stream has worked in between', async () => {
+            const loseHistory = () => planner().handleStreamError(Object.assign(new Error('history lost'), { code: 286 }));
+            await startAndHandleOne();
+
+            await loseHistory();
+            await expectHandles('between');
+            await loseHistory();
+
+            expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('history lost'), expect.stringContaining('history lost')]);
+        });
+
         it('removes the position and the marks of the finished scan in one update', async () => {
             await startAndHandleOne();
             await waitUntil(readSavedToken, { message: 'a token was saved' });

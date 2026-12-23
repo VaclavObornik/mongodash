@@ -106,4 +106,16 @@ describe('RepeatedFailures', () => {
         failures.reset();
         expect(report('connection 10 closed')).toBe(true);
     });
+
+    it('sends no reminder for a failure that has ended, even when nobody reset it', () => {
+        const HOUR = 60 * 60 * 1000;
+        const failures = new RepeatedFailures(1);
+        const fail = () => failures.shouldReport(new Error('read failed'));
+
+        expect([fail(), fail()]).toEqual([false, true]);
+        clock.tick(HOUR / 2);
+        expect(fail()).toBe(false);
+        clock.tick(HOUR);
+        expect([fail(), fail()]).toEqual([false, true]);
+    });
 });

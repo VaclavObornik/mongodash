@@ -107,9 +107,10 @@ export class ReactiveTaskPlanner {
     private batchFirstEventTime: number | null = null;
     private isFlushing = false;
     private streamProgress: StreamProgress = { lastToken: null, flushFailed: false, savedPosition: null, hasWorked: false };
-    private streamFailuresInARow = 0;
     private lastFailureCause: string | null = null;
-    private streamFailures = new RepeatedFailures();
+    /** A single failure usually ends with the restart, so only a repeated one is an error. */
+    private streamFailures = new RepeatedFailures(1);
+    private lostPositions = new RepeatedFailures();
     private isScanMissing = false;
     private metaDocId = REACTIVE_TASK_META_DOC_ID;
     private lastClusterTime: number | null = null;
@@ -321,9 +322,9 @@ export class ReactiveTaskPlanner {
         const onWorking = () => {
             closesInARow = 0;
             this.streamProgress.hasWorked = true;
-            this.streamFailuresInARow = 0;
             this.lastFailureCause = null;
             this.streamFailures.reset();
+            this.lostPositions.reset();
         };
         // The driver closes the cursor also when it is about to resume the stream; only next() tells if that worked.
         stream.on('close', () => {
@@ -378,11 +379,9 @@ export class ReactiveTaskPlanner {
         this.reportRepeatedFailure(error);
     }
 
-    /** A single failure usually ends with the restart, so only a repeated one is an error. */
     private reportRepeatedFailure(error: Error & { code?: unknown }): void {
-        this.streamFailuresInARow += 1;
         this.lastFailureCause = getCause(error);
-        if (this.streamFailuresInARow === 1 || !this.streamFailures.shouldReport(error)) return;
+        if (!this.streamFailures.shouldReport(error)) return;
         this.onError(
             Object.assign(
                 new Error(
@@ -774,7 +773,7 @@ export class ReactiveTaskPlanner {
         }
 
         const isHistoryLost = RESUME_POINT_LOST_CODES.includes(error.code);
-        if (this.streamFailures.shouldReport({ message: POSITION_LOST })) {
+        if (this.lostPositions.shouldReport({ message: POSITION_LOST })) {
             const reason = isHistoryLost ? 'Oplog history lost (ChangeStreamHistoryLost)' : 'The change stream cannot continue from the saved position';
             this.onError(new Error(`Critical error: ${reason}. Resetting Resume Token. Original error: ${error.message}`));
         }

@@ -10,16 +10,29 @@ export function getCause(error: Failure): string {
 /** Decides what a lasting failure tells `onError`: each cause once, and again every hour until it is over. */
 export class RepeatedFailures {
     private reportedAt = new Map<string, number>();
+    private failuresInARow = 0;
+    private lastFailureAt = 0;
+
+    /** @param tolerated So many failures in a row are not worth a report. */
+    constructor(private readonly tolerated = 0) {}
 
     public shouldReport(error: Failure): boolean {
+        const now = Date.now();
+        // Another instance may have led meanwhile, so nobody told this one that the failure was over.
+        if (now - this.lastFailureAt >= REMINDER_INTERVAL_MS) this.reset();
+        this.lastFailureAt = now;
+        this.failuresInARow += 1;
+        if (this.failuresInARow <= this.tolerated) return false;
+
         const cause = getCause(error);
         const reportedAt = this.reportedAt.get(cause);
-        if (reportedAt !== undefined && Date.now() - reportedAt < REMINDER_INTERVAL_MS) return false;
-        this.reportedAt.set(cause, Date.now());
+        if (reportedAt !== undefined && now - reportedAt < REMINDER_INTERVAL_MS) return false;
+        this.reportedAt.set(cause, now);
         return true;
     }
 
     public reset(): void {
         this.reportedAt.clear();
+        this.failuresInARow = 0;
     }
 }
