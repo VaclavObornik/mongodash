@@ -1,3 +1,55 @@
+## [2.11.2](https://github.com/VaclavObornik/mongodash/compare/v2.11.1...v2.11.2) (2026-12-23)
+
+Reactive tasks: checks at registration, reports of filters that are not read
+as written ([#539](https://github.com/VaclavObornik/mongodash/pull/539)).
+
+- **`markCompleted({ session })` could save the work twice** when the driver
+  repeated the transaction. It now completes the task once, and throws when
+  another worker has taken the task, so that the transaction aborts.
+- **Filters that stopped all reactive tasks now work:** `$nor`, text such as
+  `'$'` or `'$5.'`, and `$regex: /x/i`.
+- `reactiveTask` refuses a filter, a `watchProjection`, a `debounce` or a task
+  name that would stop all reactive tasks, for example a mistyped operator.
+  Without a database connection, the check runs at the start, and after that
+  in the background until it has run once; a task that fails it is left out
+  and reported. It also refuses a query that takes the value of
+  `$in`, `$nin` or `$regex` from the document, when 2.10 did not run that
+  filter.
+- Changes written before the first change stream worked are no longer missed,
+  for example when the database was slow or not reachable right after the first
+  start. Without a stored position, the collections are scanned again.
+- A fractional `executionHistoryLimit` no longer repeats the task forever.
+- **No filter that runs today changes the documents it selects.** A filter
+  that is not read as written is reported once through `onError`, with what it
+  is read as and how to write it. 3.0 will read every filter exactly as
+  `find()` does. Reported are:
+  - an expression next to a query without `$expr`
+  - `$not` with a list, or with an operator that is not supported there
+  - `$and` or `$or` without a list
+  - `$expr: false`
+  - regular expressions in `$in`, `$nin`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`
+  - `$in` or `$nin` without a list next to another condition
+  - `$type` with a number, `'number'` or a list; an invalid `$size`
+  - patterns that start with `$`; `BSONRegExp` values
+  - `$$ROOT`, `$$CURRENT` and the short form of `$getField`
+  - text that starts with `$` in `$const`
+  - `false`, `null`, `0` or a list in the place of a condition
+
+  The [configuration page](https://vaclavobornik.github.io/mongodash/reactive-tasks/configuration#filters-that-are-not-read-as-written)
+  shows what to write instead.
+- Reported through `onError` now and refused in 3.0: a wrong `cleanupPolicy`,
+  `handlerVersion: NaN`, an `executionHistoryLimit` that is not a whole number,
+  a missing handler, a collection of another database or without a name, and
+  a task name that is not a string.
+- Unknown task options are reported through `onInfo`
+  (`CODE_REACTIVE_TASK_UNKNOWN_OPTIONS`), with the right name when it looks
+  like a typo.
+- Retry delays accept numbers (milliseconds), and a `retryPolicy` object is no
+  longer changed.
+- Types: the filter types of the public signatures are exported, also from
+  `mongodash/testing`; task queries and whitelists accept ids of any type.
+- The package contains the license and no longer ships source maps.
+
 ## [2.11.1](https://github.com/VaclavObornik/mongodash/compare/v2.11.0...v2.11.1) (2026-12-23)
 
 Reactive tasks: start, stop and metrics fixes ([#537](https://github.com/VaclavObornik/mongodash/pull/537)).
