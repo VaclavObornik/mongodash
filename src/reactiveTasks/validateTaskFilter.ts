@@ -1,7 +1,7 @@
 import { Collection, Document } from 'mongodb';
 import { isDeepStrictEqual } from 'util';
 import { explainChangeEvent, explainMisreadFilter, OnMistake, UnsupportedFieldOperatorError } from './filterMistakes';
-import { findFalliblePart, isComputed } from './filterValues';
+import { findFalliblePart, isKnownAsNoList } from './filterValues';
 import { queryToExpression } from './queryToExpression';
 import { findChangeEventMistake, simplifyCondition } from './simplifyCondition';
 
@@ -143,7 +143,7 @@ function failsForEveryDocument(expression: unknown): boolean {
     const [[operator, operands] = []] = isObject(expression) ? Object.entries(expression) : [];
     const [first, ...others]: unknown[] = Array.isArray(operands) ? operands : [operands];
     if (operator === '$in') {
-        return others.length === 1 && !Array.isArray(others[0]) && !isComputed(others[0]);
+        return others.length === 1 && isKnownAsNoList(others[0]);
     }
     return operator !== undefined && SHARED_OPERATORS.includes(operator) && others.length === 0 && failsForEveryDocument(first);
 }
