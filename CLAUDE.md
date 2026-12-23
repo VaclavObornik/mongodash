@@ -115,8 +115,8 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    `runLog`.** Every claim puts its entry first, so the renewal, the finish
    and the revert filter by `runLog.0.startedAt` (`getOwnRunFilter`) and
    change nothing once another instance took the task over. Older versions
-   add the entry too, so their takeover is noticed as well; a separate token
-   field would miss it.
+   sort the entries by time, so after a clock correction theirs can come
+   second; the filter knows them by the server time, which they never write.
 
 9. **The leader lock belongs to one run of an instance** (`lock.runId`), not
    to the instance. The first election round after a start takes the number of

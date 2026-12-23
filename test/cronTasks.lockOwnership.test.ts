@@ -64,7 +64,11 @@ describe('cronTasks - lock ownership', () => {
     const getDocument = async () => (await collection.findOne({ _id: TASK_ID }))!;
 
     async function expireLock() {
-        const { matchedCount } = await collection.updateOne({ _id: TASK_ID, lockedTill: { $ne: null } }, { $set: { lockedTill: new Date('2000-01-01') } });
+        const past = new Date('2000-01-01');
+        const { matchedCount } = await collection.updateOne(
+            { _id: TASK_ID, lockedTill: { $ne: null } },
+            { $set: { lockedTill: past, lockedTillByServer: { value: past, serverTime: past } } },
+        );
         assert.strictEqual(matchedCount, 1);
     }
 
@@ -211,6 +215,24 @@ describe('cronTasks - lock ownership', () => {
         assert.strictEqual(await countRefusedUpdates(), 2, 'one renewal and the end of the run');
         assert.deepStrictEqual(lostLocks, [TASK_ID]);
         assert(firstInfoCodes.includes(CODE_CRON_TASK_FINISHED));
+    });
+
+    it('a run that started with a clock ahead leaves the lock of an older version alone', async () => {
+        const run = createGate();
+        await first.mongodash.cronTask(TASK_ID, distantFuture, run.pass);
+        const clock = shiftClientClock(sandbox, TEN_MINUTES_MS);
+        const result = first.mongodash.runCronTask(TASK_ID);
+        await run.reached;
+        clock.restore();
+        const { startedAt } = (await getDocument()).runLog[0];
+        const lockedByOldVersion = await takeOverByOldVersion();
+        assert.deepStrictEqual(lockedByOldVersion.runLog[0].startedAt, startedAt, 'the older version put its entry second');
+
+        run.open();
+        await result;
+
+        assert.deepStrictEqual(await getDocument(), lockedByOldVersion);
+        assert.deepStrictEqual(lostLocks, [TASK_ID]);
     });
 
     it('a cancelled run does not release the lock of the instance that took over', async () => {
