@@ -5,6 +5,7 @@ import {
     ChangeStreamInsertDocument,
     ChangeStreamReplaceDocument,
     ChangeStreamUpdateDocument,
+    Db,
     Document,
     MongoError,
     ResumeToken,
@@ -32,7 +33,7 @@ import {
     REACTIVE_TASK_META_DOC_ID,
     ReactiveTaskInternal,
 } from './ReactiveTaskTypes';
-import { RepeatedFailures } from './RepeatedFailures';
+import { getCause, RepeatedFailures } from './RepeatedFailures';
 import { waitForInFlight } from './waitForInFlight';
 import stringify = require('fast-json-stable-stringify');
 
@@ -57,7 +58,12 @@ export interface PlannerCallbacks {
 
 /** The server cannot continue from the saved resume token: ChangeStreamFatalError (token not found) and ChangeStreamHistoryLost. */
 const RESUME_POINT_LOST_CODES: unknown[] = [280, 286];
-const HISTORY_LOST = 'history lost';
+const POSITION_LOST = 'position lost';
+
+/** Timeouts, interruptions and changes of the replica set. They say nothing about the position. */
+const TEMPORARY_ERROR_CODES: unknown[] = [
+    6, 7, 24, 43, 50, 63, 89, 91, 112, 133, 136, 150, 189, 202, 234, 237, 262, 317, 365, 9001, 10107, 11600, 11601, 11602, 13388, 13435, 13436,
+];
 
 /** The driver resumes an interrupted stream at once and without a limit. After this many tries the planner restarts, which is paced. */
 const MAX_CLOSES_IN_A_ROW = 10;
@@ -74,8 +80,10 @@ interface StreamProgress {
     lastToken: ResumeToken | null;
     /** Some events were not planned. Only a new stream replays them, so the saved token must not move past them. */
     flushFailed: boolean;
-    /** The stream was opened from a saved position or has worked, so there is a position that can be lost. */
-    hasPosition: boolean;
+    /** The saved position from which the stream was opened. */
+    savedPosition: Document | null;
+    /** The stream has delivered something, or the server has answered to a read. */
+    hasWorked: boolean;
 }
 
 /**
@@ -94,8 +102,9 @@ export class ReactiveTaskPlanner {
     private batchFlushTimer: NodeJS.Timeout | null = null;
     private batchFirstEventTime: number | null = null;
     private isFlushing = false;
-    private streamProgress: StreamProgress = { lastToken: null, flushFailed: false, hasPosition: false };
+    private streamProgress: StreamProgress = { lastToken: null, flushFailed: false, savedPosition: null, hasWorked: false };
     private streamFailuresInARow = 0;
+    private lastFailureCause: string | null = null;
     private streamFailures = new RepeatedFailures();
     private isScanMissing = false;
     private metaDocId = REACTIVE_TASK_META_DOC_ID;
@@ -272,18 +281,7 @@ export class ReactiveTaskPlanner {
                 debug(`[Scheduler ${this.instanceId}] Change Stream Pipeline: `, JSON.stringify(pipeline, null, 2));
             }
 
-            // Determine which database to watch
-            // We assume all monitored collections are in the same database for now.
-            const tasks = this.registry.getAllTasks();
-            let dbToWatch = getMongoClient().db(); // Default
-            if (tasks.length > 0) {
-                // Log all tasks and their source collections for debugging
-                debug(`[ReactiveTaskPlanner] Registered tasks: ${tasks.map((t) => t.task + '(' + t.sourceCollection.collectionName + ')').join(', ')}`);
-
-                const dbName = tasks[0].sourceCollection.dbName;
-                dbToWatch = getMongoClient().db(dbName);
-            }
-
+            const dbToWatch = this.getWatchedDatabase();
             debug(`[ReactiveTaskPlanner] Watching database: ${dbToWatch.databaseName}`);
 
             // stop() does not wait for a slow start, and by now the client may be closed.
@@ -291,7 +289,7 @@ export class ReactiveTaskPlanner {
 
             const stream = dbToWatch.watch(pipeline, { ...position.options, fullDocument: 'updateLookup' });
             this.changeStream = stream;
-            this.streamProgress = { lastToken: null, flushFailed: false, hasPosition: position.isSaved };
+            this.streamProgress = { lastToken: null, flushFailed: false, savedPosition: position.isSaved ? position.options : null, hasWorked: false };
             this.readChangeStream(stream).catch((error) => this.onError(error as Error));
         } catch (error) {
             this.onInfo({
@@ -317,8 +315,9 @@ export class ReactiveTaskPlanner {
         let repliesSinceClose = 0;
         const onWorking = () => {
             closesInARow = 0;
-            this.streamProgress.hasPosition = true;
+            this.streamProgress.hasWorked = true;
             this.streamFailuresInARow = 0;
+            this.lastFailureCause = null;
             this.streamFailures.reset();
         };
         // The driver closes the cursor also when it is about to resume the stream; only next() tells if that worked.
@@ -377,6 +376,7 @@ export class ReactiveTaskPlanner {
     /** A single failure usually ends with the restart, so only a repeated one is an error. */
     private reportRepeatedFailure(error: Error & { code?: unknown }): void {
         this.streamFailuresInARow += 1;
+        this.lastFailureCause = getCause(error);
         if (this.streamFailuresInARow === 1 || !this.streamFailures.shouldReport(error)) return;
         this.onError(
             Object.assign(
@@ -414,6 +414,12 @@ export class ReactiveTaskPlanner {
             });
         }
         await this.flushTaskBatch();
+    }
+
+    /** We assume all monitored collections are in the same database for now. */
+    private getWatchedDatabase(): Db {
+        const [task] = this.registry.getAllTasks();
+        return getMongoClient().db(task?.sourceCollection.dbName);
     }
 
     private getChangeStreamPipeline(): Document[] {
@@ -709,9 +715,38 @@ export class ReactiveTaskPlanner {
         throw new Error(`${context}: ${failures.length} of ${results.length} operation(s) failed. Errors: ${failures.join('; ')}`);
     }
 
+    private async isPositionLost(error: MongoError): Promise<boolean> {
+        const { savedPosition, hasWorked } = this.streamProgress;
+        if (RESUME_POINT_LOST_CODES.includes(error.code)) return hasWorked || savedPosition !== null;
+
+        // Any other error counts only when it comes back.
+        if (hasWorked || !savedPosition || this.lastFailureCause !== getCause(error)) return false;
+        // The server ends a stream without an error when the database was dropped. No later change can be read from there.
+        if (/changestream is closed/i.test(error.message)) return true;
+        if (typeof error.code !== 'number' || TEMPORARY_ERROR_CODES.includes(error.code)) return false;
+        // Without the filters of the tasks, and compared to a stream without a position: neither a wrong filter nor a missing privilege may cost the position.
+        const isRefused = async () => (await this.getOpeningError(savedPosition))?.code === error.code;
+        return (await isRefused()) && (await this.getOpeningError({})) === null && (await isRefused());
+    }
+
+    private async getOpeningError(position: Document): Promise<MongoError | null> {
+        const stream = this.getWatchedDatabase().watch([], { ...position, maxAwaitTimeMS: 1 });
+        try {
+            await stream.tryNext();
+            return null;
+        } catch (error) {
+            return error as MongoError;
+        } finally {
+            await stream.close().catch(() => undefined);
+        }
+    }
+
     private async handleStreamError(error: MongoError): Promise<void> {
         const run = this.currentRun;
-        if (!RESUME_POINT_LOST_CODES.includes(error.code) || !this.streamProgress.hasPosition) {
+        const isPositionLost = await this.isPositionLost(error);
+        if (run.stopped) return;
+
+        if (!isPositionLost) {
             this.reportStreamFailure(error);
             // The restart stops a running scan, which does not need the stream: when it never opens, the scan is all that works.
             await waitForInFlight(this.backgroundWork);
@@ -721,8 +756,10 @@ export class ReactiveTaskPlanner {
             return;
         }
 
-        if (this.streamFailures.shouldReport({ message: HISTORY_LOST })) {
-            this.onError(new Error(`Critical error: Oplog history lost (ChangeStreamHistoryLost). Resetting Resume Token. Original error: ${error.message}`));
+        const isHistoryLost = RESUME_POINT_LOST_CODES.includes(error.code);
+        if (this.streamFailures.shouldReport({ message: POSITION_LOST })) {
+            const reason = isHistoryLost ? 'Oplog history lost (ChangeStreamHistoryLost)' : 'The change stream cannot continue from the saved position';
+            this.onError(new Error(`Critical error: ${reason}. Resetting Resume Token. Original error: ${error.message}`));
         }
 
         // Before the reset: the last flush saves a token, and a running scan saves its checkpoint.
@@ -736,7 +773,7 @@ export class ReactiveTaskPlanner {
                     { $unset: { 'streamState.resumeToken': '', 'streamState.startOperationTime': '' } },
                 );
                 this.onInfo({
-                    message: `Oplog lost, triggering reconciliation...`,
+                    message: `${isHistoryLost ? 'Oplog' : 'Position in the change stream'} lost, triggering reconciliation...`,
                     code: CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED,
                 });
 

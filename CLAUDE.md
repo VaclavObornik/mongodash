@@ -175,6 +175,10 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    time wins: older versions do not know it and saved their token without
    reading from it. Without any position, the reconciliation marks and
    checkpoints are cleared, so everything is scanned again.
+   A saved position is dropped only when the server refuses it: codes 280 and
+   286, or the same error twice in a row that probes without any filter pin
+   on the position (`isPositionLost`). A wrong filter, a missing privilege or
+   a temporary error must never cost the position.
 
 ## Public API surface
 

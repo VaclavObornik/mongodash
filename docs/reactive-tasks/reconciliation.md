@@ -9,7 +9,7 @@ It is a "full scan" process that ensures the state of your tasks matches the act
 ## When does it run?
 
 1.  **On Startup (Partial)**: When `startReactiveTasks()` is called, the leader performs a reconciliation only for tasks that have **never been reconciled before**. This ensures that newly added tasks catch up with existing data.
-2.  **On History Loss**: If the MongoDB Change Stream buffer (Oplog) no longer contains the last processed change (error codes 280 and 286), the system reports it through `onError` and runs a full reconciliation, so consistency is restored. This also happens when a database is copied to another cluster together with its `_mongodash_globals` collection.
+2.  **On History Loss**: If the MongoDB Change Stream buffer (Oplog) no longer contains the last processed change (error codes 280 and 286), the system reports it through `onError` and runs a full reconciliation, so consistency is restored. This also happens when a database is copied to another cluster together with its `_mongodash_globals` collection, or when the server refuses the stored position for another reason.
 3.  **On an Unknown Position**: The leader stores where it reads the Change Stream. If a finished reconciliation exists but no position (for example, an older version crashed right after its first start), the system runs a full reconciliation.
 4.  **On Trigger Evolution**: The system detects any change to your `filter` or `watchProjection` (via JSON comparison). By default, this triggers a reconciliation scan to backfill tasks for existing, newly matching documents. This is controlled by the **[Evolution Strategy](./configuration.md#evolution-configuration)** (default: `true`).
 
