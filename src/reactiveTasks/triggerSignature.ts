@@ -17,16 +17,19 @@ const toBsonOptions = (flags: string) =>
         .join('')
         .replace('g', 's');
 
+/** MongoDB compares objects with the order of their fields. Only the fields that a watchProjection lists have none. */
+type KeyOrder = 'kept' | 'free' | 'free outside of expressions';
+
 /** The text of a value must be the same before it is stored and after it is read back, with every driver version. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function toText(value: any): string {
+function toText(value: any, order: KeyOrder = 'kept'): string {
     if (value === undefined || value === null) return 'null';
-    if (typeof value.toBSON === 'function') return toText(value.toBSON());
+    if (typeof value.toBSON === 'function') return toText(value.toBSON(), order);
     if (typeof value === 'string') return JSON.stringify(value);
     if (typeof value === 'function') return `code(${JSON.stringify(String(value))},{})`;
     if (typeof value !== 'object') return String(value);
 
-    if (Array.isArray(value)) return `[${Array.from(value, toText).join()}]`;
+    if (Array.isArray(value)) return `[${Array.from(value, (item) => toText(item, order === 'free' ? 'free' : 'kept')).join()}]`;
     if (types.isDate(value)) return `date(${value.getTime() || 0})`;
     if (types.isRegExp(value)) return toRegExpText(value.source, toBsonOptions(value.flags));
     if (types.isUint8Array(value)) return toBinaryText(value, 0);
@@ -34,10 +37,11 @@ function toText(value: any): string {
     const type = String(value._bsontype ?? '').toLowerCase();
     switch (type) {
         case '':
-            return toObjectText(value);
+            // Without its order, because the driver reads such an object back as a DBRef.
+            return toObjectText(value, isReadAsReference(value) ? 'free' : order);
         case 'dbref':
             // The driver reads every stored object with $ref and $id back as a DBRef.
-            return toObjectText(value.toJSON());
+            return toObjectText(value.toJSON(), 'free');
         case 'int32':
         case 'double':
         case 'long':
@@ -63,17 +67,22 @@ const toRegExpText = (source: string, options: string) => `regexp(${JSON.stringi
 
 const toBinaryText = (bytes: Uint8Array, subType: number) => `binary(${subType},${Buffer.from(bytes).toString('base64')})`;
 
-function toObjectText(value: Document): string {
-    const entries: [string, unknown][] = types.isMap(value) ? Array.from(value as Map<string, unknown>) : Object.entries(value);
-    const fields = entries.filter(([, fieldValue]) => fieldValue !== undefined).map(([key, fieldValue]) => `${JSON.stringify(key)}:${toText(fieldValue)}`);
-    return `{${fields.sort().join()}}`;
+const isReadAsReference = ({ $ref, $id }: Document) => typeof $ref === 'string' && $id !== undefined && $id !== null;
+
+function toObjectText(value: Document, order: KeyOrder): string {
+    const orderInside = (key: string) => (order === 'free outside of expressions' && key.startsWith('$') ? 'kept' : order);
+    // An object puts keys such as '1' first, and a stored Map is read back as an object.
+    const fields = Object.entries(types.isMap(value) ? Object.fromEntries(value as Map<string, unknown>) : value)
+        .filter(([, fieldValue]) => fieldValue !== undefined)
+        .map(([key, fieldValue]) => `${JSON.stringify(key)}:${toText(fieldValue, orderInside(key))}`);
+    return `{${(order === 'kept' ? fields : fields.sort()).join()}}`;
 }
 
 /** Two instances have the same signature when they plan and check the documents of a task in the same way. */
 export function createTriggerSignature({ filter, watchProjection }: TriggerConfig): string {
     let text: string;
     try {
-        text = toText([filter || {}, watchProjection || {}]);
+        text = `[${toText(filter || {})},${toText(watchProjection || {}, 'free outside of expressions')}]`;
     } catch {
         // MongoDB cannot store such a value either, but the registration of the task is not the place to report it.
         text = 'unreadable';
