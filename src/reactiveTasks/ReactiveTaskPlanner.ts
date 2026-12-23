@@ -668,7 +668,7 @@ export class ReactiveTaskPlanner {
             this.batchFlushTimer = null;
         }
 
-        if (this.taskBatch.size === 0) {
+        if (this.taskBatch.size === 0 || this.isAbandoned) {
             return;
         }
 
@@ -687,6 +687,7 @@ export class ReactiveTaskPlanner {
 
             await this.processDeletions(deletedIdsByTask);
             this.flushReplies.noteReply();
+            if (this.isAbandoned) return;
             await this.executeUpsertOperations(idsByCollection);
             this.flushReplies.noteReply();
 
@@ -765,7 +766,7 @@ export class ReactiveTaskPlanner {
                         taskDef.sourceCollection.collectionName,
                         taskDef.filter || {},
                         taskDef.cleanupPolicyParsed,
-                        () => false, // shouldStop: immediate execution, no need to stop
+                        () => this.isAbandoned,
                         Array.from(ids),
                     );
                 }
