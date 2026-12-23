@@ -46,8 +46,6 @@ export function findFalliblePart(condition: unknown): string | undefined {
     }
     const fallible = operators.find(([operator, value]) => {
         switch (operator) {
-            case '$exists':
-                return false;
             case '$in':
             case '$nin':
                 return !Array.isArray(value) || canFail(value);
