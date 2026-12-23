@@ -1,3 +1,16 @@
+## [2.11.0](https://github.com/VaclavObornik/mongodash/compare/v2.10.12...v2.11.0) (2026-12-23)
+
+Dashboard: details of a task ([#536](https://github.com/VaclavObornik/mongodash/pull/536)).
+Only the bundled page changed; the API is the same.
+
+- **The dashboard shows the details of a task.** Click a row, or press Enter
+  on its id, to see its times, the number of attempts, the full last error and
+  the last runs. The open task is in the URL, so a link opens it. A cron task
+  shows its last run with the full error.
+- The tables fit in a window of 1024 px without sideways scrolling. Long ids
+  and errors are shortened in the row, with the full text in the details.
+- In a window narrower than 768 px, a button shows and hides the sidebar.
+
 ## [2.10.12](https://github.com/VaclavObornik/mongodash/compare/v2.10.11...v2.10.12) (2026-12-23)
 
 Dashboard fixes ([#535](https://github.com/VaclavObornik/mongodash/pull/535)).
