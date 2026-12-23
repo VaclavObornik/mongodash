@@ -6,7 +6,6 @@ import { onInfo } from '../OnInfo';
 import { compileWatchProjection } from './compileWatchProjection';
 import { getErrorText } from './getErrorText';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
-import { ReactiveTaskRepository } from './ReactiveTaskRepository';
 import {
     CODE_REACTIVE_TASK_DEFER_IGNORED,
     CODE_REACTIVE_TASK_FAILED,
@@ -154,47 +153,55 @@ export class ReactiveTaskWorker {
      * does not match here is left to an instance with that filter. It is finished without a run only when this instance has it.
      */
     private async runOrYield(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<void> {
-        const { repository } = taskDef;
-        const run = () => this.runTask(taskRecord, taskDef, () => this.processTask(taskRecord, taskDef));
-        if (!taskRecord.triggerSignature || taskRecord.triggerSignature === taskDef.triggerSignature) {
-            await run();
-            return;
-        }
+        const hasOwnConfig = !taskRecord.triggerSignature || taskRecord.triggerSignature === taskDef.triggerSignature;
+        const isForAnotherInstance =
+            !hasOwnConfig && !(await this.hasConfigOfLeader(taskDef)) && !this.isRefusingTasks && (await this.matchesOnlyElsewhere(taskRecord, taskDef));
 
-        if (await this.hasConfigOfLeader(taskDef)) {
+        if (!isForAnotherInstance) {
             await this.runTask(taskRecord, taskDef, async () => {
-                await this.processTask(taskRecord, taskDef);
-                if (!(await this.hasConfigOfLeader(taskDef))) {
-                    // The reconciliation of the new leader may have passed the record before it was finished.
-                    await repository.updateTasks(
-                        { _id: taskRecord._id, startedAt: taskRecord.startedAt, status: 'completed', lastObservedValues: null },
-                        { $set: { status: 'pending', attempts: 0, nextRunAt: new Date(), lastObservedValues: taskRecord.lastObservedValues } },
-                    );
-                }
+                const run = { wasSkipped: false };
+                await this.processTask(taskRecord, taskDef, run);
+                if (run.wasSkipped) await this.takeBackSkip(taskRecord, taskDef);
             });
-            return;
-        }
-
-        if (this.isRefusingTasks || !(await this.matchesOnlyElsewhere(taskRecord, taskDef))) {
-            await run();
             return;
         }
 
         const yieldedForMs = taskRecord.yieldedSince ? Date.now() - taskRecord.yieldedSince.getTime() : 0;
         if (yieldedForMs >= MAX_YIELD_MS) {
             this.reportAbandonedConfig(taskRecord.task);
-            await run();
+            await this.runTask(taskRecord, taskDef, () => this.processTask(taskRecord, taskDef));
             return;
         }
 
         this.skipsYieldedUntil = Date.now() + SKIP_YIELDED_MS;
-        if (await repository.yieldTask(taskRecord)) {
+        if (await taskDef.repository.yieldTask(taskRecord)) {
             onInfo({
                 message: `Reactive task '${taskRecord.task}' left to an instance with the filter and watchProjection of the leader.`,
                 taskId: taskRecord._id.toString(),
                 code: CODE_REACTIVE_TASK_YIELDED,
             });
         }
+    }
+
+    /**
+     * A leader with another config may have planned the record during the run. It saw a task that was still open, so it will
+     * not plan the skipped one again. When it has not come to the record yet, the signature is still the one of this instance.
+     */
+    private async takeBackSkip(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<void> {
+        if (await this.hasConfigOfLeader(taskDef)) return;
+        // Every instance skips the task of a deleted document, so it would come back without end.
+        if (!(await taskDef.sourceCollection.findOne({ _id: taskRecord.sourceDocId }, { projection: { _id: 1 } }))) return;
+
+        await taskDef.repository.updateTasks(
+            {
+                _id: taskRecord._id,
+                startedAt: taskRecord.startedAt,
+                status: 'completed',
+                lastObservedValues: null,
+                triggerSignature: { $nin: [taskDef.triggerSignature, null] },
+            } as Filter<ReactiveTaskRecord<Document>>,
+            { $set: { status: 'pending', attempts: 0, nextRunAt: new Date(), lastObservedValues: taskRecord.lastObservedValues } },
+        );
     }
 
     private async matchesOnlyElsewhere(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<boolean> {
@@ -251,14 +258,17 @@ export class ReactiveTaskWorker {
         return (await tasksCollection.findOne({ _id, startedAt, status }, { session })) !== null;
     }
 
-    private async processTask(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<void> {
+    private async processTask(
+        taskRecord: ReactiveTaskRecord<Document>,
+        taskDef: ReactiveTaskInternal<Document>,
+        run = { wasSkipped: false },
+    ): Promise<void> {
         const tasksCollection = taskDef.tasksCollection;
 
         let deferredTo: Date | undefined;
         let throttledUntil: Date | undefined;
 
         let isManuallyFinalized = false;
-        let wasSkipped = false;
         let lockLost = false;
         /** Duration of a transactional markCompleted() whose success sample is not recorded yet. */
         let pendingSuccessSample: number | null = null;
@@ -302,7 +312,7 @@ export class ReactiveTaskWorker {
                 taskDef.debounceMs,
                 { durationMs: duration },
                 taskDef.executionHistoryLimit,
-                { session, wasSkipped },
+                { session, wasSkipped: run.wasSkipped },
             );
 
             if (!finalized && !lockLost) {
@@ -328,7 +338,7 @@ export class ReactiveTaskWorker {
                 const query = conditions.length > 0 ? { $and: [{ _id: taskRecord.sourceDocId }, ...conditions] } : { _id: taskRecord.sourceDocId };
                 const sourceDoc = await taskDef.sourceCollection.findOne(query, options);
 
-                wasSkipped = !sourceDoc;
+                run.wasSkipped = !sourceDoc;
                 if (!sourceDoc) {
                     throw new TaskConditionFailedError();
                 }
