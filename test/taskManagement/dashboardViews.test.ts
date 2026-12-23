@@ -425,8 +425,8 @@ interface SentRequest {
             await open(`${url}?page=1`);
             requests = [];
             for (const text of ['a', 'ab', 'abc']) type('Search ID...', text);
-            await runTimers();
             expect(timers.size).toBe(1);
+            await runTimers();
             expect(requests.map(({ query }) => query.sourceDocId ?? query.filter)).toEqual(['abc']);
         });
 
@@ -576,6 +576,32 @@ interface SentRequest {
                 send('click', 'dialog');
             });
             expect(all('dialog')).toHaveLength(staysOpen ? 1 : 0);
+        });
+
+        it('does not open when the user leaves while the tasks are counted, and works again after the return', async () => {
+            await open('/reactive?task=ship');
+            const working = answer;
+            let respond!: () => void;
+            answer = (request) => (request.query.limit === '1' ? new Promise((resolve) => (respond = () => resolve(working(request)))) : working(request));
+            button('Retry Matching').click();
+            await waitUntil(() => Boolean(respond), { pollIntervalMs: 5 });
+            void dashboard.router.push('/cron');
+            await waitUntil(() => cron(), { pollIntervalMs: 5 });
+            await act(() => respond());
+            await goTo('/reactive?task=ship');
+            expect(dialog()).toBeUndefined();
+
+            answer = working;
+            await click('Retry Matching');
+            expect(dialog().open).toBe(true);
+        });
+
+        it('is gone when the user leaves with it open', async () => {
+            await open('/reactive');
+            await click('Retry All');
+            await goTo('/cron');
+            await goTo('/reactive');
+            expect(dialog()).toBeUndefined();
         });
 
         it('does not open when the tasks cannot be counted, and says why', async () => {

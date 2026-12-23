@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, computed } from 'vue'
+import { ref, reactive, computed, onDeactivated } from 'vue'
 import { api } from '../api'
 import { refreshState, refreshAll, formatDateTime } from '../store'
 import { queryText, useList } from '../useList'
@@ -121,15 +121,24 @@ function copyToClipboard(text: string, event: Event) {
 
 const retryConfirmation = ref<{ filter: typeof activeFilter.value; retryAll: boolean; total: number } | null>(null)
 
+let lastCount = 0
+
+// keep-alive would show the question again after the return
+onDeactivated(() => {
+  lastCount++
+  retryConfirmation.value = null
+})
+
 async function openRetryModal() {
+  const count = ++lastCount
   const filter = activeFilter.value
   const retryAll = !hasActiveFilters.value
   try {
     // Not `total`: the table may still show the previous filter
     const matching = await api.reactive.list({ ...filter, limit: 1 })
-    retryConfirmation.value = { filter, retryAll, total: matching.total }
+    if (count === lastCount) retryConfirmation.value = { filter, retryAll, total: matching.total }
   } catch (err) {
-    showError('Failed to count the tasks', err)
+    if (count === lastCount) showError('Failed to count the tasks', err)
   }
 }
 
