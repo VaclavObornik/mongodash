@@ -23,12 +23,16 @@ export function serverFieldOf(field: string): string {
     return `${field}ByServer`;
 }
 
+/** Aggregation expression, true when an older version, which writes only the plain field, wrote the lock last. */
+export function isWrittenByOldVersion(field: string): Document {
+    return { $ne: [`$${serverFieldOf(field)}.value`, `$${field}`] };
+}
+
 /** Aggregation expression, true also when the field is null or missing. */
 export function isLockExpired(field: string): Document {
-    const serverField = serverFieldOf(field);
     // The time of the request, not of its execution: after a stall of the database, a waiting request must not take a
-    // lock before the holder can renew it. The values differ when an older version has taken the lock since.
+    // lock before the holder can renew it.
     const isExpiredForClient = { $lt: [`$${field}`, new Date()] };
-    const isExpiredForServer = { $or: [{ $ne: [`$${serverField}.value`, `$${field}`] }, { $lt: [`$${serverField}.serverTime`, '$$NOW'] }] };
+    const isExpiredForServer = { $or: [isWrittenByOldVersion(field), { $lt: [`$${serverFieldOf(field)}.serverTime`, '$$NOW'] }] };
     return { $and: [isExpiredForClient, isExpiredForServer] };
 }

@@ -6,7 +6,7 @@ import { ConcurrentRunner, PollContext } from './ConcurrentRunner';
 import { createContinuousLock } from './createContinuousLock';
 import { getCollection } from './getCollection';
 import { initPromise } from './initPromise';
-import { isLockExpired, lockExpirationFields, serverFieldOf } from './lockExpiration';
+import { isLockExpired, isWrittenByOldVersion, lockExpirationFields, serverFieldOf } from './lockExpiration';
 import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult } from './mongoCompatibility';
 import { reportNestedCall, runCronHandler } from './nestedCronCalls';
 import { onError } from './OnError';
@@ -278,9 +278,12 @@ function getUnlockedFilter() {
     return { $expr: isLockExpired('lockedTill') };
 }
 
-/** Every run puts its log entry first, so this matches only until another run takes the task over. */
+/**
+ * Matches only until another run takes the task over: every run puts its log entry first. Older versions sort the
+ * entries by their time instead, so with a wrong clock their entry can come second.
+ */
 function getOwnRunFilter({ task, startedAt }: LockedRun) {
-    return { _id: task.taskId, 'runLog.0.startedAt': startedAt };
+    return { _id: task.taskId, 'runLog.0.startedAt': startedAt, $expr: { $not: [isWrittenByOldVersion('lockedTill')] } };
 }
 
 function getTasksToProcessFilter() {
