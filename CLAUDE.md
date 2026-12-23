@@ -180,6 +180,12 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    on the position (`isPositionLost`). A wrong filter, a missing privilege or
    a temporary error must never cost the position.
 
+15. **`stop()` waits without a limit only for running handlers.** Every
+   database call in the stop path is bounded by `waitForInFlight`. A poll
+   can therefore answer after the stop: the worker gives the claimed task
+   back (`refuseNewTasks`), and a late `ConcurrentRunner` worker belongs to
+   its own run, so it cannot join the next one.
+
 ## Public API surface
 
 Keep this list in sync when adding/removing exports:

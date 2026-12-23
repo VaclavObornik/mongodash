@@ -162,6 +162,17 @@ describe('Reactive Tasks - failures of the change stream', () => {
             await waitUntil(() => handled.has('existing'), { timeoutMs: 15000, message: 'the existing document was handled' });
             await waitUntil(() => errors.length > 0, { timeoutMs: 15000, message: 'the failure was reported' });
             expect(errorMessages()).toEqual([expect.stringContaining('not authorized')]);
+            expect(countMessage('Change Stream error.')).toBeGreaterThanOrEqual(1);
+        });
+
+        it('reports a stream that cannot even be created', async () => {
+            dbPrototype().watch.restore();
+            sandbox.stub(dbPrototype(), 'watch').throws(new Error('cannot create'));
+
+            await instance.mongodash.startReactiveTasks();
+
+            await waitUntil(() => errors.length > 0, { timeoutMs: 15000, message: 'the failure was reported' });
+            expect(errorMessages()).toEqual([expect.stringMatching(/keeps failing.*cannot create/)]);
         });
 
         it('does not wait long for a running scan before it restarts', async () => {
@@ -188,6 +199,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
             });
             expect(streams.length).toBeGreaterThan(1);
             expect(countMessage('Change Stream error.')).toBeLessThanOrEqual(streams.length);
+            expect(proxy.cuts).toBeLessThanOrEqual(12 * streams.length);
 
             proxy.cutEvery(null);
             await expectHandles('after');
@@ -340,6 +352,22 @@ describe('Reactive Tasks - failures of the change stream', () => {
             expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('Oplog history lost')]);
         });
 
+        it('does not reset the position after a stop', async () => {
+            await startAndHandleOne();
+            await waitUntil(readSavedToken, { message: 'a token was saved' });
+            const gate = createGate();
+            planner().runInBackground(planner().currentRun, gate.pass);
+            const recovering = planner().handleStreamError(Object.assign(new Error('history lost'), { code: 286 }));
+            await gate.reached;
+
+            await instance.mongodash.stopReactiveTasks();
+            gate.open();
+            await recovering;
+
+            expect(await readSavedToken()).toBeTruthy();
+            expect(streams).toHaveLength(1);
+        });
+
         it('does not start again from a token saved by the last flush', async () => {
             await startAndHandleOne();
             scheduler.updateInternalOptions({ ...FAST, minBatchIntervalMs: 10_000, batchIntervalMs: 10_000 });
@@ -431,5 +459,41 @@ describe('Reactive Tasks - failures of the change stream', () => {
         expect(savedWhileUnplanned.filter((token) => token >= unplannedToken)).toEqual([]);
         await expectHandles('after');
         expect(streams).toHaveLength(2);
+        await waitUntil(async () => (await readSavedToken())._data > unplannedToken, { message: 'the new stream saves its position' });
+    });
+
+    it('drops a change that a replaced stream delivers late', async () => {
+        await startAndHandleOne();
+        const gate = createGate();
+        wrapNext = async (next) => {
+            const change = await next();
+            await gate.pass();
+            return change;
+        };
+        await expectHandles('read before');
+        await source.insertOne({ _id: 'late' });
+        await gate.reached;
+
+        wrapNext = () => new Promise(() => undefined);
+        scheduler.leaderElector.forceLoseLeader();
+        await waitUntil(() => streams.length === 2, { message: 'a new stream was opened' });
+        gate.open();
+        for (let i = 0; i < 5; i++) await source.findOne({});
+
+        expect(planner().streamProgress.lastToken).toBeNull();
+    });
+
+    it('does not save the position in a heartbeat after a failed flush', async () => {
+        await startAndHandleOne();
+        sandbox.stub(scheduler.leaderElector, 'forceLoseLeader');
+        sandbox.stub(planner().ops, 'executePlanningPipeline').rejects(new Error('planning failed'));
+        await source.insertOne({ _id: 'unplanned' });
+        await waitUntil(() => errors.length > 0, { message: 'the flush failed' });
+        const { _data: unplannedToken } = planner().streamProgress.lastToken;
+        await waitUntil(() => planner().isEmpty);
+
+        await planner().onHeartbeat();
+
+        expect((await readSavedToken())._data < unplannedToken).toBe(true);
     });
 });
