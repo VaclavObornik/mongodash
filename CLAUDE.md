@@ -105,9 +105,10 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    await there needs the check too. `start()` waits for a stop in progress,
    and concurrent `stop()` calls all wait for the same shutdown. `stop()`
    waits for in-flight database work only for a bounded time
-   (`waitForInFlight`, 2 s): anything that can resume later must check for
-   the stop itself and must not touch the components of a newer run. A
-   failed `start()` stops itself, so that the next `start()` begins again.
+   (`waitForInFlight`, 2 s for all steps together, see `StopLimit`): anything
+   that can resume later must check for the stop itself and must not touch the
+   components of a newer run. A failed `start()` stops itself, so that the next
+   `start()` begins again.
    A stopped `start()` resolves, even if its abandoned work fails later.
    The metrics collector stops after the workers: running handlers still
    record metrics.
@@ -184,10 +185,12 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    temporary error must never cost the position.
 
 15. **`stop()` waits without a limit only for running handlers.** Every
-   database call in the stop path is bounded by `waitForInFlight`. A poll
-   can therefore answer after the stop: the worker gives the claimed task
-   back (`refuseNewTasks`), and a late `ConcurrentRunner` worker belongs to
-   its own run, so it cannot join the next one.
+   database call in the stop path is bounded by `waitForInFlight` with the
+   one `StopLimit` of that stop, which starts again when a handler ends,
+   because its outcome must still be stored. A poll can therefore answer
+   after the stop: the worker gives the claimed task back (`refuseNewTasks`),
+   and a late `ConcurrentRunner` worker belongs to its own run, so it cannot
+   join the next one.
 
 ## Public API surface
 

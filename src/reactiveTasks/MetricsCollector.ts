@@ -8,7 +8,7 @@ import { defaultOnError, OnError } from '../OnError';
 import { LeaderElector } from './LeaderElector';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import { MetaDocument, REACTIVE_TASK_META_DOC_ID, ReactiveTaskSchedulerOptions, ReactiveTaskStatus, RegistryDocument } from './ReactiveTaskTypes';
-import { waitForInFlight } from './waitForInFlight';
+import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 // ============================================================================
 // Constants
@@ -347,7 +347,7 @@ export class MetricsCollector {
     }
 
     /** @param workersDone Running handlers still record metrics, so the last push waits for them. */
-    public async stop(workersDone?: Promise<unknown>): Promise<void> {
+    public async stop(workersDone?: Promise<unknown>, limit?: StopLimit): Promise<void> {
         this.stopRequested = true;
         const wasPushing = this.pushInterval !== undefined;
         clearInterval(this.pushInterval);
@@ -355,7 +355,7 @@ export class MetricsCollector {
 
         await workersDone;
         if (wasPushing) {
-            await waitForInFlight(this.pushLastMetrics());
+            await waitForInFlight(this.pushLastMetrics(), limit);
         }
         this.stopped = true;
 

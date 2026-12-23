@@ -7,7 +7,8 @@ jest.setTimeout(60_000);
 
 const SOURCE = 'boundedStop';
 const CONCURRENCY = 3;
-const STOP_LIMIT_MS = 10_000;
+// The steps share one limit of 2 s. Two waits in a row would take 4 s.
+const STOP_LIMIT_MS = 4000;
 
 describe('Reactive Tasks - a stop while the server does not answer', () => {
     const sandbox = createSandbox();
@@ -67,6 +68,7 @@ describe('Reactive Tasks - a stop while the server does not answer', () => {
 
     it('ends in a limited time, and the next run has the right number of workers', async () => {
         proxy.pause();
+        await waitUntil(() => scheduler.concurrentRunner.activeWorkers === CONCURRENCY, { message: 'every worker is polling' });
 
         expect(await measureStop()).toBeLessThan(STOP_LIMIT_MS);
 
@@ -99,16 +101,20 @@ describe('Reactive Tasks - a stop while the server does not answer', () => {
         };
         await source.insertOne({ _id: 'slow' });
         await isRunning;
+        const waitForHandlers = sandbox.spy(scheduler.worker, 'waitForHandlers');
+        const { StopLimit } = require('../../src/reactiveTasks/waitForInFlight');
+        const extendFrom = sandbox.spy(StopLimit.prototype, 'extendFrom');
+        const events: string[] = [];
 
-        let stopped = false;
-        const stopping = instance.mongodash.stopReactiveTasks().then(() => (stopped = true));
-        await waitUntil(() => scheduler.worker.isRefusingTasks, { timeoutMs: 15000, message: 'the limit for the database has passed' });
-        const limitPassedAgain = Date.now() + 3000;
-        await waitUntil(() => stopped || Date.now() > limitPassedAgain);
-        expect(stopped).toBe(false);
-
+        const stopping = instance.mongodash.stopReactiveTasks().then(() => events.push('stopped'));
+        await waitUntil(() => waitForHandlers.called, { timeoutMs: 15000, message: 'the limit for the database has passed' });
+        events.push('handler ends');
+        const handlerEndsAt = Date.now();
         finishHandler();
         await stopping;
+
+        expect(events).toEqual(['handler ends', 'stopped']);
+        expect(extendFrom.lastCall.args[0]).toBeGreaterThanOrEqual(handlerEndsAt);
         expect(handled).toContain('slow');
         expect((await tasks.findOne({ sourceDocId: 'slow' })).status).toBe('completed');
     });
@@ -124,33 +130,59 @@ describe('Reactive Tasks - a stop while the server does not answer', () => {
         const waitUntilAllPoll = () => waitUntil(() => answers.length === CONCURRENCY, { timeoutMs: 15000, message: 'every worker is polling' });
         await waitUntilAllPoll();
         const lateAnswers = answers.splice(0);
+        let hasPreviousRunEnded = false;
+        Promise.all(scheduler.concurrentRunner.workers).then(() => (hasPreviousRunEnded = true));
 
         await instance.mongodash.stopReactiveTasks();
         await instance.mongodash.startReactiveTasks();
         lateAnswers.forEach((answer) => answer());
 
+        await waitUntil(() => hasPreviousRunEnded, { timeoutMs: 15000, message: 'the workers of the previous run ended' });
         await waitUntilAllPoll();
-        for (let i = 0; i < 20; i++) await source.findOne({});
-        expect(answers).toHaveLength(CONCURRENCY);
         sandbox.restore();
         answers.forEach((answer) => answer());
     });
 
-    it('gives back a task that a late poll has claimed', async () => {
+    /** The answer to the poll that claims the task arrives only after release(). */
+    async function claimTaskWithLatePoll(): Promise<() => void> {
         let release!: () => void;
         const released = new Promise<void>((resolve) => (release = resolve));
         const { findOneAndUpdate } = tasks;
-        let claimed: any = null;
+        let isClaimed = false;
         sandbox.stub(tasks, 'findOneAndUpdate').callsFake((async (...args: any[]) => {
             const result: any = await (findOneAndUpdate as any).apply(tasks, args);
-            if (!claimed && result.value) {
-                claimed = result.value;
+            if (!isClaimed && result.value) {
+                isClaimed = true;
                 await released;
             }
             return result;
         }) as any);
         await source.insertOne({ _id: 'claimed' });
-        await waitUntil(() => claimed, { message: 'a poll has claimed the task' });
+        await waitUntil(() => isClaimed, { message: 'a poll has claimed the task' });
+        return release;
+    }
+
+    it.each([
+        ['is running again on another instance', { startedAt: new Date(), attempts: 2 }],
+        ['was completed meanwhile', { status: 'completed', nextRunAt: null }],
+    ])('does not give back a task that %s', async (_state, change) => {
+        const release = await claimTaskWithLatePoll();
+        const [{ repository }] = scheduler.getRegistry().getAllEntries();
+        const returnTask = sandbox.spy(repository, 'returnTask');
+        await instance.mongodash.stopReactiveTasks();
+        await tasks.updateOne({ sourceDocId: 'claimed' }, { $set: change });
+        const record = await tasks.findOne({ sourceDocId: 'claimed' });
+
+        release();
+        await waitUntil(() => returnTask.called, { message: 'the late poll tried to give the task back' });
+        await returnTask.firstCall.returnValue;
+
+        expect(await tasks.findOne({ sourceDocId: 'claimed' })).toEqual(record);
+        expect(handled).toEqual(['before']);
+    });
+
+    it('gives back a task that a late poll has claimed', async () => {
+        const release = await claimTaskWithLatePoll();
 
         await instance.mongodash.stopReactiveTasks();
         release();

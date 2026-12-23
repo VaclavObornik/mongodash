@@ -295,11 +295,6 @@ export class ReactiveTaskRepository<T extends Document> {
         }
     }
 
-    /**
-     * Defer the task. Returns `false` when the CAS did not match, i.e. this
-     * worker no longer owns the record (its lock was stolen or it already
-     * finished) - the caller should surface that, like the finalize path does.
-     */
     /** Gives back a task that was claimed, but whose handler did not run. */
     public async returnTask({ _id, startedAt }: ReactiveTaskRecord<T>): Promise<void> {
         await this.tasksCollection.updateOne(
@@ -312,6 +307,11 @@ export class ReactiveTaskRepository<T extends Document> {
         );
     }
 
+    /**
+     * Defer the task. Returns `false` when the CAS did not match, i.e. this
+     * worker no longer owns the record (its lock was stolen or it already
+     * finished) - the caller should surface that, like the finalize path does.
+     */
     public async deferTask(taskRecord: ReactiveTaskRecord<T>, delay: number | Date): Promise<boolean> {
         const now = Date.now();
         const nextRunAt = typeof delay === 'number' ? new Date(now + delay) : delay;

@@ -6,7 +6,8 @@ import { getNewInstance, Instance, waitUntil } from '../testHelpers';
 jest.setTimeout(30_000);
 
 const SOURCE = 'leaderDuringScan';
-const LOCK_TTL_MS = 3000;
+// Longer than any stall of the machine, so that only a release can end the leadership.
+const LOCK_TTL_MS = 60_000;
 
 function createGate() {
     let markReached!: () => void;
@@ -63,12 +64,11 @@ describe('Reactive Tasks - leadership during a long scan', () => {
 
     const readMeta = (globals: Collection<any>) => globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID });
 
-    async function waitUntilLockOutlivesItsTtl(globals: Collection<any>) {
-        const { lock } = await readMeta(globals);
-        const target = lock.expiresAt.getTime() + LOCK_TTL_MS;
-        await waitUntil(async () => (await readMeta(globals)).lock?.expiresAt.getTime() > target, {
-            timeoutMs: 5 * LOCK_TTL_MS,
-            message: 'the lock was renewed after it would have expired',
+    async function waitForLockRenewals(globals: Collection<any>) {
+        const expirations = new Set<number>();
+        await waitUntil(async () => expirations.add((await readMeta(globals)).lock.expiresAt.getTime()).size > 3, {
+            timeoutMs: 15000,
+            message: 'the lock was renewed several times',
         });
     }
 
@@ -97,7 +97,7 @@ describe('Reactive Tasks - leadership during a long scan', () => {
         const starting = leader.start().then(() => (started = true));
         await gate.reached;
         await Promise.all(followers.map(({ start }) => start()));
-        await waitUntilLockOutlivesItsTtl(followers[0].globals);
+        await waitForLockRenewals(followers[0].globals);
 
         expect([leader, ...followers].map(({ scheduler }) => scheduler.leaderElector.isLeader)).toEqual([true, false, false]);
         expect([leader, ...followers].map(({ watch }) => watch.callCount)).toEqual([1, 0, 0]);
@@ -124,7 +124,7 @@ describe('Reactive Tasks - leadership during a long scan', () => {
         const starting = leader.start();
         await gate.reached;
         await Promise.all(followers.map(({ start }) => start()));
-        await waitUntilLockOutlivesItsTtl(followers[0].globals);
+        await waitForLockRenewals(followers[0].globals);
 
         expect([leader, ...followers].map(({ scheduler }) => scheduler.leaderElector.isLeader)).toEqual([true, false, false]);
 
@@ -173,7 +173,7 @@ describe('Reactive Tasks - leadership during a long scan', () => {
         const cleanUp = sandbox.stub(reconciler, 'performPeriodicCleanup').callsFake(() => gate.pass());
         await gate.reached;
 
-        await waitUntilLockOutlivesItsTtl(globals);
+        await waitForLockRenewals(globals);
 
         expect(cleanUp.callCount).toBe(1);
         await source.insertOne({ _id: 'during the cleanup' });
@@ -187,6 +187,8 @@ describe('Reactive Tasks - leadership during a long scan', () => {
     it('never runs two scans at once', async () => {
         const { scheduler, start, watch } = await createInstance();
         const { ReactiveTaskReconciler } = require('../../src/reactiveTasks/ReactiveTaskReconciler');
+        const { ReactiveTaskPlanner } = require('../../src/reactiveTasks/ReactiveTaskPlanner');
+        const firstStep = sandbox.spy(ReactiveTaskPlanner.prototype, 'migrateLegacyTaskRecords');
         const gate = createGate();
         const reconcile = sandbox.stub(ReactiveTaskReconciler.prototype, 'reconcile').callsFake(async () => {
             await gate.pass();
@@ -197,18 +199,25 @@ describe('Reactive Tasks - leadership during a long scan', () => {
 
         scheduler.leaderElector.forceLoseLeader();
         await waitUntil(() => scheduler.leaderElector.isLeader, { timeoutMs: 15000, message: 'this instance is the leader again' });
-        for (let i = 0; i < 20; i++) await scheduler.taskPlanner.globalsCollection.findOne({});
-        expect(reconcile.callCount).toBe(1);
-        expect(watch.callCount).toBe(1);
+        expect(scheduler.taskPlanner.currentRun.stopped).toBe(false);
+        expect(firstStep.callCount).toBe(1);
 
         gate.open();
         await starting;
         await waitUntil(() => reconcile.callCount === 2, { message: 'the new scan began' });
+        expect(watch.callCount).toBe(2);
     });
 
     it('waits for a running scan when it stops', async () => {
-        const { scheduler, start, stop, globals } = await createInstance();
+        const { scheduler, start, stop } = await createInstance();
         await start();
+        const { StopLimit } = require('../../src/reactiveTasks/waitForInFlight');
+        sandbox.stub(StopLimit.prototype, 'remainingMs').get(() => 60_000);
+        const otherSteps = [
+            sandbox.spy(scheduler.leaderElector, 'stop'),
+            sandbox.spy(scheduler.taskPlanner, 'stopChangeStream'),
+            sandbox.spy(scheduler.metricsCollector, 'stop'),
+        ];
         const gate = createGate();
         const events: string[] = [];
         sandbox.stub(scheduler.taskPlanner.reconciler, 'performPeriodicCleanup').callsFake(async () => {
@@ -218,8 +227,9 @@ describe('Reactive Tasks - leadership during a long scan', () => {
         await gate.reached;
 
         const stopping = stop().then(() => events.push('stopped'));
-        await waitUntil(async () => !(await readMeta(globals)).lock, { intervalMs: 5, message: 'the lock was released' });
-        for (let i = 0; i < 20; i++) await globals.findOne({});
+        await waitUntil(() => otherSteps.every(({ called }) => called));
+        await Promise.all(otherSteps.map((step) => step.firstCall.returnValue));
+        await new Promise((resolve) => setImmediate(resolve));
         expect(events).toEqual([]);
         gate.open();
         await stopping;

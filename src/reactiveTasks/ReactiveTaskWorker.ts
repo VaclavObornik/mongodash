@@ -49,6 +49,7 @@ export class ReactiveTaskWorker {
     private throttledUntil = new Map<string, Date>();
     private runningHandlers = new Set<Promise<void>>();
     private isRefusingTasks = false;
+    public lastHandlerEndedAt = 0;
 
     constructor(
         private instanceId: string,
@@ -80,6 +81,7 @@ export class ReactiveTaskWorker {
             await running;
         } finally {
             this.runningHandlers.delete(running);
+            this.lastHandlerEndedAt = Date.now();
         }
     }
 

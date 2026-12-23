@@ -23,7 +23,7 @@ import {
     ReactiveTaskSchedulerOptions,
 } from './ReactiveTaskTypes';
 import { ReactiveTaskWorker } from './ReactiveTaskWorker';
-import { waitForInFlight } from './waitForInFlight';
+import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 const debug = _debug('mongodash:reactiveTasks');
 
@@ -434,16 +434,17 @@ export class ReactiveTaskScheduler {
         debug(`[Scheduler ${this.instanceId}] Stopping...`);
         this.registry.getAllEntries().forEach(({ repository }) => repository.stopIndexCreation());
 
+        const limit = new StopLimit();
         const workersDone = Promise.all([
             this.stopPromise, // still pending when this run was started during the previous stop
-            this.stopWorkers(),
+            this.stopWorkers(limit),
         ]);
         await Promise.all([
             workersDone,
-            this.leaderElector?.stop(),
-            this.taskPlanner?.stop(),
-            this.metricsCollector?.stop(workersDone),
-            waitForInFlight(run.launching),
+            this.leaderElector?.stop(limit),
+            this.taskPlanner?.stop(limit),
+            this.metricsCollector?.stop(workersDone, limit),
+            waitForInFlight(run.launching, limit),
         ]);
 
         // Clear outstanding debounce timers AFTER the planner's final flush,
@@ -459,13 +460,15 @@ export class ReactiveTaskScheduler {
     }
 
     /** Waits for the running handlers without a limit, but for the database only for a bounded time. */
-    private async stopWorkers(): Promise<void> {
+    private async stopWorkers(limit: StopLimit): Promise<void> {
         const worker = this.worker;
         const workersEnd = this.concurrentRunner!.stop();
-        await waitForInFlight(workersEnd);
-        worker?.refuseNewTasks();
-        await worker?.waitForHandlers();
-        await waitForInFlight(workersEnd);
+        await waitForInFlight(workersEnd, limit);
+        if (!worker) return;
+        worker.refuseNewTasks();
+        await worker.waitForHandlers();
+        limit.extendFrom(worker.lastHandlerEndedAt);
+        await waitForInFlight(workersEnd, limit);
     }
 
     public async getPrometheusMetrics(): Promise<Registry | null> {
