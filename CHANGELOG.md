@@ -1,3 +1,18 @@
+## [2.11.1](https://github.com/VaclavObornik/mongodash/compare/v2.11.0...v2.11.1) (2026-12-23)
+
+Reactive tasks: start, stop and metrics fixes ([#537](https://github.com/VaclavObornik/mongodash/pull/537)).
+
+- With a slow database, an older save of the metrics could replace newer
+  values, also after a restart. Only one save runs at a time now, and the next
+  one follows at once when a save took longer than the interval.
+- `stopReactiveTasks()` saves the metrics a last time, so tasks handled shortly
+  before or during the stop are counted. A stop can take up to 2 seconds
+  longer when that save is slow.
+- A save of the metrics that hangs is now limited by the database and reported
+  once through `onError`. Before, saves piled up without any error.
+- `startReactiveTasks()` no longer rejects, and no longer creates indexes, when
+  it was stopped while still connecting.
+
 ## [2.11.0](https://github.com/VaclavObornik/mongodash/compare/v2.10.12...v2.11.0) (2026-12-23)
 
 Dashboard: details of a task ([#536](https://github.com/VaclavObornik/mongodash/pull/536)).
