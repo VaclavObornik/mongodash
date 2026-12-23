@@ -49,6 +49,18 @@ describe('LeaderElector', () => {
         return new LeaderElector(globalsCollection, instanceId, { ...defaultOptions, ...options }, { ...defaultCallbacks, ...callbacks }, noop, noop);
     };
 
+    function createGate() {
+        let markReached!: () => void;
+        let open!: () => void;
+        const reached = new Promise<void>((resolve) => (markReached = resolve));
+        const opened = new Promise<void>((resolve) => (open = resolve));
+        const pass = async () => {
+            markReached();
+            await opened;
+        };
+        return { reached, open, pass };
+    }
+
     it('should acquire lock when free', async () => {
         const callbacks = {
             onBecomeLeader: createReusableWaitableStub().stub,
@@ -430,6 +442,30 @@ describe('LeaderElector', () => {
             expect(rounds.callCount).toBe(0);
         });
 
+        it('should wait for a round that is running already, so that there is one series of rounds', async () => {
+            const elector = createElector('inst1', {}, { lockHeartbeatMs: 60_000 });
+            await elector.start();
+            const release = createGate();
+            const acquire = globalsCollection.findOneAndUpdate.bind(globalsCollection) as any;
+            const acquisitions = sandbox.stub(globalsCollection, 'findOneAndUpdate').callsFake((async (...args: unknown[]) => {
+                await release.pass();
+                return acquire(...args);
+            }) as any);
+            (elector as any).currentLoopPromise = (elector as any).runElectionRound();
+            await release.reached;
+
+            const restarted = elector.restart();
+            await new Promise((resolve) => setImmediate(resolve));
+            const roundsAtOnce = acquisitions.callCount;
+            release.open();
+            await restarted;
+            await (elector as any).currentLoopPromise;
+
+            expect(roundsAtOnce).toBe(1);
+            expect(acquisitions.callCount).toBe(2);
+            await elector.stop();
+        });
+
         it('should start the planner once when the round of a heartbeat is running already', async () => {
             const onBecomeLeader = sandbox.stub().resolves();
             const elector = createElector('inst1', { onBecomeLeader }, { lockHeartbeatMs: 50 });
@@ -471,18 +507,6 @@ describe('LeaderElector', () => {
 
     describe('resign', () => {
         const readLock = async () => (await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))?.lock;
-
-        function createGate() {
-            let markReached!: () => void;
-            let open!: () => void;
-            const reached = new Promise<void>((resolve) => (markReached = resolve));
-            const opened = new Promise<void>((resolve) => (open = resolve));
-            const pass = async () => {
-                markReached();
-                await opened;
-            };
-            return { reached, open, pass };
-        }
 
         it('ignores a late answer to a renewal that was sent before', async () => {
             const onBecomeLeader = sandbox.stub().resolves();
@@ -558,6 +582,23 @@ describe('LeaderElector', () => {
             await Promise.all([resigning, round]);
 
             sinon.assert.notCalled(acquire);
+        });
+
+        it('releases the lock only after the planner has stopped', async () => {
+            const loss = createGate();
+            const elector = createElector('inst1', { onLoseLeader: loss.pass }, { lockHeartbeatMs: 60_000 });
+            await elector.start();
+            const updateOne = sandbox.spy(globalsCollection, 'updateOne');
+
+            const resigning = elector.resign();
+            await loss.reached;
+            await new Promise((resolve) => setImmediate(resolve));
+            sinon.assert.notCalled(updateOne);
+            loss.open();
+            await resigning;
+
+            expect(await readLock()).toBeUndefined();
+            await elector.stop();
         });
 
         it('releases the lock also when an election round renewed it while the planner was stopping', async () => {
