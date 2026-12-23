@@ -2,6 +2,7 @@ import { noop } from 'lodash';
 import { Collection, Document, ObjectId } from 'mongodb';
 import * as sinon from 'sinon';
 import { inspect } from 'util';
+import { Script } from 'vm';
 import { getErrorText } from '../../src/reactiveTasks/getErrorText';
 import { ReactiveTaskRetryStrategy } from '../../src/reactiveTasks/ReactiveTaskRetryStrategy';
 import { getNewInstance, waitUntil } from '../testHelpers';
@@ -72,27 +73,58 @@ describe('getErrorText', () => {
     });
 
     it.each([
-        ['a map', () => new Map([['first', error]]), "Map(1) { 'first' => TypeError: boom }"],
-        ['a set', () => new Set([error]), 'Set(1) { TypeError: boom }'],
-    ])('keeps the fields after an error in %s', (_, create, text) => {
+        ['a map', () => new Map([['first', error]]), "Map(1) { 'first' => [TypeError: boom] }"],
+        ['a map key', () => new Map([[error, 1]]), 'Map(1) { [TypeError: boom] => 1 }'],
+        ['a set', () => new Set([error]), 'Set(1) { [TypeError: boom] }'],
+        ['a map in a set', () => new Set([new Map([['first', error]])]), "Set(1) { Map(1) { 'first' => [TypeError: boom] } }"],
+    ])('prints an error in %s without its stack and keeps the fields after it', (_, create, text) => {
         expect(getErrorText({ inner: create(), after: { status: 500 }, last: 'kept' })).toBe(`{ inner: ${text}, after: { status: 500 }, last: 'kept' }`);
     });
 
+    it('shows no file or source line of a syntax error in evaluated code', () => {
+        const compile = () => new Script('let secret = ;', { filename: '/app/private/rules.js' });
+        const syntaxError = (() => {
+            try {
+                return compile();
+            } catch (caught) {
+                return caught as Error;
+            }
+        })();
+
+        const text = getErrorText({ inner: new Map([['key', syntaxError]]), last: 1 });
+
+        expect(text).toBe(`{ inner: Map(1) { 'key' => [SyntaxError: ${(syntaxError as Error).message}] }, last: 1 }`);
+        expect(text).not.toMatch(/rules\.js|secret/);
+    });
+
+    it('replaces an object whose own format shows a stack', () => {
+        class Wrapped {
+            [inspect.custom]() {
+                return error.stack;
+            }
+        }
+
+        expect(getErrorText({ inner: new Wrapped(), last: 1 })).toBe('{ inner: [Wrapped], last: 1 }');
+    });
+
     it.each([
-        ['at run (/app/some dir (old)/a.js:1:2)', ''],
-        ['at async Promise.all (index 0)', ''],
-        ['at Array.map (<anonymous>)', ''],
-        ['at eval (eval at run (/app/a.js:1:2), <anonymous>:3:4)', ''],
-        ['at file:///app/a.mjs:10:20', ''],
-        ['at new Foo [as bar] (node:internal/x:1:2)', ''],
-        ['at something unusual', ' }, last: 1 }'],
-    ])('removes the stack line %j', (line, lost) => {
-        const custom = new TypeError('boom');
-        custom.stack = `TypeError: boom\n    at first (/app/a.js:3:4)\n    ${line}`;
+        ['an array', () => Array.from({ length: 1_000_000 }, (_, i) => i), /^\[ 0, 1, .* 98, \.\.\. 999901 more items \]$/],
+        ['a set', () => new Set(Array.from({ length: 1_000_000 }, (_, i) => i)), /^Set\(100\) \{ 0, 1, .* 99 \}$/],
+        ['nested arrays', () => Array.from({ length: 100 }, () => Array.from({ length: 100 }, () => [error])), /\.\.\./],
+    ])('reads only what it prints of %s', (_, create, text) => {
+        const reason = create();
+        const startedAt = process.hrtime.bigint();
 
-        const text = getErrorText({ inner: new Map([['key', custom]]), last: 1 });
+        expect(getErrorText(reason)).toMatch(text);
 
-        expect(text + lost).toBe("{ inner: Map(1) { 'key' => TypeError: boom }, last: 1 }");
+        expect(Number(process.hrtime.bigint() - startedAt) / 1e6).toBeLessThan(1000);
+    });
+
+    it('prints an object that contains itself', () => {
+        const reason: Record<string, unknown> = { error };
+        reason.self = reason;
+
+        expect(getErrorText(reason)).toBe('<ref *1> { error: [TypeError: boom], self: [Circular *1] }');
     });
 
     it.each([0, 1])('does not cut a character in two (offset %i)', (offset) => {

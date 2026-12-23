@@ -4,8 +4,11 @@ const MAX_LENGTH = 10_000;
 const CUT_MARK = '... (cut)';
 /** One level more than `inspect` prints. */
 const MAX_DEPTH = 3;
-/** One line of a stack. `inspect` continues on the same line after the last one, so the end of the location matters. */
-const STACK_LINE = /\n\s+at (?:.*?(?::\d+:\d+\)?(?:, <anonymous>:\d+:\d+\))?|\((?:<anonymous>|native|index \d+)\))|.*)/g;
+/** `inspect` prints this many items of an array, a Map or a Set. */
+const MAX_ITEMS = 100;
+/** Enough values to fill the text. Without a limit, a huge rejected value would block the process. */
+const MAX_VALUES = 2_000;
+const ONE_LINE = { compact: true, breakLength: Infinity } as const;
 
 /** Text for `lastError`. A handler can reject with any value, and the message of an error can be any value too. */
 export function getErrorText(reason: unknown): string {
@@ -28,33 +31,75 @@ function describe(reason: unknown): string {
     const message = (reason as { message?: unknown } | null | undefined)?.message;
     if (typeof message === 'string') return message || 'Unknown error';
 
-    const text = inspect(replaceErrors(message ?? reason), { compact: true, breakLength: Infinity });
-    // Errors that replaceErrors() does not reach, for example in a Map, still print their stack.
-    return text.replace(STACK_LINE, '');
+    return inspect(withoutStacks(message ?? reason, 0, { copies: new Map(), valuesLeft: MAX_VALUES }), ONE_LINE);
 }
 
-/** `inspect` prints an error with its stack, which shows the file paths of the server. Returns a copy without them. */
-function replaceErrors(value: unknown, depth = 0, copies = new Map<unknown, unknown>()): unknown {
+const printedAs = (text: string) => ({ [inspect.custom]: () => text });
+
+interface CopyState {
+    copies: Map<unknown, unknown>;
+    valuesLeft: number;
+}
+
+/** `inspect` prints an error with its stack, which shows file paths and source lines of the server. Returns a copy without errors. */
+function withoutStacks(value: unknown, depth: number, state: CopyState): unknown {
     if (types.isNativeError(value) || value instanceof Error) {
         const { name, message } = value as Error;
-        const text = typeof message === 'string' && message ? `[${name}: ${message}]` : `[${name}]`;
-        return { [inspect.custom]: () => text };
+        return printedAs(typeof message === 'string' && message ? `[${name}: ${message}]` : `[${name}]`);
     }
-    if (depth > MAX_DEPTH || !hasOnlyProperties(value)) return value;
-    if (copies.has(value)) return copies.get(value);
+    if (typeof value !== 'object' || value === null) return value;
+    if (state.copies.has(value)) return state.copies.get(value);
+    if (depth > MAX_DEPTH) return printedAs(Array.isArray(value) ? '[Array]' : '[Object]');
+    if (state.valuesLeft <= 0) return printedAs('...');
 
-    const copy = Array.isArray(value) ? [] : Object.create(Object.getPrototypeOf(value));
-    copies.set(value, copy);
-    const properties = Object.getOwnPropertyDescriptors(value);
-    for (const property of Object.values(properties)) {
-        if ('value' in property) property.value = replaceErrors(property.value, depth + 1, copies);
+    const copyOf = (item: unknown) => {
+        state.valuesLeft--;
+        return withoutStacks(item, depth + 1, state);
+    };
+    const remember = <T>(copy: T): T => {
+        state.copies.set(value, copy);
+        return copy;
+    };
+
+    if (Array.isArray(value)) {
+        const copy = remember<unknown[]>([]);
+        const shown = value.length > MAX_ITEMS ? MAX_ITEMS - 1 : value.length;
+        for (let i = 0; i < shown; i++) copy.push(copyOf(value[i]));
+        if (shown < value.length) copy.push(printedAs(`... ${value.length - shown} more items`));
+        return copy;
     }
-    return Object.defineProperties(copy, properties);
+    if (value instanceof Map) {
+        const copy = remember(new Map());
+        for (const [key, item] of value) {
+            if (copy.size >= MAX_ITEMS) break;
+            copy.set(copyOf(key), copyOf(item));
+        }
+        return copy;
+    }
+    if (value instanceof Set) {
+        const copy = remember(new Set());
+        for (const item of value) {
+            if (copy.size >= MAX_ITEMS) break;
+            copy.add(copyOf(item));
+        }
+        return copy;
+    }
+    if (hasOnlyProperties(value)) {
+        const copy = remember(Object.create(Object.getPrototypeOf(value)));
+        for (const key of Reflect.ownKeys(value)) {
+            if (state.valuesLeft <= 0) break;
+            const property = Object.getOwnPropertyDescriptor(value, key);
+            if (!property) continue;
+            if ('value' in property) property.value = copyOf(property.value);
+            Object.defineProperty(copy, key, property);
+        }
+        return copy;
+    }
+    // A Date, an ObjectId or an object with its own format is printed as it is, unless that shows a stack.
+    return /\n\s+at /.test(inspect(value, ONE_LINE)) ? printedAs(`[${value.constructor?.name || 'Object'}]`) : value;
 }
 
-/** False for a Date, a Map, an ObjectId and other objects that a copy of the properties would break. */
-function hasOnlyProperties(value: unknown): value is object {
-    if (typeof value !== 'object' || value === null) return false;
-    const isObject = Object.prototype.toString.call(value) === '[object Object]';
-    return Array.isArray(value) || (isObject && !(inspect.custom in value));
+/** False for a Date, an ObjectId and other objects that a copy of the properties would break. */
+function hasOnlyProperties(value: object): boolean {
+    return Object.prototype.toString.call(value) === '[object Object]' && !(inspect.custom in value);
 }
