@@ -1,6 +1,8 @@
 import { Collection, Document } from 'mongodb';
-import { inspect, isDeepStrictEqual } from 'util';
-import { isComputed, OnMistake, queryToExpression, UnsupportedFieldOperatorError } from './queryToExpression';
+import { isDeepStrictEqual } from 'util';
+import { explainChangeEvent, explainMisreadFilter, OnMistake } from './filterMistakes';
+import { findFalliblePart, isComputed } from './filterValues';
+import { queryToExpression, UnsupportedFieldOperatorError } from './queryToExpression';
 import { findChangeEventMistake, simplifyCondition } from './simplifyCondition';
 
 /** Valid in a query and in an aggregation expression, so only the operands show which one it is. */
@@ -73,6 +75,15 @@ function replaceNor(expression: unknown): unknown {
     return SHARED_OPERATORS.includes(key) && Array.isArray(operands) ? { [key]: operands.map(replaceNor) } : expression;
 }
 
+class ConversionError extends Error {
+    constructor(
+        taskName: string,
+        public readonly reason: Error,
+    ) {
+        super(`Task '${taskName}': Failed to convert the filter to an expression: ${reason.message}`);
+    }
+}
+
 /**
  * Normalizes the task filter into a valid Aggregation Expression.
  * A query (`{ status: 'paid' }`) is converted, an expression (`{ $eq: ['$status', 'paid'] }`) is kept,
@@ -102,7 +113,7 @@ export function normalizeTaskFilter(filter: Document | undefined, taskName: stri
     try {
         expression = replaceNor(queryToExpression(markExpressions(filter) as Document, onMistake));
     } catch (e) {
-        throw new Error(`Task '${taskName}': Failed to convert the filter to an expression: ${(e as Error).message}`);
+        throw new ConversionError(taskName, e as Error);
     }
 
     if (isObject(expression) && Object.keys(expression).length === 1 && expression.$expr) {
@@ -110,6 +121,21 @@ export function normalizeTaskFilter(filter: Document | undefined, taskName: stri
     }
     // A bare `false` would be mistaken for a missing filter, which matches every document.
     return expression === false ? { $literal: false } : (expression as Document);
+}
+
+/** A condition that fails for some documents. An expression in `$expr` is the responsibility of its author, a translated query is not. */
+function findFallibleCondition(query: unknown): string | undefined {
+    for (const [key, value] of isObject(query) ? Object.entries(query) : []) {
+        if (key === '$expr') continue;
+        if (key === '$not' || LIST_OPERATORS.includes(key)) {
+            const [found] = (Array.isArray(value) ? value : [value]).map(findFallibleCondition).filter(Boolean);
+            if (found) return found;
+            continue;
+        }
+        const part = findFalliblePart(value);
+        if (part) return `${part} of field '${key}'`;
+    }
+    return undefined;
 }
 
 /** Only for a lone condition: with another one next to it, MongoDB may never evaluate it. */
@@ -123,14 +149,14 @@ function failsForEveryDocument(expression: unknown): boolean {
 }
 
 /** What 2.x has always made of the filter. Undefined when 2.x refuses it or when the result fails for every document. */
-function translateLikeAlways(filter: Document): { expression: unknown; isUntranslated: boolean } | undefined {
+function translateLikeAlways(filter: Document): { expression: unknown; reasonForRawUse?: Error } | undefined {
     if (typeof filter !== 'object' || Array.isArray(filter)) {
         return undefined;
     }
     const operators = Object.keys(filter);
     const hasOnlyOperators = operators.every((key) => key.startsWith('$'));
     let expression: unknown;
-    let isUntranslated = false;
+    let reasonForRawUse: Error | undefined;
     try {
         expression = queryToExpression(filter, null);
         if (hasOnlyOperators && isObject(expression) && Object.keys(expression).length === 1 && expression.$expr) {
@@ -142,9 +168,9 @@ function translateLikeAlways(filter: Document): { expression: unknown; isUntrans
             return undefined;
         }
         expression = filter;
-        isUntranslated = true;
+        reasonForRawUse = error as Error;
     }
-    return failsForEveryDocument(expression) ? undefined : { expression, isUntranslated };
+    return failsForEveryDocument(expression) ? undefined : { expression, reasonForRawUse };
 }
 
 export interface FilterForm {
@@ -158,34 +184,13 @@ export interface TranslatedFilter {
     established?: FilterForm;
     /** What the filter says, for a filter that never worked. */
     corrected?: FilterForm;
-    /** Why there is no corrected form. */
+    /** Why the corrected form does not exist or must not run. */
     problem?: Error;
 }
 
-const describe = (expression: unknown): string => {
-    const text = inspect(expression, { depth: 8, breakLength: Infinity, compact: true });
-    return text.length > 500 ? `${text.slice(0, 500)}...` : text;
-};
-
-function explainEstablishedForm(expression: unknown, isUntranslated: boolean, problem?: Error): string {
-    const reading = !expression
-        ? 'It ignores the filter, so every document matches.'
-        : `It uses the expression ${describe(expression)}` +
-          (isUntranslated ? `, in which a query such as { status: 'active' } is only an object and counts as true.` : '.');
-    return (
-        `2.x does not read this filter as written. ${problem ? `${problem.message.replace(/^Task '.*?': /, '').replace(/\.?$/, '.')} ` : ''}${reading} ` +
-        `To get what it says, put every expression into '$expr', write '$not' without a list, and a regular expression as { $regex: /pattern/ }.`
-    );
-}
-
-function explainChangeEvent(expression: unknown): string[] {
-    const effect = findChangeEventMistake(expression);
-    return effect === undefined
-        ? []
-        : [
-              `'$$ROOT', '$$CURRENT' and '$getField' without 'input' mean the change event and not the document when a document changes, ` +
-                  `so a change ${effect}. Use field paths such as '$status'.`,
-          ];
+function findChangeEventMistakes(expression: unknown): string[] {
+    const mistake = findChangeEventMistake(expression);
+    return mistake ? explainChangeEvent(mistake) : [];
 }
 
 /** Throws when neither form exists. */
@@ -207,21 +212,30 @@ export function translateTaskFilter(filter: Document | undefined, taskName: stri
     }
 
     const always = translateLikeAlways(filter);
-    if (!always) {
-        if (problem) {
-            throw problem;
-        }
-        return { corrected: { filter: corrected, mistakes: [...mistakes, ...explainChangeEvent(corrected)] } };
+    const isAsWritten = always && !problem && isDeepStrictEqual(simplifyCondition(always.expression || {}), simplifyCondition(corrected));
+    const reason = problem instanceof ConversionError ? problem.reason : problem;
+    const canCorrect = !problem;
+
+    const fallible = canCorrect && corrected !== filter && findFallibleCondition(markExpressions(filter));
+    if (fallible) {
+        problem = new Error(
+            `Task '${taskName}': MongoDB computes ${fallible} for each document, and all the tasks would stop when that fails. ` +
+                `Write this condition as an expression inside '$expr' that cannot fail.`,
+        );
+    }
+    if (!always && problem) {
+        throw problem;
     }
 
-    const { expression, isUntranslated } = always;
-    const isAsWritten = !problem && isDeepStrictEqual(simplifyCondition(expression || {}), simplifyCondition(corrected));
     return {
-        established: {
-            filter: expression as Document,
-            mistakes: [...(isAsWritten ? mistakes : [explainEstablishedForm(expression, isUntranslated, problem)]), ...explainChangeEvent(expression)],
+        established: always && {
+            filter: always.expression as Document,
+            mistakes: [
+                ...(isAsWritten ? mistakes : [explainMisreadFilter(filter, always.expression, always.reasonForRawUse, reason)]),
+                ...findChangeEventMistakes(always.expression),
+            ],
         },
-        corrected: problem ? undefined : { filter: corrected, mistakes: [...mistakes, ...explainChangeEvent(corrected)] },
+        corrected: canCorrect ? { filter: corrected, mistakes: [...mistakes, ...findChangeEventMistakes(corrected)] } : undefined,
         problem,
     };
 }

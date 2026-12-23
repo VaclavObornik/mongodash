@@ -118,30 +118,47 @@ function simplifyValue(value: unknown, isInChangeEvent: boolean): unknown {
 /** The same condition in a form that can be compared: true, false, or an expression without the parts that have no effect. */
 export const simplifyCondition = (expression: unknown): unknown => toCondition(simplifyValue(expression, false));
 
-/** Finds what the change stream does not translate: `$$ROOT`, `$$CURRENT`, a short `$getField`, and text in `$const`. */
-function readsWholeDocument(value: unknown): boolean {
+export interface ChangeEventMistake {
+    effect: 'never matches' | 'can be missed';
+    /** `$$ROOT`, `$$CURRENT` and a short `$getField`, which the change stream does not translate. */
+    variables: string[];
+    /** Text in `$const`, which the change stream takes for a field path and changes. */
+    texts: string[];
+}
+
+function collectUntranslated(value: unknown, variables: Set<string>, texts: Set<string>): void {
     if (typeof value === 'string') {
-        return DOCUMENT_VARIABLE.test(value);
+        const [, variable] = DOCUMENT_VARIABLE.exec(value) ?? [];
+        if (variable) variables.add(`'$$${variable}'`);
+        return;
     }
     if (typeof value !== 'object' || value === null) {
-        return false;
+        return;
     }
-    return Object.entries(value).some(([key, item]) => {
-        if (key === '$literal') return false;
-        if (key === '$const') return typeof item === 'string' && item.startsWith('$');
-        const isShort = key === '$getField' && !(isPlainObject(item) && 'input' in (item as object));
-        return isShort || readsWholeDocument(item);
-    });
+    for (const [key, item] of Object.entries(value)) {
+        if (key === '$literal') continue;
+        if (key === '$const') {
+            if (typeof item === 'string' && item.startsWith('$')) texts.add(`'${item}'`);
+            continue;
+        }
+        if (key === '$getField' && !(isPlainObject(item) && 'input' in (item as object))) {
+            variables.add(`'$getField' without 'input'`);
+        }
+        collectUntranslated(item, variables, texts);
+    }
 }
 
 /**
  * What the expression says about a change, when that differs from what it says about the document: 2.x evaluates `$$ROOT` with the
  * change event there. A result of true is harmless, because the document is checked once more after that.
  */
-export function findChangeEventMistake(expression: unknown): 'never matches' | 'can be missed' | undefined {
-    if (!readsWholeDocument(simplifyCondition(expression))) {
+export function findChangeEventMistake(expression: unknown): ChangeEventMistake | undefined {
+    const variables = new Set<string>();
+    const texts = new Set<string>();
+    collectUntranslated(simplifyCondition(expression), variables, texts);
+    const condition = toCondition(simplifyValue(expression, true));
+    if (variables.size + texts.size === 0 || condition === true) {
         return undefined;
     }
-    const condition = toCondition(simplifyValue(expression, true));
-    return condition === true ? undefined : condition === false ? 'never matches' : 'can be missed';
+    return { effect: condition === false ? 'never matches' : 'can be missed', variables: [...variables], texts: [...texts] };
 }

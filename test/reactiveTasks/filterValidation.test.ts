@@ -41,6 +41,12 @@ describe('reactiveTasks - filter validation', () => {
             ['an unsupported operator of a field under $not', { $not: { tags: { $all: ['x'] } } }, /\$all/],
             ['an unsupported operator of a field that an expression could have', { $and: [{ a: { $mod: [4, 1] } }] }, /\$mod/],
             ['$nor without a list', { $nor: { a: 1 } }, /Value for '\$nor' must be an array/],
+            ['an expression with a constant in $in that is no list', { $in: ['$a', 'x'] }, /'\$in' needs an array/],
+            ['$regex with a field next to an expression', { name: { $regex: '$status' }, $or: [{ $eq: ['$b', 1] }, { a: 1 }] }, /'\$regex' of field 'name'/],
+            ['$in with a field next to an expression', { status: { $in: '$tags' }, $or: [{ $eq: ['$b', 1] }, { a: 1 }] }, /'\$in' of field 'status'/],
+            ['$options with a field in $nor', { $nor: [{ name: { $regex: 'x', $options: '$flags' } }] }, /'\$options' of field 'name'/],
+            ['a computed value in $nor', { $nor: [{ total: { $gt: { $add: ['$price', 1] } } }] }, /'\$gt' of field 'total'/],
+            ['a computed part of a value in $nor', { $nor: [{ size: { width: { $add: ['$price', 1] } } }] }, /the value of field 'size'/],
         ])('refuses %s', async (_name, filter, message) => {
             await expect(register(filter)).rejects.toThrow(message);
             expect(instance.mongodash._scheduler.getRegistry().getAllTasks()).toHaveLength(0);
@@ -55,6 +61,16 @@ describe('reactiveTasks - filter validation', () => {
                 handler: async () => {},
             });
             await expect(registration).rejects.toThrow(/watchProjection.*\$summ/);
+        });
+
+        it.each<[string, Document]>([
+            ['an expression with a field in $in', { $in: ['vip', '$tags'] }],
+            ['a query with a field in $in, which released versions run', { status: { $in: '$tags' } }],
+            ['fields that are only compared in $nor', { $nor: [{ a: '$b' }, { c: { $in: ['$d', { $literal: '$e' }] } }, { f: { $exists: '$g' } }] }],
+            ['an expression that can fail in $expr', { $nor: [{ $expr: { $in: ['vip', '$tags'] } }] }],
+        ])('accepts %s', async (_name, filter) => {
+            await register(filter);
+            expect(instance.mongodash._scheduler.getRegistry().getTask('tested')).toBeDefined();
         });
 
         it('allows a corrected registration under the same name', async () => {

@@ -455,7 +455,9 @@ Flaky CI jobs: `gh run rerun <run-id> --failed` is the friend.
   scan on every upgrade and rollback. `translateLikeAlways` gives the form that
   a released version runs, `chooseFilter` prefers it, and
   `simplifyCondition.ts` finds out whether it means what the filter says. A
-  correction is possible only for a filter that never worked.
+  correction is possible only for a filter that never worked, and its
+  translated query must not be able to fail (`findFalliblePart`). The texts of
+  all reports are in `filterMistakes.ts`.
 - **Watch projection compilation**: `src/reactiveTasks/compileWatchProjection.ts`
   turns `{ foo: 1, 'bar.baz': 1 }` into `$project`-friendly paths. Memoised
   via `WeakMap` keyed on the projection object — reuse the same projection
