@@ -215,7 +215,10 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
 18. **The config of the leader decides who may finish a task without a run.**
     A worker with another config than the record (`triggerSignature`) and the
     leader leaves a task whose document it does not select (`yieldTask`). In a
-    one-way deploy no later scan would find such a task.
+    one-way deploy no later scan would find such a task. After every skip the
+    worker looks at the leader again (`takeBackSkip`). The wait ends when no
+    instance has started such a task for an hour; those that start one note it
+    in the meta document (`yieldedRuns`), at most once a minute.
 
 19. **A yield looks as if the record had never been claimed**: no attempt, no
     history, a CAS on `startedAt`, and a document changed in the meantime

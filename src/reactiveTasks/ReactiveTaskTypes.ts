@@ -142,6 +142,9 @@ export interface MetaDocument {
             updatedAt: Date; // Timestamp of last checkpoint
         };
     };
+    yieldedRuns?: {
+        [taskName: string]: Date; // When a task that instances with another config had left was started last
+    };
     tasks?: {
         [taskName: string]: {
             triggerConfig: {

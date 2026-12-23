@@ -5,6 +5,7 @@ import { onError } from '../OnError';
 import { onInfo } from '../OnInfo';
 import { compileWatchProjection } from './compileWatchProjection';
 import { getErrorText } from './getErrorText';
+import { LeaderState } from './leaderState';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import {
     CODE_REACTIVE_TASK_DEFER_IGNORED,
@@ -26,7 +27,8 @@ import { MetricsCollector } from './MetricsCollector';
 
 export interface WorkerCallbacks {
     onTaskFound: (collectionName: string) => void;
-    loadLeaderSignature: (taskName: string) => Promise<string | undefined>;
+    loadLeaderState: (taskName: string) => Promise<LeaderState>;
+    noteYieldedRun: (taskName: string) => Promise<void>;
 }
 
 const debug = _debug('mongodash:reactiveTasks:worker');
@@ -35,6 +37,7 @@ const debug = _debug('mongodash:reactiveTasks:worker');
 const SKIP_YIELDED_MS = 10 * 1000;
 /** Longer than a usual rolling deploy. */
 const MAX_YIELD_MS = 60 * 60 * 1000;
+const NOTE_YIELDED_RUN_MS = 60 * 1000;
 
 /** A rejection without an error must still count as a failure: an empty value means "no error" further on. */
 function toFailure(reason: unknown): Error {
@@ -59,6 +62,7 @@ export class ReactiveTaskWorker {
     private isRefusingTasks = false;
     public lastTaskEndedAt = 0;
     private skipsYieldedUntil = 0;
+    private yieldedRunNotedAt = new Map<string, number>();
     private tasksWithAbandonedConfig = new Set<string>();
 
     constructor(
@@ -154,10 +158,11 @@ export class ReactiveTaskWorker {
      */
     private async runOrYield(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<void> {
         const hasOwnConfig = !taskRecord.triggerSignature || taskRecord.triggerSignature === taskDef.triggerSignature;
-        const isForAnotherInstance =
-            !hasOwnConfig && !(await this.hasConfigOfLeader(taskDef)) && !this.isRefusingTasks && (await this.matchesOnlyElsewhere(taskRecord, taskDef));
+        const leader = hasOwnConfig ? null : await this.callbacks.loadLeaderState(taskRecord.task);
+        const hasRightConfig = !leader || this.hasConfigOfLeader(taskDef, leader);
 
-        if (!isForAnotherInstance) {
+        if (hasRightConfig || this.isRefusingTasks || !(await this.matchesOnlyElsewhere(taskRecord, taskDef))) {
+            if (hasRightConfig && taskRecord.yieldedSince) await this.noteYieldedRun(taskRecord.task);
             await this.runTask(taskRecord, taskDef, async () => {
                 const run = { wasSkipped: false };
                 await this.processTask(taskRecord, taskDef, run);
@@ -166,8 +171,9 @@ export class ReactiveTaskWorker {
             return;
         }
 
-        const yieldedForMs = taskRecord.yieldedSince ? Date.now() - taskRecord.yieldedSince.getTime() : 0;
-        if (yieldedForMs >= MAX_YIELD_MS) {
+        const now = Date.now();
+        const waitingSince = Math.max(taskRecord.yieldedSince?.getTime() ?? now, leader.yieldedRunAt?.getTime() ?? 0);
+        if (now - waitingSince >= MAX_YIELD_MS) {
             this.reportAbandonedConfig(taskRecord.task);
             await this.runTask(taskRecord, taskDef, () => this.processTask(taskRecord, taskDef));
             return;
@@ -188,7 +194,7 @@ export class ReactiveTaskWorker {
      * not plan the skipped one again. When it has not come to the record yet, the signature is still the one of this instance.
      */
     private async takeBackSkip(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<void> {
-        if (await this.hasConfigOfLeader(taskDef)) return;
+        if (this.hasConfigOfLeader(taskDef, await this.callbacks.loadLeaderState(taskRecord.task))) return;
         // Every instance skips the task of a deleted document, so it would come back without end.
         if (!(await taskDef.sourceCollection.findOne({ _id: taskRecord.sourceDocId }, { projection: { _id: 1 } }))) return;
 
@@ -216,8 +222,16 @@ export class ReactiveTaskWorker {
     }
 
     /** Also true when no leader has stored a config: there is nobody to leave the task to. */
-    private async hasConfigOfLeader({ task, triggerSignature }: ReactiveTaskInternal<Document>): Promise<boolean> {
-        return ((await this.callbacks.loadLeaderSignature(task)) ?? triggerSignature) === triggerSignature;
+    private hasConfigOfLeader({ triggerSignature }: ReactiveTaskInternal<Document>, leader: LeaderState): boolean {
+        return (leader.signature ?? triggerSignature) === triggerSignature;
+    }
+
+    /** Tells the instances that leave such tasks to others that somebody works on them. */
+    private async noteYieldedRun(taskName: string): Promise<void> {
+        const now = Date.now();
+        if (now - (this.yieldedRunNotedAt.get(taskName) ?? 0) < NOTE_YIELDED_RUN_MS) return;
+        this.yieldedRunNotedAt.set(taskName, now);
+        await this.callbacks.noteYieldedRun(taskName);
     }
 
     private createConditions(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Document[] {
@@ -242,7 +256,7 @@ export class ReactiveTaskWorker {
         onError(
             new Error(
                 `Reactive task '${taskName}' is planned with another filter or watchProjection than this instance has, ` +
-                    `and no instance with that config has run it for an hour. It runs here now, although the document does not match. ` +
+                    `and no instance with the config of the leader has started such a task for an hour. It runs here now, although the document does not match. ` +
                     `Use the same filter and watchProjection in every instance.`,
             ),
         );
@@ -258,11 +272,7 @@ export class ReactiveTaskWorker {
         return (await tasksCollection.findOne({ _id, startedAt, status }, { session })) !== null;
     }
 
-    private async processTask(
-        taskRecord: ReactiveTaskRecord<Document>,
-        taskDef: ReactiveTaskInternal<Document>,
-        run = { wasSkipped: false },
-    ): Promise<void> {
+    private async processTask(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>, run = { wasSkipped: false }): Promise<void> {
         const tasksCollection = taskDef.tasksCollection;
 
         let deferredTo: Date | undefined;
