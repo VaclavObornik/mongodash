@@ -1,7 +1,7 @@
 import * as assert from 'assert';
 import { Collection } from 'mongodb';
 import { createSandbox } from 'sinon';
-import { CODE_CRON_TASK_FINISHED, CODE_CRON_TASK_SCHEDULED } from '../src';
+import { CODE_CRON_TASK_FINISHED, CODE_CRON_TASK_LOCK_LOST, CODE_CRON_TASK_SCHEDULED } from '../src';
 import { createContinuousLock } from '../src/createContinuousLock';
 import { getNewInstance, Instance, waitUntil } from './testHelpers';
 import { shiftClientClock } from './testHelpersClock';
@@ -39,12 +39,18 @@ describe('cronTasks - lock ownership', () => {
     let first: Instance;
     let second: Instance;
     let firstInfoCodes: string[];
+    let lostLocks: string[];
     let collection: Collection<TaskDocument>;
 
     beforeEach(async () => {
         firstInfoCodes = [];
+        lostLocks = [];
         first = getNewInstance();
-        await first.initInstance({ runCronTasks: false, onInfo: (info: any) => firstInfoCodes.push(info.code) });
+        const onInfo = ({ code, taskId }: any) => {
+            firstInfoCodes.push(code);
+            if (code === CODE_CRON_TASK_LOCK_LOST) lostLocks.push(taskId);
+        };
+        await first.initInstance({ runCronTasks: false, onInfo });
         second = getNewInstance();
         await second.initInstance({ runCronTasks: false }, true);
         collection = first.mongodash.getCollection('cronTasks');
@@ -100,6 +106,7 @@ describe('cronTasks - lock ownership', () => {
         assert.deepStrictEqual(await getDocument(), lockedBySecond);
         await assert.rejects(first.mongodash.runCronTask(TASK_ID), /is locked right now/);
         assert(!firstInfoCodes.includes(CODE_CRON_TASK_SCHEDULED), 'the lost run has not scheduled the next one');
+        assert.deepStrictEqual(lostLocks, [TASK_ID]);
 
         secondRun.open();
         await secondResult;
@@ -123,6 +130,7 @@ describe('cronTasks - lock ownership', () => {
         assert.strictEqual(lockedTill, null);
         assert(runLog[0].finishedAt);
         assert(firstInfoCodes.includes(CODE_CRON_TASK_SCHEDULED));
+        assert.deepStrictEqual(lostLocks, []);
     });
 
     describe.each([
@@ -195,11 +203,13 @@ describe('cronTasks - lock ownership', () => {
         await waitUntil(async () => (await countRefusedUpdates()) > 0 || updateOne.callCount > callsUntilTakeOver, { message: 'a renewal is attempted' });
         await Promise.all(updateOne.returnValues);
         assert.deepStrictEqual(await getDocument(), lockedByOldVersion);
+        await waitUntil(() => lostLocks.length > 0, { intervalMs: 5, message: 'the lost lock is reported while the task runs' });
 
         run.open();
         await result;
         assert.deepStrictEqual(await getDocument(), lockedByOldVersion);
         assert.strictEqual(await countRefusedUpdates(), 2, 'one renewal and the end of the run');
+        assert.deepStrictEqual(lostLocks, [TASK_ID]);
         assert(firstInfoCodes.includes(CODE_CRON_TASK_FINISHED));
     });
 

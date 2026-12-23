@@ -215,6 +215,7 @@ parsing strings.
 | `CODE_CRON_TASK_FINISHED` | Handler returned without throwing. | `{ taskId, code, duration }` |
 | `CODE_CRON_TASK_FAILED` | Handler threw. The same error is also passed to `onError`. | `{ taskId, code, reason, duration }` |
 | `CODE_CRON_TASK_SCHEDULED` | The task has been scheduled for its next run. | `{ taskId, code, nextRunDate }` |
+| `CODE_CRON_TASK_LOCK_LOST` | The lock of a running task was lost, for example after a long database outage. Another instance may run the task at the same time. The result of this run is not stored. Fired once per run. | `{ taskId, code }` |
 
 ```typescript
 import { CODE_CRON_TASK_FAILED } from 'mongodash';
