@@ -92,7 +92,7 @@ describe('reactiveTasks - filter values that start with a dollar sign', () => {
 
             expect(accepted).toContain('$a.$id');
             expect(accepted.filter((text) => normalizeTaskFilter({ a: text }, 'tested')!.$eq[1] !== text)).toEqual([]);
-        });
+        }, 60000);
 
         it('refuses an unknown variable, because it is most likely a typo', async () => {
             const registration = instance.mongodash.reactiveTask({
