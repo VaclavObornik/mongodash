@@ -126,7 +126,8 @@ interface SentRequest {
             ];
             answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(9, query, statuses));
             await open('/reactive');
-            expect(['pending', 'processing', 'completed', 'failed'].map(reactive().getStatusCount)).toEqual([0, 5, 0, 4]);
+            const counts = all('.filter-toggle').map(textOf).slice(0, 4);
+            expect(counts).toEqual(['pending 0', 'processing 5', 'completed 0', 'failed 4']);
         });
 
         it('keeps the other statuses of the URL', async () => {
@@ -659,6 +660,51 @@ interface SentRequest {
         await open('/cron');
         expect(shownRows().map((row) => row.includes('Scheduled to run now'))).toEqual([true, false]);
         expect(all('.sidebar-link').map((link) => textOf(link).includes('runs now'))).toEqual([true, false]);
+    });
+
+    it('retries the task of the clicked row', async () => {
+        await open('/reactive');
+        await click('Retry now', all('tbody tr')[1]);
+        expect(sent('POST', '/reactive/retry').map(({ body }) => body)).toEqual([{ task: 't', _id: '1' }]);
+    });
+
+    it('triggers the cron task of the clicked row, unless it runs', async () => {
+        const items = ['idle', 'failed', 'running', 'locked', 'scheduled'].map((status) => ({ ...row, _id: `${status}-task`, status }));
+        answer = ({ path }) => (path === '/info' ? emptyInfo : { items, total: items.length });
+        await open('/cron');
+        const buttons = all('tbody tr').map((tableRow) => button('Run Now', tableRow));
+        expect(buttons.map(({ disabled }) => disabled)).toEqual([false, false, true, true, false]);
+        await act(() => buttons[1].click());
+        expect(sent('POST', '/cron/trigger').map(({ body }) => body)).toEqual([{ taskId: 'failed-task' }]);
+    });
+
+    it.each([
+        ['hourly', '/cron?filter=hourly'],
+        ['orders', '/reactive?collection=orders'],
+        ['ship', '/reactive?task=ship'],
+        ['Cron Tasks', '/cron'],
+        ['Reactive Tasks', '/reactive'],
+    ])('opens the tasks of "%s" from the sidebar', async (name, url) => {
+        const reactiveTasks = [
+            { name: 'bill', collection: 'invoices', stats: {} },
+            { name: 'ship', collection: 'orders', stats: {} },
+        ];
+        const cronTasks = ['nightly', 'hourly'].map((id) => ({ id, status: 'idle' }));
+        answer = ({ path, query }) => (path === '/info' ? { ...emptyInfo, reactiveTasks, cronTasks } : page(1, query));
+        await open('/reactive?hasError=true');
+        const link = all('.sidebar a').find((element) => textOf(element).replace('•', '') === name);
+        await act(() => link.click());
+        expect(currentUrl()).toBe(url);
+    });
+
+    it.each([
+        ['/reactive?sourceDocId=5&errorMessage=smtp', 0, '/reactive?errorMessage=smtp'],
+        ['/reactive?sourceDocId=5&errorMessage=smtp', 1, '/reactive?sourceDocId=5'],
+        ['/cron?filter=night', 0, '/cron'],
+    ])('clears only its own text (%s, text %i)', async (url, index, cleared) => {
+        await open(url);
+        await act(() => all('.filter-clear-btn')[index].click());
+        expect(currentUrl()).toBe(cleared);
     });
 
     describe('the shown filters', () => {
