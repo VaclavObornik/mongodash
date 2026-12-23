@@ -4,6 +4,7 @@
 import { Collection, MongoError, ObjectId } from 'mongodb';
 import { createContinuousLock, getRenewalDelay } from './createContinuousLock';
 import { getCollection } from './getCollection';
+import { getRealTime } from './getRealTime';
 import { isLockExpired, lockExpirationFields } from './lockExpiration';
 import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult } from './mongoCompatibility';
 import { onError } from './OnError';
@@ -90,13 +91,14 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
 
     const getExpirationFields = () => lockExpirationFields(expirationKey, expireIn, { ttlIndexed: true });
     const canExpire = Number.isFinite(expireIn) && expireIn > 0; // with other values the lock protects nothing
-    // After a reply that took t, expireIn - t is left. The first renewal needs its delay and about t again to arrive.
-    const maxReplyMs = canExpire ? (expireIn - getRenewalDelay(expireIn)) / 2 : Infinity;
+    // A renewal reaches the server one reply time and one renewal delay after the previous write, so both must fit in expireIn.
+    const maxReplyMs = canExpire ? expireIn - getRenewalDelay(expireIn) : Infinity;
 
     let lastAcquireDuration = 0;
     const acquireLock = async () => {
         // debug('acquireLock called');
         const start = Date.now();
+        let sentAt = getRealTime();
         let isAcquired: boolean;
         try {
             // $expr is not allowed in the filter of an upsert, so the update itself keeps a lock that is still valid.
@@ -109,14 +111,13 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
             );
             isAcquired = lockId.equals((result as unknown as CompatibleModifyResult<LockDocument>).value?.lockId);
 
-            let sentAt = start;
-            for (let n = 0; isAcquired && Date.now() - sentAt >= maxReplyMs; n++) {
+            for (let n = 0; isAcquired && getRealTime() - sentAt >= maxReplyMs; n++) {
                 if (n === maxLateRenewals) {
                     await releaseLock().catch(onError);
                     isAcquired = false;
                     break;
                 }
-                sentAt = Date.now();
+                sentAt = getRealTime();
                 const { matchedCount } = await collection.updateOne({ _id: stringKey, lockId }, [{ $set: getExpirationFields() }]);
                 isAcquired = matchedCount > 0;
             }
