@@ -102,6 +102,41 @@ describe('metrics saved when reactive tasks stop', () => {
         expect(errors).toEqual([]);
     });
 
+    it('do not replace the values of the next run when they are written late', async () => {
+        await init();
+        const { updateOne } = globals();
+        await instance.mongodash.startReactiveTasks();
+        await waitForRegularPush();
+        await instance.mongodash.getCollection('lastPush').insertOne({});
+        await waitUntil(() => handled === 1);
+        let writeLate: (() => Promise<unknown>) | undefined;
+        globals().updateOne = async function (this: unknown, ...args: any[]) {
+            if (writeLate || args[0]._id !== METRICS_DOC_ID) return updateOne.apply(this as any, args as any);
+            return new Promise((resolve) => (writeLate = async () => resolve(await updateOne.apply(this as any, args as any))));
+        } as any;
+
+        await instance.mongodash.stopReactiveTasks();
+        await instance.mongodash.startReactiveTasks();
+        await waitForRegularPush();
+        const before = await globals().findOne({ _id: METRICS_DOC_ID });
+        await writeLate!();
+
+        expect(await globals().findOne({ _id: METRICS_DOC_ID })).toEqual(before);
+        expect(await getSavedCount()).toBe(0);
+    });
+
+    it('replace the values that an earlier process of the instance saved in a later run', async () => {
+        await init({ instanceId: 'pod-1' });
+        const earlier = { id: 'pod-1', processId: 'earlier process', run: 1000, lastSeen: new Date(), metrics: [] };
+        await globals().insertOne({ _id: METRICS_DOC_ID, instances: [earlier] });
+
+        await instance.mongodash.startReactiveTasks();
+        await waitForRegularPush();
+
+        const { instances } = await globals().findOne({ _id: METRICS_DOC_ID });
+        expect(instances).toEqual([expect.objectContaining({ id: 'pod-1', run: 1 })]);
+    });
+
     it('are written with a time limit', async () => {
         await init();
         const limits: number[] = [];
