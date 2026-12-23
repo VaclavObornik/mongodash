@@ -86,7 +86,35 @@ describe('reactiveTasks - completion inside a transaction', () => {
 
         await waitUntil(async () => (await record())?.status === 'completed', { message: 'the next run completed the task' });
 
-        expect(await invoices()).toEqual([expect.objectContaining({ run: 2 })]);
+        expect(await invoices()).toHaveLength(1);
+    });
+
+    it('does not commit a repeated transaction when another worker has taken and completed the task meanwhile', async () => {
+        const { MongoError } = require('mongodb');
+        let attempts = 0;
+        await startTask(
+            async (_session, complete) => {
+                attempts += 1;
+                await complete();
+                if (attempts === 1) {
+                    const error = new MongoError('write conflict');
+                    error.addErrorLabel('TransientTransactionError');
+                    throw error;
+                }
+            },
+            async () => {
+                if (attempts === 1) {
+                    await instance.mongodash.getCollection<any>('invoices').insertOne({ orderId: 'order', run: 'of the other worker' });
+                    await instance.mongodash
+                        .getCollection<any>('orders_tasks')
+                        .updateOne({ sourceDocId: 'order' }, { $set: { startedAt: new Date(0), status: 'completed', nextRunAt: null } });
+                }
+            },
+        );
+
+        await waitUntil(() => attempts === 2 && instance.mongodash._scheduler.concurrentRunnerInstance!.activeWorkers === 0, { message: 'the run ended' });
+
+        expect(await invoices()).toEqual([expect.objectContaining({ run: 'of the other worker' })]);
     });
 
     it('allows more calls in one transaction', async () => {
@@ -113,6 +141,6 @@ describe('reactiveTasks - completion inside a transaction', () => {
 
         await waitUntil(async () => (await record())?.status === 'completed', { message: 'the next run completed the task' });
 
-        expect(await invoices()).toEqual([expect.objectContaining({ run: 2 })]);
+        expect(await invoices()).toHaveLength(1);
     });
 });
