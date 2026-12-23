@@ -4,19 +4,16 @@ const PUSH_INTERVAL_MS = 1000;
 
 let realTime = 0;
 
-function loadCollector(getTime?: () => number): typeof import('../../src/reactiveTasks/MetricsCollector').MetricsCollector {
-    const original = performance.now;
-    if (getTime) performance.now = getTime;
-    try {
-        let Collector: any;
-        jest.isolateModules(() => ({ MetricsCollector: Collector } = require('../../src/reactiveTasks/MetricsCollector')));
-        return Collector;
-    } finally {
-        performance.now = original;
-    }
+function loadCollector(): typeof import('../../src/reactiveTasks/MetricsCollector').MetricsCollector {
+    let Collector: any;
+    jest.isolateModules(() => ({ MetricsCollector: Collector } = require('../../src/reactiveTasks/MetricsCollector')));
+    return Collector;
 }
 
-const MetricsCollector = loadCollector(() => realTime);
+const MetricsCollector = loadCollector();
+
+beforeEach(() => jest.spyOn(process, 'uptime').mockImplementation(() => realTime / 1000));
+afterEach(() => jest.restoreAllMocks());
 
 type PendingWrite = { finish: () => void; fail: (error: Error) => void; options: { maxTimeMS?: number } };
 
@@ -264,10 +261,13 @@ describe('MetricsCollector - pushes slower than the push interval', () => {
             expect(errors).toEqual([]);
         });
 
-        it('is not reported when only the fake timers of an application move', async () => {
-            collector = createCollector(pendingWrite, {}, loadCollector());
+        it.each(['before', 'after'])('is not reported when only fake timers move that were installed %s mongodash was loaded', async (order) => {
+            jest.restoreAllMocks();
             clock.restore();
-            clock = sandbox.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date', 'performance', 'hrtime'] });
+            const installFakeTimers = () => (clock = sandbox.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date', 'performance', 'hrtime'] }));
+            if (order === 'before') installFakeTimers();
+            collector = createCollector(pendingWrite, {}, loadCollector());
+            if (order === 'after') installFakeTimers();
             collector.start();
             await settle();
 

@@ -66,8 +66,8 @@ const MIN_LIMIT_INTERVAL_MS = 1000;
 
 const MAX_INT32 = 2 ** 31 - 1;
 
-/** Taken at load time, so that fake timers of an application's tests do not move it. */
-const getRealTime = performance.now.bind(performance);
+/** Fake timers of an application's tests replace `Date` and `performance`, but not this clock. */
+const getRealTime = (): number => process.uptime() * 1000;
 
 const PROCESS_ID = randomUUID();
 let lastRunNumber = 0;
