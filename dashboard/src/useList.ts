@@ -37,7 +37,11 @@ export function useList<Response extends { items: unknown[]; total: number }>(op
 
     // keep-alive leaves this view running after navigation, when the URL belongs to another view
     const ownsUrl = () => route.name === options.routeName;
-    const writeQuery = () => withoutBlanks({ ...options.writeFilters(), page: page.value > 0 ? String(page.value + 1) : '' });
+    const writeQuery = () => {
+        const filters = withoutBlanks(options.writeFilters());
+        const isNewFilter = JSON.stringify(filters) !== JSON.stringify(applied.value.filters);
+        return isNewFilter || page.value === 0 ? filters : { ...filters, page: String(page.value + 1) };
+    };
     const maxPage = computed(() => Math.max(Math.ceil(total.value / PAGE_SIZE) - 1, 0));
 
     const { loading, loadError, load } = useLoader(
@@ -65,15 +69,10 @@ export function useList<Response extends { items: unknown[]; total: number }>(op
         updateUrl();
     }
 
-    function applyFilters() {
-        page.value = 0;
-        updateUrl();
-    }
-
     let timer: ReturnType<typeof setTimeout>;
     function applyFiltersSoon() {
         clearTimeout(timer);
-        timer = setTimeout(applyFilters, 500);
+        timer = setTimeout(updateUrl, 500);
     }
 
     watch(
@@ -102,5 +101,5 @@ export function useList<Response extends { items: unknown[]; total: number }>(op
         return `Showing ${start}-${Math.min(start + PAGE_SIZE - 1, total.value)} of ${total.value}`;
     });
 
-    return { items, total, page, maxPage, paginationInfo, loading, loadError, load, goToPage, applyFilters, applyFiltersSoon };
+    return { items, total, page, maxPage, paginationInfo, loading, loadError, load, goToPage, applyFilters: updateUrl, applyFiltersSoon };
 }

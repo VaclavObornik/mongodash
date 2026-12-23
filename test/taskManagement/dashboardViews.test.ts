@@ -416,7 +416,7 @@ interface SentRequest {
             answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
             requests = [];
             await goTo(other);
-            await runTimers();
+            await act(() => view().applyFilters());
             expect(currentUrl()).toBe(other);
             expect(sent('GET', listPath)).toEqual([]);
         });
@@ -429,6 +429,33 @@ interface SentRequest {
             type('Search ID...', '');
             await runTimers();
             expect(requests.map(({ query }) => query)).toEqual([{ limit: '20', skip: '0' }]);
+        });
+
+        it.each<[string, string, () => unknown]>([
+            ['Back', '?page=3', () => act(() => dashboard.router.back())],
+            ['a link', '?page=2', () => goTo(`${url}?page=2`)],
+        ])('forgets an unfinished text after %s', async (_name, query, leave) => {
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(100, query));
+            await open(`${url}?page=3`);
+            await goTo(url);
+            type('Search ID...', 'night');
+            requests = [];
+            await leave();
+            await runTimers();
+            expect(currentUrl()).toBe(url + query);
+            expect(all('input[placeholder="Search ID..."]')[0].value).toBe('');
+            expect(requests.map(({ query }) => query)).toEqual([{ limit: '20', skip: query === '?page=3' ? '40' : '20' }]);
+        });
+
+        it('starts a new filter at its first page, also when the user goes on before it is applied', async () => {
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(100, query));
+            await open(`${url}?page=2`);
+            type('Search ID...', 'night');
+            requests = [];
+            await click('Next');
+            await runTimers();
+            expect(currentUrl()).toBe(`${url}?${url === '/cron' ? 'filter' : 'sourceDocId'}=night`);
+            expect(requests.map(({ query }) => query.skip)).toEqual(['0']);
         });
 
         it('filters by a typed text once, after the last key', async () => {
