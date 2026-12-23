@@ -59,6 +59,7 @@ export interface PlannerCallbacks {
 /** The server cannot continue from the saved resume token: ChangeStreamFatalError (token not found) and ChangeStreamHistoryLost. */
 const RESUME_POINT_LOST_CODES: unknown[] = [280, 286];
 const POSITION_LOST = 'position lost';
+const STREAM_ENDED = 'ended by the server';
 
 /** Timeouts, interruptions and changes of the replica set. They say nothing about the position. */
 const TEMPORARY_ERROR_CODES: unknown[] = [
@@ -720,35 +721,44 @@ export class ReactiveTaskPlanner {
         throw new Error(`${context}: ${failures.length} of ${results.length} operation(s) failed. Errors: ${failures.join('; ')}`);
     }
 
-    private async isPositionLost(error: MongoError): Promise<boolean> {
+    private async isPositionLost(error: MongoError, run: PlannerRun): Promise<boolean> {
         const { savedPosition, hasWorked } = this.streamProgress;
         if (RESUME_POINT_LOST_CODES.includes(error.code)) return hasWorked || savedPosition !== null;
 
         // Any other error counts only when it comes back.
         if (hasWorked || !savedPosition || this.lastFailureCause !== getCause(error)) return false;
-        // The server ends a stream without an error when the database was dropped. No later change can be read from there.
-        if (/changestream is closed/i.test(error.message)) return true;
-        if (typeof error.code !== 'number' || TEMPORARY_ERROR_CODES.includes(error.code)) return false;
-        // Without the filters of the tasks, and compared to a stream without a position: neither a wrong filter nor a missing privilege may cost the position.
-        const isRefused = async () => (await this.getOpeningError(savedPosition))?.code === error.code;
-        return (await isRefused()) && (await this.getOpeningError({})) === null && (await isRefused());
+        const isClosed = /changestream is closed/i.test(error.message);
+        if (!isClosed && (typeof error.code !== 'number' || TEMPORARY_ERROR_CODES.includes(error.code))) return false;
+
+        // Compared to a stream without a position, and without the filters: neither a missing privilege nor a wrong filter may cost the position.
+        const ask = async (position: Document) => (run.stopped ? undefined : this.askForRefusal(position, isClosed));
+        const refusal = await ask(savedPosition);
+        if (!refusal || TEMPORARY_ERROR_CODES.includes(refusal)) return false;
+        return (await ask({})) === null && (await ask(savedPosition)) === refusal;
     }
 
-    private async getOpeningError(position: Document): Promise<MongoError | null> {
-        const stream = this.getWatchedDatabase().watch([], { ...position, maxAwaitTimeMS: 1 });
+    /**
+     * Asks with a plain command: the change streams of drivers before 4.8 report every failed resume as "ChangeStream is closed".
+     * Returns null when the server accepts the position, and undefined when it did not answer.
+     */
+    private async askForRefusal(position: Document, readToEnd: boolean): Promise<number | string | null | undefined> {
+        const pipeline = [{ $changeStream: position }, ...(readToEnd ? [{ $match: { operationType: 'none' } }] : [])];
         try {
-            await stream.tryNext();
+            const db = this.getWatchedDatabase();
+            const { cursor } = await db.command({ aggregate: 1, pipeline, cursor: {} });
+            // The server ends a stream without an error when the database was dropped. No later change can be read from there.
+            if (String(cursor.id) === '0') return STREAM_ENDED;
+            await db.command({ killCursors: '$cmd.aggregate', cursors: [cursor.id] }).catch(() => undefined);
             return null;
         } catch (error) {
-            return error as MongoError;
-        } finally {
-            await stream.close().catch(() => undefined);
+            const { code } = error as MongoError;
+            return typeof code === 'number' ? code : undefined;
         }
     }
 
     private async handleStreamError(error: MongoError): Promise<void> {
         const run = this.currentRun;
-        const isPositionLost = await this.isPositionLost(error);
+        const isPositionLost = await this.isPositionLost(error, run);
         if (run.stopped) return;
 
         if (!isPositionLost) {

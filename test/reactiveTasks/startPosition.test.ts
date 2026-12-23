@@ -1,7 +1,8 @@
-import { ChangeStream, Collection } from 'mongodb';
+import { ChangeStream, Collection, Db, MongoClient } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
+const { getConnectionString } = require('../../tools/testingDatabase');
 
 jest.setTimeout(30_000);
 
@@ -12,12 +13,14 @@ describe('Reactive Tasks - the position of the first change stream', () => {
     const sandbox = createSandbox();
     let instances: Instance[];
     let handled: Set<string>;
+    let runs: string[];
     let errors: Error[];
     let readChange: (next: () => Promise<any>) => Promise<any>;
 
     beforeEach(() => {
         instances = [];
         handled = new Set();
+        runs = [];
         errors = [];
         readChange = (next) => next();
     });
@@ -27,10 +30,10 @@ describe('Reactive Tasks - the position of the first change stream', () => {
         sandbox.restore();
     });
 
-    async function createInstance() {
+    async function createInstance(globalsCollection?: Collection<any>) {
         const instance = getNewInstance();
         instance.setOnError((error) => errors.push(error));
-        await instance.initInstance({ runCronTasks: false, onInfo: () => undefined }, instances.length > 0);
+        await instance.initInstance({ runCronTasks: false, onInfo: () => undefined, globalsCollection }, instances.length > 0);
         instances.push(instance);
         const scheduler = instance.mongodash._scheduler as any;
         scheduler.updateInternalOptions({ lockHeartbeatMs: 200, minPollMs: 10, maxPollMs: 50, jitterMs: 1, minBatchIntervalMs: 10, batchIntervalMs: 20 });
@@ -40,6 +43,7 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             debounce: 0,
             handler: async ({ docId }) => {
                 handled.add(String(docId));
+                runs.push(String(docId));
             },
         });
 
@@ -50,11 +54,10 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             const stream = watch.apply(this, args);
             const next = stream.next.bind(stream);
             stream.next = (...callback: unknown[]) => (callback.length ? next(...callback) : readChange(next));
-            const isProbe = !args[1].fullDocument;
-            if (!isProbe) streams.push(stream);
+            streams.push(stream);
             return stream;
         });
-        const globals = instance.mongodash.getCollection('_mongodash_globals') as Collection<any>;
+        const globals = globalsCollection ?? (instance.mongodash.getCollection('_mongodash_globals') as Collection<any>);
         return {
             scheduler,
             streams,
@@ -96,6 +99,23 @@ describe('Reactive Tasks - the position of the first change stream', () => {
         await waitUntilHandled('during the failure');
         await waitUntil(async () => (await readStreamState()).resumeToken, { message: 'a token was saved' });
         expect((await readStreamState()).startOperationTime).toBeUndefined();
+    });
+
+    it('runs the task once for a document that was written at the start time itself', async () => {
+        const { db, source, globals, start } = await createInstance();
+        const plan = sandbox.spy(require('../../src/reactiveTasks/ReactiveTaskOps').ReactiveTaskOps.prototype, 'executePlanningPipeline');
+        const { operationTime } = await db.command({ insert: SOURCE, documents: [{ _id: 'same time' }] });
+        await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { 'streamState.startOperationTime': operationTime } }, { upsert: true });
+
+        await start();
+        await waitUntilHandled('same time');
+        await source.insertOne({ _id: 'after' });
+        await waitUntilHandled('after');
+
+        expect(plan.args.filter(([, ids]) => (ids as unknown[]).includes('same time'))).toHaveLength(2);
+        const records = db.collection(`${SOURCE}_tasks`);
+        await waitUntil(async () => (await records.countDocuments({ status: 'completed' })) === 2, { message: 'both tasks were completed' });
+        expect(runs).toEqual(['same time', 'after']);
     });
 
     it('handles a change made after a crash before the first token was saved', async () => {
@@ -208,24 +228,40 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('cannot continue from the saved position')]);
         });
 
-        it('starts again when the server keeps ending the stream, as after a drop of the database', async () => {
-            const instance = await createInstance();
-            await finishScanAndLeave(instance, async () => ({ startOperationTime: (await instance.db.command({ hello: 1 })).operationTime }));
-            await instance.source.insertOne({ _id: 'missed' });
-            const { length } = instance.streams;
-            readChange = (next) => (instance.streams.length <= length + 2 ? Promise.reject(new Error('ChangeStream is closed')) : next());
+        it('starts again after a drop of the database, when the position is stored in another one', async () => {
+            const client = await new MongoClient(getConnectionString()).connect();
+            const globalsDb = client.db(`${client.db().databaseName}Globals`);
+            const instance = await createInstance(globalsDb.collection('globals'));
+            const { source, db } = instance;
+            await source.insertOne({ _id: 'before the drop' });
+            await finishScanAndLeave(instance, async () => ({ startOperationTime: (await db.command({ hello: 1 })).operationTime }));
+            await db.dropDatabase();
+            await source.insertOne({ _id: 'missed' });
 
             await instance.start();
 
             await waitUntilHandled('missed');
-            expect(instance.streams).toHaveLength(length + 3);
-            expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('cannot continue from the saved position')]);
+            await source.insertOne({ _id: 'after' });
+            await waitUntilHandled('after');
+            expect(errors.filter(({ message }) => message.includes('cannot continue from the saved position'))).toHaveLength(1);
+            await instance.stop();
+            await globalsDb.dropDatabase();
+            await client.close();
         });
     });
 
     describe('when another reason stops the stream', () => {
         const failures = [1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009];
         const refuse = () => Promise.reject(Object.assign(new Error('refused'), { code: 13 }));
+
+        function stubPlainStreamCommand({ db }: { db: Db }, answer: (position: any, send: () => Promise<any>) => Promise<any>) {
+            const { command } = Object.getPrototypeOf(db);
+            sandbox.stub(Object.getPrototypeOf(db), 'command').callsFake(function (this: unknown, ...args: any[]) {
+                const send = () => command.apply(this, args);
+                const position = args[0].pipeline?.[0].$changeStream;
+                return position ? answer(position, send) : send();
+            });
+        }
 
         it('keeps the position after one failure', async () => {
             const instance = await createInstance();
@@ -250,8 +286,6 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             await finishScanAndLeave(instance, async () => ({ startOperationTime: (await instance.db.command({ hello: 1 })).operationTime }));
             const { startOperationTime } = (await instance.readStreamState())!;
             const { length } = instance.streams;
-            const probe = instance.db.watch([], {});
-            await probe.close();
             let code: unknown;
             const failWithCode = () => Promise.reject(Object.assign(new Error('temporary'), { code }));
             readChange = () => {
@@ -259,9 +293,7 @@ describe('Reactive Tasks - the position of the first change stream', () => {
                 return failWithCode();
             };
             // Only a stream with a position fails, as for a refused one.
-            sandbox.stub(Object.getPrototypeOf(probe), 'tryNext').callsFake(function (this: any) {
-                return this.options.startAtOperationTime ? failWithCode() : Promise.resolve(null);
-            });
+            stubPlainStreamCommand(instance, (position, send) => (position.startAtOperationTime ? failWithCode() : send()));
 
             await instance.start();
             await waitUntil(() => instance.streams.length >= length + 4, { timeoutMs: 15000, message: 'the stream failed repeatedly' });
@@ -270,14 +302,26 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             expect((await instance.readStreamState())!.startOperationTime).toEqual(startOperationTime);
         });
 
+        it('keeps the position when the driver hides why the stream cannot be resumed', async () => {
+            const instance = await createInstance();
+            await finishScanAndLeave(instance, async () => ({ startOperationTime: (await instance.db.command({ hello: 1 })).operationTime }));
+            const { startOperationTime } = (await instance.readStreamState())!;
+            const { length } = instance.streams;
+            readChange = () => Promise.reject(new Error('ChangeStream is closed'));
+
+            await instance.start();
+            await waitUntil(() => instance.streams.length >= length + 4, { timeoutMs: 15000, message: 'the stream failed repeatedly' });
+
+            expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('keeps failing')]);
+            expect((await instance.readStreamState())!.startOperationTime).toEqual(startOperationTime);
+        });
+
         it('keeps the position when no stream can be opened at all', async () => {
             const instance = await createInstance();
             await finishScanAndLeave(instance, async () => ({ startOperationTime: (await instance.db.command({ hello: 1 })).operationTime }));
             const { startOperationTime } = (await instance.readStreamState())!;
             const { length } = instance.streams;
-            const stream = instance.db.watch([], {});
-            await stream.close();
-            sandbox.stub(Object.getPrototypeOf(stream), 'tryNext').callsFake(refuse);
+            stubPlainStreamCommand(instance, refuse);
             readChange = refuse;
 
             await instance.start();

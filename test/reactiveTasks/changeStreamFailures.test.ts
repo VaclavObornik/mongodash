@@ -69,11 +69,10 @@ describe('Reactive Tasks - failures of the change stream', () => {
 
         const { watch } = dbPrototype();
         sandbox.stub(dbPrototype(), 'watch').callsFake(function (this: unknown, pipeline: any, options: any) {
-            const isProbe = !options.fullDocument;
-            const stream = watch.call(this, isProbe ? pipeline : [...pipeline, ...addedStages], options);
+            const stream = watch.call(this, [...pipeline, ...addedStages], options);
             const next = stream.next.bind(stream);
             stream.next = (...callback: unknown[]) => (callback.length ? next(...callback) : wrapNext(next));
-            if (!isProbe) streams.push(stream);
+            streams.push(stream);
             return stream;
         });
     });
