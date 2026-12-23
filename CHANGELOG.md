@@ -1,3 +1,16 @@
+## [2.12.1](https://github.com/VaclavObornik/mongodash/compare/v2.12.0...v2.12.1) (2026-12-23)
+
+Reactive tasks ([#541](https://github.com/VaclavObornik/mongodash/pull/541)).
+
+- **Documents with number-like keys were skipped without an error**, in all
+  earlier versions. MongoDB keeps the keys of an object in the order in which
+  they were added, but JavaScript always puts smaller numbers first. So for an
+  object such as `votes: { 105: 1 }` that got the key `23` later,
+  `getDocument()` found no matching document, and the task ended as skipped.
+  The same happened with regular expressions with the option `x`. MongoDB
+  compares the values itself now. A document that was skipped runs at its next
+  change.
+
 ## [2.12.0](https://github.com/VaclavObornik/mongodash/compare/v2.11.2...v2.12.0) (2026-12-23)
 
 Reactive tasks: no lost changes, checked filters, safe rolling deploys
