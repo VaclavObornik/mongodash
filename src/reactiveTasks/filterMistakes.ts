@@ -8,6 +8,15 @@ export type OnMistake = (mistake: string) => void;
 
 export class InvalidOperandError extends Error {}
 
+export class UnsupportedFieldOperatorError extends Error {
+    constructor(
+        operator: string,
+        public readonly field: string,
+    ) {
+        super(`Operator '${operator}' on field '${field}' is not supported in simple filter conversion. Write this condition as an expression inside '$expr'.`);
+    }
+}
+
 /** All results of the aggregation `$type`. It never returns a number or 'number', which the query `$type` accepts. */
 const TYPE_NAMES = [
     'missing',
@@ -137,6 +146,12 @@ function explainConditions(node: unknown): string[] {
     });
 }
 
+/** In a list of `$not`, the position of a condition is taken for the name of a field. */
+function explainRawUse(filter: unknown, reason: Error): string {
+    const isPosition = reason instanceof UnsupportedFieldOperatorError && /^\d+$/.test(reason.field) && explainConditions(filter).length > 0;
+    return isPosition ? `'$not' with a list is not supported in a query. Write '$not' without a list.` : reason.message;
+}
+
 const show = (expression: unknown): string => {
     const text = inspect(expression, { depth: 8, breakLength: Infinity, compact: true });
     return text.length > 500 ? `${text.slice(0, 500)}...` : text;
@@ -154,7 +169,7 @@ export function explainMisreadFilter(filter: unknown, expression: unknown, reaso
     }
     if (reasonForRawUse) {
         return (
-            `${start} ${reasonForRawUse.message} Now the whole filter is used as the expression ${show(expression)}, ` +
+            `${start} ${explainRawUse(filter, reasonForRawUse)} Now the whole filter is used as the expression ${show(expression)}, ` +
             `in which a query such as { status: 'active' } is only an object and counts as true.`
         );
     }

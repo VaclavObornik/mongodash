@@ -1,9 +1,7 @@
 import { Document, ObjectId } from 'mongodb';
 import { isPlainObject } from '../prefixFilterKeys';
-import { checkOperand, OnMistake } from './filterMistakes';
+import { checkOperand, OnMistake, UnsupportedFieldOperatorError } from './filterMistakes';
 import { isComputed, parseRegExp } from './filterValues';
-
-export class UnsupportedFieldOperatorError extends Error {}
 
 /**
  * Converts a standard MongoDB query object into an Aggregation Expression.
@@ -189,9 +187,7 @@ function parseFieldCondition(field: string, value: any, onMistake: OnMistake | n
                     break;
 
                 default:
-                    throw new UnsupportedFieldOperatorError(
-                        `Operator '${op}' on field '${field}' is not supported in simple filter conversion. Write this condition as an expression inside '$expr'.`,
-                    );
+                    throw new UnsupportedFieldOperatorError(op, field);
             }
         }
 

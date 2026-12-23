@@ -1,8 +1,8 @@
 import { Collection, Document } from 'mongodb';
 import { isDeepStrictEqual } from 'util';
-import { explainChangeEvent, explainMisreadFilter, OnMistake } from './filterMistakes';
+import { explainChangeEvent, explainMisreadFilter, OnMistake, UnsupportedFieldOperatorError } from './filterMistakes';
 import { findFalliblePart, isComputed } from './filterValues';
-import { queryToExpression, UnsupportedFieldOperatorError } from './queryToExpression';
+import { queryToExpression } from './queryToExpression';
 import { findChangeEventMistake, simplifyCondition } from './simplifyCondition';
 
 /** Valid in a query and in an aggregation expression, so only the operands show which one it is. */
