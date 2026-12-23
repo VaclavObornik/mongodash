@@ -48,7 +48,8 @@ export type TryRunATaskCallback = (sourceName: string, poll: PollContext) => Pro
 export class ConcurrentRunner {
     private options: ConcurrentRunnerOptions;
     private sources: Map<string, SourceState> = new Map();
-    private isRunning = false;
+    // Every start has its own, so that a worker that ends late cannot go on in the next run.
+    private currentRun = { isActive: false };
     private workers: Promise<void>[] = [];
     private wakeUpSignals: (() => void)[] = [];
     private tryRunATask: TryRunATaskCallback | null = null;
@@ -80,8 +81,9 @@ export class ConcurrentRunner {
     }
 
     public start(tryRunATask: TryRunATaskCallback): void {
-        if (this.isRunning) return;
-        this.isRunning = true;
+        if (this.currentRun.isActive) return;
+        const run = { isActive: true };
+        this.currentRun = run;
         this.tryRunATask = tryRunATask;
 
         // Source metadata is intentionally preserved across stop() (callers
@@ -105,17 +107,18 @@ export class ConcurrentRunner {
         const effectiveConcurrency = requested === 0 ? 0 : Math.max(1, Number.isFinite(requested) ? Math.floor(requested) : 1);
 
         for (let i = 0; i < effectiveConcurrency; i++) {
-            this.workers.push(this.runWorker());
+            this.workers.push(this.runWorker(run));
         }
         debug(`Started with ${effectiveConcurrency} workers`);
     }
 
     public async stop(): Promise<void> {
-        if (!this.isRunning) return;
-        this.isRunning = false;
+        if (!this.currentRun.isActive) return;
+        this.currentRun.isActive = false;
         this.wakeUpAllWorkers();
-        await Promise.all(this.workers);
+        const workers = this.workers;
         this.workers = [];
+        await Promise.all(workers);
         debug('Stopped');
     }
 
@@ -165,8 +168,8 @@ export class ConcurrentRunner {
         this.wakeUpAllWorkers();
     }
 
-    private async runWorker(): Promise<void> {
-        while (this.isRunning) {
+    private async runWorker(run: { isActive: boolean }): Promise<void> {
+        while (run.isActive) {
             const now = Date.now();
             let bestSource: SourceState | null = null;
             let minNextRunAt = Infinity;

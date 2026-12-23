@@ -9,6 +9,7 @@ import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 import {
     CleanupDeleteWhen,
     CODE_REACTIVE_TASK_CLEANUP,
+    isClientClosedError,
     ReactiveTaskInternal,
     ReactiveTaskRecord,
     ReactiveTaskStatsOptions,
@@ -101,7 +102,10 @@ export class ReactiveTaskRepository<T extends Document> {
         return result.modifiedCount;
     }
 
-    public async findAndLockNextTask(taskDefs: ReactiveTaskInternal<T>[], options: { visibilityTimeoutMs: number }): Promise<ReactiveTaskRecord<T> | null> {
+    public async findAndLockNextTask(
+        taskDefs: ReactiveTaskInternal<T>[],
+        options: { visibilityTimeoutMs: number; isStopped?: () => boolean },
+    ): Promise<ReactiveTaskRecord<T> | null> {
         const now = new Date();
 
         const filter: Filter<ReactiveTaskRecord<T>> = {
@@ -141,7 +145,9 @@ export class ReactiveTaskRepository<T extends Document> {
             // Should be safe to access .value if runtime behaves as expected.
             return (result as unknown as CompatibleModifyResult<ReactiveTaskRecord<T>>).value || null;
         } catch (error) {
-            this.onError(error as Error);
+            if (!(options.isStopped?.() && isClientClosedError(error))) {
+                this.onError(error as Error);
+            }
             return null;
         }
     }
@@ -294,6 +300,18 @@ export class ReactiveTaskRepository<T extends Document> {
      * worker no longer owns the record (its lock was stolen or it already
      * finished) - the caller should surface that, like the finalize path does.
      */
+    /** Gives back a task that was claimed, but whose handler did not run. */
+    public async returnTask({ _id, startedAt }: ReactiveTaskRecord<T>): Promise<void> {
+        await this.tasksCollection.updateOne(
+            { _id, startedAt, status: 'processing' } as Filter<ReactiveTaskRecord<T>>,
+            {
+                $set: { status: 'pending', nextRunAt: startedAt },
+                $inc: { attempts: -1 },
+                $unset: { [serverFieldOf('nextRunAt')]: '' },
+            } as UpdateFilter<ReactiveTaskRecord<T>>,
+        );
+    }
+
     public async deferTask(taskRecord: ReactiveTaskRecord<T>, delay: number | Date): Promise<boolean> {
         const now = Date.now();
         const nextRunAt = typeof delay === 'number' ? new Date(now + delay) : delay;

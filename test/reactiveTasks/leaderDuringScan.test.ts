@@ -184,6 +184,28 @@ describe('Reactive Tasks - leadership during a long scan', () => {
         expect(cleanUp.callCount).toBeLessThan(5);
     });
 
+    it('never runs two scans at once', async () => {
+        const { scheduler, start, watch } = await createInstance();
+        const { ReactiveTaskReconciler } = require('../../src/reactiveTasks/ReactiveTaskReconciler');
+        const gate = createGate();
+        const reconcile = sandbox.stub(ReactiveTaskReconciler.prototype, 'reconcile').callsFake(async () => {
+            await gate.pass();
+            return true;
+        });
+        const starting = start();
+        await gate.reached;
+
+        scheduler.leaderElector.forceLoseLeader();
+        await waitUntil(() => scheduler.leaderElector.isLeader, { timeoutMs: 15000, message: 'this instance is the leader again' });
+        for (let i = 0; i < 20; i++) await scheduler.taskPlanner.globalsCollection.findOne({});
+        expect(reconcile.callCount).toBe(1);
+        expect(watch.callCount).toBe(1);
+
+        gate.open();
+        await starting;
+        await waitUntil(() => reconcile.callCount === 2, { message: 'the new scan began' });
+    });
+
     it('waits for a running scan when it stops', async () => {
         const { scheduler, start, stop, globals } = await createInstance();
         await start();

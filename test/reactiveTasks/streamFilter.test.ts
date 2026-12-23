@@ -153,6 +153,34 @@ describe('Reactive Tasks - filters that need a field, on events without the docu
             expect(errors[0].message).toContain('(used in the filter of: streamFilterTask)');
         });
 
+        it('names the cause again after a restart of the process', async () => {
+            const start = async (current: typeof instance) => {
+                current.setOnError((error) => errors.push(error));
+                current.mongodash._scheduler.updateInternalOptions({ lockHeartbeatMs: 200 });
+                await current.mongodash.startReactiveTasks();
+                await waitUntil(() => errors.length > 0, { timeoutMs: 15000, message: 'the failure was reported' });
+                expect(errors[0].message).toMatch(/keeps failing.*\$in requires an array.*used in the filter of: needsArrayTask/);
+                await current.cleanUpInstance();
+            };
+            const registerInTask = (current: typeof instance) =>
+                current.mongodash.reactiveTask({
+                    collection: 'streamFilterIn',
+                    task: 'needsArrayTask',
+                    filter: { $in: ['a', '$tags'] },
+                    handler: async () => undefined,
+                });
+            await registerInTask(instance);
+            await instance.mongodash.startReactiveTasks();
+            await instance.mongodash.getCollection<any>('streamFilterIn').insertOne({ _id: 'without tags' });
+            await start(instance);
+
+            errors = [];
+            instance = getNewInstance();
+            await instance.initInstance({ runCronTasks: false, onInfo: () => undefined }, true);
+            await registerInTask(instance);
+            await start(instance);
+        });
+
         it('blames no task for a message with the whole pipeline', async () => {
             const stream = instance.mongodash.getMongoClient().db().watch();
             await stream.close();

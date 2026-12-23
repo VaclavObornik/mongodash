@@ -65,7 +65,10 @@ const TEMPORARY_ERROR_CODES: unknown[] = [
     6, 7, 24, 43, 50, 63, 89, 91, 112, 133, 136, 150, 189, 202, 234, 237, 262, 317, 365, 9001, 10107, 11600, 11601, 11602, 13388, 13435, 13436,
 ];
 
-/** The driver resumes an interrupted stream at once and without a limit. After this many tries the planner restarts, which is paced. */
+/**
+ * The driver resumes an interrupted stream at once and without a limit. After this many `close`
+ * events in a row (drivers up to 5.x emit two per try) the planner restarts instead, which is paced.
+ */
 const MAX_CLOSES_IN_A_ROW = 10;
 
 /** So many full batches may wait for the running flush. Then the planner stops reading, which keeps the memory bounded. */
@@ -211,7 +214,8 @@ export class ReactiveTaskPlanner {
 
     public async stop(): Promise<void> {
         this.currentRun.stopped = true;
-        await Promise.all([this.stopChangeStream(), waitForInFlight(this.backgroundWork)]);
+        const closing = this.stopChangeStream();
+        await Promise.all([Promise.race([closing, waitForInFlight(closing)]), waitForInFlight(this.backgroundWork)]);
         this.onInfo({
             message: `Reactive task planner stopped.`,
             code: CODE_REACTIVE_TASK_PLANNER_STOPPED,
@@ -603,8 +607,9 @@ export class ReactiveTaskPlanner {
                 await this.saveResumeToken(lastToken, lastClusterTime);
             }
         } catch (error) {
-            this.onError(error as Error);
             progress.flushFailed = true;
+            if (this.currentRun.stopped && isClientClosedError(error)) return;
+            this.onError(error as Error);
             this.callbacks.onFlushFailure?.();
             // A newer stream already replays these events.
             if (progress === this.streamProgress) {

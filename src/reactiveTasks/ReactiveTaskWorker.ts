@@ -47,6 +47,8 @@ function toFailure(reason: unknown): Error {
 export class ReactiveTaskWorker {
     private taskCaller: ReactiveTaskCaller;
     private throttledUntil = new Map<string, Date>();
+    private runningHandlers = new Set<Promise<void>>();
+    private isRefusingTasks = false;
 
     constructor(
         private instanceId: string,
@@ -58,6 +60,27 @@ export class ReactiveTaskWorker {
         private metricsCollector?: MetricsCollector,
     ) {
         this.taskCaller = taskCaller || ((task) => task());
+    }
+
+    /** stop() does not wait for a poll that hangs, so a poll that answers later must not run what it found. */
+    public refuseNewTasks(): void {
+        this.isRefusingTasks = true;
+    }
+
+    public async waitForHandlers(): Promise<void> {
+        while (this.runningHandlers.size > 0) {
+            await Promise.all([...this.runningHandlers].map((handler) => handler.catch(() => undefined)));
+        }
+    }
+
+    private async runHandler(handler: () => Promise<void> | void): Promise<void> {
+        const running = (async () => handler())();
+        this.runningHandlers.add(running);
+        try {
+            await running;
+        } finally {
+            this.runningHandlers.delete(running);
+        }
     }
 
     public async tryRunATask(collectionName: string): Promise<void> {
@@ -90,7 +113,12 @@ export class ReactiveTaskWorker {
 
         const taskRecord = await entry.repository.findAndLockNextTask(tasks, {
             visibilityTimeoutMs: this.internalOptions.visibilityTimeoutMs,
+            isStopped: () => this.isRefusingTasks,
         });
+        if (taskRecord && this.isRefusingTasks) {
+            await entry.repository.returnTask(taskRecord);
+            return;
+        }
         if (taskRecord) {
             this.callbacks.onTaskFound(collectionName);
             await this.processTask(taskRecord);
@@ -290,7 +318,7 @@ export class ReactiveTaskWorker {
         }
 
         try {
-            await this.taskCaller(processTheTask);
+            await this.runHandler(() => this.taskCaller(processTheTask));
             await stopLock();
             const duration = Date.now() - start;
 

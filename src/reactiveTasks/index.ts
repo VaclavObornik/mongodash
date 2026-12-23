@@ -436,7 +436,7 @@ export class ReactiveTaskScheduler {
 
         const workersDone = Promise.all([
             this.stopPromise, // still pending when this run was started during the previous stop
-            this.concurrentRunner!.stop(),
+            this.stopWorkers(),
         ]);
         await Promise.all([
             workersDone,
@@ -456,6 +456,16 @@ export class ReactiveTaskScheduler {
         this.plannedSpeedUpTimers.clear();
 
         debug(`[Scheduler ${this.instanceId}] Stopped.`);
+    }
+
+    /** Waits for the running handlers without a limit, but for the database only for a bounded time. */
+    private async stopWorkers(): Promise<void> {
+        const worker = this.worker;
+        const workersEnd = this.concurrentRunner!.stop();
+        await waitForInFlight(workersEnd);
+        worker?.refuseNewTasks();
+        await worker?.waitForHandlers();
+        await waitForInFlight(workersEnd);
     }
 
     public async getPrometheusMetrics(): Promise<Registry | null> {

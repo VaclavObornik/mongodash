@@ -93,7 +93,7 @@ export class LeaderElector {
         // isRunning after its write and releases the lock itself.
         await waitForInFlight(this.currentLoopPromise);
 
-        await this.releaseLock();
+        await waitForInFlight(this.releaseLock());
         this._isLeader = false;
     }
 
@@ -263,7 +263,10 @@ export class LeaderElector {
             this.holdsLock = false;
             debug(`[Scheduler ${this.instanceId}] Leader lock released.`);
         } catch (error) {
-            this.onError(error as Error);
+            const closedErrorAfterStop = !this.isRunning && isClientClosedError(error);
+            if (!closedErrorAfterStop) {
+                this.onError(error as Error);
+            }
         }
     }
 }
