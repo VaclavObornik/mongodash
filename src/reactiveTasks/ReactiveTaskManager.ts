@@ -4,6 +4,7 @@ import { clientError } from '../clientError';
 import { processInBatches } from '../processInBatches';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import { PagedResult, PaginationOptions, ReactiveTaskQuery, ReactiveTaskRecord, ReactiveTaskStatsResult, ReactiveTaskStatus } from './ReactiveTaskTypes';
+import { toRealTime } from './yieldedTime';
 
 const BLANK_MARK = '__mongodashBlank';
 
@@ -40,6 +41,11 @@ export class ReactiveTaskManager {
             this.findPage(groups, { limit, skip: offset, sortField, sort }),
             ...groups.map(({ collection, mongoQuery }) => collection.repository.countTasks(mongoQuery)),
         ]);
+
+        const now = new Date();
+        for (const item of items) {
+            if (item.yieldedSince && item.nextRunAt) item.nextRunAt = toRealTime(item.nextRunAt, now);
+        }
 
         return { items, total: totals.reduce((sum, total) => sum + total, 0), limit, offset };
     }

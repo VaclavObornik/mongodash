@@ -4,6 +4,7 @@ import { createSandbox } from 'sinon';
 import { ReactiveTaskRepository } from '../../src/reactiveTasks/ReactiveTaskRepository';
 import { ReactiveTaskRetryStrategy } from '../../src/reactiveTasks/ReactiveTaskRetryStrategy';
 import { ReactiveTaskInternal, ReactiveTaskRecord } from '../../src/reactiveTasks/ReactiveTaskTypes';
+import { toYieldedTime } from '../../src/reactiveTasks/yieldedTime';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 describe('ReactiveTaskRepository', () => {
@@ -197,8 +198,8 @@ describe('ReactiveTaskRepository', () => {
             task: 'test-task',
             status: 'pending' as const,
             attempts: 3,
-            nextRunAt: new Date(1000),
-            dueAt: new Date(1000),
+            nextRunAt: new Date('2020-01-01'),
+            dueAt: new Date('2020-01-01'),
             createdAt: new Date(1000),
             updatedAt: new Date(1000),
             firstErrorAt: new Date(500),
@@ -207,7 +208,6 @@ describe('ReactiveTaskRepository', () => {
             triggerSignature: 'other signature',
             executionHistory: [{ at: new Date(500), status: 'failed' as const, durationMs: 1, error: 'failure' }],
         };
-        const RESERVED_FOR_MS = 60 * 1000;
         const claim = async (skipsYielded = false) => repository.findAndLockNextTask([createTaskDef()], { visibilityTimeoutMs: 5000, skipsYielded });
         const claimPlanned = async (fields: Document = {}) => {
             await tasksCollection.insertOne({ ...PLANNED, ...fields } as any);
@@ -217,27 +217,25 @@ describe('ReactiveTaskRepository', () => {
 
         it('leaves the record as it was before the claim', async () => {
             const record = await claimPlanned();
-            const before = Date.now();
 
-            expect(await repository.yieldTask(record, RESERVED_FOR_MS)).toBe(true);
+            expect(await repository.yieldTask(record)).toBe(true);
 
-            const { _id, startedAt, nextRunAt, yieldedSince, yieldedUntil, ...others } = await readRecord();
+            const { _id, startedAt, nextRunAt, yieldedSince, ...others } = await readRecord();
             expect({ ...others, nextRunAt: PLANNED.nextRunAt }).toEqual(PLANNED);
             expect([_id, startedAt]).toEqual([record._id, record.startedAt]);
-            expect(nextRunAt!.getTime()).toBeGreaterThanOrEqual(before);
-            expect(yieldedSince).toEqual(nextRunAt);
-            expect(yieldedUntil!.getTime()).toBe(nextRunAt!.getTime() + RESERVED_FOR_MS);
+            expect(yieldedSince!.getTime()).toBeGreaterThanOrEqual(record.startedAt!.getTime());
+            expect(nextRunAt).toEqual(toYieldedTime(yieldedSince!));
         });
 
         it('keeps the time of the first yield, unless the task was planned with another config in the meantime', async () => {
             const yieldedSince = new Date(2000);
             const record = await claimPlanned({ yieldedSince });
-            await repository.yieldTask(record, RESERVED_FOR_MS);
+            await repository.yieldTask(record);
             expect((await readRecord()).yieldedSince).toEqual(yieldedSince);
 
             const secondClaim = (await claim())!;
-            await tasksCollection.updateOne({}, { $unset: { yieldedSince: '', yieldedUntil: '' } });
-            await repository.yieldTask(secondClaim, RESERVED_FOR_MS);
+            await tasksCollection.updateOne({}, { $unset: { yieldedSince: '' } });
+            await repository.yieldTask(secondClaim);
             expect((await readRecord()).yieldedSince!.getTime()).toBeGreaterThan(yieldedSince.getTime());
         });
 
@@ -247,9 +245,9 @@ describe('ReactiveTaskRepository', () => {
         ])('leaves a plain new version when the document changed after the claim and the policy %s', async (_, planned, attempts) => {
             const record = await claimPlanned({ yieldedSince: new Date(2000) });
             const newVersion = { ...planned, status: 'processing_dirty' as const, dueAt: new Date(9000), lastObservedValues: { n: 2 } };
-            await tasksCollection.updateOne({}, { $set: newVersion, $unset: { yieldedSince: '', yieldedUntil: '' } });
+            await tasksCollection.updateOne({}, { $set: newVersion, $unset: { yieldedSince: '' } });
 
-            await repository.yieldTask(record, RESERVED_FOR_MS);
+            await repository.yieldTask(record);
 
             expect(await readRecord()).toEqual({
                 ...PLANNED,
@@ -270,34 +268,45 @@ describe('ReactiveTaskRepository', () => {
             await tasksCollection.updateOne({}, { $set: getFields(record.startedAt!) });
             const current = await readRecord();
 
-            expect(await repository.yieldTask(record, RESERVED_FOR_MS)).toBe(false);
+            expect(await repository.yieldTask(record)).toBe(false);
             expect(await readRecord()).toEqual(current);
         });
 
-        it('reserves the task for instances that have not left tasks to others', async () => {
-            await repository.yieldTask(await claimPlanned(), RESERVED_FOR_MS);
-            await waitUntil(async () => (await tasksCollection.countDocuments({ nextRunAt: { $lte: new Date() } })) === 1);
+        it('puts the task behind all others for an instance that yielded lately, and before them for the rest', async () => {
+            const { insertedId } = await tasksCollection.insertOne({ ...PLANNED, sourceDocId: 'other' } as any);
+            await tasksCollection.updateOne({ _id: insertedId }, { $set: { nextRunAt: new Date('2010-01-01') } });
+            await tasksCollection.insertOne({ ...PLANNED, status: 'processing', startedAt: new Date(1000) } as any);
+            await repository.yieldTask((await tasksCollection.findOne({ sourceDocId: 'doc' })) as any);
 
+            expect(await claim(true)).toMatchObject({ sourceDocId: 'other' });
             expect(await claim(true)).toBeNull();
             expect(await claim()).toMatchObject({ sourceDocId: 'doc' });
+        });
 
-            await tasksCollection.updateOne({}, { $set: { status: 'pending', nextRunAt: new Date(1000), triggerSignature: 'signature' } });
-            expect(await claim(true)).toMatchObject({ sourceDocId: 'doc' });
-
-            await tasksCollection.updateOne(
-                {},
-                { $set: { status: 'pending', nextRunAt: new Date(1000), triggerSignature: 'other', yieldedUntil: new Date(2000) } },
+        it('keeps the claim of an instance that yielded lately on the index, however many tasks were yielded', async () => {
+            const nextRunAt = toYieldedTime(new Date());
+            await tasksCollection.insertMany(
+                Array.from({ length: 1000 }, (_, i) => ({ ...PLANNED, sourceDocId: i, nextRunAt, yieldedSince: new Date() }) as any),
             );
-            expect(await claim(true)).toMatchObject({ sourceDocId: 'doc' });
+            await tasksCollection.insertOne({ ...PLANNED } as any);
+            const findOneAndUpdate = sandbox.spy(tasksCollection, 'findOneAndUpdate');
+            await claim(true);
+            const [filter, , { sort }] = findOneAndUpdate.firstCall.args as any;
+
+            await tasksCollection.updateOne({ sourceDocId: 'doc' }, { $set: { status: 'pending', nextRunAt: PLANNED.nextRunAt } });
+            const { executionStats } = await tasksCollection.find(filter, { sort, limit: 1 }).explain('executionStats');
+
+            expect(executionStats).toMatchObject({ nReturned: 1, totalDocsExamined: 1 });
+            expect(executionStats.totalKeysExamined).toBeLessThanOrEqual(2);
         });
 
         it('is forgotten when the run defers the task', async () => {
-            const record = await claimPlanned({ yieldedSince: new Date(2000), yieldedUntil: new Date(2000) });
+            const record = await claimPlanned({ yieldedSince: new Date(2000) });
 
             await repository.deferTask(record, 1000);
 
-            const { yieldedSince, yieldedUntil, attempts } = await readRecord();
-            expect([yieldedSince, yieldedUntil, attempts]).toEqual([undefined, undefined, 0]);
+            const { yieldedSince, attempts } = await readRecord();
+            expect([yieldedSince, attempts]).toEqual([undefined, 0]);
         });
     });
 });

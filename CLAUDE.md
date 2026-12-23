@@ -219,9 +219,12 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
 
 19. **A yield looks as if the record had never been claimed**: no attempt, no
     history, a CAS on `startedAt`, and a document changed in the meantime
-    wins. Other instances skip the record until `yieldedUntil`, but only after
-    they have yielded something themselves, so the claim query of a healthy
-    instance does not change.
+    wins. A yielded record gets a `nextRunAt` 50 years in the past
+    (`yieldedTime.ts`), so it has its own range of the polling index. An
+    instance that yielded lately claims behind that range and reads no yielded
+    record, however many there are; all others take it first. Every 10 s, one
+    claim of such an instance starts at the beginning again to notice another
+    leader. The claim query of a healthy instance does not change.
 
 ## Public API surface
 

@@ -102,7 +102,6 @@ export interface ReactiveTaskRecord<T = Document> {
     lastObservedValues?: Record<string, unknown> | null; // Values of watched fields from the last run; null when no run has seen them
     triggerSignature?: string; // Identifies the filter and watchProjection the task was planned with
     yieldedSince?: Date; // Since when instances with another filter or watchProjection have been leaving the task to others
-    yieldedUntil?: Date; // Until then, only instances that have not left such a task to others lately take it
     lastSuccess?: {
         at: Date;
         durationMs: number;

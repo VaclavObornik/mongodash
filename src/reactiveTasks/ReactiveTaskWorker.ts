@@ -32,9 +32,8 @@ export interface WorkerCallbacks {
 
 const debug = _debug('mongodash:reactiveTasks:worker');
 
-/** An idle instance that can run the task polls at least once in this time (`maxPollMs`). */
-const MIN_RESERVATION_MS = 10 * 1000;
-const MAX_RESERVATION_MS = 5 * 60 * 1000;
+/** After this time, one yielded task shows whether this instance still has another config than the leader. */
+const SKIP_YIELDED_MS = 10 * 1000;
 /** Longer than a usual rolling deploy. */
 const MAX_YIELD_MS = 60 * 60 * 1000;
 
@@ -188,8 +187,8 @@ export class ReactiveTaskWorker {
             return;
         }
 
-        this.skipsYieldedUntil = Date.now() + MAX_RESERVATION_MS;
-        if (await repository.yieldTask(taskRecord, Math.min(Math.max(yieldedForMs, MIN_RESERVATION_MS), MAX_RESERVATION_MS))) {
+        this.skipsYieldedUntil = Date.now() + SKIP_YIELDED_MS;
+        if (await repository.yieldTask(taskRecord)) {
             onInfo({
                 message: `Reactive task '${taskRecord.task}' left to an instance with the filter and watchProjection of the leader.`,
                 taskId: taskRecord._id.toString(),
@@ -199,9 +198,10 @@ export class ReactiveTaskWorker {
     }
 
     private async matchesOnlyElsewhere(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<boolean> {
-        const isFound = async (query: Filter<Document>) => (await taskDef.sourceCollection.findOne(query, { projection: { _id: 1 } })) !== null;
         try {
-            return !(await isFound(this.createDocumentQuery(taskRecord, taskDef))) && (await isFound({ _id: taskRecord.sourceDocId }));
+            const projection = { _id: 0, isMatching: { $and: this.createConditions(taskRecord, taskDef) } };
+            const sourceDoc = await taskDef.sourceCollection.findOne({ _id: taskRecord.sourceDocId }, { projection });
+            return sourceDoc?.isMatching === false;
         } catch {
             // The run of the handler meets the same error and counts it as a failure.
             return false;
@@ -213,20 +213,20 @@ export class ReactiveTaskWorker {
         return ((await this.callbacks.loadLeaderSignature(task)) ?? triggerSignature) === triggerSignature;
     }
 
-    private createDocumentQuery(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Filter<Document> {
-        const queryConditions: Filter<Document>[] = [{ _id: taskRecord.sourceDocId }];
+    private createConditions(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Document[] {
+        const conditions: Document[] = [];
         if (taskDef.filter) {
-            queryConditions.push({ $expr: taskDef.filter });
+            conditions.push(taskDef.filter);
         }
 
         if (taskRecord.lastObservedValues && Object.keys(taskRecord.lastObservedValues).length > 0) {
             // Optimistic Locking: Ensure watched values match what triggered the task
             // We use the same projection logic as the planner to compare current DB state vs snapshot
             const projectionExpr = compileWatchProjection(taskDef.watchProjection);
-            queryConditions.push({ $expr: { $eq: [projectionExpr, { $literal: taskRecord.lastObservedValues }] } });
+            conditions.push({ $eq: [projectionExpr, { $literal: taskRecord.lastObservedValues }] });
         }
 
-        return (queryConditions.length > 1 ? { $and: queryConditions } : queryConditions[0]) as Filter<Document>;
+        return conditions;
     }
 
     private reportAbandonedConfig(taskName: string): void {
@@ -324,7 +324,9 @@ export class ReactiveTaskWorker {
             docId: taskRecord.sourceDocId,
             watchedValues: taskRecord.lastObservedValues || null,
             getDocument: async (options?: FindOptions) => {
-                const sourceDoc = await taskDef.sourceCollection.findOne(this.createDocumentQuery(taskRecord, taskDef), options);
+                const conditions = this.createConditions(taskRecord, taskDef).map(($expr) => ({ $expr }));
+                const query = conditions.length > 0 ? { $and: [{ _id: taskRecord.sourceDocId }, ...conditions] } : { _id: taskRecord.sourceDocId };
+                const sourceDoc = await taskDef.sourceCollection.findOne(query, options);
 
                 wasSkipped = !sourceDoc;
                 if (!sourceDoc) {

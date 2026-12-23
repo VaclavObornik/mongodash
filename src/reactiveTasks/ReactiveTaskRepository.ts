@@ -15,6 +15,7 @@ import {
     ReactiveTaskStatsOptions,
     ReactiveTaskStatsResult,
 } from './ReactiveTaskTypes';
+import { getEndOfYieldedTimes, toYieldedTime } from './yieldedTime';
 
 /** Characters of all errors in one execution history. Together with the other fields it stays far below the 16 MB of a document. */
 const MAX_HISTORY_TEXT = 1_000_000;
@@ -110,17 +111,13 @@ export class ReactiveTaskRepository<T extends Document> {
 
         const filter: Filter<ReactiveTaskRecord<T>> = {
             task: { $in: taskDefs.map((c) => c.task) },
-            nextRunAt: { $lte: now, $type: 'date' },
+            nextRunAt: { $lte: now, $type: 'date', ...(options.skipsYielded ? { $gt: getEndOfYieldedTimes(now) } : {}) },
             // Terminal records can carry a dated nextRunAt in a mixed-version
             // window (a pre-2.3.1 finalize cannot null it) - never re-claim them.
             status: { $nin: ['completed', 'failed'] },
             // While a task is processed, nextRunAt is the expiration of its lock.
             $or: [{ status: { $nin: ['processing', 'processing_dirty'] } }, { $expr: isLockExpired('nextRunAt') }],
         };
-        if (options.skipsYielded) {
-            const signatures = taskDefs.map((c) => c.triggerSignature);
-            filter.$and = [{ $or: [{ yieldedUntil: { $not: { $gt: now } } }, { triggerSignature: { $in: signatures } }] }] as Filter<ReactiveTaskRecord<T>>[];
-        }
 
         const update: Document[] = [
             {
@@ -246,7 +243,6 @@ export class ReactiveTaskRepository<T extends Document> {
 
         if (taskRecord.yieldedSince) {
             updateSet.yieldedSince = '$$REMOVE';
-            updateSet.yieldedUntil = '$$REMOVE';
         }
 
         const durationMs = executionStats?.durationMs ?? 0;
@@ -314,11 +310,11 @@ export class ReactiveTaskRepository<T extends Document> {
     }
 
     /** Gives back a task that was claimed, but whose handler did not run. */
-    public async returnTask({ _id, startedAt }: ReactiveTaskRecord<T>): Promise<void> {
+    public async returnTask({ _id, startedAt, yieldedSince }: ReactiveTaskRecord<T>): Promise<void> {
         await this.tasksCollection.updateOne(
             { _id, startedAt, status: 'processing' } as Filter<ReactiveTaskRecord<T>>,
             {
-                $set: { status: 'pending', nextRunAt: startedAt },
+                $set: { status: 'pending', nextRunAt: yieldedSince ? toYieldedTime(startedAt!) : startedAt },
                 $inc: { attempts: -1 },
                 $unset: { [serverFieldOf('nextRunAt')]: '' },
             } as UpdateFilter<ReactiveTaskRecord<T>>,
@@ -357,7 +353,7 @@ export class ReactiveTaskRepository<T extends Document> {
                 // dueAt: not changed
                 attempts: 0,
             },
-            $unset: { [serverFieldOf('nextRunAt')]: '', ...(taskRecord.yieldedSince ? { yieldedSince: '', yieldedUntil: '' } : {}) },
+            $unset: { [serverFieldOf('nextRunAt')]: '', ...(taskRecord.yieldedSince ? { yieldedSince: '' } : {}) },
         } as UpdateFilter<ReactiveTaskRecord<T>>);
 
         return result.matchedCount > 0;
@@ -431,7 +427,7 @@ export class ReactiveTaskRepository<T extends Document> {
      * Gives a claimed task back for an instance with another config, as if it had not been claimed.
      * Returns `false` when this worker no longer owns the record, like the finalize path.
      */
-    public async yieldTask(taskRecord: ReactiveTaskRecord<T>, reservedForMs: number): Promise<boolean> {
+    public async yieldTask(taskRecord: ReactiveTaskRecord<T>): Promise<boolean> {
         const now = new Date();
         const ifUnchanged = (value: unknown, otherwise: string) => ({ $cond: [{ $eq: ['$status', 'processing'] }, value, otherwise] });
 
@@ -443,9 +439,8 @@ export class ReactiveTaskRepository<T extends Document> {
                         status: 'pending',
                         // The planner may have set it to 0 since the claim.
                         attempts: { $max: [0, { $subtract: ['$attempts', 1] }] },
-                        nextRunAt: ifUnchanged(now, '$dueAt'),
+                        nextRunAt: ifUnchanged(toYieldedTime(now), '$dueAt'),
                         yieldedSince: ifUnchanged({ $ifNull: ['$yieldedSince', now] }, '$$REMOVE'),
-                        yieldedUntil: ifUnchanged(new Date(now.getTime() + reservedForMs), '$$REMOVE'),
                     },
                 },
                 { $unset: serverFieldOf('nextRunAt') },
