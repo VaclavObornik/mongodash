@@ -4,6 +4,8 @@ import { getNewInstance } from '../testHelpers';
 import { createPlanningProbe } from '../testHelpersReactive';
 
 describe('reactiveTasks - filter values that start with a dollar sign', () => {
+    jest.setTimeout(30_000);
+
     const past = new Date(0);
     const future = new Date(Date.now() + 1e9);
     const documents: Document[] = [

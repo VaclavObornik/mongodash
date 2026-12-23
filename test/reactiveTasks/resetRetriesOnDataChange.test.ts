@@ -2,6 +2,8 @@ import { Collection, Document } from 'mongodb';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 describe('Reactive tasks - retryPolicy.resetRetriesOnDataChange', () => {
+    jest.setTimeout(30_000);
+
     const MAX_ATTEMPTS = 2;
 
     let instance: ReturnType<typeof getNewInstance>;

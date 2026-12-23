@@ -6,7 +6,7 @@ import { ReactiveTaskOps } from '../../src/reactiveTasks/ReactiveTaskOps';
 import { createTriggerSignature } from '../../src/reactiveTasks/triggerSignature';
 import { translateTaskFilter } from '../../src/reactiveTasks/validateTaskFilter';
 import { getEndOfYieldedTimes, toYieldedTime } from '../../src/reactiveTasks/yieldedTime';
-import { getNewInstance, waitUntil } from '../testHelpers';
+import { getNewInstance, wait, waitUntil } from '../testHelpers';
 
 const { getConnectionString } = require('../../tools/testingDatabase');
 
@@ -352,6 +352,49 @@ describe('Reactive tasks - instances with different filters at the same time', (
 
             expect(worker.started).toEqual([1, 2]);
         });
+
+        it('stops only after a skipped task is open again', async () => {
+            const LONGER_THAN_THE_STOP_LIMIT_MS = 3000;
+            await startInstance(OLD, 0);
+            const newPlanner = await startInstance(NEW, 0);
+            const onRun = async () => {
+                await source.updateOne({ _id: 1 }, { $set: { active: false } });
+                await scanAsLeader(NEW, newPlanner);
+            };
+            const worker = await startInstance({ ...OLD, onRun });
+            const { callbacks } = (worker.mongodash._scheduler as any).worker;
+            const { loadLeaderState } = callbacks;
+            let isAsking = false;
+            callbacks.loadLeaderState = async (task: string) => {
+                isAsking = true;
+                await wait(LONGER_THAN_THE_STOP_LIMIT_MS);
+                return loadLeaderState(task);
+            };
+            await source.insertOne({ _id: 1, n: 1, active: true });
+            await waitUntil(() => isAsking, { message: 'the skipped task is stored, and the worker asks for the config of the leader' });
+
+            await worker.mongodash.stopReactiveTasks();
+
+            expect(await tasks.findOne({})).toMatchObject({ status: 'pending', attempts: 0, lastObservedValues: { n: 1 } });
+        });
+    });
+
+    it('runs a claimed task whose definition was removed by a late check meanwhile', async () => {
+        const worker = await startInstance({});
+        const { registry } = worker.mongodash._scheduler as any;
+        const { repository, tasks: definitions } = registry.getEntry('items');
+        const findAndLockNextTask = repository.findAndLockNextTask.bind(repository);
+        repository.findAndLockNextTask = async (...args: unknown[]) => {
+            const record = await findAndLockNextTask(...args);
+            if (record) [definitions, registry.tasksByIdentifiers].forEach((map) => map.delete('task'));
+            return record;
+        };
+
+        await source.insertOne({ _id: 1 });
+
+        await waitForCount(1, { status: 'completed' });
+        expect(worker.finished).toEqual([1]);
+        expect(worker.errors).toEqual([]);
     });
 
     it.each<[string, Document]>([
