@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { dismissNotice, notices } from '../notices'
+import { dismissAllNotices, dismissNotice, notices } from '../notices'
 
 const area = ref<HTMLElement>()
 
@@ -10,8 +10,8 @@ const regions = computed(() => [
   { role: 'alert', notices: notices.value.filter(notice => notice.kind === 'error') }
 ])
 
-function dismiss(id: number) {
-  dismissNotice(id)
+function dismiss(remove: () => void) {
+  remove()
   // The clicked button disappears, and the keyboard focus with it
   area.value?.focus()
 }
@@ -19,10 +19,11 @@ function dismiss(id: number) {
 
 <template>
   <div ref="area" class="notice-area" tabindex="-1">
+    <button v-if="notices.length > 1" type="button" class="btn btn-secondary dismiss-all" @click="dismiss(dismissAllNotices)">Dismiss all</button>
     <div v-for="region in regions" :key="region.role" :role="region.role">
       <div v-for="notice in region.notices" :key="notice.id" class="notice" :class="notice.kind">
         <span class="notice-text">{{ notice.text }}</span>
-        <button type="button" class="notice-dismiss" aria-label="Dismiss" @click="dismiss(notice.id)">&times;</button>
+        <button type="button" class="notice-dismiss" aria-label="Dismiss" @click="dismiss(() => dismissNotice(notice.id))">&times;</button>
       </div>
     </div>
   </div>
@@ -40,6 +41,11 @@ function dismiss(id: number) {
   outline: none;
 }
 
+.dismiss-all {
+  display: block;
+  margin-left: auto;
+}
+
 .notice {
   display: flex;
   align-items: flex-start;
@@ -55,7 +61,7 @@ function dismiss(id: number) {
 }
 
 .notice-text {
-  max-height: 30vh;
+  max-height: 20vh;
   overflow-y: auto;
 }
 
