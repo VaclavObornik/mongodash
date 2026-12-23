@@ -61,10 +61,12 @@ describe('reactiveTasks - filter checks that the database cannot run at first', 
 
     it('starts and runs the task while the check stays impossible', async () => {
         await register('healthy', { a: 1 });
+        const checks = sandbox.spy(registry(), 'finishExpressionChecks');
         await instance.mongodash.startReactiveTasks();
         await instance.mongodash.getCollection<any>('healthySource').insertOne({ _id: 'doc', a: 1 });
 
         await waitUntil(() => processed.length === 1, { timeoutMs: 15000, message: 'the task ran' });
+        await waitUntil(() => checks.callCount >= 3, { timeoutMs: 15000, message: 'the check is repeated more than once' });
 
         expect(registry().hasSkippedChecks).toBe(true);
         expect(errors).toEqual([]);
@@ -90,6 +92,8 @@ describe('reactiveTasks - filter checks that the database cannot run at first', 
         expect(processed.sort()).toEqual(['corrected-doc', 'healthy-doc']);
         expect(registry().getTask('broken')).toBeUndefined();
         expect(errors.filter((error) => error.startsWith(`Task 'broken'`))).toEqual([expect.stringContaining('$eqq')]);
+        // The running workers still ask for it.
+        expect(registry().getEntry('brokenSource').tasks.size).toBe(0);
     });
 
     it('takes a wrong filter out when the change stream has not failed because of it yet', async () => {
