@@ -351,6 +351,45 @@ describe('LeaderElector', () => {
         expect(onError.firstCall.args[0].message).toBe('Release lock failed');
     });
 
+    describe('while the planner of the lost leadership is still stopping', () => {
+        async function loseLeadershipSlowly(lose: (elector: LeaderElector) => unknown, lockHeartbeatMs: number) {
+            let finishLoss = () => {};
+            const loss = new Promise<void>((resolve) => (finishLoss = resolve));
+            const onBecomeLeader = sandbox.stub().resolves();
+            const elector = createElector('inst1', { onBecomeLeader, onLoseLeader: () => loss }, { lockHeartbeatMs });
+            await elector.start();
+            const acquire = sandbox.spy(globalsCollection, 'findOneAndUpdate');
+            lose(elector);
+            await waitUntil(() => acquire.called);
+            await acquire.firstCall.returnValue;
+            await new Promise((resolve) => setImmediate(resolve));
+            return { elector, onBecomeLeader, finishLoss };
+        }
+
+        it.each<[string, (elector: LeaderElector) => unknown, number]>([['a heartbeat', (elector) => elector.forceLoseLeader(), 20]])(
+            '%s waits before it starts the planner again',
+            async (_name, lose, lockHeartbeatMs) => {
+                const { elector, onBecomeLeader, finishLoss } = await loseLeadershipSlowly(lose, lockHeartbeatMs);
+                sinon.assert.calledOnce(onBecomeLeader);
+
+                finishLoss();
+                await waitUntil(() => onBecomeLeader.callCount === 2);
+                await elector.stop();
+            },
+        );
+
+        it('a stop during that wait keeps the planner stopped and releases the lock', async () => {
+            const { elector, onBecomeLeader, finishLoss } = await loseLeadershipSlowly((e) => e.forceLoseLeader(), 20);
+
+            const stopping = elector.stop();
+            finishLoss();
+            await stopping;
+
+            sinon.assert.calledOnce(onBecomeLeader);
+            expect(await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID })).not.toHaveProperty('lock');
+        });
+    });
+
     it('should call onError from runLeaderElectionLoop catch block', async () => {
         const callbacks = {
             onBecomeLeader: sandbox.stub().resolves(),
@@ -467,20 +506,31 @@ describe('LeaderElector', () => {
             sinon.assert.notCalled(acquire);
         });
 
-        it('keeps the lock when an election round made the instance the leader again', async () => {
+        it('releases the lock also when an election round renewed it while the planner was stopping', async () => {
             const loss = createGate();
-            const elector = createElector('inst1', { onLoseLeader: loss.pass }, { lockHeartbeatMs: 50 });
+            const events: string[] = [];
+            const onBecomeLeader = async () => {
+                events.push('leading');
+            };
+            const elector = createElector('inst1', { onBecomeLeader, onLoseLeader: loss.pass }, { lockHeartbeatMs: 50 });
             await elector.start();
-            const updateOne = sandbox.spy(globalsCollection, 'updateOne');
+            const acquire = sandbox.spy(globalsCollection, 'findOneAndUpdate');
+            const updateOne = globalsCollection.updateOne.bind(globalsCollection) as any;
+            sandbox.stub(globalsCollection, 'updateOne').callsFake((async (...args: unknown[]) => {
+                events.push('releasing');
+                return updateOne(...args);
+            }) as any);
 
             const resigning = elector.resign();
             await loss.reached;
-            await waitUntil(() => elector.isLeader);
+            await waitUntil(() => acquire.called);
+            await acquire.firstCall.returnValue;
             loss.open();
             await resigning;
+            await waitUntil(() => elector.isLeader);
 
-            sinon.assert.notCalled(updateOne);
-            expect(elector.isLeader).toBe(true);
+            expect(events[1]).toBe('releasing');
+            expect(events.filter((event) => event === 'leading')).toHaveLength(2);
             await elector.stop();
         });
     });
