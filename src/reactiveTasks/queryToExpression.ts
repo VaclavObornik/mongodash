@@ -170,10 +170,11 @@ function checkOperand(field: string, op: string, value: any, onMistake: OnMistak
             if (!Array.isArray(value)) {
                 throw new Error(`Invalid value for ${subject}: it must be an array. All the tasks stop when MongoDB has to check it for a document.`);
             }
-            if (value.length > 0 && value.every(parseRegExp)) {
+            if (value.some(parseRegExp)) {
+                const result = value.every(parseRegExp) ? `The condition ${REGEXP_OPERAND_RESULT[op]} now` : 'It uses only the other values now';
                 onMistake(
                     `${subject} does not support regular expressions, although find() does. ` +
-                        `The condition ${REGEXP_OPERAND_RESULT[op]} now. Use $or or $nor with one regular expression for the field in each condition.`,
+                        `${result}. Use $or or $nor with one regular expression for the field in each condition.`,
                 );
             }
             break;

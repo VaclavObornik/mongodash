@@ -65,7 +65,7 @@ const arrayOf = (path: string) => ({ $cond: [{ $isArray: path }, path, []] });
 | `{ roles: { $ne: 'admin' } }`, where `roles` is an array, and `$nin` | arrays without this element | every array | `{ $not: { $in: ['admin', arrayOf('$roles')] } }` |
 | `{ 'items.sku': 'A' }`, where `items` is an array of objects | when one item matches | **never** | `{ $in: ['A', arrayOf('$items.sku')] }` |
 | `{ 'items.0.sku': 'A' }` | the first item | **never** | `{ $eq: [{ $let: { vars: { first: { $arrayElemAt: [arrayOf('$items'), 0] } }, in: '$$first.sku' } }, 'A'] }` |
-| `{ name: { $in: [/^a/, 'b'] } }` | the pattern and the value | only the value `'b'` | `{ $or: [{ name: /^a/ }, { name: 'b' }] }` |
+| `{ name: { $in: [/^a/, 'b'] } }` | the pattern and the value | only the value `'b'` ([reported](./configuration.md#filters-that-are-not-read-as-written)) | `{ $or: [{ name: /^a/ }, { name: 'b' }] }` |
 | `{ currency: '$usd' }`, some [strings that start with `$`](#strings-that-start-with-a-dollar-sign) | the text `$usd` | the value of the **field** `usd` | `{ currency: { $eq: { $literal: '$usd' } } }` |
 | `{ n: { $type: 2 } }`, `'number'`, a list of types | the type | **never** ([reported](./configuration.md#filters-that-are-not-read-as-written)) | `{ n: { $type: 'string' } }`, `{ $isNumber: '$n' }`, `$or` |
 | `{ name: { $nin: [/^a/] } }` | all other names | every document ([reported](./configuration.md#filters-that-are-not-read-as-written)) | `{ $nor: [{ name: /^a/ }] }` |
