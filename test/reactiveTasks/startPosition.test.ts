@@ -235,6 +235,8 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             const { source, db } = instance;
             await source.insertOne({ _id: 'before the drop' });
             await finishScanAndLeave(instance, async () => ({ startOperationTime: (await db.command({ hello: 1 })).operationTime }));
+            // Too many changes for the first reply of the server, so that the drop is not in it.
+            await db.collection('unrelated').insertMany(Array.from({ length: 150 }, (_, i) => ({ i })));
             await db.dropDatabase();
             await source.insertOne({ _id: 'missed' });
             // Otherwise the position can move on to the end of the stream, which the server refuses with an error code.
@@ -319,8 +321,9 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             expect((await instance.readStreamState())!.startOperationTime).toEqual(startOperationTime);
         });
 
-        it.each<[string, (attempt: number) => number | null]>([
+        it.each<[string, (attempt: number) => number | string | null]>([
             ['answers with a temporary error', () => 91],
+            ['cannot be reached', () => 'ECONNRESET'],
             ['does not refuse it every time', (attempt) => (attempt % 2 ? 9 : null)],
         ])('keeps the position when the server %s', async (_name, getCode) => {
             const instance = await createInstance();
@@ -339,6 +342,29 @@ describe('Reactive Tasks - the position of the first change stream', () => {
 
             expect(attempts).toBeGreaterThan(1);
             expect((await instance.readStreamState())!.startOperationTime).toEqual(startOperationTime);
+        });
+
+        it('asks the server nothing more after a stop', async () => {
+            const instance = await createInstance();
+            await finishScanAndLeave(instance, async () => ({ startOperationTime: (await instance.db.command({ hello: 1 })).operationTime }));
+            const { ReactiveTaskPlanner } = require('../../src/reactiveTasks/ReactiveTaskPlanner');
+            const handleStreamError = sandbox.spy(ReactiveTaskPlanner.prototype, 'handleStreamError');
+            let commands = 0;
+            let answer!: () => void;
+            stubPlainStreamCommand(instance, async () => {
+                commands++;
+                await new Promise<void>((resolve) => (answer = resolve));
+                return refuse();
+            });
+            readChange = refuse;
+            await instance.start();
+            await waitUntil(() => commands === 1, { timeoutMs: 15000, message: 'the server was asked' });
+
+            await instance.stop();
+            answer();
+            await handleStreamError.lastCall.returnValue;
+
+            expect(commands).toBe(1);
         });
 
         it('keeps the position when no stream can be opened at all', async () => {

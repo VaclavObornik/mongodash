@@ -114,9 +114,9 @@ export class ReactiveTaskReconciler {
                 { $project: { _id: 1 } },
             ];
 
-            if (resume && lastId) {
-                // $gt would match only ids of the same type, and so lose the documents with an id of another one.
-                pipeline.unshift({ $match: { _id: { $not: { $lte: lastId } } } });
+            if (resume) {
+                // Only $expr compares ids of different types in the order of the sort. It uses the index, too.
+                pipeline.unshift({ $match: { $expr: { $gt: ['$_id', { $literal: lastId }] } } });
             }
 
             try {
