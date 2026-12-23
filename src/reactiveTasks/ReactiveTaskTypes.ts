@@ -351,6 +351,7 @@ export type ReactiveTaskInternal<T extends Document> = Omit<ReactiveTask<T>, 'co
     initPromise: Promise<void>;
     debounceMs: number;
     retryStrategy: ReactiveTaskRetryStrategy;
+    triggerSignature: string;
     executionHistoryLimit: number;
     cleanupPolicyParsed: {
         deleteWhen: CleanupDeleteWhen;
