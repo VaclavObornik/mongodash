@@ -2,6 +2,7 @@ import { ChangeStream, Collection, Document } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { CODE_REACTIVE_TASK_LEADER_LOCK_LOST, REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { createReusableWaitableStub, getNewInstance, waitUntil } from '../testHelpers';
+import { isLeaderRunNumbering } from '../testHelpersReactive';
 
 jest.setTimeout(20_000);
 
@@ -167,10 +168,10 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             Object.defineProperty(repository, 'initPromise', { get: () => gate.pass(), configurable: true });
         },
         'the numbering of the leader runs': (gate) => {
-            holdFirst(globals, 'findOneAndUpdate', gate, (_filter, update) => !Array.isArray(update));
+            holdFirst(globals, 'findOneAndUpdate', gate, (_filter, update) => isLeaderRunNumbering(update));
         },
         'the leader election': (gate) => {
-            holdFirst(globals, 'findOneAndUpdate', gate, (_filter, update) => Array.isArray(update));
+            holdFirst(globals, 'findOneAndUpdate', gate, (_filter, update) => !isLeaderRunNumbering(update));
         },
         'the opening of the change stream': (gate) => {
             let helloCalls = 0;
@@ -371,7 +372,7 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
         const findOneAndUpdate = globals.findOneAndUpdate.bind(globals);
         let failures = 0;
         sandbox.stub(globals, 'findOneAndUpdate').callsFake((async (...args: Parameters<typeof findOneAndUpdate>) => {
-            if (!Array.isArray(args[1]) && failures < 2) throw new Error(`no primary ${++failures}`);
+            if (isLeaderRunNumbering(args[1]) && failures < 2) throw new Error(`no primary ${++failures}`);
             return findOneAndUpdate(...args);
         }) as any);
 

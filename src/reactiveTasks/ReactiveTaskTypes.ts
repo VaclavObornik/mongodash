@@ -94,7 +94,7 @@ export interface MetaDocument {
         /** Which start of the instance took the lock. Versions without the server time in locks do not write it. */
         runId?: number;
     };
-    /** The last `runId` given to a starting instance. Nothing may reset it. */
+    /** The last `runId` given to a starting instance. */
     leaderRunCounter?: number;
     streamState?: {
         resumeToken: ResumeToken;

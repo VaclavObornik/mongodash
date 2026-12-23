@@ -21,6 +21,9 @@ export interface GlobalsRegistryDoc extends Document {
     };
 }
 
+/** Tells the update that numbers a run of the leader election from the election itself. */
+export const isLeaderRunNumbering = (update: unknown): boolean => JSON.stringify(update).includes('leaderRunCounter');
+
 /**
  * Lets a test prove that a change did NOT cause something, without waiting for a fixed time.
  * Create the probe before `startReactiveTasks()`. It registers one more task, on its own collection.
