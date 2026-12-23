@@ -2,7 +2,7 @@ import { createSandbox } from 'sinon';
 import { GlobalsCollection } from '../../src/globalsCollection';
 import { LeaderElector } from '../../src/reactiveTasks/LeaderElector';
 import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
-import { getNewInstance, Instance } from '../testHelpers';
+import { getNewInstance, Instance, waitUntil } from '../testHelpers';
 
 jest.setTimeout(15_000);
 
@@ -27,12 +27,12 @@ describe('LeaderElector - runs of the same instance', () => {
         await instance.cleanUpInstance();
     });
 
-    function createElector(startedAt?: Date) {
+    function createElector({ collection = globalsCollection, lockHeartbeatMs = 10000 } = {}) {
         const callback = async () => undefined;
         const elector = new LeaderElector(
-            globalsCollection,
+            collection,
             INSTANCE_ID,
-            { lockTtlMs: 30000, lockHeartbeatMs: 10000, startedAt },
+            { lockTtlMs: 30000, lockHeartbeatMs },
             { onBecomeLeader: callback, onLoseLeader: callback, onHeartbeat: callback },
         );
         electors.push(elector);
@@ -42,23 +42,58 @@ describe('LeaderElector - runs of the same instance', () => {
     const readLock = async () => (await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))?.lock;
     const writeLock = async (lock: object) => globalsCollection.insertOne({ _id: REACTIVE_TASK_META_DOC_ID, lock });
 
-    it.each([undefined, null, 1_700_000_000_000, '2026-01-01', new Date(NaN)])(
-        'the run id starts with the time of the instance when the server reports %p',
-        async (serverTime) => {
-            const createdAfter = Date.now();
-            const elector = createElector(serverTime as Date);
+    const getRunId = (elector: LeaderElector): number => (elector as any).runId;
+
+    it('numbers the runs upwards, also when the lock was released or removed between them', async () => {
+        const runIds: number[] = [];
+        for (let i = 0; i < 3; i++) {
+            const elector = createElector();
             await elector.start();
+            runIds.push((await readLock())!.runId!);
+            await elector.stop();
+            expect(await readLock()).toBeUndefined();
+        }
 
-            expect(elector.isLeader).toBe(true);
-            const { runId } = (await readLock())!;
-            expect(runId).toMatch(/^[0-9a-f]{36}$/);
-            const time = parseInt(runId!.slice(0, 12), 16);
-            expect(time).toBeGreaterThanOrEqual(createdAfter);
-            expect(time).toBeLessThanOrEqual(Date.now());
-        },
-    );
+        expect(runIds).toEqual([1, 2, 3]);
+    });
 
-    it.each(['before', 'after'])('a stopped run does not release the lock of a newer run (slow first write, held %s it lands)', async (heldAt) => {
+    it('gives different numbers to processes that start at the same time', async () => {
+        const starting = Array.from({ length: 20 }, () => createElector());
+
+        await Promise.all(starting.map((elector) => elector.start()));
+
+        expect(starting.map(getRunId).sort((a, b) => a - b)).toEqual(starting.map((_, i) => i + 1));
+        expect((await readLock())!.runId).toBe(20);
+    });
+
+    it('leads also with a client that returns numbers as objects', async () => {
+        const collection = instance.mongodash.getMongoClient().db().collection('_mongodash_globals', { promoteValues: false }) as unknown as GlobalsCollection;
+        const elector = createElector({ collection });
+
+        await elector.start();
+        expect(elector.isLeader).toBe(true);
+
+        await elector.stop();
+        expect(await readLock()).toBeUndefined();
+    });
+
+    it('a run that could not be numbered can start again', async () => {
+        const elector = createElector();
+        const findOneAndUpdate = sandbox.stub(globalsCollection, 'findOneAndUpdate').rejects(new Error('no primary'));
+        await expect(elector.start()).rejects.toThrow('no primary');
+
+        findOneAndUpdate.restore();
+        await elector.start();
+
+        expect(elector.isLeader).toBe(true);
+    });
+
+    it.each([
+        ['numbering', 'before'],
+        ['numbering', 'after'],
+        ['election', 'before'],
+        ['election', 'after'],
+    ])('a stopped run does not touch the lock of a newer run (slow %s, held %s it lands)', async (step, heldAt) => {
         let markReached!: () => void;
         let open!: () => void;
         const reached = new Promise<void>((resolve) => (markReached = resolve));
@@ -68,16 +103,16 @@ describe('LeaderElector - runs of the same instance', () => {
             await opened;
         };
         const findOneAndUpdate = globalsCollection.findOneAndUpdate.bind(globalsCollection);
-        sandbox
-            .stub(globalsCollection, 'findOneAndUpdate')
-            .callThrough()
-            .onFirstCall()
-            .callsFake(async (...args: Parameters<typeof findOneAndUpdate>) => {
-                if (heldAt === 'before') await hold();
-                const result = await findOneAndUpdate(...args);
-                if (heldAt === 'after') await hold();
-                return result;
-            });
+        let isHeld = false;
+        sandbox.stub(globalsCollection, 'findOneAndUpdate').callsFake((async (...args: Parameters<typeof findOneAndUpdate>) => {
+            const currentStep = Array.isArray(args[1]) ? 'election' : 'numbering';
+            if (isHeld || currentStep !== step) return findOneAndUpdate(...args);
+            isHeld = true;
+            if (heldAt === 'before') await hold();
+            const result = await findOneAndUpdate(...args);
+            if (heldAt === 'after') await hold();
+            return result;
+        }) as any);
 
         const stoppedRun = createElector();
         const starting = stoppedRun.start();
@@ -101,8 +136,11 @@ describe('LeaderElector - runs of the same instance', () => {
     });
 
     it('a restarted instance takes over the lock of its previous run at once', async () => {
-        const expiresAt = new Date(Date.now() + 30000);
-        await writeLock({ expiresAt, instanceId: INSTANCE_ID, runId: '000000000000000000000000000000000000' });
+        const crashed = createElector();
+        await crashed.start();
+        const lock = await readLock();
+        await crashed.stop();
+        await globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { lock } });
 
         const elector = createElector();
         await elector.start();
@@ -120,13 +158,19 @@ describe('LeaderElector - runs of the same instance', () => {
     });
 
     it('elects only the newest of two running processes that share an instanceId', async () => {
-        const older = createElector();
-        const newer = createElector();
+        const older = createElector({ lockHeartbeatMs: 20 });
+        const newer = createElector({ lockHeartbeatMs: 20 });
+        await older.start();
+        expect(older.isLeader).toBe(true);
 
         await newer.start();
-        await older.start();
+        expect(newer.isLeader).toBe(true);
 
+        await waitUntil(() => !older.isLeader, { intervalMs: 5, message: 'the older process steps down' });
+        const { serverTime } = (await readLock())!.expiresAtByServer!;
+        await waitUntil(async () => (await readLock())!.expiresAtByServer!.serverTime > serverTime, { intervalMs: 5, message: 'a renewal' });
         expect([older.isLeader, newer.isLeader]).toEqual([false, true]);
+        expect((await readLock())!.runId).toBe(getRunId(newer));
     });
 
     it('does not release a lock that its older version took meanwhile', async () => {

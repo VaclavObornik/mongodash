@@ -191,6 +191,7 @@ describe('ReactiveTaskScheduler - Replica Set Check', () => {
             collection: jest.fn().mockReturnValue({
                 createIndex: jest.fn(),
                 findOne: jest.fn(),
+                findOneAndUpdate: jest.fn().mockResolvedValue({ value: { leaderRunCounter: 1 } }),
                 updateOne: jest.fn(),
             }),
             databaseName: 'test_db',

@@ -166,8 +166,11 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             const [{ repository }] = scheduler.getRegistry().getAllEntries();
             Object.defineProperty(repository, 'initPromise', { get: () => gate.pass(), configurable: true });
         },
+        'the numbering of the leader runs': (gate) => {
+            holdFirst(globals, 'findOneAndUpdate', gate, (_filter, update) => !Array.isArray(update));
+        },
         'the leader election': (gate) => {
-            holdFirst(globals, 'findOneAndUpdate', gate);
+            holdFirst(globals, 'findOneAndUpdate', gate, (_filter, update) => Array.isArray(update));
         },
         'the opening of the change stream': (gate) => {
             let helloCalls = 0;
@@ -371,6 +374,18 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             expect(await getState()).toEqual(IDLE);
 
             command.restore();
+            await instance.mongodash.startReactiveTasks();
+
+            await expectRunningOnce();
+            await expectHandles('after the retry');
+        });
+
+        it('starts once the leader run can be numbered', async () => {
+            const findOneAndUpdate = sandbox.stub(globals, 'findOneAndUpdate').rejects(new Error('no primary'));
+            await expect(instance.mongodash.startReactiveTasks()).rejects.toThrow('no primary');
+            expect(await getState()).toEqual(IDLE);
+
+            findOneAndUpdate.restore();
             await instance.mongodash.startReactiveTasks();
 
             await expectRunningOnce();

@@ -20,10 +20,18 @@ describe('Leader lock - processes with the same instanceId', () => {
         await Promise.all(processes.map((process) => process.cleanUpInstance()));
     });
 
-    async function startProcess(): Promise<Instance> {
+    async function startProcess(serverTime?: Date): Promise<Instance> {
         const process = getNewInstance();
         const isFirst = processes.push(process) === 1;
         await process.initInstance({ runCronTasks: false, instanceId: 'the same' }, !isFirst);
+        if (serverTime) {
+            const dbPrototype = Object.getPrototypeOf(process.mongodash.getMongoClient().db());
+            const { command } = dbPrototype;
+            sandbox.stub(dbPrototype, 'command').callsFake(async function (this: unknown, ...args: any[]) {
+                const reply = await command.apply(this, args);
+                return 'hello' in args[0] ? { ...reply, localTime: serverTime } : reply;
+            });
+        }
         process.mongodash._scheduler.updateInternalOptions({ lockHeartbeatMs: 50 });
         await process.mongodash.startReactiveTasks();
         return process;
@@ -32,6 +40,22 @@ describe('Leader lock - processes with the same instanceId', () => {
     const isLeader = ({ mongodash }: Instance): boolean => (mongodash._scheduler as any).leaderElector.isLeader;
     const getGlobals = ({ mongodash }: Instance) => mongodash.getCollection<any>('_mongodash_globals');
     const readLock = async (process: Instance) => (await getGlobals(process).findOne({ _id: REACTIVE_TASK_META_DOC_ID }))!.lock;
+
+    it.each([
+        ['stands still', 0],
+        ['goes back after a change of the primary', -TEN_MINUTES_MS],
+    ])('the later process leads when the time of the server %s', async (_name, shiftMs) => {
+        const serverTime = new Date();
+        const older = await startProcess(serverTime);
+        expect(isLeader(older)).toBe(true);
+
+        const newer = await startProcess(new Date(serverTime.getTime() + shiftMs));
+
+        expect(isLeader(newer)).toBe(true);
+        await waitUntil(() => !isLeader(older), { intervalMs: 10, message: 'the older process steps down' });
+        await older.mongodash.stopReactiveTasks();
+        expect((await readLock(newer)).runId).toBe(2);
+    });
 
     describe.each([
         ['behind', -TEN_MINUTES_MS],

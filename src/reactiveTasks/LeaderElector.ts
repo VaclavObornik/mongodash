@@ -1,5 +1,5 @@
 import * as _debug from 'debug';
-import { ModifyResult, ObjectId } from 'mongodb';
+import { ModifyResult } from 'mongodb';
 import { GlobalsCollection } from '../globalsCollection';
 import { isLockExpired, lockExpirationFields } from '../lockExpiration';
 import { defaultOnError, OnError } from '../OnError';
@@ -19,8 +19,6 @@ export interface LeaderElectorOptions {
     lockTtlMs: number;
     lockHeartbeatMs: number;
     metaDocId?: string;
-    /** Time of the server when this run started, so that a restarted process with a slow clock still counts as the newer one. */
-    startedAt?: Date;
 }
 
 /**
@@ -37,8 +35,8 @@ export class LeaderElector {
     private _isLeader = false;
     // Unlike _isLeader, stays true after forceLoseLeader() or a failed renewal.
     private holdsLock = false;
-    // Ids grow with every run, so an election write of a stopped run that lands late cannot take the lock from a newer run.
-    private readonly runId: string;
+    // Grows with every run, so an election write of a stopped run that lands late cannot take the lock from a newer run.
+    private runId = 0;
     private leaderTimer: NodeJS.Timeout | null = null;
     private metaDocId = REACTIVE_TASK_META_DOC_ID;
     // The election round currently in flight (if any). stop() awaits it so a
@@ -54,10 +52,6 @@ export class LeaderElector {
         private onError: OnError = defaultOnError,
     ) {
         this.metaDocId = options.metaDocId || this.metaDocId;
-        // Driver options and proxies can change what the server reports as its time.
-        const serverTime = options.startedAt instanceof Date ? options.startedAt.getTime() : NaN;
-        const startedAt = Number.isNaN(serverTime) ? Date.now() : serverTime;
-        this.runId = startedAt.toString(16).padStart(12, '0') + new ObjectId().toHexString();
     }
 
     public get isLeader(): boolean {
@@ -67,7 +61,25 @@ export class LeaderElector {
     public async start(): Promise<void> {
         if (this.isRunning) return;
         this.isRunning = true;
+        try {
+            this.runId = await this.allocateRunId();
+        } catch (error) {
+            this.isRunning = false;
+            throw error;
+        }
+        if (!this.isRunning) return;
+
         await this.runLeaderElectionLoop();
+    }
+
+    /** The counter is stored outside of the lock, because a release removes the lock. */
+    private async allocateRunId(): Promise<number> {
+        const result = (await this.globalsCollection.findOneAndUpdate(
+            { _id: this.metaDocId },
+            { $inc: { leaderRunCounter: 1 } },
+            { upsert: true, returnDocument: 'after', includeResultMetadata: true },
+        )) as unknown as ModifyResult<MetaDocument>;
+        return Number(result.value!.leaderRunCounter);
     }
 
     public async stop(): Promise<void> {
@@ -168,7 +180,8 @@ export class LeaderElector {
             })) as unknown as ModifyResult<MetaDocument>;
 
             const lock = result.value?.lock;
-            this.holdsLock = lock?.instanceId === this.instanceId && lock.runId === this.runId;
+            // A client with promoteValues: false returns numbers as objects.
+            this.holdsLock = lock?.instanceId === this.instanceId && Number(lock.runId) === this.runId;
 
             // stop() may have run while this findOneAndUpdate was in flight. Do
             // not transition into leadership during shutdown (that would start

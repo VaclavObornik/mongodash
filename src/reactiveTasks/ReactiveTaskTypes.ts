@@ -92,8 +92,10 @@ export interface MetaDocument {
         expiresAtByServer?: { value: Date; serverTime: Date };
         instanceId: string;
         /** Which start of the instance took the lock. Versions without the server time in locks do not write it. */
-        runId?: string;
+        runId?: number;
     };
+    /** The last `runId` given to a starting instance. Nothing may reset it. */
+    leaderRunCounter?: number;
     streamState?: {
         resumeToken: ResumeToken;
         lastClusterTime?: Date;
