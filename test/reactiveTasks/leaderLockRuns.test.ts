@@ -27,12 +27,12 @@ describe('LeaderElector - runs of the same instance', () => {
         await instance.cleanUpInstance();
     });
 
-    function createElector() {
+    function createElector(startedAt?: Date) {
         const callback = async () => undefined;
         const elector = new LeaderElector(
             globalsCollection,
             INSTANCE_ID,
-            { lockTtlMs: 30000, lockHeartbeatMs: 10000 },
+            { lockTtlMs: 30000, lockHeartbeatMs: 10000, startedAt },
             { onBecomeLeader: callback, onLoseLeader: callback, onHeartbeat: callback },
         );
         electors.push(elector);
@@ -41,6 +41,22 @@ describe('LeaderElector - runs of the same instance', () => {
 
     const readLock = async () => (await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))?.lock;
     const writeLock = async (lock: object) => globalsCollection.insertOne({ _id: REACTIVE_TASK_META_DOC_ID, lock });
+
+    it.each([undefined, null, 1_700_000_000_000, '2026-01-01', new Date(NaN)])(
+        'the run id starts with the time of the instance when the server reports %p',
+        async (serverTime) => {
+            const createdAfter = Date.now();
+            const elector = createElector(serverTime as Date);
+            await elector.start();
+
+            expect(elector.isLeader).toBe(true);
+            const { runId } = (await readLock())!;
+            expect(runId).toMatch(/^[0-9a-f]{36}$/);
+            const time = parseInt(runId!.slice(0, 12), 16);
+            expect(time).toBeGreaterThanOrEqual(createdAfter);
+            expect(time).toBeLessThanOrEqual(Date.now());
+        },
+    );
 
     it.each(['before', 'after'])('a stopped run does not release the lock of a newer run (slow first write, held %s it lands)', async (heldAt) => {
         let markReached!: () => void;

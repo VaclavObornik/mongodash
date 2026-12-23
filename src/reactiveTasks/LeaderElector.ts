@@ -54,8 +54,10 @@ export class LeaderElector {
         private onError: OnError = defaultOnError,
     ) {
         this.metaDocId = options.metaDocId || this.metaDocId;
-        const startedAt = options.startedAt ?? new Date();
-        this.runId = startedAt.getTime().toString(16).padStart(12, '0') + new ObjectId().toHexString();
+        // Driver options and proxies can change what the server reports as its time.
+        const serverTime = options.startedAt instanceof Date ? options.startedAt.getTime() : NaN;
+        const startedAt = Number.isNaN(serverTime) ? Date.now() : serverTime;
+        this.runId = startedAt.toString(16).padStart(12, '0') + new ObjectId().toHexString();
     }
 
     public get isLeader(): boolean {
