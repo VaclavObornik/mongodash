@@ -7,8 +7,8 @@ import { useDetail } from '../useDetail'
 import { showError } from '../notices'
 import type { CronTaskRecord, GetCronTasksResponse } from '@shared/types'
 import CronTaskDetail from '../components/CronTaskDetail.vue'
+import DetailDialog from '../components/DetailDialog.vue'
 import LiveTimeAgo from '../components/LiveTimeAgo.vue'
-import ModalDialog from '../components/ModalDialog.vue'
 
 const filter = ref('')
 const now = ref(Date.now())
@@ -24,7 +24,7 @@ const list = useList<GetCronTasksResponse>({
 })
 const { items, page, maxPage, paginationInfo, loading, loadError, isStale, goToPage, applyFilters, applyFiltersSoon, selected, select, linkTo } = list
 
-const { detail, detailLoading, detailError, openFromRow } = useDetail<CronTaskRecord>(list, async (id) =>
+const { detail, detailLoading, detailError, reloadDetail, openFromRow } = useDetail<CronTaskRecord>(list, async (id) =>
   (await api.cron.list({ filter: id, limit: 500 })).items.find(task => task._id === id)
 )
 
@@ -147,11 +147,17 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <ModalDialog v-if="selected" title="Cron Task Details" @close="select('')">
+    <DetailDialog
+      v-if="selected"
+      title="Cron Task Details"
+      :has-data="detail !== undefined"
+      :loading="detailLoading"
+      :load-error="detailError"
+      @close="select('')"
+      @retry="reloadDetail"
+    >
       <CronTaskDetail v-if="detail" :record="detail" />
-      <p v-else-if="detailLoading">Loading…</p>
-      <p v-else>{{ detailError || 'This cron task does not exist.' }}</p>
-    </ModalDialog>
+    </DetailDialog>
   </div>
 </template>
 

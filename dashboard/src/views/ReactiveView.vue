@@ -8,6 +8,7 @@ import { useDetail } from '../useDetail'
 import { showError, showSuccess } from '../notices'
 import type { FacetStats, GetReactiveTasksResponse, ReactiveTaskRecord } from '@shared/types'
 import CopyButton from '../components/CopyButton.vue'
+import DetailDialog from '../components/DetailDialog.vue'
 import LiveTimeAgo from '../components/LiveTimeAgo.vue'
 import ModalDialog from '../components/ModalDialog.vue'
 import ReactiveTaskDetail from '../components/ReactiveTaskDetail.vue'
@@ -98,7 +99,7 @@ function clearFilters(cleared: ShownFilter[]) {
   filterBar.value?.focus()
 }
 
-const { detail, detailLoading, detailError, openFromRow } = useDetail<ReactiveTaskRecord>(list, async (id) => (await api.reactive.list({ _id: id, limit: 1 })).items[0])
+const { detail, detailLoading, detailError, reloadDetail, openFromRow } = useDetail<ReactiveTaskRecord>(list, async (id) => (await api.reactive.list({ _id: id, limit: 1 })).items[0])
 
 const retryConfirmation = ref<{ filter: typeof activeFilter.value; retryAll: boolean; total: number } | null>(null)
 
@@ -283,11 +284,17 @@ function getStatusCount(status: string) {
       </div>
     </div>
 
-    <ModalDialog v-if="selected" title="Task Details" @close="select('')">
+    <DetailDialog
+      v-if="selected"
+      title="Task Details"
+      :has-data="detail !== undefined"
+      :loading="detailLoading"
+      :load-error="detailError"
+      @close="select('')"
+      @retry="reloadDetail"
+    >
       <ReactiveTaskDetail v-if="detail" :record="detail" />
-      <p v-else-if="detailLoading">Loading…</p>
-      <p v-else>{{ detailError || 'This task record does not exist.' }}</p>
-    </ModalDialog>
+    </DetailDialog>
 
     <!-- Retry Confirmation Modal -->
     <ModalDialog v-if="retryConfirmation" :title="retryConfirmation.retryAll ? 'Retry All Tasks' : 'Confirm Retry'" @close="retryConfirmation = null">

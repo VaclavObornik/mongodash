@@ -24,6 +24,7 @@ export function useDetail<Item extends { _id: unknown }>(
         selected,
         (id) => {
             if (!id) return;
+            loadError.value = '';
             detail.value = items.value.find((item) => String(item._id) === id);
             load();
         },
@@ -37,5 +38,5 @@ export function useDetail<Item extends { _id: unknown }>(
         if (!isOtherAction) select(id);
     }
 
-    return { detail, detailLoading: loading, detailError: loadError, openFromRow };
+    return { detail, detailLoading: loading, detailError: loadError, reloadDetail: () => load('refresh'), openFromRow };
 }
