@@ -348,7 +348,6 @@ export class ReactiveTaskScheduler {
                 lockTtlMs: this.internalOptions.lockTtlMs,
                 lockHeartbeatMs: this.internalOptions.lockHeartbeatMs,
                 metaDocId: REACTIVE_TASK_META_DOC_ID,
-                startedAt: helloResult.localTime,
             },
             {
                 // An election round can outlive stop(), so these must not touch the planner of a later run.

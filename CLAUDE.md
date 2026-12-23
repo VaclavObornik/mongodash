@@ -114,10 +114,13 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    field would miss it.
 
 9. **The leader lock belongs to one run of an instance** (`lock.runId`), not
-   to the instance. Run ids start with the server time of the start and grow:
-   a newer run takes the lock of an older run of the same instance at once,
-   never the other way round. So the election write of a stopped run may land
-   at any time without harm to a newer run.
+   to the instance. Every start takes the next number of `leaderRunCounter` in
+   the same meta document, so a newer run takes the lock of an older run of
+   the same instance at once, never the other way round. The election write of
+   a stopped run may therefore land at any time without harm to a newer run.
+   No clock can order the runs: the time of the server goes back when the
+   primary changes. Nothing may reset the counter, and it must not move into
+   `lock`, which every release removes.
 
 10. **A lock expires only when two clocks say so**: the server and the
     asking instance. Use `src/lockExpiration.ts` to write or compare a lock
