@@ -237,6 +237,9 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             await finishScanAndLeave(instance, async () => ({ startOperationTime: (await db.command({ hello: 1 })).operationTime }));
             await db.dropDatabase();
             await source.insertOne({ _id: 'missed' });
+            // Otherwise the position can move on to the end of the stream, which the server refuses with an error code.
+            const { ReactiveTaskPlanner } = require('../../src/reactiveTasks/ReactiveTaskPlanner');
+            sandbox.stub(ReactiveTaskPlanner.prototype, 'saveIdlePosition').resolves();
 
             await instance.start();
 
@@ -313,6 +316,28 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             await waitUntil(() => instance.streams.length >= length + 4, { timeoutMs: 15000, message: 'the stream failed repeatedly' });
 
             expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('keeps failing')]);
+            expect((await instance.readStreamState())!.startOperationTime).toEqual(startOperationTime);
+        });
+
+        it.each<[string, (attempt: number) => number | null]>([
+            ['answers with a temporary error', () => 91],
+            ['does not refuse it every time', (attempt) => (attempt % 2 ? 9 : null)],
+        ])('keeps the position when the server %s', async (_name, getCode) => {
+            const instance = await createInstance();
+            await finishScanAndLeave(instance, async () => ({ startOperationTime: (await instance.db.command({ hello: 1 })).operationTime }));
+            const { startOperationTime } = (await instance.readStreamState())!;
+            const { length } = instance.streams;
+            let attempts = 0;
+            stubPlainStreamCommand(instance, (position, send) => {
+                const code = position.startAtOperationTime ? getCode(++attempts) : null;
+                return code ? Promise.reject(Object.assign(new Error('refused'), { code })) : send();
+            });
+            readChange = () => Promise.reject(new Error('ChangeStream is closed'));
+
+            await instance.start();
+            await waitUntil(() => instance.streams.length >= length + 4, { timeoutMs: 15000, message: 'the stream failed repeatedly' });
+
+            expect(attempts).toBeGreaterThan(1);
             expect((await instance.readStreamState())!.startOperationTime).toEqual(startOperationTime);
         });
 
