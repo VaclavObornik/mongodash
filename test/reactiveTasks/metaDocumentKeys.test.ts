@@ -272,7 +272,7 @@ describe('Reactive tasks - names with special characters in the meta document', 
 
             const { runs: handled, scans } = await deploy([{ task: 'sync', collection }]);
 
-            expect(scans.map(([firstStage]) => firstStage)).toEqual([{ $match: { _id: { $not: { $lte: 'd1' } } } }]);
+            expect(scans.map(([firstStage]) => firstStage)).toEqual([{ $match: { $expr: { $gt: ['$_id', { $literal: 'd1' }] } } }]);
             expect(handled).toEqual(['sync:d2', 'sync:d3']);
             expect((await readMetaDocument())!.reconciliationState).toEqual({});
         });

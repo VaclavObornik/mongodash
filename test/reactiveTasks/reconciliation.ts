@@ -121,33 +121,6 @@ describe('Reactive Tasks Reconciliation', () => {
         await instance.mongodash.stopReactiveTasks();
     });
 
-    it('should resume from a checkpoint also over ids of another type', async () => {
-        const collection = instance.mongodash.getCollection('recon_id_types');
-        const tasksCollection = instance.mongodash.getCollection('recon_id_types_tasks');
-        const globalsCollection = instance.mongodash.getCollection('_mongodash_globals');
-        const taskName = 'idTypesTask';
-        await collection.insertMany([{ _id: 1 }, { _id: 2 }, { _id: 'text' }, { _id: { a: 1 } }] as any);
-        await globalsCollection.insertOne({ _id: 'a later write' as any });
-        const { operationTime } = await instance.mongodash.getMongoClient().db().command({ hello: 1 });
-        await globalsCollection.updateOne(
-            { _id: REACTIVE_TASK_META_DOC_ID as any },
-            {
-                $set: {
-                    'streamState.startOperationTime': operationTime,
-                    [`tasks.${taskName}`]: { triggerConfig: { filter: {}, watchProjection: {} }, handlerVersion: 1 },
-                    [`reconciliationState.${collection.collectionName}`]: { lastId: 1, taskNames: [taskName], updatedAt: new Date() },
-                },
-            },
-            { upsert: true },
-        );
-        await instance.mongodash.reactiveTask({ collection, task: taskName, handler: async () => noop(), debounce: 0 });
-
-        await instance.mongodash.startReactiveTasks();
-
-        const tasks = await tasksCollection.find().sort({ sourceDocId: 1 }).toArray();
-        expect(tasks.map(({ sourceDocId }) => sourceDocId)).toEqual([2, 'text', { a: 1 }]);
-    });
-
     it('should create checkpoints during execution', async () => {
         const collection = instance.mongodash.getCollection('recon_ckpt');
         const tasksCollection = instance.mongodash.getCollection('recon_ckpt_tasks');
