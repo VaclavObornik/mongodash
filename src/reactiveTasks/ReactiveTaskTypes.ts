@@ -99,7 +99,7 @@ export interface ReactiveTaskRecord<T = Document> {
     firstErrorAt?: Date | null; // When the finding frequency started (first error in sequence)
     lastError?: string | null; // Last error that occurred
     lastFinalizedAt?: Date | null; // When the task was last finalized (completed or failed)
-    lastObservedValues?: Record<string, unknown> | null; // Values of watched fields from the last run
+    lastObservedValues?: Record<string, unknown> | null; // Values of watched fields from the last run; null when no run has seen them
     lastSuccess?: {
         at: Date;
         durationMs: number;
