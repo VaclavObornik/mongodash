@@ -130,9 +130,10 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
     the time of the request: with `$$NOW` alone, a request that waited out a
     database stall would take the lock before its holder can renew it.
     `expiresAt` of `withLock` is also never in the past of the server,
-    because its TTL index would delete a held lock. Due times (`runSince`,
-    `nextRunAt` of a waiting task) stay on the client clock: a wrong clock
-    there only shifts the start.
+    because its TTL index would delete a held lock. The index knows only the
+    server clock, so a jump of that clock by more than 4/5 of `expireIn` can
+    still do it. Due times (`runSince`, `nextRunAt` of a waiting task) stay
+    on the client clock: a wrong clock there only shifts the start.
 
 ## Public API surface
 
