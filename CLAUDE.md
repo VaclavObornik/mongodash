@@ -200,6 +200,28 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    after the stop: then the worker gives the claimed task back
    (`refuseNewTasks`), and a late `ConcurrentRunner` worker belongs to its own
    run, so it cannot join the next one.
+16. **A task finished without a run is not done.** When `getDocument` finds no
+   matching document, the completion stores `lastObservedValues: null`, so the
+   next planning that selects the document sees a change (an event, a scan, or
+   a leader with another config; older versions too). This is the safety net
+   for every task that is finished in the wrong place.
+
+17. **One text form of the trigger config** (`triggerSignature.ts`) serves the
+   check of the stored config and the signature on the records. It must be
+   equal before and after a BSON round trip, on every driver: otherwise every
+   leader start scans the source collections. The stored `triggerConfig` keeps
+   its layout, because older versions read it too.
+
+18. **The config of the leader decides who may finish a task without a run.**
+    A worker with another config than the record (`triggerSignature`) and the
+    leader leaves a task whose document it does not select (`yieldTask`). In a
+    one-way deploy no later scan would find such a task.
+
+19. **A yield looks as if the record had never been claimed**: no attempt, no
+    history, a CAS on `startedAt`, and a document changed in the meantime
+    wins. Other instances skip the record until `yieldedUntil`, but only after
+    they have yielded something themselves, so the claim query of a healthy
+    instance does not change.
 
 ## Public API surface
 
@@ -231,7 +253,8 @@ Root `mongodash`:
   `ProcessInBatchesOptions`, `ProcessInBatchesResult`.
 - Export every type that a public signature uses. Otherwise a consumer with
   `declaration: true` gets TS2742 as soon as TypeScript has to name it.
-- Event codes: `CODE_REACTIVE_TASK_*` (many), `CODE_CRON_TASK_*` (5).
+- Event codes: `CODE_REACTIVE_TASK_*` (many, the newest is
+  `CODE_REACTIVE_TASK_YIELDED`), `CODE_CRON_TASK_*` (5).
   Every emitted code must be an exported constant - do not emit bare string
   literals (2.9.0 promoted `CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION` and
   `CODE_REACTIVE_TASK_DEFER_IGNORED` for exactly this reason).

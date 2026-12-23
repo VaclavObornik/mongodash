@@ -147,6 +147,8 @@ export class ReactiveTaskOps {
             return [];
         }
 
+        const isUnfinished: Document = { $not: [{ $in: ['$status', ['completed', 'failed']] }] };
+        const isPlannedAnew: Document = { $or: ['$hasChanged', { $ne: ['$triggerSignature', '$$new.triggerSignature'] }] };
         // A record keeps `attempts` after a success. The outcome of a run in progress is not known yet.
         const hasNoFailureToCount: Document = {
             $and: [{ $not: [{ $in: ['$status', ['processing', 'processing_dirty']] }] }, { $eq: [{ $ifNull: ['$firstErrorAt', null] }, null] }],
@@ -166,6 +168,7 @@ export class ReactiveTaskOps {
                                 watchedValues: compileWatchProjection(task.watchProjection),
                                 debounceMs: this.forceDebounceMs !== undefined ? this.forceDebounceMs : task.debounceMs,
                                 resetRetriesOnDataChange: task.retryStrategy.policy.resetRetriesOnDataChange,
+                                triggerSignature: task.triggerSignature,
                             })),
                             as: 't',
                             cond: '$$t.matches',
@@ -186,6 +189,7 @@ export class ReactiveTaskOps {
                     nextRunAt: { $add: ['$$NOW', '$tasks.debounceMs'] },
                     dueAt: { $add: ['$$NOW', '$tasks.debounceMs'] },
                     resetRetriesOnDataChange: { $ifNull: ['$tasks.resetRetriesOnDataChange', true] },
+                    triggerSignature: '$tasks.triggerSignature',
                 },
             },
             {
@@ -204,6 +208,10 @@ export class ReactiveTaskOps {
                                 sourceDocId: '$$new.sourceDocId',
                                 task: '$$new.task',
                                 lastObservedValues: '$$new.lastObservedValues',
+                                // A finished record is not rewritten only because the config changed.
+                                triggerSignature: { $cond: [{ $or: ['$hasChanged', isUnfinished] }, '$$new.triggerSignature', '$triggerSignature'] },
+                                yieldedSince: { $cond: [isPlannedAnew, '$$REMOVE', '$yieldedSince'] },
+                                yieldedUntil: { $cond: [isPlannedAnew, '$$REMOVE', '$yieldedUntil'] },
                                 updatedAt: {
                                     $cond: { if: '$hasChanged', then: '$$new.updatedAt', else: '$updatedAt' },
                                 },

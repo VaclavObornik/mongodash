@@ -1,0 +1,350 @@
+import { range } from 'lodash';
+import { Collection, Document, MongoClient } from 'mongodb';
+import { CODE_REACTIVE_TASK_YIELDED, REACTIVE_TASK_META_DOC_ID, ReactiveTask } from '../../src/reactiveTasks';
+import { createTriggerSignature } from '../../src/reactiveTasks/triggerSignature';
+import { translateTaskFilter } from '../../src/reactiveTasks/validateTaskFilter';
+import { getNewInstance, waitUntil } from '../testHelpers';
+
+const { getConnectionString } = require('../../tools/testingDatabase');
+
+type Config = Pick<ReactiveTask<Document>, 'filter' | 'watchProjection' | 'retryPolicy' | 'evolution'> & {
+    onRun?: (docId: number) => unknown;
+    otherTasks?: string[];
+};
+
+const MINUTE = 60 * 1000;
+const WIDE: Config = { filter: { n: { $gte: 0 } } };
+const NARROW: Config = { filter: { n: { $gte: 100 } } };
+
+describe('Reactive tasks - instances with different filters at the same time', () => {
+    jest.setTimeout(60000);
+
+    const instances: ReturnType<typeof getNewInstance>[] = [];
+    let client: MongoClient;
+    let source: Collection<Document & { _id: number }>;
+    let tasks: Collection;
+    let globals: Collection<Document & { _id: string }>;
+    let isDatabaseClean = false;
+
+    beforeAll(async () => {
+        client = await new MongoClient(getConnectionString()).connect();
+        source = client.db().collection('items');
+        tasks = client.db().collection('items_tasks');
+        globals = client.db().collection('_mongodash_globals');
+    });
+    afterAll(() => client.close());
+
+    afterEach(async () => {
+        await Promise.all(instances.splice(0).map((instance) => instance.cleanUpInstance()));
+        isDatabaseClean = false;
+    });
+
+    async function startInstance({ filter, watchProjection, retryPolicy, evolution, onRun, otherTasks = [] }: Config, reactiveTaskConcurrency = 5) {
+        const instance = getNewInstance();
+        const errors: string[] = [];
+        const started: number[] = [];
+        const finished: number[] = [];
+        const yielded: string[] = [];
+        instance.setOnError((error) => errors.push(error.message));
+        const onInfo = ({ code, taskId }: Document) => code === CODE_REACTIVE_TASK_YIELDED && yielded.push(taskId);
+        await instance.initInstance({ runCronTasks: false, reactiveTaskConcurrency, onInfo }, isDatabaseClean);
+        isDatabaseClean = true;
+        instances.push(instance);
+        const { mongodash } = instance;
+        mongodash._scheduler.updateInternalOptions({ minPollMs: 10, maxPollMs: 50, jitterMs: 1, minBatchIntervalMs: 10 });
+        for (const task of ['task', ...otherTasks]) {
+            await mongodash.reactiveTask({
+                task,
+                collection: 'items',
+                debounce: 0,
+                filter: filter as any,
+                watchProjection: watchProjection as any,
+                retryPolicy,
+                evolution,
+                handler: async ({ docId, getDocument }) => {
+                    started.push(docId as any);
+                    await onRun?.(docId as any);
+                    await getDocument();
+                    finished.push(docId as any);
+                },
+            });
+        }
+        await mongodash.startReactiveTasks();
+        const stop = async () => {
+            instances.splice(instances.indexOf(instance), 1);
+            await instance.cleanUpInstance();
+        };
+        return { mongodash, errors, started, finished, yielded, stop };
+    }
+    const normalize = ({ filter }: Config) => translateTaskFilter(filter as Document, 'task').established!.filter;
+    const signatureOf = (config: Config) => createTriggerSignature({ filter: normalize(config) });
+    const setStoredConfig = (config: Config) =>
+        globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { 'tasks.task.triggerConfig': { filter: normalize(config), watchProjection: {} } } });
+    async function skipChangesSoFar() {
+        await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $unset: { streamState: '' } });
+        const { operationTime } = await client.db().command({ hello: 1 });
+        await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { 'streamState.startOperationTime': operationTime } });
+    }
+    const waitForReconciliation = () =>
+        waitUntil(async () => (await globals.findOne({ 'reconciliation.task': true })) !== null, { message: 'the task is reconciled' });
+    const waitForCount = (count: number, filter: Document) =>
+        waitUntil(async () => (await tasks.countDocuments(filter)) === count, { timeoutMs: 30000, message: `${count} records ${JSON.stringify(filter)}` });
+
+    it.each<[string, Config, Config]>([
+        ['filter', { filter: { n: { $gte: 0 } } }, { filter: { n: { $gte: 100 } } }],
+        ['watchProjection', { watchProjection: { n: 1, m: 1 } }, { watchProjection: { n: 1 } }],
+    ])('leaves a task that was planned with another %s to an instance that has it', async (_, newConfig, oldConfig) => {
+        const ids = range(20);
+        await startInstance(newConfig, 0);
+        const oldWorker = await startInstance(oldConfig);
+        await source.insertMany(ids.map((_id) => ({ _id, n: _id, m: _id })));
+
+        await waitForCount(ids.length, { yieldedSince: { $exists: true } });
+        const newWorker = await startInstance(newConfig);
+        await waitUntil(() => newWorker.finished.length > 0, { timeoutMs: 30000, message: 'both workers run' });
+        await oldWorker.stop();
+        await waitForCount(ids.length, { status: 'completed', attempts: 1 });
+
+        expect(newWorker.finished.sort((a, b) => a - b)).toEqual(ids);
+        expect(oldWorker.started).toEqual([]);
+        expect([...oldWorker.errors, ...newWorker.errors]).toEqual([]);
+    });
+
+    it('runs a task of another config when the document matches here too, and finishes one whose document is deleted', async () => {
+        await startInstance({ filter: { n: { $gte: 0 } } }, 0);
+        await source.insertMany([
+            { _id: 1, n: 100 },
+            { _id: 2, n: 1 },
+        ]);
+        await waitForCount(2, {});
+        await source.deleteOne({ _id: 2 });
+
+        const worker = await startInstance({ filter: { n: { $gte: 100 } } });
+        await waitForCount(2, { status: 'completed' });
+
+        expect(worker.finished).toEqual([1]);
+        expect(await tasks.countDocuments({ yieldedSince: { $exists: true } })).toBe(0);
+    });
+
+    it('stops waiting after an hour and reports it once', async () => {
+        await startInstance(WIDE, 0);
+        await source.insertMany(range(6).map((_id) => ({ _id, n: 1 })));
+        await waitForCount(6, {});
+        await tasks.updateMany({}, { $set: { yieldedSince: new Date(Date.now() - 61 * MINUTE) } });
+        await tasks.updateOne({ sourceDocId: 5 }, { $set: { yieldedSince: new Date(Date.now() - 55 * MINUTE) } });
+
+        const worker = await startInstance(NARROW);
+        await waitForCount(5, { status: 'completed', yieldedSince: { $exists: false }, lastObservedValues: null });
+        await waitForCount(1, { sourceDocId: 5, status: 'pending', yieldedUntil: { $gt: new Date() } });
+
+        expect(worker.started.sort()).toEqual(range(5));
+        expect(worker.finished).toEqual([]);
+        expect(worker.errors).toEqual([
+            expect.stringMatching(/^Reactive task 'task' is planned with another filter or watchProjection than this instance has/),
+        ]);
+    });
+
+    it('takes a task that it left to others only once in a while, and takes other tasks in the meantime', async () => {
+        await startInstance(WIDE, 0);
+        const worker = await startInstance(NARROW);
+        await source.insertMany(range(20).map((_id) => ({ _id, n: 1 })));
+        await waitForCount(20, { yieldedUntil: { $exists: true } });
+
+        for (const _id of range(100, 110)) {
+            await source.insertOne({ _id, n: 100 });
+            await waitForCount(1, { sourceDocId: _id, status: 'completed' });
+        }
+
+        expect(worker.finished).toEqual(range(100, 110));
+        expect(new Set(worker.yielded).size).toBe(20);
+        expect(worker.yielded).toHaveLength(20);
+    });
+
+    it('takes a task that others have just left when its document matches here', async () => {
+        await startInstance(WIDE, 0);
+        await source.insertOne({ _id: 1, n: 1 });
+        await waitForCount(1, { status: 'pending' });
+        await tasks.updateOne({}, { $set: { yieldedSince: new Date(), yieldedUntil: new Date(Date.now() + 60 * MINUTE) } });
+
+        const worker = await startInstance({ filter: { n: { $gte: -1 } } });
+        await waitForCount(1, { status: 'completed' });
+
+        expect(worker.finished).toEqual([1]);
+    });
+
+    it('finishes waiting tasks at once when the leader has another filter than before', async () => {
+        const oldLeader = await startInstance(WIDE, 0);
+        await source.insertMany([
+            { _id: 1, n: 100 },
+            { _id: 2, n: 1 },
+        ]);
+        await waitForCount(2, {});
+        await oldLeader.stop();
+
+        const instance = await startInstance(NARROW);
+        await waitForCount(2, { status: 'completed' });
+
+        expect(instance.started.sort()).toEqual([1, 2]);
+        expect(instance.finished).toEqual([1]);
+        expect(instance.errors).toEqual([]);
+        expect(instance.yielded).toEqual([]);
+    });
+
+    it('finishes a task when no leader has stored a config', async () => {
+        await startInstance(WIDE, 0);
+        await source.insertOne({ _id: 1, n: 1 });
+        await waitForCount(1, { status: 'pending' });
+        await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $unset: { 'tasks.task.triggerConfig': '' } });
+
+        const worker = await startInstance(NARROW);
+        await waitForCount(1, { status: 'completed' });
+
+        expect(worker.started).toEqual([1]);
+        expect(worker.yielded).toEqual([]);
+    });
+
+    it('runs a task that an instance with another filter finished without a run, when the leader has the right filter again', async () => {
+        const firstNew = await startInstance(WIDE, 0);
+        await source.insertOne({ _id: 1, n: 1 });
+        await waitForCount(1, { status: 'pending' });
+        await firstNew.stop();
+        const old = await startInstance(NARROW);
+        await waitForCount(1, { status: 'completed' });
+        await old.stop();
+
+        const secondNew = await startInstance(WIDE);
+        await waitUntil(() => secondNew.finished.length > 0, { message: 'the task ran' });
+        await secondNew.stop();
+        const thirdNew = await startInstance({ filter: { n: { $gte: -1 } } });
+        await waitForReconciliation();
+        await waitForCount(1, { status: 'completed' });
+
+        expect(old.finished).toEqual([]);
+        expect(secondNew.finished).toEqual([1]);
+        expect(thirdNew.started).toEqual([]);
+    });
+
+    it('gives a finished task back when the leader changed during the run', async () => {
+        const planner = await startInstance(WIDE, 0);
+        await source.insertOne({ _id: 1, n: 1 });
+        await waitForCount(1, { status: 'pending' });
+        await setStoredConfig(NARROW);
+        const { lastObservedValues } = (await tasks.findOne({}))!;
+
+        const worker = await startInstance({ ...NARROW, onRun: () => setStoredConfig(WIDE) });
+        await waitForCount(1, { status: 'pending', yieldedSince: { $exists: true } });
+
+        expect(worker.started).toEqual([1]);
+        expect(worker.finished).toEqual([]);
+        expect(await tasks.findOne({})).toMatchObject({ lastObservedValues, attempts: 0, triggerSignature: signatureOf(WIDE) });
+        expect(planner.errors).toEqual([]);
+    });
+
+    it.each<[string, Document]>([
+        ['of its own config', {}],
+        ['without a signature', { $unset: { triggerSignature: '' } }],
+    ])('does not check a task %s before the run', async (_, update) => {
+        await startInstance(NARROW, 0);
+        await source.insertOne({ _id: 1, n: 100 });
+        await waitForCount(1, { status: 'pending' });
+        await tasks.updateOne({}, { $set: { 'lastObservedValues.n': 101 }, ...update });
+        await setStoredConfig(WIDE);
+
+        const worker = await startInstance(NARROW);
+        await waitForCount(1, { status: 'completed' });
+
+        expect(worker.started).toEqual([1]);
+        expect(worker.yielded).toEqual([]);
+    });
+
+    it('counts a failure when the filter fails on the document', async () => {
+        await startInstance(WIDE, 0);
+        await source.insertOne({ _id: 1, n: 0 });
+        await waitForCount(1, { status: 'pending' });
+
+        const worker = await startInstance({ filter: { $expr: { $gt: [{ $divide: [1, '$n'] }, 0] } }, retryPolicy: { type: 'fixed', interval: '1h' } });
+        const record = await waitUntil(() => tasks.findOne({ firstErrorAt: { $ne: null } }), { message: 'the run failed' });
+
+        expect(record).toMatchObject({ status: 'pending', attempts: 1 });
+        expect(worker.started).toEqual([1]);
+        expect(worker.yielded).toEqual([]);
+    });
+
+    it('plans unfinished tasks again with the new config, and leaves finished ones as they are', async () => {
+        const oldLeader = await startInstance(WIDE, 0);
+        await source.insertMany(range(2).map((_id) => ({ _id, n: 100 })));
+        await waitForCount(2, { status: 'pending', triggerSignature: signatureOf(WIDE) });
+        await oldLeader.stop();
+        const yieldFields = { yieldedSince: new Date(), yieldedUntil: new Date(Date.now() + MINUTE) };
+        await tasks.updateOne({ sourceDocId: 0 }, { $set: yieldFields });
+        await tasks.updateOne({ sourceDocId: 1 }, { $set: { status: 'completed', nextRunAt: null } });
+        const [unfinished, finished] = await tasks.find().sort({ sourceDocId: 1 }).toArray();
+
+        await startInstance(NARROW, 0);
+        await waitForReconciliation();
+
+        const { yieldedSince, yieldedUntil, ...others } = unfinished;
+        expect(yieldedSince && yieldedUntil).toBeTruthy();
+        expect(await tasks.find().sort({ sourceDocId: 1 }).toArray()).toEqual([{ ...others, triggerSignature: signatureOf(NARROW) }, finished]);
+    });
+
+    it.each<[string, () => unknown]>([
+        ['succeeds', () => undefined],
+        ['fails', () => Promise.reject(new Error('failure'))],
+    ])('forgets how long the task waited when a run %s', async (_, onRun) => {
+        await startInstance(WIDE, 0);
+        await source.insertOne({ _id: 1, n: 1 });
+        await waitForCount(1, { status: 'pending' });
+        await tasks.updateOne({}, { $set: { yieldedSince: new Date(), yieldedUntil: new Date(Date.now() + MINUTE) } });
+
+        await startInstance({ ...WIDE, onRun, retryPolicy: { type: 'fixed', interval: '1h' } });
+        await waitForCount(1, { lastFinalizedAt: { $exists: true }, attempts: 1 });
+
+        await waitForCount(1, { yieldedSince: { $exists: false }, yieldedUntil: { $exists: false } });
+    });
+
+    it.each<[string, Config, boolean]>([
+        ['that a version without signatures has stored', { filter: { $expr: { $regexMatch: { input: '$s', regex: /^A/gi } } } }, true],
+        ['with an undefined value', { filter: { s: 'abc' }, watchProjection: { s: 1, other: undefined } as any }, false],
+    ])('does not scan the documents again for the same config %s', async (_, config, isStoredByOldVersion) => {
+        const first = await startInstance(config, 0);
+        await waitForReconciliation();
+        await first.stop();
+        if (isStoredByOldVersion) await setStoredConfig(config);
+        await source.insertOne({ _id: 1, s: 'abc' });
+        await skipChangesSoFar();
+
+        const second = await startInstance(config);
+        await source.insertOne({ _id: 2, s: 'abc' });
+        await waitForCount(1, { sourceDocId: 2, status: 'completed' });
+
+        expect(second.finished).toEqual([2]);
+        expect(await tasks.countDocuments({})).toBe(1);
+    });
+
+    it('lets any instance finish a task that was retried by hand', async () => {
+        const oldLeader = await startInstance({ filter: { n: { $gte: 0 } } });
+        await source.insertOne({ _id: 1, n: 1 });
+        await waitForCount(1, { status: 'completed' });
+        await oldLeader.stop();
+
+        const instance = await startInstance({ filter: { n: { $gte: 100 } } });
+        await instance.mongodash.retryReactiveTasks({ task: 'task' });
+        await waitUntil(() => instance.started.length === 1, { message: 'the task ran again' });
+        await waitForCount(1, { status: 'completed', yieldedSince: { $exists: false } });
+
+        expect(instance.finished).toEqual([]);
+    });
+
+    it('starts the hour again when the document changes', async () => {
+        await startInstance({ filter: { n: { $gte: 0 } } }, 0);
+        const worker = await startInstance({ filter: { n: { $gte: 100 } } });
+        await source.insertOne({ _id: 1, n: 1 });
+        const { yieldedSince } = await waitUntil(() => tasks.findOne({ yieldedSince: { $exists: true } }), { message: 'the task is left to others' });
+
+        await source.updateOne({ _id: 1 }, { $set: { n: 2 } });
+
+        await waitForCount(1, { yieldedSince: { $gt: yieldedSince } });
+        expect(worker.started).toEqual([]);
+    });
+});

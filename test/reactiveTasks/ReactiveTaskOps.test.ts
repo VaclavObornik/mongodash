@@ -58,6 +58,7 @@ describe('ReactiveTaskOps', () => {
                 'nextRunAt',
                 'dueAt',
                 'resetRetriesOnDataChange',
+                'triggerSignature',
             ];
 
             // Verify keys

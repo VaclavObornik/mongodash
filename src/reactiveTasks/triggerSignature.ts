@@ -1,6 +1,9 @@
 import { createHash } from 'crypto';
 import { Code, Document } from 'mongodb';
 import { types } from 'util';
+import { GlobalsCollection } from '../globalsCollection';
+import { toMetaKey } from './metaDocumentKeys';
+import { MetaDocument, REACTIVE_TASK_META_DOC_ID } from './ReactiveTaskTypes';
 
 export interface TriggerConfig {
     filter?: Document;
@@ -85,4 +88,16 @@ export function toStorable(value: unknown): unknown {
             .filter(([, fieldValue]) => fieldValue !== undefined)
             .map(([key, fieldValue]) => [key, toStorable(fieldValue)]),
     );
+}
+
+/** Signature of the config the current leader plans the task with. */
+export async function loadLeaderSignature(globalsCollection: GlobalsCollection, taskName: string): Promise<string | undefined> {
+    const key = toMetaKey(taskName);
+    const metaDoc = (await globalsCollection.findOne(
+        { _id: REACTIVE_TASK_META_DOC_ID },
+        // An older state could name the previous leader.
+        { projection: { [`tasks.${key}.triggerConfig`]: 1 }, readPreference: 'primary' },
+    )) as MetaDocument | null;
+    const triggerConfig = metaDoc?.tasks?.[key]?.triggerConfig;
+    return triggerConfig && createTriggerSignature(triggerConfig);
 }
