@@ -103,7 +103,9 @@ runCronTask('my-task-id');
 ## Do not use the runCronTask method inside a cron task
 
 **Do not use the runCronTask method inside a cron task.**
-It will not work. Use non-blocking [`scheduleCronTaskImmediately`](#schedulecrontaskimmediatelytaskid--promise) instead.
+Use non-blocking [`scheduleCronTaskImmediately`](#schedulecrontaskimmediatelytaskid--promise) instead.
+
+The called task needs a free worker, and by default there is only one: the one that runs the calling task. If the calling task waits for the called one, both wait forever, and no other cron task runs. A call before the first `await` of the task is rejected. Later calls are only reported to [`onError`](./error-handling.md#onerror), once per calling task. Version 3.0 rejects all of them.
 
 ## stopCronTasks() => void
 
@@ -282,8 +284,8 @@ it('processes pending invoices', async () => {
 });
 ```
 
-`runCronTask(taskId)` enqueues the task and awaits its completion. It
-throws if called from inside another running cron task — use
+`runCronTask(taskId)` enqueues the task and awaits its completion. [Do not
+call it inside another cron task](#do-not-use-the-runcrontask-method-inside-a-cron-task) — use
 `scheduleCronTaskImmediately` / `triggerCronTask` for the "fire and
 forget" case.
 

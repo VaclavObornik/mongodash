@@ -8,6 +8,7 @@ import { getCollection } from './getCollection';
 import { initPromise } from './initPromise';
 import { isLockExpired, lockExpirationFields, serverFieldOf } from './lockExpiration';
 import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult } from './mongoCompatibility';
+import { reportNestedCall, runCronHandler } from './nestedCronCalls';
 import { onError } from './OnError';
 import { onInfo } from './OnInfo';
 import { createIntervalFunction } from './parseInterval';
@@ -244,6 +245,7 @@ export async function runCronTask(taskId: TaskId): Promise<void> {
     if (!state.tasks.has(taskId)) {
         throw new Error(`Cannot run unknown task '${taskId}'.`);
     }
+    reportNestedCall(taskId);
     return new Promise((resolve, reject) => {
         state.enforcedTasks.push({ taskId, resolve, reject });
         ensureStarted();
@@ -378,11 +380,12 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
 
         const start = new Date();
         try {
-            function mongoDashRunTaskNotCyclic() {
-                onInfo({ message: `Cron task '${task.taskId}' started.`, taskId: task.taskId, code: CODE_CRON_TASK_STARTED });
-                return task.task();
+            // runCronTask() refuses a call with this name in its stack. Every frame between them counts, the stack holds only ten.
+            function mongoDashRunTaskNotCyclic(startInfo?: Parameters<typeof onInfo>[0]) {
+                return startInfo ? onInfo(startInfo) : task.task();
             }
-            await mongoDashRunTaskNotCyclic();
+            mongoDashRunTaskNotCyclic({ message: `Cron task '${task.taskId}' started.`, taskId: task.taskId, code: CODE_CRON_TASK_STARTED });
+            await runCronHandler(task.taskId, () => mongoDashRunTaskNotCyclic());
             const duration = Date.now() - start.getTime();
             onInfo({ message: `Cron task '${task.taskId}' finished in ${duration} ms.`, taskId: task.taskId, code: CODE_CRON_TASK_FINISHED, duration });
         } catch (err) {
