@@ -270,9 +270,7 @@ describe('retry of reactive tasks from the dashboard', () => {
             };
             const dashboard = await mountDashboard({
                 url,
-                modules: {},
                 globals: {
-                    window: { location: { pathname: '/dashboard' } },
                     fetch: dashboardFetch,
                     console: { ...console, error: jest.fn() },
                     setTimeout: () => undefined,
