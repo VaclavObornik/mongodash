@@ -663,8 +663,9 @@ tr:last-child td { border-bottom: none; }
 
 td.actions-cell { background-color: var(--card-bg); }
 
-/* The keyboard focus must not stop under the sticky cells. */
+/* The keyboard focus must not stop under the sticky cells. Their own buttons are always in view and must not scroll the table. */
 .table-responsive { scroll-padding-right: 130px; }
+.actions-cell button { scroll-margin-right: -130px; }
 
 /* Delayed, so that a fast answer changes only the rows. */
 .load-bar {
