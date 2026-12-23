@@ -33,6 +33,14 @@ const RETRY_POLICY_OPTIONS: Record<KeyOfUnion<RetryPolicy>, true> = {
 const CLEANUP_POLICY_OPTIONS: Record<keyof CleanupPolicy, true> = { deleteWhen: true, keepFor: true };
 const DELETE_WHEN: Record<CleanupDeleteWhen, true> = { sourceDocumentDeleted: true, sourceDocumentDeletedOrNoLongerMatching: true, never: true };
 
+const DEFAULT_HISTORY_LIMIT = 5;
+
+/** The negative limit is an argument of `$slice`. With anything else than a 32-bit integer, the result of a run cannot be stored. */
+export function toHistoryLimit(limit: number | undefined | null): number {
+    const integer = Math.trunc(Number(limit ?? DEFAULT_HISTORY_LIMIT));
+    return Number.isNaN(integer) ? DEFAULT_HISTORY_LIMIT : Math.max(1 - 2 ** 31, Math.min(integer, 2 ** 31));
+}
+
 /** Refuses values that stop all the tasks, and reports those that only break this one. The values come from untyped code too. */
 export function validateTaskDefinition(taskDef: ReactiveTask<Document>, onMistake: OnMistake): void {
     const { task, collection, handler, debounce, executionHistoryLimit, cleanupPolicy, evolution } = taskDef;
@@ -57,12 +65,9 @@ export function validateTaskDefinition(taskDef: ReactiveTask<Document>, onMistak
         throw new Error(`Task '${task}': 'debounce' must be a non-negative number or a duration such as '5s'.`);
     }
 
-    // The negative limit is an argument of $slice, which takes only 32-bit integers.
-    const sliceSize = -Number(executionHistoryLimit ?? 0);
-    if (sliceSize !== (sliceSize | 0)) {
-        onMistake(
-            `'executionHistoryLimit' must be an integer, got ${inspect(executionHistoryLimit)}. The task never finishes now, and its handler runs again and again.`,
-        );
+    const historyLimit = toHistoryLimit(executionHistoryLimit);
+    if (executionHistoryLimit !== undefined && executionHistoryLimit !== null && historyLimit !== Number(executionHistoryLimit)) {
+        onMistake(`'executionHistoryLimit' must be an integer, got ${inspect(executionHistoryLimit)}. It counts as ${historyLimit} now.`);
     }
     if (cleanupPolicy !== undefined && cleanupPolicy !== null) {
         const { deleteWhen } = cleanupPolicy;

@@ -359,8 +359,13 @@ Flaky CI jobs: `gh run rerun <run-id> --failed` is the friend.
 - **Task option checks**: `validateTaskDefinition.ts`. A new task option does
   not compile until it is listed there. A 2.x release refuses only what stops
   all the tasks. Other mistakes go to `reportMistake` in
-  `ReactiveTaskRegistry.ts`: throw there in 3.0, then delete
-  `translateWrongFilter`.
+  `ReactiveTaskRegistry.ts`: throw there in 3.0.
+- **The meaning of a filter is frozen in 2.x**, also when it is wrong: a change
+  would change the matching documents, and the stored form too, which causes a
+  scan on every upgrade and rollback. `translateLikeAlways` gives the form that
+  a released version runs, `chooseFilter` prefers it, and
+  `simplifyCondition.ts` finds out whether it means what the filter says. A
+  correction is possible only for a filter that never worked.
 - **Watch projection compilation**: `src/reactiveTasks/compileWatchProjection.ts`
   turns `{ foo: 1, 'bar.baz': 1 }` into `$project`-friendly paths. Memoised
   via `WeakMap` keyed on the projection object — reuse the same projection
