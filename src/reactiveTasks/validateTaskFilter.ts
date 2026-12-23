@@ -127,17 +127,18 @@ function translateLikeAlways(filter: Document): { expression: unknown; isUntrans
     if (typeof filter !== 'object' || Array.isArray(filter)) {
         return undefined;
     }
+    const operators = Object.keys(filter);
+    const hasOnlyOperators = operators.every((key) => key.startsWith('$'));
     let expression: unknown;
     let isUntranslated = false;
     try {
         expression = queryToExpression(filter, null);
-        if (isObject(expression) && Object.keys(expression).length === 1 && expression.$expr) {
+        if (hasOnlyOperators && isObject(expression) && Object.keys(expression).length === 1 && expression.$expr) {
             expression = expression.$expr;
         }
     } catch (error) {
-        const operators = Object.keys(filter);
         const isMisuse = error instanceof UnsupportedFieldOperatorError && operators.every((key) => LIST_OPERATORS.includes(key));
-        if (isMisuse || operators.some((key) => !key.startsWith('$'))) {
+        if (isMisuse || !hasOnlyOperators) {
             return undefined;
         }
         expression = filter;
