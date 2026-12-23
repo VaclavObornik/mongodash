@@ -411,10 +411,10 @@ describe('Reactive Tasks - failures of the change stream', () => {
             sandbox.stub(globals, 'updateOne').callsFake((async (...args: any[]) => {
                 const update = JSON.stringify(args[1]);
                 const isCheckpoint = update.includes('.lastId');
+                if (update.includes('"streamState.resumeToken":""')) metaWrites.push('reset');
                 if (isCheckpoint && !metaWrites.length) await gate.pass();
                 const result = await (updateOne as any)(...args);
                 if (isCheckpoint) metaWrites.push('checkpoint');
-                if (update.includes('"streamState.resumeToken":""')) metaWrites.push('reset');
                 return result;
             }) as any);
 
@@ -423,12 +423,11 @@ describe('Reactive Tasks - failures of the change stream', () => {
                 return next();
             };
 
+            const { ReactiveTaskPlanner } = require('../../src/reactiveTasks/ReactiveTaskPlanner');
+            const work = sandbox.spy(ReactiveTaskPlanner.prototype, 'runInBackground');
             const starting = instance.mongodash.startReactiveTasks();
             await gate.reached;
-            await waitUntil(() => errors.length > 0, { message: 'the loss was noticed' });
-            await waitUntil(() => streams[streams.length - 1].closed);
-            await source.findOne({});
-            await source.findOne({});
+            await waitUntil(() => work.callCount === 2, { message: 'the recovery waits for the scan' });
             gate.open();
             await starting;
             await waitUntil(() => metaWrites.includes('reset'), { message: 'the progress was reset' });
@@ -482,9 +481,11 @@ describe('Reactive Tasks - failures of the change stream', () => {
     it('drops a change that a replaced stream delivers late', async () => {
         await startAndHandleOne();
         const gate = createGate();
+        let isDelivered = false;
         wrapNext = async (next) => {
             const change = await next();
             await gate.pass();
+            isDelivered = true;
             return change;
         };
         await expectHandles('read before');
@@ -495,7 +496,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
         scheduler.leaderElector.forceLoseLeader();
         await waitUntil(() => streams.length === 2, { message: 'a new stream was opened' });
         gate.open();
-        for (let i = 0; i < 5; i++) await source.findOne({});
+        await waitUntil(() => isDelivered, { message: 'the late change was delivered' });
 
         expect(planner().streamProgress.lastToken).toBeNull();
     });

@@ -5,7 +5,7 @@ import { isLockExpired, lockExpirationFields } from '../lockExpiration';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { CODE_REACTIVE_TASK_LEADER_LOCK_LOST, isClientClosedError, MetaDocument, REACTIVE_TASK_META_DOC_ID } from './ReactiveTaskTypes';
-import { waitForInFlight } from './waitForInFlight';
+import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 const debug = _debug('mongodash:reactiveTasks:leader');
 
@@ -79,7 +79,7 @@ export class LeaderElector {
         return Number(result.value!.leaderRunCounter);
     }
 
-    public async stop(): Promise<void> {
+    public async stop(limit = new StopLimit()): Promise<void> {
         if (!this.isRunning) return;
         this.isRunning = false;
 
@@ -92,9 +92,9 @@ export class LeaderElector {
         // could otherwise finish after stop() and leave the DB lock held for a
         // full TTL. Giving up early is safe - tryAcquireLock re-checks
         // isRunning after its write and releases the lock itself.
-        await waitForInFlight(this.currentLoopPromise);
+        await waitForInFlight(this.currentLoopPromise, limit);
 
-        await waitForInFlight(this.releaseLock());
+        await waitForInFlight(this.releaseLock(), limit);
         this._isLeader = false;
     }
 

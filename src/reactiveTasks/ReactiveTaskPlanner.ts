@@ -34,7 +34,7 @@ import {
     ReactiveTaskInternal,
 } from './ReactiveTaskTypes';
 import { getCause, RepeatedFailures } from './RepeatedFailures';
-import { waitForInFlight } from './waitForInFlight';
+import { StopLimit, waitForInFlight } from './waitForInFlight';
 import stringify = require('fast-json-stable-stringify');
 
 const debug = _debug('mongodash:reactiveTasks:planner');
@@ -213,10 +213,10 @@ export class ReactiveTaskPlanner {
         this.backgroundWork = current;
     }
 
-    public async stop(): Promise<void> {
+    public async stop(limit = new StopLimit()): Promise<void> {
         this.currentRun.stopped = true;
         const closing = this.stopChangeStream();
-        await Promise.all([Promise.race([closing, waitForInFlight(closing)]), waitForInFlight(this.backgroundWork)]);
+        await Promise.all([Promise.race([closing, waitForInFlight(closing, limit)]), waitForInFlight(this.backgroundWork, limit)]);
         this.onInfo({
             message: `Reactive task planner stopped.`,
             code: CODE_REACTIVE_TASK_PLANNER_STOPPED,

@@ -21,6 +21,7 @@ describe('Reactive Tasks - reading faster than planning', () => {
     let savedTokens: { token: string; planned: number }[];
     let settleFirstPlanning: (error?: Error) => void;
     let firstPlanning: { started: boolean; settled: Promise<void> };
+    let pendingReads: number;
 
     const planner = () => scheduler.taskPlannerInstance;
     const insertMany = (from: number, count: number) => source.insertMany(Array.from({ length: count }, (_, i) => ({ _id: from + i })));
@@ -59,6 +60,14 @@ describe('Reactive Tasks - reading faster than planning', () => {
             await plan(...args);
             (args[1] as unknown[]).forEach((id) => planned.add(id));
         });
+        pendingReads = 0;
+        const stream = planner().changeStream;
+        const next = stream.next.bind(stream);
+        stream.next = async (...callback: unknown[]) => {
+            if (callback.length) return next(...callback);
+            pendingReads++;
+            return next().finally(() => pendingReads--);
+        };
         const save = planner().saveResumeToken.bind(planner());
         sandbox.stub(planner(), 'saveResumeToken').callsFake(async (...args: any[]) => {
             savedTokens.push({ token: args[0]._data, planned: planned.size });
@@ -72,8 +81,9 @@ describe('Reactive Tasks - reading faster than planning', () => {
     });
 
     async function fillWaitingBatch() {
-        await waitUntil(() => planner().taskBatch.size >= MAX_WAITING, { intervalMs: 5, message: 'the waiting batch is full' });
-        for (let i = 0; i < 20; i++) await source.findOne({});
+        await waitUntil(() => planner().taskBatch.size >= MAX_WAITING && pendingReads === 0, {
+            message: 'the batch is full and the planner has stopped reading',
+        });
     }
 
     it('stops reading while too many changes wait, and then plans all of them in bounded batches', async () => {
