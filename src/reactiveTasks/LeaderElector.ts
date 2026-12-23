@@ -66,7 +66,8 @@ export class LeaderElector {
         if (this.isRunning) return;
         this.isRunning = true;
         this.runId = null;
-        await this.runLeaderElectionLoop();
+        this.currentLoopPromise = this.runElectionRound();
+        await this.currentLoopPromise;
     }
 
     /** The counter is stored outside of the lock, because a release removes the lock. */
@@ -136,28 +137,34 @@ export class LeaderElector {
         await this.lastResignation;
     }
 
-    private async runLeaderElectionLoop(): Promise<void> {
-        const loop = async () => {
-            try {
-                await this.tryAcquireLock();
-
-                if (this._isLeader) {
-                    await this.callbacks.onHeartbeat();
-                }
-            } catch (error) {
-                this.onError(error as Error);
-            } finally {
-                this.currentLoopPromise = null;
-                if (this.isRunning) {
-                    this.leaderTimer = setTimeout(() => {
-                        this.currentLoopPromise = loop();
-                    }, this.options.lockHeartbeatMs);
-                }
-            }
-        };
-
-        this.currentLoopPromise = loop();
+    /** Gives up the leadership and runs for it again at once, not at the next heartbeat. */
+    public async restart(): Promise<void> {
+        this.forceLoseLeader();
         await this.currentLoopPromise;
+        if (!this.isRunning || this.currentLoopPromise) return;
+
+        clearTimeout(this.leaderTimer ?? undefined);
+        this.currentLoopPromise = this.runElectionRound();
+    }
+
+    /** Every round plans the next one. */
+    private async runElectionRound(): Promise<void> {
+        try {
+            await this.tryAcquireLock();
+
+            if (this._isLeader) {
+                await this.callbacks.onHeartbeat();
+            }
+        } catch (error) {
+            this.onError(error as Error);
+        } finally {
+            this.currentLoopPromise = null;
+            if (this.isRunning) {
+                this.leaderTimer = setTimeout(() => {
+                    this.currentLoopPromise = this.runElectionRound();
+                }, this.options.lockHeartbeatMs);
+            }
+        }
     }
 
     private async tryAcquireLock(): Promise<void> {
