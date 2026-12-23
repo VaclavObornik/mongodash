@@ -86,10 +86,12 @@ describe('Reactive tasks - a lock renewal that fails', () => {
 
         let stop!: () => Promise<void>;
         const takenAt = new Date(Date.now() + 120_000);
-        await new Promise<void>((resolve) => {
+        const lockLost = new Promise<void>((resolve) => {
             stop = createContinuousLock(records, 'record', 'nextRunAt', 100, { expectedInitialValue: nextRunAt, onLockLost: resolve });
-            waitUntil(() => outcomes.length > 0, { intervalMs: 5 }).then(() => records.updateOne({ _id: 'record' }, { $set: { nextRunAt: takenAt } }));
         });
+        await waitUntil(() => outcomes.length > 0, { intervalMs: 5 });
+        await records.updateOne({ _id: 'record' }, { $set: { nextRunAt: takenAt } });
+        await lockLost;
         await stop();
 
         expect(outcomes[outcomes.length - 1]).toBe('refused');
@@ -102,10 +104,12 @@ describe('Reactive tasks - a lock renewal that fails', () => {
         const outcomes = failRenewals(0, true);
 
         let stop!: () => Promise<void>;
-        await new Promise<void>((resolve) => {
+        const lockLost = new Promise<void>((resolve) => {
             stop = createContinuousLock(records, 'record', 'nextRunAt', 100, { expectedInitialValue: nextRunAt, onLockLost: resolve });
-            waitUntil(() => outcomes.length > 0, { intervalMs: 5 }).then(() => records.updateOne({ _id: 'record' }, { $set: { nextRunAt } }));
         });
+        await waitUntil(() => outcomes.length > 0, { intervalMs: 5 });
+        await records.updateOne({ _id: 'record' }, { $set: { nextRunAt } });
+        await lockLost;
         await stop();
 
         expect(outcomes[outcomes.length - 1]).toBe('refused');
