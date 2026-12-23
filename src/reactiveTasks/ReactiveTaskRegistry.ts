@@ -48,6 +48,7 @@ export class ReactiveTaskRegistry {
     private expressionChecks: Promise<void>[] = [];
     /** Checks that could not ask the database, by the name of the task. */
     private skippedChecks = new Map<string, () => Promise<void>>();
+    private lastChecks: Promise<unknown> = Promise.resolve();
 
     constructor(onInfo: OnInfo = defaultOnInfo, onError: OnError = defaultOnError) {
         this.onInfo = onInfo;
@@ -59,12 +60,43 @@ export class ReactiveTaskRegistry {
         this.onError = onError;
     }
 
-    /** Matters for registrations that nobody awaited, or that ran without a connection to the database. */
-    public async finishExpressionChecks(): Promise<void> {
+    public get hasSkippedChecks(): boolean {
+        return this.skippedChecks.size > 0;
+    }
+
+    /**
+     * Matters for registrations that nobody awaited, or that ran without a connection to the database.
+     * The calls run one after another, so a start waits for the checks that an earlier, stopped one has left behind.
+     *
+     * @returns Whether a task got another filter or was removed.
+     */
+    public finishExpressionChecks(): Promise<boolean> {
+        const run = () => this.runSkippedChecks();
+        const checks = this.lastChecks.then(run, run);
+        this.lastChecks = checks;
+        return checks;
+    }
+
+    private async runSkippedChecks(): Promise<boolean> {
         await Promise.allSettled(this.expressionChecks);
-        const skippedChecks = Array.from(this.skippedChecks.values());
-        this.skippedChecks.clear();
-        await Promise.all(skippedChecks.map((check) => check().catch(this.onError)));
+        const changes = await Promise.all(
+            Array.from(this.skippedChecks, async ([taskName, check]) => {
+                const task = this.tasksByIdentifiers.get(taskName)!;
+                const { filter } = task;
+                try {
+                    await check();
+                } catch (error) {
+                    if (error instanceof ExpressionCheckUnavailableError) return false;
+                    // The entry of the collection stays, because running workers and the planner can still ask for it.
+                    this.tasksByIdentifiers.delete(taskName);
+                    this.getEntry(task.sourceCollection.collectionName).tasks.delete(taskName);
+                    this.onError(error as Error);
+                }
+                this.skippedChecks.delete(taskName);
+                return !this.tasksByIdentifiers.has(taskName) || task.filter !== filter;
+            }),
+        );
+        return changes.includes(true);
     }
 
     public async addTask(taskDef: ReactiveTask<Document>): Promise<void> {
@@ -197,16 +229,15 @@ export class ReactiveTaskRegistry {
         }
 
         // The task is already stored: an app can call startReactiveTasks() without awaiting its registrations.
-        const check = (): Promise<void> =>
-            this.checkExpressions(internalTask, translatedFilter, watchExpression).catch((error) => {
-                if (error instanceof ExpressionCheckUnavailableError) {
-                    this.skippedChecks.set(internalTask.task, check);
-                    return;
-                }
-                this.removeTask(internalTask.task, collectionsMapEntry);
-                throw error;
-            });
-        const expressionCheck = check();
+        const check = () => this.checkExpressions(internalTask, translatedFilter, watchExpression);
+        const expressionCheck = check().catch((error) => {
+            if (error instanceof ExpressionCheckUnavailableError) {
+                this.skippedChecks.set(internalTask.task, check);
+                return;
+            }
+            this.removeTask(internalTask.task, collectionsMapEntry);
+            throw error;
+        });
         this.expressionChecks.push(expressionCheck);
         await Promise.all([expressionCheck, internalTask.initPromise]);
 
