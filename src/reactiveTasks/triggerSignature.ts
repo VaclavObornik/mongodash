@@ -34,8 +34,10 @@ function toText(value: any): string {
     const type = String(value._bsontype ?? '').toLowerCase();
     switch (type) {
         case '':
-        case 'dbref':
             return toObjectText(value);
+        case 'dbref':
+            // The driver reads every stored object with $ref and $id back as a DBRef.
+            return toObjectText(value.toJSON());
         case 'int32':
         case 'double':
         case 'long':
