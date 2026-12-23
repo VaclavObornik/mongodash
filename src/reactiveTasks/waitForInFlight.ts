@@ -4,7 +4,7 @@ const STOP_WAIT_MS = 2000;
 export class StopLimit {
     private endsAt = Date.now() + STOP_WAIT_MS;
 
-    /** Work that ended at this time gets the whole time again to store its outcome. */
+    /** The steps that follow a long task get the whole time again. */
     public extendFrom(time: number): void {
         this.endsAt = Math.max(this.endsAt, time + STOP_WAIT_MS);
     }

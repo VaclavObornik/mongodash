@@ -274,7 +274,7 @@ await reactiveTask({
 
 When shutting down your application, call `stopReactiveTasks()` in your termination signal handlers to ensure in-progress tasks complete and resources are released cleanly.
 
-It waits for the running handlers to finish, however long they take. For a database that does not answer it waits only up to 2 seconds.
+It waits until the running handlers have finished and their outcomes are stored, however long that takes. For everything else it waits only up to 2 seconds when the database does not answer.
 
 **Recommended Pattern:**
 
