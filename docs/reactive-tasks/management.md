@@ -42,7 +42,9 @@ The second argument selects one page:
 - Records with the same value of the sorted field are ordered by their `_id`, so no record is repeated or missing between the pages.
 
 A record of a task in `processing` also has the field `nextRunAtByServer`. It
-belongs to the lock of the task and is internal: do not use or change it.
+belongs to the lock of the task and is internal: do not use or change it. It can
+also stay on a finished record when an instance with an older version of
+mongodash finished the task. This does no harm.
 
 > [!IMPORTANT]
 > `getReactiveTasks` and `countReactiveTasks` only accept a **source-id** filter
