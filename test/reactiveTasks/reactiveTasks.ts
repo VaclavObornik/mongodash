@@ -351,6 +351,7 @@ describe('reactiveTasks', () => {
 
         // 1. Setup Mock for createContinuousLock
         jest.doMock('../../src/createContinuousLock', () => ({
+            ...jest.requireActual('../../src/createContinuousLock'),
             createContinuousLock: () => {
                 // Return a no-op stop function.
                 // Crucially, this does NOT schedule any lock prolongation.

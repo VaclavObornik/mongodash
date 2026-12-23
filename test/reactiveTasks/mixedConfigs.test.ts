@@ -379,6 +379,46 @@ describe('Reactive tasks - instances with different filters at the same time', (
         });
     });
 
+    it('starts no handler once a stop has begun', async () => {
+        await startInstance(WIDE, 0);
+        const worker = await startInstance(NARROW);
+        const { callbacks } = (worker.mongodash._scheduler as any).worker;
+        const { loadLeaderState } = callbacks;
+        let stopping: Promise<void> | undefined;
+        callbacks.loadLeaderState = async (task: string) => {
+            stopping ??= worker.mongodash.stopReactiveTasks();
+            return loadLeaderState(task);
+        };
+
+        await source.insertOne({ _id: 1, n: 100 });
+        await waitUntil(() => stopping !== undefined, { message: 'the worker asks for the config of the leader' });
+        await stopping;
+
+        expect(worker.started).toEqual([]);
+        expect(await tasks.findOne({})).toMatchObject({ status: 'pending', attempts: 0 });
+    });
+
+    it('gives a task back when the question about the leader took nearly as long as the lock', async () => {
+        await startInstance(WIDE, 0);
+        const worker = await startInstance(NARROW);
+        const { callbacks, internalOptions } = (worker.mongodash._scheduler as any).worker;
+        internalOptions.visibilityTimeoutMs = 1000;
+        const { loadLeaderState } = callbacks;
+        const startedAfterQuestions: number[] = [];
+        let questions = 0;
+        callbacks.loadLeaderState = async (task: string) => {
+            startedAfterQuestions.push(worker.started.length);
+            if (++questions === 1) await wait(900);
+            return loadLeaderState(task);
+        };
+
+        await source.insertOne({ _id: 1, n: 100 });
+        await waitForCount(1, { status: 'completed', attempts: 1 });
+
+        expect(startedAfterQuestions.slice(0, 2)).toEqual([0, 0]);
+        expect(worker.finished).toEqual([1]);
+    });
+
     it('runs a claimed task whose definition was removed by a late check meanwhile', async () => {
         const worker = await startInstance({});
         const { registry } = worker.mongodash._scheduler as any;
