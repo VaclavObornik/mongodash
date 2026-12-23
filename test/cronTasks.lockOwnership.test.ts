@@ -62,7 +62,7 @@ describe('cronTasks - lock ownership', () => {
         assert.strictEqual(matchedCount, 1);
     }
 
-    /** Takes the task over in the way mongodash 2.10.5 does. */
+    /** Takes the task over in the way older versions do. */
     async function takeOverByOldVersion(): Promise<TaskDocument> {
         const now = new Date(Date.now() + 1); // never the same millisecond as the start of the previous run
         await collection.updateOne(
