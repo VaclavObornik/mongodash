@@ -45,9 +45,9 @@ interface CopyState {
 function withoutStacks(value: unknown, depth: number, state: CopyState): unknown {
     if (types.isNativeError(value) || value instanceof Error) {
         const { name, message } = value as Error;
-        return printedAs(typeof message === 'string' && message ? `[${name}: ${message}]` : `[${name}]`);
+        return printedAs(typeof message === 'string' && message ? `[${name}: ${cutText(message, MAX_LENGTH)}]` : `[${name}]`);
     }
-    if (typeof value !== 'object' || value === null) return value;
+    if ((typeof value !== 'object' && typeof value !== 'function') || value === null) return value;
     if (state.copies.has(value)) return state.copies.get(value);
     if (depth > MAX_DEPTH) return printedAs(Array.isArray(value) ? '[Array]' : '[Object]');
     if (state.valuesLeft <= 0) return printedAs('...');

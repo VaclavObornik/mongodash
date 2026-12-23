@@ -113,6 +113,8 @@ describe('withTransaction - post-commit hook contract', () => {
             [['first', 'abort', 'read'], []],
             [['first', 'abortByPrototype'], []],
             [['first', 'abortByPrototype', 'start', 'second'], ['second']],
+            [['first', 'abortByPrototype', 'read'], []],
+            [['first', 'abortByPrototype', 'read', 'start', 'second'], ['second']],
             [['first', 'commit', 'read'], ['first']],
             [['first', 'commit', 'abortAgain'], ['first']],
         ])('%j runs only the hooks of the committed parts', async (steps, committed) => {

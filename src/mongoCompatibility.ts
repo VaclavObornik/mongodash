@@ -42,8 +42,26 @@ export function getCurrentTransaction(session: ClientSession): unknown {
     return (session as unknown as { transaction?: unknown }).transaction;
 }
 
+const ABORTED = 'TRANSACTION_ABORTED';
+const watchedTransactions = new WeakSet<object>();
+const abortedTransactions = new WeakSet<object>();
+
+/** A later read with the session changes the state of an aborted transaction, so the abort is noted when it happens. */
+export function watchForAbort(transaction: unknown): void {
+    const watched = transaction as { transition?: (state: string) => unknown } | undefined;
+    if (!watched || typeof watched.transition !== 'function' || watchedTransactions.has(watched)) return;
+
+    watchedTransactions.add(watched);
+    const transition = watched.transition;
+    watched.transition = function (state: string) {
+        if (state === ABORTED) abortedTransactions.add(watched);
+        return transition.call(this, state);
+    };
+}
+
 export function isTransactionAborted(transaction: unknown): boolean {
-    return (transaction as { state?: string } | undefined)?.state === 'TRANSACTION_ABORTED';
+    const { state } = (transaction ?? {}) as { state?: string };
+    return state === ABORTED || abortedTransactions.has(transaction as object);
 }
 
 /** Too large (`BSONObjectTooLarge`, and the older code of an update), and a failed validation of the collection. */
