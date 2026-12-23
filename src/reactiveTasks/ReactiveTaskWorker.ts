@@ -3,7 +3,7 @@ import { Document, Filter, FindOptions } from 'mongodb';
 import { createContinuousLock } from '../createContinuousLock';
 import { onError } from '../OnError';
 import { onInfo } from '../OnInfo';
-import { compileWatchProjection } from './compileWatchProjection';
+import { compileWatchProjection, orderFields } from './compileWatchProjection';
 import { getErrorText } from './getErrorText';
 import { LeaderState } from './leaderState';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
@@ -244,7 +244,7 @@ export class ReactiveTaskWorker {
             // Optimistic Locking: Ensure watched values match what triggered the task
             // We use the same projection logic as the planner to compare current DB state vs snapshot
             const projectionExpr = compileWatchProjection(taskDef.watchProjection);
-            conditions.push({ $eq: [projectionExpr, { $literal: taskRecord.lastObservedValues }] });
+            conditions.push({ $eq: [projectionExpr, { $literal: orderFields(taskRecord.lastObservedValues, projectionExpr) }] });
         }
 
         return conditions;
