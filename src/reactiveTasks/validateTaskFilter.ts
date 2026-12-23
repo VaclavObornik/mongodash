@@ -117,7 +117,7 @@ function failsForEveryDocument(expression: unknown): boolean {
     const [[operator, operands] = []] = isObject(expression) ? Object.entries(expression) : [];
     const [first, ...others]: unknown[] = Array.isArray(operands) ? operands : [operands];
     if (operator === '$in') {
-        return !Array.isArray(others[0]) && !isComputed(others[0]);
+        return others.length === 1 && !Array.isArray(others[0]) && !isComputed(others[0]);
     }
     return operator !== undefined && SHARED_OPERATORS.includes(operator) && others.length === 0 && failsForEveryDocument(first);
 }
