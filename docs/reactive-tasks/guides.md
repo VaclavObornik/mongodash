@@ -8,7 +8,7 @@ It is important to understand the relationship between `filter` and `watchProjec
 Decides **IF** the task should exist at all.
 -   **Enters the filter for the first time**: If a document changes to match the filter (e.g., `status` changes from `'pending'` -> `'paid'`), the task is created and runs after its `debounce`, regardless of `watchProjection`.
 -   **Leaves the filter**: Nothing runs and, by default, the task record stays. See the [Cleanup Policy](./policy-cleanup.md) for other options.
--   **Enters the filter again**: The task runs only when the result of the `watchProjection` differs from the last time the document matched. For example, with `filter: { status: 'paid' }` and `watchProjection: { status: 1 }`, the change `'paid'` -> `'cancelled'` -> `'paid'` runs the task only once, because the last value it saw was `'paid'` too. If every return must run the task, watch a field that changes every time, such as `paidAt`.
+-   **Enters the filter again**: The task runs only when the result of the `watchProjection` differs from the last run. For example, with `filter: { status: 'paid' }` and `watchProjection: { status: 1 }`, the change `'paid'` -> `'cancelled'` -> `'paid'` runs the task only once, because the last run saw `'paid'` too. If the document left the filter before the task could run, there was [no run](#getdocument-safety-checks), so the return runs it. If every return must run the task, watch a field that changes every time, such as `paidAt`.
 
 ### 2. `watchProjection` (The Trigger)
 Decides **WHEN** to re-run the task *if it already exists*.
@@ -123,7 +123,7 @@ The system follows a **Reactive (State-Based)** execution model. It works with t
 | The process dies while the handler runs | Another worker runs the whole handler again when the lock expires, 1 minute later by default (`visibilityTimeoutMs`). |
 | The process dies after the handler finished, but before the result was saved | The same: the handler runs again. |
 | The leader dies | Another instance becomes the leader in about 40 seconds. New changes are planned after that. Tasks that are already planned continue to run meanwhile. |
-| The leader gets no reply from MongoDB, for example because a connection was cut silently | It gives up the lead after 20 to 30 seconds. Then the same or another instance goes on. A slow query that MongoDB still works on does not cause this. |
+| The leader gets no reply from MongoDB, for example because a connection was cut silently | It gives up the lead after 20 to 30 seconds. Then the same or another instance goes on. A slow query that MongoDB still works on does not cause this. Where `$currentOp` is not allowed, for example on some shared clusters, it takes 3 to 4 minutes. |
 | No instance runs | The changes wait in the oplog of MongoDB and are processed after the next start. If the oplog does not reach back so far, a [reconciliation](./reconciliation.md) finds the documents that need a run. |
 
 **Order.** For one task and one document, the runs do not overlap as long as the worker can renew its lock, and a later run never sees an older state. There is no order between different documents, and no order between different tasks on the same document.

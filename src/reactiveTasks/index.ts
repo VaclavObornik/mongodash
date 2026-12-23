@@ -507,6 +507,7 @@ export class ReactiveTaskScheduler {
             waitForInFlight(run.launching, limit),
             waitForInFlight(run.checking, limit),
         ]);
+        // A cleanup that hangs would renew its lock for ever.
         this.taskPlanner?.abandon();
 
         // Clear outstanding debounce timers AFTER the planner's final flush,
