@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import type { Document } from 'mongodb';
 import type { Counter, Gauge, Histogram, MetricObjectWithValues, MetricValue, Registry } from 'prom-client';
 import { GlobalsCollection } from '../globalsCollection';
@@ -67,6 +68,9 @@ const MAX_INT32 = 2 ** 31 - 1;
 
 /** Taken at load time, so that fake timers of an application's tests do not move it. */
 const getRealTime = performance.now.bind(performance);
+
+const PROCESS_ID = randomUUID();
+let lastRunNumber = 0;
 
 /**
  * Shape returned by `Registry.getMetricsAsJSON()` and consumed by
@@ -157,6 +161,7 @@ export class MetricsCollector {
     private ticksDuringPush = 0;
     private hangReported = false;
     private stopped = false;
+    private readonly runNumber = ++lastRunNumber;
     private queueMetricsPromise: Promise<void> | null = null;
 
     // ========================================================================
@@ -592,25 +597,25 @@ export class MetricsCollector {
                 ? { $and: [{ $ne: ['$$inst.id', instanceId] }, { $lt: [{ $subtract: ['$$NOW', '$$inst.lastSeen'] }, threshold] }] }
                 : { $ne: ['$$inst.id', instanceId] };
 
-            const pipeline: Document[] = [
-                {
-                    $set: {
-                        instances: {
-                            $concatArrays: [
-                                { $filter: { input: { $ifNull: ['$instances', []] }, as: 'inst', cond: keepCondition } },
-                                [{ id: instanceId, lastSeen: '$$NOW', metrics: { $literal: localMetrics } }],
-                            ],
-                        },
-                    },
+            const instances = { $ifNull: ['$instances', []] };
+            const update: Document = {
+                instances: {
+                    $concatArrays: [
+                        { $filter: { input: instances, as: 'inst', cond: keepCondition } },
+                        [{ id: instanceId, processId: PROCESS_ID, run: this.runNumber, lastSeen: '$$NOW', metrics: { $literal: localMetrics } }],
+                    ],
                 },
-            ];
+            };
             if (globalStats && stillLeader) {
-                pipeline.push({
-                    $set: {
-                        globalStats: { updatedAt: '$$NOW', leaderId: instanceId, metrics: { $literal: globalStats } },
-                    },
-                });
+                update.globalStats = { updatedAt: '$$NOW', leaderId: instanceId, metrics: { $literal: globalStats } };
             }
+
+            // A write that stop() gave up on can land after a restart. It must not replace the entry of the newer run.
+            const isNewerRun = {
+                $and: [{ $eq: ['$$inst.id', instanceId] }, { $eq: ['$$inst.processId', PROCESS_ID] }, { $gt: ['$$inst.run', this.runNumber] }],
+            };
+            const hasNewerRun = { $anyElementTrue: [{ $map: { input: instances, as: 'inst', in: isNewerRun } }] };
+            const pipeline = [{ $replaceWith: { $cond: [hasNewerRun, '$$ROOT', { $mergeObjects: ['$$ROOT', update] }] } }];
 
             await this.globalsCollection.updateOne({ _id: REGISTRY_DOC_ID }, pipeline, {
                 upsert: true,

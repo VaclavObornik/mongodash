@@ -128,6 +128,9 @@ export interface RegistryDocument {
     _id: string;
     instances: Array<{
         id: string;
+        /** With `run` tells apart the runs (start to stop) of one instance. Missing in entries of older versions. */
+        processId?: string;
+        run?: number;
         lastSeen: Date | string; // Date or $$NOW string
         metrics: unknown; // MetricObjectWithValues[]
     }>;
