@@ -274,6 +274,35 @@ export class ReactiveTaskWorker {
         return conditions;
     }
 
+    /**
+     * Lets the server compare the watched values with the stored ones. JavaScript cannot send back everything as it was
+     * stored: of the keys '105' and '23', it always puts the smaller number first.
+     */
+    private async hasObservedValuesOnServer(
+        { _id, startedAt, sourceDocId, lastObservedValues }: ReactiveTaskRecord<Document>,
+        { tasksCollection, sourceCollection, watchProjection }: ReactiveTaskInternal<Document>,
+        session?: import('mongodb').ClientSession,
+    ): Promise<boolean> {
+        if (!lastObservedValues) return false;
+
+        const hasSameValues = { $eq: [compileWatchProjection(watchProjection), '$$observedValues'] };
+        const pipeline = [
+            // In a dirty record, the values already belong to the next run.
+            { $match: { _id, startedAt, status: 'processing' } },
+            {
+                $lookup: {
+                    from: sourceCollection.collectionName,
+                    let: { observedValues: '$lastObservedValues' },
+                    pipeline: [{ $match: { _id: sourceDocId, $expr: hasSameValues } }, { $project: { _id: 1 } }],
+                    as: 'sourceDocs',
+                },
+            },
+            { $match: { 'sourceDocs.0': { $exists: true } } },
+            { $project: { _id: 1 } },
+        ];
+        return (await tasksCollection.aggregate(pipeline, { session }).toArray()).length > 0;
+    }
+
     private reportAbandonedConfig(taskName: string): void {
         if (this.tasksWithAbandonedConfig.has(taskName)) return;
         this.tasksWithAbandonedConfig.add(taskName);
@@ -368,9 +397,15 @@ export class ReactiveTaskWorker {
             docId: taskRecord.sourceDocId,
             watchedValues: taskRecord.lastObservedValues || null,
             getDocument: async (options?: FindOptions) => {
-                const conditions = this.createConditions(taskRecord, taskDef).map(($expr) => ({ $expr }));
-                const query = conditions.length > 0 ? { $and: [{ _id: taskRecord.sourceDocId }, ...conditions] } : { _id: taskRecord.sourceDocId };
-                const sourceDoc = await taskDef.sourceCollection.findOne(query, options);
+                const find = (conditions: Document[], findOptions = options) =>
+                    taskDef.sourceCollection.findOne({ $and: [{ _id: taskRecord.sourceDocId }, ...conditions.map(($expr) => ({ $expr }))] }, findOptions);
+                let sourceDoc = await find(this.createConditions(taskRecord, taskDef));
+                if (!sourceDoc) {
+                    // Checked after the read and on the same view of the data, so that no other version gets through.
+                    const sameView: FindOptions = { readPreference: 'primary', readConcern: undefined };
+                    const candidate = await find(taskDef.filter ? [taskDef.filter] : [], { ...options, ...sameView });
+                    if (candidate && (await this.hasObservedValuesOnServer(taskRecord, taskDef, options?.session))) sourceDoc = candidate;
+                }
 
                 run.wasSkipped = !sourceDoc;
                 if (!sourceDoc) {
