@@ -50,6 +50,8 @@ export function useList<Response extends { items: unknown[]; total: number }>(op
             return options.request({ limit: PAGE_SIZE, skip: applied.value.page * PAGE_SIZE }, applied.value.filters);
         },
         (response) => {
+            // A page change that is on its way to the URL loads its own data.
+            if (page.value !== applied.value.page) return;
             total.value = response.total;
             if (page.value > maxPage.value && ownsUrl()) {
                 goToPage(maxPage.value);
@@ -65,7 +67,8 @@ export function useList<Response extends { items: unknown[]; total: number }>(op
     }
 
     function goToPage(newPage: number) {
-        page.value = Math.min(Math.max(newPage, 0), maxPage.value);
+        // Before the first answer the number of pages is not known, but a linked page can still be left backwards.
+        page.value = Math.min(Math.max(newPage, 0), Math.max(maxPage.value, page.value));
         updateUrl();
     }
 
