@@ -590,6 +590,7 @@ export class ReactiveTaskPlanner {
             return;
         }
 
+        const run = this.currentRun;
         const events = Array.from(this.taskBatch.values());
         this.taskBatch.clear();
 
@@ -609,7 +610,8 @@ export class ReactiveTaskPlanner {
             }
         } catch (error) {
             progress.flushFailed = true;
-            if (this.currentRun.stopped && isClientClosedError(error)) return;
+            // The next leader reads these events again, and a restart would hit the run after this one.
+            if (run.stopped) return;
             this.onError(error as Error);
             this.callbacks.onFlushFailure?.();
             // A newer stream already replays these events.
