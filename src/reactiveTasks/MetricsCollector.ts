@@ -65,6 +65,9 @@ const MIN_LIMIT_INTERVAL_MS = 1000;
 
 const MAX_INT32 = 2 ** 31 - 1;
 
+/** Taken at load time, so that fake timers of an application's tests do not move it. */
+const getRealTime = performance.now.bind(performance);
+
 /**
  * Shape returned by `Registry.getMetricsAsJSON()` and consumed by
  * `AggregatorRegistry.aggregate()`. Used for both local-instance
@@ -150,7 +153,9 @@ export class MetricsCollector {
     // State
     private pushInterval?: NodeJS.Timeout;
     private pushInFlight: Promise<void> | null = null;
+    private pushStartedAt = 0;
     private ticksDuringPush = 0;
+    private hangReported = false;
     private stopped = false;
     private queueMetricsPromise: Promise<void> | null = null;
 
@@ -307,9 +312,14 @@ export class MetricsCollector {
         }
 
         this.ticksDuringPush++;
-        const hungAfterMs = HUNG_PUSH_INTERVALS * this.limitIntervalMs;
-        if (this.ticksDuringPush === Math.ceil(hungAfterMs / this.options.pushIntervalMs)) {
-            this.onError(new Error(`A push of reactive task metrics has been running for ${hungAfterMs} ms. This instance saves no metrics until it ends.`));
+        const runningMs = getRealTime() - this.pushStartedAt;
+        // Time alone would also count a blocked event loop, ticks alone the fake timers of a test.
+        const hangs = this.ticksDuringPush >= HUNG_PUSH_INTERVALS && runningMs >= HUNG_PUSH_INTERVALS * this.limitIntervalMs;
+        if (hangs && !this.hangReported) {
+            this.hangReported = true;
+            this.onError(
+                new Error(`A push of reactive task metrics has been running for ${Math.round(runningMs)} ms. This instance saves no metrics until it ends.`),
+            );
         }
     }
 
@@ -319,7 +329,9 @@ export class MetricsCollector {
 
     /** One push at a time: an older write landing last would replace newer metrics. */
     private startPush(): void {
+        this.pushStartedAt = getRealTime();
         this.ticksDuringPush = 0;
+        this.hangReported = false;
         this.pushInFlight = this.pushLocalMetrics().finally(() => {
             this.pushInFlight = null;
             // Without waiting for the next tick, by which followers may already drop the leader's values as stale.

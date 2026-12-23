@@ -1,7 +1,22 @@
 import { createSandbox, SinonFakeTimers } from 'sinon';
-import { MetricsCollector } from '../../src/reactiveTasks/MetricsCollector';
 
 const PUSH_INTERVAL_MS = 1000;
+
+let realTime = 0;
+
+function loadCollector(getTime?: () => number): typeof import('../../src/reactiveTasks/MetricsCollector').MetricsCollector {
+    const original = performance.now;
+    if (getTime) performance.now = getTime;
+    try {
+        let Collector: any;
+        jest.isolateModules(() => ({ MetricsCollector: Collector } = require('../../src/reactiveTasks/MetricsCollector')));
+        return Collector;
+    } finally {
+        performance.now = original;
+    }
+}
+
+const MetricsCollector = loadCollector(() => realTime);
 
 type PendingWrite = { finish: () => void; fail: (error: Error) => void; options: { maxTimeMS?: number } };
 
@@ -10,10 +25,10 @@ describe('MetricsCollector - pushes slower than the push interval', () => {
     let clock: SinonFakeTimers;
     let writes: PendingWrite[];
     let errors: Error[];
-    let collector: MetricsCollector;
+    let collector: InstanceType<typeof MetricsCollector>;
 
-    function createCollector(updateOne: (...args: any[]) => Promise<unknown>, monitoring: object = {}) {
-        return new MetricsCollector(
+    function createCollector(updateOne: (...args: any[]) => Promise<unknown>, monitoring: object = {}, Collector = MetricsCollector) {
+        return new Collector(
             'instance',
             {} as any,
             { updateOne } as any,
@@ -45,6 +60,13 @@ describe('MetricsCollector - pushes slower than the push interval', () => {
 
     const settle = async () => {
         for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+    };
+
+    const advance = (ms: number, intervalMs = PUSH_INTERVAL_MS) => {
+        for (let passed = 0; passed < ms; passed += intervalMs) {
+            realTime += intervalMs;
+            clock.tick(intervalMs);
+        }
     };
 
     async function startWithSlowFirstWrite() {
@@ -88,6 +110,17 @@ describe('MetricsCollector - pushes slower than the push interval', () => {
         clock.tick(PUSH_INTERVAL_MS);
         await settle();
         expect(writes).toHaveLength(3);
+    });
+
+    it('pushes once more after a write that outlasted exactly one interval', async () => {
+        collector.start();
+        await settle();
+        clock.tick(PUSH_INTERVAL_MS);
+
+        writes[0].finish();
+        await settle();
+
+        expect(writes).toHaveLength(2);
     });
 
     it.each([1.2, 1.9, 2])('saves values within two intervals of each other when a write takes %s intervals', async (writeIntervals) => {
@@ -154,53 +187,106 @@ describe('MetricsCollector - pushes slower than the push interval', () => {
         expect(writes[0].options.maxTimeMS).toBe(5 * PUSH_INTERVAL_MS);
     });
 
-    it('keeps the time limit within what the server accepts', async () => {
-        await collector.stop();
-        collector = createCollector(pendingWrite, { pushIntervalMs: 2 ** 31 - 1 });
+    it.each([
+        [2 ** 31 - 1, 2 ** 31 - 1],
+        [1000.1, 5001],
+        [50, 5000],
+    ])('keeps the time limit within what the server accepts (interval %s)', async (pushIntervalMs, maxTimeMS) => {
+        collector = createCollector(pendingWrite, { pushIntervalMs });
         collector.start();
         await settle();
 
-        expect(writes[0].options.maxTimeMS).toBe(2 ** 31 - 1);
+        expect(writes[0].options.maxTimeMS).toBe(maxTimeMS);
     });
 
-    it('reports a hanging push once', async () => {
-        collector.start();
-        await settle();
+    describe('hanging push', () => {
+        const getMessages = () => errors.map(({ message }) => message);
 
-        clock.tick(6 * PUSH_INTERVAL_MS);
-        expect(errors).toEqual([]);
+        it('is reported once', async () => {
+            collector.start();
+            await settle();
 
-        clock.tick(20 * PUSH_INTERVAL_MS);
-        expect(errors.map(({ message }) => message)).toEqual([
-            'A push of reactive task metrics has been running for 7000 ms. This instance saves no metrics until it ends.',
-        ]);
+            advance(6 * PUSH_INTERVAL_MS);
+            expect(errors).toEqual([]);
+
+            advance(20 * PUSH_INTERVAL_MS);
+            expect(getMessages()).toEqual(['A push of reactive task metrics has been running for 7000 ms. This instance saves no metrics until it ends.']);
+        });
+
+        it('is reported with its real duration when it started between two intervals', async () => {
+            collector.start();
+            await settle();
+            advance(PUSH_INTERVAL_MS);
+            realTime += PUSH_INTERVAL_MS / 2;
+            writes[0].finish();
+            await settle();
+            realTime -= PUSH_INTERVAL_MS / 2;
+
+            advance(7 * PUSH_INTERVAL_MS);
+            expect(errors).toEqual([]);
+
+            advance(PUSH_INTERVAL_MS);
+            expect(getMessages()).toEqual([expect.stringContaining('running for 7500 ms')]);
+        });
+
+        it('is reported again when the next push hangs too', async () => {
+            collector.start();
+            await settle();
+            advance(10 * PUSH_INTERVAL_MS);
+            writes[0].finish();
+            await settle();
+
+            advance(10 * PUSH_INTERVAL_MS);
+
+            expect(writes).toHaveLength(2);
+            expect(errors).toHaveLength(2);
+        });
+
+        it('is not reported for a brief stall when the push interval is very short', async () => {
+            collector = createCollector(pendingWrite, { pushIntervalMs: 50 });
+            collector.start();
+            await settle();
+
+            advance(6950, 50);
+            expect(errors).toEqual([]);
+
+            advance(5000, 50);
+            expect(errors).toHaveLength(1);
+        });
+
+        it('is not reported when only the event loop was blocked', async () => {
+            collector.start();
+            await settle();
+
+            realTime += 100 * PUSH_INTERVAL_MS;
+            clock.tick(PUSH_INTERVAL_MS);
+
+            expect(errors).toEqual([]);
+        });
+
+        it('is not reported when only the fake timers of an application move', async () => {
+            collector = createCollector(pendingWrite, {}, loadCollector());
+            clock.restore();
+            clock = sandbox.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date', 'performance', 'hrtime'] });
+            collector.start();
+            await settle();
+
+            clock.tick(1000 * PUSH_INTERVAL_MS);
+
+            expect(errors).toEqual([]);
+        });
     });
 
-    it('does not take a brief stall for an error when the push interval is very short', async () => {
-        await collector.stop();
-        collector = createCollector(pendingWrite, { pushIntervalMs: 50 });
+    it('reports a regular push that fails on a closed client', async () => {
         collector.start();
         await settle();
-        expect(writes[0].options.maxTimeMS).toBe(5000);
+        const error = new Error('Operation interrupted because client was closed');
+        error.name = 'MongoClientClosedError';
 
-        clock.tick(6950);
-        expect(errors).toEqual([]);
-
-        clock.tick(5000);
-        expect(errors).toHaveLength(1);
-    });
-
-    it('reports the next hanging push again', async () => {
-        collector.start();
-        await settle();
-        clock.tick(10 * PUSH_INTERVAL_MS);
-        writes[0].finish();
+        writes[0].fail(error);
         await settle();
 
-        clock.tick(10 * PUSH_INTERVAL_MS);
-
-        expect(writes).toHaveLength(2);
-        expect(errors).toHaveLength(2);
+        expect(errors).toEqual([error]);
     });
 
     describe('last push on stop', () => {
