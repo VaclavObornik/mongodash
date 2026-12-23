@@ -483,6 +483,24 @@ describe('Reactive tasks - instances with different filters at the same time', (
         expect(worker.started).toEqual([]);
     });
 
+    it.each<[string, number, Document, number[]]>([
+        ['runs a task whose document matches here', 100, { status: 'completed', attempts: 1 }, [1]],
+        ['leaves another task to others', 5, { status: 'pending', attempts: 0, yieldedSince: { $exists: true } }, []],
+    ])('%s when it cannot ask for the config of the leader', async (_name, n, expected, started) => {
+        await startInstance(WIDE, 0);
+        const worker = await startInstance(NARROW);
+        const { callbacks } = (worker.mongodash._scheduler as any).worker;
+        callbacks.loadLeaderState = async () => {
+            throw new Error('no answer');
+        };
+
+        await source.insertOne({ _id: 1, n });
+
+        await waitForCount(1, { ...expected, nextRunAtByServer: { $exists: false } });
+        expect(worker.started).toEqual(started);
+        expect(worker.errors[0]).toBe('no answer');
+    });
+
     it('lets any instance finish a task that was retried by hand', async () => {
         const oldLeader = await startInstance({ filter: { n: { $gte: 0 } } });
         await source.insertOne({ _id: 1, n: 1 });
