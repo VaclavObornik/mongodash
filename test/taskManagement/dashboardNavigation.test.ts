@@ -1,7 +1,7 @@
 import { waitUntil } from '../../src/testing/waitUntil';
-import { canMountDashboard, mountDashboard, vue } from '../testHelpersDashboard';
+import { canMountDashboard, mountDashboard } from '../testHelpersDashboard';
 
-describe('Dashboard navigation (view scripts with the real router, without a DOM)', () => {
+describe('Dashboard navigation', () => {
     if (!canMountDashboard) {
         it.skip('needs a Node.js version where Jest can require ESM', () => undefined);
         return;
@@ -18,7 +18,7 @@ describe('Dashboard navigation (view scripts with the real router, without a DOM
         startedRequests++;
         await new Promise((resolve) => setImmediate(resolve));
         finishedRequests++;
-        return { items: [], total: 0 };
+        return new Response(JSON.stringify({ items: [], total: 0, stats: { statuses: [], errorCount: 0 } }));
     };
 
     const settled = (url: string) =>
@@ -39,14 +39,9 @@ describe('Dashboard navigation (view scripts with the real router, without a DOM
     beforeEach(async () => {
         startedRequests = 0;
         finishedRequests = 0;
-        refreshTrigger = vue.ref(0);
-        ({ router, views, unmount } = await mountDashboard({
-            url: '/',
-            modules: {
-                '../api': { api: { cron: { list: respond }, reactive: { list: respond } } },
-                '../store': { refreshState: { trigger: refreshTrigger, backgroundTrigger: vue.ref(0) } },
-            },
-        }));
+        const dashboard = await mountDashboard({ url: '/', globals: { fetch: respond } });
+        ({ router, views, unmount } = dashboard);
+        refreshTrigger = dashboard.store.refreshState.trigger;
         await settled('/reactive');
     });
 

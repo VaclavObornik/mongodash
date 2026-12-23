@@ -8,7 +8,7 @@ interface SentRequest {
     body?: unknown;
 }
 
-(canMountDashboard ? describe : describe.skip)('Dashboard views (scripts with the real router, store and API client, without a DOM)', () => {
+(canMountDashboard ? describe : describe.skip)('Dashboard pages (in a light DOM, with stubbed API answers)', () => {
     let requests: SentRequest[];
     let pendingRequests: number;
     let answer: (request: SentRequest) => unknown;
@@ -62,14 +62,11 @@ interface SentRequest {
         };
         dashboard = await mountDashboard({
             url,
-            modules: {},
             globals: {
-                window: { location: { pathname: '/dashboard' } },
                 fetch,
                 console: { ...console, error: jest.fn() },
                 setTimeout: (callback: () => void, delay: number) => timers.push({ callback, delay }),
                 setInterval: (callback: () => void, delay: number) => intervals.push({ callback, delay }),
-                localStorage: { getItem: () => null, setItem: () => undefined },
             },
         });
         await waitUntil(() => (url.startsWith('/cron') ? cron() : reactive()), { pollIntervalMs: 5 });
