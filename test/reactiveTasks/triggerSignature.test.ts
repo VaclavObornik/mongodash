@@ -86,14 +86,29 @@ describe('Signature of a trigger config', () => {
     it('does not depend on the version of the driver or of Node', () => {
         // The compiler and the coverage tool change the text of a function.
         const values = VALUES.filter(([name]) => name !== 'a function').map(([, value]) => value);
-        expect(createTriggerSignature({ filter: { values }, watchProjection: { a: 1 } })).toBe('be1a5ca2a1d0dd91');
+        expect(createTriggerSignature({ filter: { values }, watchProjection: { a: 1 } })).toBe('8e45cf3e93967585');
     });
 
-    it('does not depend on the order of keys, and reads a filter that is ignored as an empty one', () => {
-        expect(sign({ a: 1, b: { c: 1, d: 2 } })).toBe(sign({ b: { d: 2, c: 1 }, a: 1 }));
+    it('depends on the order of keys in a filter, because MongoDB compares objects with it', () => {
+        expect(sign({ $eq: ['$a', { $literal: { b: 1, c: 2 } }] })).not.toBe(sign({ $eq: ['$a', { $literal: { c: 2, b: 1 } }] }));
+        expect(sign(new Map(Object.entries({ b: 1, 1: 2 }).reverse()))).toBe(sign({ b: 1, 1: 2 }));
+    });
+
+    it('reads a filter that is ignored as an empty one', () => {
         expect(createTriggerSignature({})).toBe(createTriggerSignature({ filter: {}, watchProjection: {} }));
         // What is left of { $expr: false }.
         expect(createTriggerSignature({ filter: false as unknown as Document })).toBe(createTriggerSignature({ filter: {} }));
+    });
+
+    it('depends on the order of keys inside an expression of the watchProjection, which can build the watched value', () => {
+        const project = (fields: Document) => ({ watchProjection: { total: 1, items: { $map: { input: '$items', in: fields } } } });
+
+        expect(createTriggerSignature(project({ a: '$$this.a', b: '$$this.b' }))).not.toBe(createTriggerSignature(project({ b: '$$this.b', a: '$$this.a' })));
+        const list = (fields: Document) => createTriggerSignature({ watchProjection: { pairs: [fields] } });
+        expect(list({ a: '$a', b: '$b' })).not.toBe(list({ b: '$b', a: '$a' }));
+        expect(list({ $literal: { $ref: 'a', b: 1 } })).not.toBe(list({ $literal: { b: 1, $ref: 'a' } }));
+        const { total, items } = project({ a: '$$this.a' }).watchProjection;
+        expect(createTriggerSignature({ watchProjection: { items, total } })).toBe(createTriggerSignature(project({ a: '$$this.a' })));
     });
 
     it.each<[string, unknown, unknown]>([
