@@ -51,6 +51,7 @@ describe('Signature of a trigger config', () => {
         ['code', new Code('return 1')],
         ['a function', { $function: { body: (a: number) => a + 1, args: ['$a'], lang: 'js' } }],
         ['a reference', new DBRef('users', new ObjectId('65a000000000000000000001'))],
+        ['a reference written as an object', { $ref: 'users', $id: new ObjectId('65a000000000000000000001'), $db: 'other', note: 1 }],
         ['an object that converts itself', new Money(5)],
         ['nested objects', { b: { d: [{ y: 1, x: 2 }], c: 1 }, a: 'x' }],
     ];
@@ -85,7 +86,7 @@ describe('Signature of a trigger config', () => {
     it('does not depend on the version of the driver or of Node', () => {
         // The compiler and the coverage tool change the text of a function.
         const values = VALUES.filter(([name]) => name !== 'a function').map(([, value]) => value);
-        expect(createTriggerSignature({ filter: { values }, watchProjection: { a: 1 } })).toBe('fae94f562a165db8');
+        expect(createTriggerSignature({ filter: { values }, watchProjection: { a: 1 } })).toBe('be1a5ca2a1d0dd91');
     });
 
     it('does not depend on the order of keys, and reads a filter that is ignored as an empty one', () => {
