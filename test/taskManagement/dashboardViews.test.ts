@@ -1,5 +1,5 @@
 import { waitUntil } from '../../src/testing/waitUntil';
-import { canMountDashboard, mountDashboard, vue } from '../testHelpersDashboard';
+import { page as browserPage, canMountDashboard, mountDashboard, vue } from '../testHelpersDashboard';
 
 interface SentRequest {
     method: string;
@@ -12,7 +12,7 @@ interface SentRequest {
     let requests: SentRequest[];
     let pendingRequests: number;
     let answer: (request: SentRequest) => unknown;
-    let timers: Array<{ callback: () => void; delay: number }>;
+    let timers: Map<number, { callback: () => void; delay: number }>;
     let intervals: Array<{ callback: () => void; delay: number }>;
     let dashboard: Awaited<ReturnType<typeof mountDashboard>>;
 
@@ -35,9 +35,23 @@ interface SentRequest {
     const shownNotices = () => dashboard.notices.value.map(({ kind, text }: any) => [kind, text]);
     const currentUrl = () => dashboard.router.currentRoute.value.fullPath;
 
+    const all = (selector: string, parent: any = dashboard.root): any[] => [...parent.querySelectorAll(selector)];
+    const textOf = (element: any): string => element.textContent.replace(/\s+/g, ' ').trim();
+    const shownRows = () => all('tbody tr').map(textOf);
+    const button = (name: string, parent?: any) => all('button', parent).find((element) => (element.getAttribute('aria-label') ?? textOf(element)) === name);
+    const click = (name: string, parent?: any) => act(() => button(name, parent).click());
+    const dialog = () => all('dialog')[0];
+    const type = (placeholder: string, text: string) => {
+        const [input] = all(`input[placeholder="${placeholder}"]`);
+        input.value = text;
+        input.dispatchEvent(new browserPage.Event('input'));
+    };
+    const runTimers = () => act(() => timers.forEach(({ callback }) => callback()));
+
     const emptyInfo = { databaseName: 'db', reactiveTasks: [], cronTasks: [] };
+    const row = { task: 't', sourceDocId: 'a', status: 'completed', attempts: 1, nextRunAt: '2100-01-01T00:00:00.000Z', isRegistered: true };
     const page = (total: number, { limit = '20', skip = '0' }: Record<string, string>, statuses: unknown[] = []) => ({
-        items: Array.from({ length: Math.max(0, Math.min(Number(limit), total - Number(skip))) }, (_, i) => ({ _id: `${Number(skip) + i}`, task: 't' })),
+        items: Array.from({ length: Math.max(0, Math.min(Number(limit), total - Number(skip))) }, (_, i) => ({ ...row, _id: `${Number(skip) + i}` })),
         total,
         stats: { statuses, errorCount: 0 },
     });
@@ -45,7 +59,8 @@ interface SentRequest {
     const open = async (url: string) => {
         requests = [];
         pendingRequests = 0;
-        timers = [];
+        timers = new Map();
+        let lastTimer = 0;
         intervals = [];
         const fetch = async (target: string, { method = 'GET', body }: { method?: string; body?: string }) => {
             const { pathname, searchParams } = new URL(target, 'http://localhost');
@@ -65,7 +80,11 @@ interface SentRequest {
             globals: {
                 fetch,
                 console: { ...console, error: jest.fn() },
-                setTimeout: (callback: () => void, delay: number) => timers.push({ callback, delay }),
+                setTimeout: (callback: () => void, delay: number) => {
+                    timers.set(++lastTimer, { callback, delay });
+                    return lastTimer;
+                },
+                clearTimeout: (id: number) => timers.delete(id),
                 setInterval: (callback: () => void, delay: number) => intervals.push({ callback, delay }),
             },
         });
@@ -77,7 +96,10 @@ interface SentRequest {
         answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(3, query));
     });
 
-    afterEach(() => dashboard.unmount());
+    afterEach(() => {
+        dashboard.unmount();
+        expect(dashboard.warnings).toEqual([]);
+    });
 
     describe('tasks that run now and have to run again', () => {
         it.each(['processing', 'processing_dirty', 'processing,processing_dirty', 'processing&status=processing_dirty'])(
@@ -329,6 +351,24 @@ interface SentRequest {
             expect(currentUrl()).toBe(url + query);
         });
 
+        it.each([
+            ['another page', (query: string) => `${url}?${query}`],
+            ['a corrected page', (query: string) => `${url}?${query}&page=0`],
+        ])('loads once for a link to %s', async (_name, link) => {
+            await open(link(url === '/cron' ? 'filter=night' : 'task=ship'));
+            await act(() => undefined);
+            expect(sent('GET', listPath)).toHaveLength(1);
+        });
+
+        it('never asks for a page that does not exist', async () => {
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
+            await open(url);
+            requests = [];
+            await act(() => view().goToPage(99));
+            await act(() => view().goToPage(-1));
+            expect(requests.map(({ query }) => query.skip)).toEqual(['40', '0']);
+        });
+
         it('keeps the old rows until the last page arrives', async () => {
             answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
             await open(url);
@@ -339,13 +379,50 @@ interface SentRequest {
             expect(rows).toEqual([1]);
         });
 
-        it('loads again when the user comes back to the same page', async () => {
+        it.each([
+            ['', () => undefined],
+            [', also after a refresh in the meantime', refresh],
+        ])('loads again when the user comes back to the same page%s', async (_name, meanwhile) => {
             await open(`${url}?page=1`);
             await goTo(url === '/cron' ? '/reactive' : '/cron');
-            await refresh();
+            await meanwhile();
             requests = [];
             await goTo(url);
             expect(sent('GET', listPath)).toHaveLength(1);
+        });
+
+        it('leaves the URL of the other view alone', async () => {
+            await open(url);
+            type('Search ID...', 'abc');
+            const other = url === '/cron' ? '/reactive?task=ship&page=2' : '/cron?filter=night&page=2';
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
+            requests = [];
+            await goTo(other);
+            await runTimers();
+            expect(currentUrl()).toBe(other);
+            expect(sent('GET', listPath)).toEqual([]);
+        });
+
+        it('filters by a typed text once, after the last key', async () => {
+            await open(`${url}?page=1`);
+            requests = [];
+            for (const text of ['a', 'ab', 'abc']) type('Search ID...', text);
+            await runTimers();
+            expect(timers.size).toBe(1);
+            expect(requests.map(({ query }) => query.sourceDocId ?? query.filter)).toEqual(['abc']);
+        });
+
+        it('has buttons for the next and the previous page', async () => {
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
+            await open(`${url}?page=2`);
+            await click('Next');
+            expect(currentUrl()).toBe(`${url}?page=3`);
+            expect(textOf(all('.pagination')[0])).toContain('Showing 41-41 of 41');
+            expect(button('Next').disabled).toBe(true);
+            await click('Previous');
+            await click('Previous');
+            expect(currentUrl()).toBe(url);
+            expect(button('Previous').disabled).toBe(true);
         });
     });
 
@@ -381,9 +458,9 @@ interface SentRequest {
         });
 
         it.each<[string, () => unknown, string, object]>([
-            ['a status', () => reactive().toggleStatus('failed'), '/reactive?task=ship&status=failed', { task: 'ship', status: 'failed' }],
-            ['the error flag', () => reactive().toggleHasError(), '/reactive?task=ship&hasError=true', { task: 'ship', hasError: 'true' }],
-            ['a removed filter', () => reactive().clearFilters(reactive().shownFilters.value), '/reactive', {}],
+            ['a status', () => button('failed 0').click(), '/reactive?task=ship&status=failed', { task: 'ship', status: 'failed' }],
+            ['the error flag', () => button('has error (0)').click(), '/reactive?task=ship&hasError=true', { task: 'ship', hasError: 'true' }],
+            ['a removed filter', () => all('.filter-chip')[0].click(), '/reactive', {}],
             [
                 'a text',
                 () => {
@@ -399,6 +476,15 @@ interface SentRequest {
             expect(currentUrl()).toBe(url);
         });
 
+        it('by a status marks its button', async () => {
+            const pressed = () => all('.filter-toggle[aria-pressed=true]').map(textOf);
+            await click('failed 0');
+            await click('completed 0');
+            expect(pressed()).toEqual(['completed 0', 'failed 0']);
+            await click('failed 0');
+            expect(pressed()).toEqual(['completed 0']);
+        });
+
         it('that changes nothing loads nothing', async () => {
             await open('/reactive?task=ship');
             requests = [];
@@ -407,8 +493,79 @@ interface SentRequest {
         });
     });
 
+    it('has no older load that ends the loading of a newer one', async () => {
+        await open('/reactive');
+        const answers: Array<(value: string) => void> = [];
+        const request = () => new Promise<string>((resolve) => answers.push(resolve));
+        const { loading, load } = dashboard.loadModule('useLoader.ts').useLoader(request, (value: string) => value === 'gone' && void load());
+        const first = load();
+        answers[0]('gone');
+        await first;
+        expect(loading.value).toBe(true);
+        answers[1]('found');
+        await load('background');
+        expect(loading.value).toBe(false);
+        expect(answers).toHaveLength(2);
+    });
+
+    describe('the retry dialog', () => {
+        beforeEach(() => {
+            answer = ({ method, path, query }) => (method === 'POST' ? { modifiedCount: 2 } : path === '/info' ? emptyInfo : page(2, query));
+        });
+
+        it.each([
+            ['/reactive?task=ship', 'Retry Matching', 'Retry now', { task: 'ship' }],
+            ['/reactive', 'Retry All', 'Retry all tasks', { all: true }],
+        ])('retries the tasks of %s after a confirmation', async (url, open_, confirm, body) => {
+            const showModal = jest.spyOn(browserPage.HTMLDialogElement.prototype, 'showModal');
+            await open(url);
+            await click(open_);
+            expect(showModal).toHaveBeenCalledTimes(1);
+            showModal.mockRestore();
+            expect(textOf(dialog())).toMatch(/(Matching tasks|Tasks to retry): 2/);
+            expect(sent('POST', '/reactive/retry')).toEqual([]);
+
+            await click(confirm, dialog());
+            expect(dialog()).toBeUndefined();
+            expect(sent('POST', '/reactive/retry').map((request) => request.body)).toEqual([body]);
+            expect(all('[role=status]').map(textOf)).toEqual(['Retry triggered for 2 tasks×']);
+        });
+
+        it.each<[string, () => unknown]>([
+            ['Cancel', () => click('Cancel', dialog())],
+            ['the close button', () => click('Close', dialog())],
+            ['Esc', () => act(() => dialog().close())],
+        ])('is closed by %s without a retry', async (_name, close) => {
+            await open('/reactive');
+            await click('Retry All');
+            await close();
+            expect(dialog()).toBeUndefined();
+            expect(sent('POST', '/reactive/retry')).toEqual([]);
+        });
+
+        it('does not open when the tasks cannot be counted, and says why', async () => {
+            await open('/reactive');
+            answer = () => Promise.reject(new Error('down'));
+            await click('Retry All');
+            expect(dialog()).toBeUndefined();
+            expect(all('[role=alert]').map(textOf)).toEqual(['Failed to count the tasks: API Error 503: down×']);
+            await click('Dismiss');
+            expect(shownNotices()).toEqual([]);
+        });
+    });
+
+    it('says in the row and in the sidebar that a triggered cron task runs now', async () => {
+        const task = (id: string, status: string) => ({ _id: id, id, status, nextRunAt: '2100-01-01T00:00:00.000Z', isRegistered: true, lastRun: null });
+        const tasks = [task('nightly', 'scheduled'), task('hourly', 'idle')];
+        answer = ({ path }) => (path === '/info' ? { ...emptyInfo, cronTasks: tasks } : { items: tasks, total: 2 });
+        await open('/cron');
+        expect(shownRows().map((row) => row.includes('Scheduled to run now'))).toEqual([true, false]);
+        expect(all('.sidebar-link').map((link) => textOf(link).includes('runs now'))).toEqual([true, false]);
+    });
+
     describe('the shown filters', () => {
-        const shown = () => reactive().shownFilters.value.map(({ label, value }: any) => `${label}: ${value}`);
+        const chips = (kind = '') => all(`.filter-bar .filter-chip${kind}`);
+        const shown = (kind?: string) => chips(kind).map((chip) => textOf(chip).replace(' ×', ''));
 
         it('list every filter of the URL, also an unknown status', async () => {
             await open('/reactive?task=ship&collection=orders&status=failed,processing_dirty,done&sourceDocId=5&errorMessage=smtp&hasError=true');
@@ -422,22 +579,30 @@ interface SentRequest {
                 'Error contains: smtp',
                 'Has error: yes',
             ]);
-            expect(reactive().shownFilters.value.filter(({ unknown }: any) => unknown)).toHaveLength(1);
+            expect(shown('.unknown')).toEqual(['Unknown status: done']);
         });
 
         it('are empty without a filter', async () => {
             await open('/reactive?page=2');
             expect(shown()).toEqual([]);
+            expect(textOf(all('.filter-bar')[0])).toBe('Filters:none');
         });
 
         it('can be removed one by one', async () => {
             await open('/reactive?task=ship&collection=orders&status=failed,done&sourceDocId=5&errorMessage=smtp&hasError=true');
             while (shown().length > 0) {
-                const [first, ...others] = shown();
-                await act(() => reactive().clearFilters([reactive().shownFilters.value[0]]));
+                const [, ...others] = shown();
+                await act(() => chips()[0].click());
                 expect(shown()).toEqual(others);
-                expect(first).toBeDefined();
+                expect(browserPage.document.activeElement).toBe(all('.filter-bar')[0]);
             }
+            expect(currentUrl()).toBe('/reactive');
+        });
+
+        it('can be removed all at once', async () => {
+            await open('/reactive?task=ship&status=failed');
+            await click('Clear all');
+            expect(shown()).toEqual([]);
             expect(currentUrl()).toBe('/reactive');
         });
     });
