@@ -15,6 +15,7 @@ import {
     MetaDocument,
     REACTIVE_TASK_META_DOC_ID,
 } from './ReactiveTaskTypes';
+import { RepeatedFailures } from './RepeatedFailures';
 
 const debug = _debug('mongodash:reactiveTasks:reconciler');
 
@@ -38,8 +39,11 @@ export class ReactiveTaskReconciler {
     ) {}
 
     private nextCleanupTime: number | null = null;
+    private scanFailures = new RepeatedFailures();
 
-    public async reconcile(shouldStop: () => boolean): Promise<void> {
+    /** Returns false when a collection failed. Its checkpoint stays, so the next call goes on from there. */
+    public async reconcile(shouldStop: () => boolean): Promise<boolean> {
+        let isComplete = true;
         debug(`[Scheduler ${this.instanceId}] Reconciliation started.`);
         this.onInfo({
             message: `Reconciliation started.`,
@@ -55,7 +59,7 @@ export class ReactiveTaskReconciler {
         for (const entry of taskEntries) {
             if (shouldStop()) {
                 debug(`[Scheduler ${this.instanceId}] Reconciliation stopped.`);
-                return;
+                return false;
             }
             debug(`[Scheduler ${this.instanceId}] Reconciling collection: ${entry.tasksCollection.collectionName}`);
 
@@ -149,7 +153,7 @@ export class ReactiveTaskReconciler {
 
                 if (shouldStop()) {
                     debug(`[Scheduler ${this.instanceId}] Reconciliation stopped during processing. Checkpoint preserved.`);
-                    return;
+                    return false;
                 }
                 debug(`[Scheduler ${this.instanceId}] Reconciled collection: ${entry.tasksCollection.collectionName}`);
 
@@ -170,7 +174,7 @@ export class ReactiveTaskReconciler {
                             shouldStop,
                         );
                     }
-                    if (shouldStop()) return;
+                    if (shouldStop()) return false;
                     update.$set = update.$set || {};
                     update.$set[`reconciliation.${toMetaKey(taskName)}`] = true;
                 }
@@ -181,17 +185,21 @@ export class ReactiveTaskReconciler {
                 // A closed client after a requested stop is the normal shutdown
                 // race, not an operator-visible failure (same rule as LeaderElector).
                 if (shouldStop() && isClientClosedError(error)) {
-                    return;
+                    return false;
                 }
                 // Surface the failure. Reconciliation is the recovery mechanism
                 // after oplog loss; a silently-swallowed error means
-                // missed tasks with zero operator visibility. The task is left
-                // un-reconciled so a later planner restart retries it. We still
+                // missed tasks with zero operator visibility. We still
                 // continue with the other collections.
-                this.onError(error as Error);
+                isComplete = false;
+                if (this.scanFailures.shouldReport(error as Error)) {
+                    this.onError(error as Error);
+                }
             }
         }
 
+        if (!isComplete) return false;
+        this.scanFailures.reset();
         debug(`[Scheduler ${this.instanceId}] Reconciliation complete.`);
 
         try {
@@ -205,6 +213,7 @@ export class ReactiveTaskReconciler {
             message: `Reconciliation complete.`,
             code: CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_FINISHED,
         });
+        return true;
     }
 
     public async markAsUnreconciled(taskNames: string[]): Promise<void> {

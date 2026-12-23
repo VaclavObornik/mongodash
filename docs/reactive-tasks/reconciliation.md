@@ -17,6 +17,7 @@ It is a "full scan" process that ensures the state of your tasks matches the act
 
 Reconciliation is **persistent and resilient**.
 -   **Checkpoints**: The system saves its progress (`lastId`) periodically to the database (`_mongodash_planner_meta`).
+-   **Retried**: If a collection fails in the middle of the scan, the error is reported through `onError`, and the leader tries again every few seconds until the scan is complete.
 -   **Resumable**: If the process is interrupted (e.g., deployment, crash), it effectively **resumes** from the last checkpoint upon restart, preventing re-processing of already reconciled documents.
 -   **Invalidation**: If the set of tasks being reconciled changes (e.g., you deploy a version with a NEW task definition for the same collection), the system detects this change, invalidates the checkpoint, and restarts reconciliation from the beginning to ensure the new task is applied to the entire collection.
 
@@ -51,6 +52,6 @@ with many millions of documents:
     Until then, that instance does not run any tasks.
 -   **Cursor lifetime.** A single reconciliation batch that takes longer than the
     server's cursor idle timeout (default ~10 min) can end the scan cursor early;
-    the collection is then finished on the next reconciliation (startup/restart).
+    the system then goes on from the last checkpoint after a few seconds.
     Keep per-batch work well under that window (the default batch size is tuned
     for this).
