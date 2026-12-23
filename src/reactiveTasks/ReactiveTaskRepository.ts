@@ -310,15 +310,9 @@ export class ReactiveTaskRepository<T extends Document> {
     }
 
     /** Gives back a task that was claimed, but whose handler did not run. */
-    public async returnTask({ _id, startedAt, yieldedSince }: ReactiveTaskRecord<T>): Promise<void> {
-        await this.tasksCollection.updateOne(
-            { _id, startedAt, status: 'processing' } as Filter<ReactiveTaskRecord<T>>,
-            {
-                $set: { status: 'pending', nextRunAt: yieldedSince ? toYieldedTime(startedAt!) : startedAt },
-                $inc: { attempts: -1 },
-                $unset: { [serverFieldOf('nextRunAt')]: '' },
-            } as UpdateFilter<ReactiveTaskRecord<T>>,
-        );
+    public async returnTask(taskRecord: ReactiveTaskRecord<T>): Promise<void> {
+        const { startedAt, yieldedSince } = taskRecord;
+        await this.giveBack(taskRecord, yieldedSince ? toYieldedTime(startedAt!) : startedAt!, '$yieldedSince');
     }
 
     /**
@@ -429,6 +423,11 @@ export class ReactiveTaskRepository<T extends Document> {
      */
     public async yieldTask(taskRecord: ReactiveTaskRecord<T>): Promise<boolean> {
         const now = new Date();
+        return this.giveBack(taskRecord, toYieldedTime(now), { $ifNull: ['$yieldedSince', now] });
+    }
+
+    /** When the document changed after the claim, the task is a plain new version with its own time. */
+    private async giveBack(taskRecord: ReactiveTaskRecord<T>, nextRunAt: Date, yieldedSince: unknown): Promise<boolean> {
         const ifUnchanged = (value: unknown, otherwise: string) => ({ $cond: [{ $eq: ['$status', 'processing'] }, value, otherwise] });
 
         const result = await this.tasksCollection.updateOne(
@@ -439,8 +438,8 @@ export class ReactiveTaskRepository<T extends Document> {
                         status: 'pending',
                         // The planner may have set it to 0 since the claim.
                         attempts: { $max: [0, { $subtract: ['$attempts', 1] }] },
-                        nextRunAt: ifUnchanged(toYieldedTime(now), '$dueAt'),
-                        yieldedSince: ifUnchanged({ $ifNull: ['$yieldedSince', now] }, '$$REMOVE'),
+                        nextRunAt: ifUnchanged(nextRunAt, '$dueAt'),
+                        yieldedSince: ifUnchanged(yieldedSince, '$$REMOVE'),
                     },
                 },
                 { $unset: serverFieldOf('nextRunAt') },

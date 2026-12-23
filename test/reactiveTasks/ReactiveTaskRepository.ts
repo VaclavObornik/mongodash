@@ -239,15 +239,17 @@ describe('ReactiveTaskRepository', () => {
             expect((await readRecord()).yieldedSince!.getTime()).toBeGreaterThan(yieldedSince.getTime());
         });
 
-        it.each([
-            ['resets the retries', { attempts: 0, firstErrorAt: null, lastError: null }, 0],
-            ['keeps the retries', {}, 3],
-        ])('leaves a plain new version when the document changed after the claim and the policy %s', async (_, planned, attempts) => {
+        it.each<['yieldTask' | 'returnTask', string, Document, number]>([
+            ['yieldTask', 'resets the retries', { attempts: 0, firstErrorAt: null, lastError: null }, 0],
+            ['yieldTask', 'keeps the retries', {}, 3],
+            ['returnTask', 'resets the retries', { attempts: 0, firstErrorAt: null, lastError: null }, 0],
+            ['returnTask', 'keeps the retries', {}, 3],
+        ])('%s leaves a plain new version when the document changed after the claim and the policy %s', async (method, _, planned, attempts) => {
             const record = await claimPlanned({ yieldedSince: new Date(2000) });
             const newVersion = { ...planned, status: 'processing_dirty' as const, dueAt: new Date(9000), lastObservedValues: { n: 2 } };
             await tasksCollection.updateOne({}, { $set: newVersion, $unset: { yieldedSince: '' } });
 
-            await repository.yieldTask(record);
+            await repository[method](record);
 
             expect(await readRecord()).toEqual({
                 ...PLANNED,

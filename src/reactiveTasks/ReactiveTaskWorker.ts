@@ -15,6 +15,7 @@ import {
     CODE_REACTIVE_TASK_STARTED,
     CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION,
     CODE_REACTIVE_TASK_YIELDED,
+    isClientClosedError,
     ReactiveTaskCaller,
     ReactiveTaskContext,
     ReactiveTaskFilter,
@@ -158,8 +159,8 @@ export class ReactiveTaskWorker {
      */
     private async runOrYield(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<void> {
         const hasOwnConfig = !taskRecord.triggerSignature || taskRecord.triggerSignature === taskDef.triggerSignature;
-        const leader = hasOwnConfig ? null : await this.callbacks.loadLeaderState(taskRecord.task);
-        const hasRightConfig = !leader || this.hasConfigOfLeader(taskDef, leader);
+        const leader = hasOwnConfig ? undefined : await this.askForLeader(taskRecord.task);
+        const hasRightConfig = hasOwnConfig || (leader !== undefined && this.hasConfigOfLeader(taskDef, leader));
 
         if (hasRightConfig || this.isRefusingTasks || !(await this.matchesOnlyElsewhere(taskRecord, taskDef))) {
             if (hasRightConfig && taskRecord.yieldedSince) await this.noteYieldedRun(taskRecord.task);
@@ -172,8 +173,8 @@ export class ReactiveTaskWorker {
         }
 
         const now = Date.now();
-        const waitingSince = Math.max(taskRecord.yieldedSince?.getTime() ?? now, leader.yieldedRunAt?.getTime() ?? 0);
-        if (now - waitingSince >= MAX_YIELD_MS) {
+        const waitingSince = Math.max(taskRecord.yieldedSince?.getTime() ?? now, leader?.yieldedRunAt?.getTime() ?? 0);
+        if (leader && now - waitingSince >= MAX_YIELD_MS) {
             this.reportAbandonedConfig(taskRecord.task);
             await this.runTask(taskRecord, taskDef, () => this.processTask(taskRecord, taskDef));
             return;
@@ -194,7 +195,8 @@ export class ReactiveTaskWorker {
      * not plan the skipped one again. When it has not come to the record yet, the signature is still the one of this instance.
      */
     private async takeBackSkip(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<void> {
-        if (this.hasConfigOfLeader(taskDef, await this.callbacks.loadLeaderState(taskRecord.task))) return;
+        const leader = await this.askForLeader(taskRecord.task);
+        if (leader && this.hasConfigOfLeader(taskDef, leader)) return;
         // Every instance skips the task of a deleted document, so it would come back without end.
         if (!(await taskDef.sourceCollection.findOne({ _id: taskRecord.sourceDocId }, { projection: { _id: 1 } }))) return;
 
@@ -221,6 +223,15 @@ export class ReactiveTaskWorker {
         }
     }
 
+    /** Undefined when the question failed. An error here must not keep the claimed task locked. */
+    private async askForLeader(taskName: string): Promise<LeaderState | undefined> {
+        return this.callbacks.loadLeaderState(taskName).catch((error) => this.reportFailedQuestion(error));
+    }
+
+    private reportFailedQuestion(error: unknown): undefined {
+        if (!(this.isRefusingTasks && isClientClosedError(error))) onError(error as Error);
+    }
+
     /** Also true when no leader has stored a config: there is nobody to leave the task to. */
     private hasConfigOfLeader({ triggerSignature }: ReactiveTaskInternal<Document>, leader: LeaderState): boolean {
         return (leader.signature ?? triggerSignature) === triggerSignature;
@@ -231,7 +242,7 @@ export class ReactiveTaskWorker {
         const now = Date.now();
         if (now - (this.yieldedRunNotedAt.get(taskName) ?? 0) < NOTE_YIELDED_RUN_MS) return;
         this.yieldedRunNotedAt.set(taskName, now);
-        await this.callbacks.noteYieldedRun(taskName);
+        await this.callbacks.noteYieldedRun(taskName).catch((error) => this.reportFailedQuestion(error));
     }
 
     private createConditions(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Document[] {
