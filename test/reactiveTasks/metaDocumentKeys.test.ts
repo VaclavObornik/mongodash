@@ -151,6 +151,14 @@ describe('Reactive tasks - names with special characters in the meta document', 
     describe('documents written by 2.10.5', () => {
         const triggerConfig = { filter: {}, watchProjection: {} };
 
+        async function getStreamPosition(): Promise<unknown> {
+            const stream = db.watch([]);
+            stream.on('change', () => {});
+            const position = await new Promise((resolve) => stream.once('resumeTokenChanged', resolve));
+            await stream.close();
+            return position;
+        }
+
         async function seedFinishedTask(task: string, handlerVersion: number, stored: Document = triggerConfig) {
             await insertDocuments(1);
             await db.collection('documents_tasks').insertOne({
@@ -164,7 +172,12 @@ describe('Reactive tasks - names with special characters in the meta document', 
                 updatedAt: new Date(),
             });
             await updateMetaDocument({
-                $set: { [`tasks.${task}.triggerConfig`]: stored, [`tasks.${task}.handlerVersion`]: handlerVersion, [`reconciliation.${task}`]: true },
+                $set: {
+                    [`tasks.${task}.triggerConfig`]: stored,
+                    [`tasks.${task}.handlerVersion`]: handlerVersion,
+                    [`reconciliation.${task}`]: true,
+                    'streamState.resumeToken': await getStreamPosition(),
+                },
             });
         }
 
