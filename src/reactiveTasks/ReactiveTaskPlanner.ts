@@ -784,10 +784,10 @@ export class ReactiveTaskPlanner {
         this.runInBackground(
             run,
             async () => {
-                // Opening a stream without a position also starts a complete scan.
+                // In one update: when an older version takes over right after it, only the missing marks make it scan.
                 await this.globalsCollection.updateOne(
                     { _id: this.metaDocId },
-                    { $unset: { 'streamState.resumeToken': '', 'streamState.startOperationTime': '' } },
+                    { $unset: { 'streamState.resumeToken': '', 'streamState.startOperationTime': '', reconciliation: '', reconciliationState: '' } },
                 );
                 this.onInfo({
                     message: `${isHistoryLost ? 'Oplog' : 'Position in the change stream'} lost, triggering reconciliation...`,

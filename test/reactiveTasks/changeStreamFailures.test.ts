@@ -399,6 +399,24 @@ describe('Reactive Tasks - failures of the change stream', () => {
             await waitUntil(() => handled.has('waiting'), { message: 'the waiting change was handled' });
         });
 
+        it('removes the position and the marks of the finished scan in one update', async () => {
+            await startAndHandleOne();
+            await waitUntil(readSavedToken, { message: 'a token was saved' });
+            const updateOne = globals.updateOne.bind(globals);
+            const metaAfterReset: any[] = [];
+            sandbox.stub(globals, 'updateOne').callsFake((async (...args: any[]) => {
+                const result = await (updateOne as any)(...args);
+                if (JSON.stringify(args[1]).includes('"streamState.resumeToken":""')) metaAfterReset.push(await globals.findOne(args[0]));
+                return result;
+            }) as any);
+
+            await planner().handleStreamError(Object.assign(new Error('history lost'), { code: 286 }));
+
+            expect(metaAfterReset).toHaveLength(1);
+            expect(metaAfterReset[0].streamState.resumeToken).toBeUndefined();
+            expect(metaAfterReset[0].reconciliation).toBeUndefined();
+        });
+
         it('resets the scan progress only after the running scan has ended', async () => {
             await instance.mongodash.startReactiveTasks();
             await instance.mongodash.stopReactiveTasks();
