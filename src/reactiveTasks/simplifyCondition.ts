@@ -131,6 +131,15 @@ export interface ChangeEventMistake {
     texts: string[];
 }
 
+/** The change stream takes a text such as `$usd` in `$const` for a field path. It leaves `$$usd` as it is. */
+function collectChangedTexts(constant: unknown, texts: Set<string>): void {
+    if (typeof constant === 'string') {
+        if (constant.startsWith('$') && !constant.startsWith('$$')) texts.add(`'${constant}'`);
+    } else if (Array.isArray(constant) || isPlainObject(constant)) {
+        Object.values(constant as object).forEach((item) => collectChangedTexts(item, texts));
+    }
+}
+
 function collectUntranslated(value: unknown, variables: Set<string>, texts: Set<string>): void {
     if (typeof value === 'string') {
         const path = parseDocumentPath(value);
@@ -143,7 +152,7 @@ function collectUntranslated(value: unknown, variables: Set<string>, texts: Set<
     for (const [key, item] of Object.entries(value)) {
         if (key === '$literal') continue;
         if (key === '$const') {
-            if (typeof item === 'string' && item.startsWith('$')) texts.add(`'${item}'`);
+            collectChangedTexts(item, texts);
             continue;
         }
         if (key === '$getField' && !(isPlainObject(item) && 'input' in (item as object))) {

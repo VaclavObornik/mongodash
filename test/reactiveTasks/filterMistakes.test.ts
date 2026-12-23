@@ -72,6 +72,12 @@ describe('reactiveTasks - reports about filters', () => {
                     `Write '$in' with a list of values.`,
             ],
             [
+                '$nin with a constant next to another condition',
+                { a: 1, b: { $nin: { $literal: 'x' } } },
+                `Invalid value for '$nin' on field 'b': it must be an array. All the tasks stop when MongoDB has to check it for a document. ` +
+                    `Write '$nin' with a list of values.`,
+            ],
+            [
                 'a pattern that starts with a dollar sign',
                 { a: /$|x/i },
                 `The pattern on field 'a' starts with '$', so it is read as a field path. Write it as { $regex: /$|x/i }.`,
@@ -105,8 +111,13 @@ describe('reactiveTasks - reports about filters', () => {
         expect(reportsOf({ $or: [{ a: 1 }, value] })).toEqual([]);
     });
 
-    it('but not a variable that has the same value everywhere', () => {
-        expect(reportsOf({ at: { $lte: '$$NOW' } })).toEqual([]);
+    it.each<[string, Document]>([
+        ['a variable that has the same value everywhere', { at: { $lte: '$$NOW' } }],
+        ['a text with two dollar signs in $const', { a: { $eq: { $const: '$$NOW' } } }],
+        ['a text without a dollar sign in $const', { a: { $eq: { $const: 'usd' } } }],
+        ['a text in $literal', { a: { $in: { $literal: ['$usd'] } } }],
+    ])('but not %s', (_name, filter) => {
+        expect(reportsOf(filter)).toEqual([]);
     });
 
     it.each<[string, Document, string]>([
@@ -125,6 +136,11 @@ describe('reactiveTasks - reports about filters', () => {
             'a text in $const',
             { a: { $eq: { $const: '$active' } } },
             `When a document changes, 2.x reads the text '$active' in '$const' as another text, so a change can be missed. Use '$literal'.`,
+        ],
+        [
+            'texts inside a $const',
+            { a: { $in: { $const: ['$usd', '$$eur', { sign: '$czk' }] } } },
+            `When a document changes, 2.x reads the text '$usd' and '$czk' in '$const' as another text, so a change can be missed. Use '$literal'.`,
         ],
     ])('that a change is compared with something else because of %s', (_name, filter, report) => {
         expect(reportsOf(filter)).toEqual([report]);

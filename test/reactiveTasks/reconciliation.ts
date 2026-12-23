@@ -206,6 +206,23 @@ describe('Reactive Tasks Reconciliation', () => {
         await instance.mongodash.stopReactiveTasks();
     });
 
+    it('should find the changes that were written while no change stream had a position yet', async () => {
+        const collection = instance.mongodash.getCollection<any>('recon_gap');
+        const tasksCollection = instance.mongodash.getCollection('recon_gap_tasks');
+        const globalsCollection = instance.mongodash.getCollection<any>('_mongodash_globals');
+        await instance.mongodash.reactiveTask({ collection, task: 'gapTask', handler: async () => noop(), debounce: 0 });
+
+        // As 2.11.1 leaves it after a first stream that never worked: the scan is done, but there is no position to go on from.
+        await instance.mongodash.startReactiveTasks();
+        await instance.mongodash.stopReactiveTasks();
+        await globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $unset: { streamState: '' } });
+        expect((await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID })).reconciliation.gapTask).toBe(true);
+        await collection.insertOne({ _id: 'missed' });
+        await instance.mongodash.startReactiveTasks();
+
+        await waitUntil(() => tasksCollection.findOne({ sourceDocId: 'missed', status: 'completed' }), { message: 'the task ran' });
+    });
+
     it('should trigger reconciliation on Error 280 (History Lost)', async () => {
         const collection = instance.mongodash.getCollection('recon_error280');
         const tasksCollection = instance.mongodash.getCollection('recon_error280_tasks');
