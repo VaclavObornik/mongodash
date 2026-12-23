@@ -22,6 +22,8 @@ describe('reactiveTasks - filter validation', () => {
             instance.mongodash.reactiveTask({ task, collection: `${task}Source`, filter, handler });
 
         it.each<[string, Document, RegExp]>([
+            ['a list', [{ a: 1 }], /Expected an object/],
+            ['a text', '$a' as unknown as Document, /Expected an object/],
             ['a query operator without a field', { $where: 'this.a === 1' }, /\$where/],
             ['a mistyped operator', { $eqq: ['$a', 1] }, /\$eqq/],
             ['a mistyped operator inside an expression', { $and: [{ $gt: [{ $sizee: '$tags' }, 0] }] }, /\$sizee/],

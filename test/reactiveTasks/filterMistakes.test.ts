@@ -88,6 +88,11 @@ describe('reactiveTasks - reports about filters', () => {
         });
     });
 
+    it('that name only the misread condition, not the correct ones next to it', () => {
+        const [report] = reportsOf({ a: 1, $and: [true, { $not: [{ b: 1 }] }] });
+        expect(report).toMatch(/as written\. A list in '\$not' is read as fields named '0', '1' and so on\. Write '\$not' without a list\. It uses the/);
+    });
+
     it.each([false, null, undefined, 0, BigInt(0)])('that %s counts as true in the place of a condition', (value) => {
         const reason = `2.x does not read this filter as written. The value ${value} in the place of a condition counts as true. Write it as { $expr: ${value} }.`;
         for (const filter of [{ $and: [value, { a: 1 }] }, { $or: [value, { a: 1 }] }, { $and: [{ $not: value }, { a: 1 }] }]) {
@@ -98,6 +103,10 @@ describe('reactiveTasks - reports about filters', () => {
     it.each([true, 5, -1, BigInt(1), NaN, '', {}, []])('but not when %p is true in both meanings', (value) => {
         expect(reportsOf({ $and: [value, { a: 1 }] })).toEqual([]);
         expect(reportsOf({ $or: [{ a: 1 }, value] })).toEqual([]);
+    });
+
+    it('but not a variable that has the same value everywhere', () => {
+        expect(reportsOf({ at: { $lte: '$$NOW' } })).toEqual([]);
     });
 
     it.each<[string, Document, string]>([
@@ -124,7 +133,7 @@ describe('reactiveTasks - reports about filters', () => {
 
 describe('simplifyCondition', () => {
     it.each([
-        ['with one long part', `$$ROOT.${'-'.repeat(100_000)}\n`],
+        ['with one long part', `$$ROOT.${'-'.repeat(100_000)}.\n`],
         ['with many parts', `$$CURRENT${'.a'.repeat(50_000)}\n`],
         ['of a field', `$a${'.b-'.repeat(33_000)}.`],
     ])('reads a path of 100,000 characters %s in no time', (_name, path) => {
@@ -152,7 +161,7 @@ describe('simplifyCondition', () => {
     });
 
     // '$$ROOT.a' is a missing field of the change event. MongoDB sorts a missing field before every value.
-    it.each<[string, unknown, 'never matches' | undefined]>([
+    it.each<[string, unknown, 'never matches' | 'can be missed' | undefined]>([
         ['$eq', { $eq: ['$$ROOT.a', 1] }, 'never matches'],
         ['$ne', { $ne: ['$$ROOT.a', 1] }, undefined],
         ['$lt', { $lt: ['$$ROOT.a', 1] }, undefined],
@@ -161,6 +170,22 @@ describe('simplifyCondition', () => {
         ['$gte', { $gte: ['$$ROOT.a', 1] }, 'never matches'],
         ['$lt with the field on the right', { $lt: [1, '$$ROOT.a'] }, 'never matches'],
         ['$gt with the field on the right', { $gt: [1, '$$ROOT.a'] }, undefined],
+        ['$eq with a date', { $eq: ['$$ROOT.a', new Date(0)] }, 'never matches'],
+        ['$eq with another field', { $eq: ['$$ROOT.a', '$b'] }, 'can be missed'],
+        ['$in with a list of constants', { $in: ['$$ROOT.a', [1, { $literal: '$x' }]] }, 'never matches'],
+        ['$in with a list that has a field', { $in: ['$$ROOT.a', [1, '$b']] }, 'can be missed'],
+        ['$type', { $eq: [{ $type: '$$ROOT.a' }, 'string'] }, 'never matches'],
+        ['$type missing', { $eq: [{ $type: '$$ROOT.a' }, 'missing'] }, undefined],
+        ['$type of the whole document', { $eq: [{ $type: '$$ROOT' }, 'object'] }, undefined],
+        ['$isArray', { $isArray: ['$$ROOT.a'] }, 'never matches'],
+        ['$regexMatch', { $regexMatch: { input: '$$ROOT.a', regex: '^x' } }, 'never matches'],
+        ['$ifNull', { $ifNull: ['$$ROOT.a', false] }, 'never matches'],
+        ['$ifNull with more values', { $ifNull: ['$$ROOT.a', '$b', '$c'] }, 'can be missed'],
+        ['a false condition of $cond', { $cond: [{ $eq: ['$$ROOT.a', 1] }, true, false] }, 'never matches'],
+        ['a true condition of $cond', { $cond: [{ $ne: ['$$ROOT.a', 1] }, true, false] }, undefined],
+        ['an unknown condition of $cond', { $cond: [{ $eq: ['$$ROOT.a', '$b'] }, true, false] }, 'can be missed'],
+        ['a $cond with names', { $cond: { if: { $eq: ['$$ROOT.a', 1] }, then: true, else: false } }, 'can be missed'],
+        ['$getField of another object', { $eq: [{ $getField: { field: 'a', input: '$b' } }, 1] }, undefined],
     ])('knows the result of %s with a missing field', (_name, expression, effect) => {
         expect(findChangeEventMistake(expression)?.effect).toBe(effect);
     });
