@@ -398,25 +398,47 @@ describe('Reactive tasks - instances with different filters at the same time', (
         expect(await tasks.findOne({})).toMatchObject({ status: 'pending', attempts: 0 });
     });
 
-    it('gives a task back when the question about the leader took nearly as long as the lock', async () => {
+    it.each<[string, Config, number, number, boolean]>([
+        ['gives a task back when the question about the leader took nearly as long as the lock', NARROW, 0, 900, true],
+        ['counts the time of the claim too', NARROW, 500, 400, true],
+        ['runs a task at once when there was nothing to ask', WIDE, 900, 0, false],
+    ])('%s', async (_, config, claimMs, questionMs, isGivenBack) => {
         await startInstance(WIDE, 0);
-        const worker = await startInstance(NARROW);
+        const worker = await startInstance(config, 1);
         const { callbacks, internalOptions } = (worker.mongodash._scheduler as any).worker;
         internalOptions.visibilityTimeoutMs = 1000;
+        const { repository } = (worker.mongodash._scheduler as any).registry.getEntry('items');
+        const findAndLockNextTask = repository.findAndLockNextTask.bind(repository);
+        const startedBeforeClaim: number[] = [];
+        repository.findAndLockNextTask = async (...args: unknown[]) => {
+            const record = await findAndLockNextTask(...args);
+            if (record && startedBeforeClaim.push(worker.started.length) === 1) await wait(claimMs);
+            return record;
+        };
         const { loadLeaderState } = callbacks;
-        const startedAfterQuestions: number[] = [];
-        let questions = 0;
         callbacks.loadLeaderState = async (task: string) => {
-            startedAfterQuestions.push(worker.started.length);
-            if (++questions === 1) await wait(900);
+            if (startedBeforeClaim.length === 1) await wait(questionMs);
             return loadLeaderState(task);
         };
 
         await source.insertOne({ _id: 1, n: 100 });
         await waitForCount(1, { status: 'completed', attempts: 1 });
 
-        expect(startedAfterQuestions.slice(0, 2)).toEqual([0, 0]);
+        expect(startedBeforeClaim).toEqual(isGivenBack ? [0, 0] : [0]);
         expect(worker.finished).toEqual([1]);
+    });
+
+    it('looks at the older tasks that it left to others also while new ones keep coming', async () => {
+        await startInstance(WIDE, 0);
+        const worker = await startInstance(NARROW);
+        await source.insertOne({ _id: 1, n: 1 });
+        await waitForCount(1, { yieldedSince: { $exists: true } });
+        const { skipsYieldedUntil } = (worker.mongodash._scheduler as any).worker;
+
+        await source.insertOne({ _id: 2, n: 1 });
+        await waitForCount(2, { yieldedSince: { $exists: true } });
+
+        expect((worker.mongodash._scheduler as any).worker.skipsYieldedUntil).toBe(skipsYieldedUntil);
     });
 
     it('runs a claimed task whose definition was removed by a late check meanwhile', async () => {

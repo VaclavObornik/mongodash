@@ -99,7 +99,8 @@ export class ReactiveTaskWorker {
     ): Promise<void> {
         // The questions before a run take time. A stop can come meanwhile, and the lock must last until its first renewal.
         const { visibilityTimeoutMs } = this.internalOptions;
-        if (this.isRefusingTasks || getClaimAgeMs() >= visibilityTimeoutMs - getRenewalDelay(visibilityTimeoutMs)) {
+        const isLockEnding = getClaimAgeMs() >= visibilityTimeoutMs - getRenewalDelay(visibilityTimeoutMs);
+        if (this.isRefusingTasks || isLockEnding) {
             await taskDef.repository.returnTask(taskRecord);
             return;
         }
@@ -141,6 +142,7 @@ export class ReactiveTaskWorker {
             return;
         }
 
+        const getClaimAgeMs = startStopwatch();
         const taskRecord = await entry.repository.findAndLockNextTask(tasks, {
             visibilityTimeoutMs: this.internalOptions.visibilityTimeoutMs,
             isStopped: () => this.isRefusingTasks,
@@ -156,6 +158,7 @@ export class ReactiveTaskWorker {
             await this.runOrYield(
                 taskRecord,
                 tasks.find(({ task }) => task === taskRecord.task)!,
+                getClaimAgeMs,
             );
         }
     }
@@ -164,15 +167,16 @@ export class ReactiveTaskWorker {
      * In a rolling deploy, instances have different filters, and the filter of the leader decides. A task whose document
      * does not match here is left to an instance with that filter. It is finished without a run only when this instance has it.
      */
-    private async runOrYield(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<void> {
-        const getClaimAgeMs = startStopwatch();
+    private async runOrYield(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>, getClaimAgeMs: () => number): Promise<void> {
         const hasOwnConfig = !taskRecord.triggerSignature || taskRecord.triggerSignature === taskDef.triggerSignature;
         const leader = hasOwnConfig ? undefined : await this.askForLeader(taskRecord.task);
         const hasRightConfig = hasOwnConfig || (leader !== undefined && this.hasConfigOfLeader(taskDef, leader));
 
         if (hasRightConfig || this.isRefusingTasks || !(await this.matchesOnlyElsewhere(taskRecord, taskDef))) {
             if (hasRightConfig && taskRecord.yieldedSince) await this.noteYieldedRun(taskRecord.task);
-            await this.runTask(taskRecord, taskDef, getClaimAgeMs, async () => {
+            // Without a question, a task runs also with a slow database and a short visibility timeout.
+            const hasAsked = !hasOwnConfig || !!taskRecord.yieldedSince;
+            await this.runTask(taskRecord, taskDef, hasAsked ? getClaimAgeMs : () => 0, async () => {
                 const run = { wasSkipped: false };
                 await this.processTask(taskRecord, taskDef, run);
                 if (run.wasSkipped) await this.takeBackSkip(taskRecord, taskDef);
@@ -188,7 +192,8 @@ export class ReactiveTaskWorker {
             return;
         }
 
-        this.skipsYieldedUntil = Date.now() + SKIP_YIELDED_MS;
+        // Not later with every further task, or a steady flow of them would hide the older ones for ever.
+        if (now >= this.skipsYieldedUntil) this.skipsYieldedUntil = now + SKIP_YIELDED_MS;
         if (await taskDef.repository.yieldTask(taskRecord)) {
             onInfo({
                 message: `Reactive task '${taskRecord.task}' left to an instance with the filter and watchProjection of the leader.`,
