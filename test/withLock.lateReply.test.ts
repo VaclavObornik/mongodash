@@ -103,6 +103,67 @@ describe('withLock - a late reply of the server', () => {
         expect(held.expiresAtByServer.serverTime.getTime()).toBeGreaterThan(acquired.expiresAtByServer.serverTime.getTime());
     });
 
+    /** Delays the replies of the first renewals and returns how long every renewal took. */
+    function delayRenewals(count: number, event: (n: number) => Promise<unknown>): number[] {
+        updateOne.restore();
+        const originalUpdateOne = locks.updateOne.bind(locks);
+        const durations: number[] = [];
+        let calls = 0;
+        updateOne = sandbox.stub(locks, 'updateOne').callsFake(async (...args: Parameters<typeof originalUpdateOne>) => {
+            const n = ++calls;
+            const sentAt = Date.now();
+            const reply = await originalUpdateOne(...args);
+            if (n <= count) await event(n);
+            durations.push(Date.now() - sentAt);
+            return reply;
+        });
+        return durations;
+    }
+
+    it('the callback starts only after a renewal whose reply came in time', async () => {
+        delayNextReply(() => waitMs(450));
+        const durations = delayRenewals(1, () => waitMs(450));
+        let durationsBeforeCallback: number[] = [];
+
+        await instance.mongodash.withLock(KEY, async () => void (durationsBeforeCallback = [...durations]), { expireIn: 2000, maxWaitForLock: 0 });
+
+        expect(durationsBeforeCallback.length).toBeGreaterThanOrEqual(2);
+        expect(durationsBeforeCallback.pop()).toBeLessThanOrEqual(400);
+    });
+
+    it('the caller gives up its lock when no reply comes in time', async () => {
+        const { withLock, isLockAlreadyAcquiredError } = instance.mongodash;
+        delayNextReply(() => waitMs(250));
+        delayRenewals(Infinity, () => waitMs(250));
+        const callback = sandbox.spy(async () => undefined);
+
+        const outcome = await withLock(KEY, callback, { expireIn: 1000, maxWaitForLock: 0 }).catch((error) => error);
+
+        expect(isLockAlreadyAcquiredError(outcome, KEY)).toBe(true);
+        expect(callback.callCount).toBe(0);
+        expect(updateOne.callCount).toBe(3);
+        expect(await locks.countDocuments()).toBe(0);
+    });
+
+    it('the caller that gives up leaves the lock of the next holder alone', async () => {
+        const { withLock, isLockAlreadyAcquiredError } = instance.mongodash;
+        let releaseSecond!: () => Promise<void>;
+        let lockOfSecond: any;
+        delayNextReply(() => waitMs(80));
+        delayRenewals(3, async (n) => {
+            await waitMs(80);
+            if (n < 3) return;
+            releaseSecond = await takeOver();
+            lockOfSecond = await locks.findOne({ _id: KEY });
+        });
+
+        const outcome = await withLock(KEY, async () => undefined, { expireIn: 300, maxWaitForLock: 0 }).catch((error) => error);
+
+        expect(isLockAlreadyAcquiredError(outcome, KEY)).toBe(true);
+        expect(await locks.findOne({ _id: KEY })).toEqual(lockOfSecond);
+        await releaseSecond();
+    });
+
     it.each([
         ['is in time', 15_000],
         ['cannot be late, because the lock never protects anything', -5],

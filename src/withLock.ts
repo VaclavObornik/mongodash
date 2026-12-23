@@ -28,6 +28,7 @@ export type WithLockOptions = {
 
 const lockAcquiredMessage = 'The lock is already acquired.';
 const expirationKey = 'expiresAt';
+const maxLateRenewals = 3;
 
 let collectionPromise: Promise<Collection<LockDocument>> | null = null;
 async function getLockerCollection() {
@@ -88,6 +89,7 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
     };
 
     const getExpirationFields = () => lockExpirationFields(expirationKey, expireIn, { ttlIndexed: true });
+    const canExpire = Number.isFinite(expireIn) && expireIn > 0; // with other values the lock protects nothing
 
     let lastAcquireDuration = 0;
     const acquireLock = async () => {
@@ -105,9 +107,15 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
             );
             isAcquired = lockId.equals((result as unknown as CompatibleModifyResult<LockDocument>).value?.lockId);
 
-            const isReplyLate = expireIn > 0 && Date.now() - start > expireIn / 5;
-            if (isAcquired && isReplyLate) {
-                // The lock may have expired meanwhile, and another caller may hold it.
+            // After a late reply the lock may have expired and belong to another caller, so only a reply in time counts.
+            let sentAt = start;
+            for (let n = 0; isAcquired && canExpire && Date.now() - sentAt > expireIn / 5; n++) {
+                if (n === maxLateRenewals) {
+                    await releaseLock().catch(onError);
+                    isAcquired = false;
+                    break;
+                }
+                sentAt = Date.now();
                 const { matchedCount } = await collection.updateOne({ _id: stringKey, lockId }, [{ $set: getExpirationFields() }]);
                 isAcquired = matchedCount > 0;
             }
