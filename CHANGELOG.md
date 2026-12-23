@@ -1,3 +1,24 @@
+## [2.10.12](https://github.com/VaclavObornik/mongodash/compare/v2.10.11...v2.10.12) (2026-12-23)
+
+Dashboard fixes ([#535](https://github.com/VaclavObornik/mongodash/pull/535)).
+Only the bundled page changed; the API is the same.
+
+- The page number is in the URL, so a reload and a shared link open the same
+  page. A filter change loads the table once; before, it loaded three times
+  and the table flashed.
+- Filters and dialogs work with the keyboard: the status filters are buttons,
+  `Esc` closes a dialog and the focus returns to where it was. A dialog no
+  longer closes when you select text in it.
+- The active filters are listed above the table and can be removed there. An
+  unknown status from the URL is shown, so an empty list has a visible reason.
+- Results and errors of actions appear in the page instead of browser alerts.
+  The three newest are kept, a long one stays readable, and "Dismiss all"
+  removes them together.
+- A triggered cron task shows "Scheduled to run now" at once, in the table
+  and in the sidebar.
+- With a slow server, auto refresh no longer piles up requests for the
+  sidebar, and a filter that is being typed is not lost by a refresh.
+
 ## [2.10.11](https://github.com/VaclavObornik/mongodash/compare/v2.10.10...v2.10.11) (2026-12-23)
 
 Reactive task and transaction fixes ([#534](https://github.com/VaclavObornik/mongodash/pull/534)).
