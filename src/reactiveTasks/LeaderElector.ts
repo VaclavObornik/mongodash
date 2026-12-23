@@ -43,6 +43,7 @@ export class LeaderElector {
     // The election round currently in flight (if any). stop() awaits it so a
     // leadership acquired concurrently with shutdown is observed and released.
     private currentLoopPromise: Promise<void> | null = null;
+    private lastResignation: Promise<void> | null = null;
 
     constructor(
         private globalsCollection: GlobalsCollection,
@@ -127,7 +128,8 @@ export class LeaderElector {
         }
         // A round in between may have made this instance the leader again.
         if (!this._isLeader) {
-            await this.releaseLock();
+            this.lastResignation = this.releaseLock();
+            await this.lastResignation;
         }
     }
 
@@ -156,6 +158,10 @@ export class LeaderElector {
     }
 
     private async tryAcquireLock(): Promise<void> {
+        // A release in flight could remove the lock that this round acquires.
+        await this.lastResignation;
+        if (!this.isRunning) return;
+        const { lastResignation } = this;
         try {
             debug(`[Scheduler ${this.instanceId}] Trying to acquire lock on ${this.metaDocId} in ${this.globalsCollection.collectionName}`);
 
@@ -199,8 +205,9 @@ export class LeaderElector {
             // stop() may have run while this findOneAndUpdate was in flight. Do
             // not transition into leadership during shutdown (that would start
             // the planner as it is being torn down); release the lock if this
-            // round just wrote it so it is not held for a full TTL.
-            if (!this.isRunning) {
+            // round just wrote it so it is not held for a full TTL. The same goes
+            // for a late answer to a round that began before resign().
+            if (!this.isRunning || this.lastResignation !== lastResignation) {
                 await this.releaseLock();
                 return;
             }

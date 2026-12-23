@@ -373,4 +373,91 @@ describe('LeaderElector', () => {
 
         await elector.stop();
     });
+
+    describe('resign', () => {
+        const readLock = async () => (await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))?.lock;
+
+        function createGate() {
+            let markReached!: () => void;
+            let open!: () => void;
+            const reached = new Promise<void>((resolve) => (markReached = resolve));
+            const opened = new Promise<void>((resolve) => (open = resolve));
+            const pass = async () => {
+                markReached();
+                await opened;
+            };
+            return { reached, open, pass };
+        }
+
+        it('ignores a late answer to a renewal that was sent before', async () => {
+            const onBecomeLeader = sandbox.stub().resolves();
+            const elector1 = createElector('inst1', { onBecomeLeader }, { lockHeartbeatMs: 50 });
+            const elector2 = createElector('inst2', {}, { lockTtlMs: 30000 });
+            await elector1.start();
+            const answer = createGate();
+            const acquire = globalsCollection.findOneAndUpdate.bind(globalsCollection) as any;
+            sandbox.stub(globalsCollection, 'findOneAndUpdate').callsFake((async (...args: unknown[]) => {
+                const result = await acquire(...args);
+                if (JSON.stringify(args[1]).includes('inst1')) await answer.pass();
+                return result;
+            }) as any);
+            await answer.reached;
+            const round = (elector1 as any).currentLoopPromise;
+
+            await elector1.resign();
+            await elector2.start();
+            answer.open();
+            await round;
+
+            expect([elector1, elector2].map(({ isLeader }) => isLeader)).toEqual([false, true]);
+            sinon.assert.calledOnce(onBecomeLeader);
+            expect((await readLock())?.instanceId).toBe('inst2');
+            await Promise.all([elector1.stop(), elector2.stop()]);
+        });
+
+        it('lets no election round overtake the release of the lock', async () => {
+            const elector = createElector('inst1', {}, { lockHeartbeatMs: 50 });
+            await elector.start();
+            const events: string[] = [];
+            const release = createGate();
+            const acquire = globalsCollection.findOneAndUpdate.bind(globalsCollection) as any;
+            const updateOne = globalsCollection.updateOne.bind(globalsCollection) as any;
+            sandbox.stub(globalsCollection, 'updateOne').callsFake((async (...args: unknown[]) => {
+                await release.pass();
+                await updateOne(...args);
+                events.push('released');
+            }) as any);
+
+            const resigning = elector.resign();
+            await release.reached;
+            sandbox.stub(globalsCollection, 'findOneAndUpdate').callsFake((async (...args: unknown[]) => {
+                events.push('acquiring');
+                return acquire(...args);
+            }) as any);
+            await waitUntil(() => (elector as any).currentLoopPromise !== null);
+            release.open();
+            await resigning;
+            await waitUntil(() => elector.isLeader);
+
+            expect(events.slice(0, 2)).toEqual(['released', 'acquiring']);
+            await elector.stop();
+        });
+
+        it('keeps the lock when an election round made the instance the leader again', async () => {
+            const loss = createGate();
+            const elector = createElector('inst1', { onLoseLeader: loss.pass }, { lockHeartbeatMs: 50 });
+            await elector.start();
+            const updateOne = sandbox.spy(globalsCollection, 'updateOne');
+
+            const resigning = elector.resign();
+            await loss.reached;
+            await waitUntil(() => elector.isLeader);
+            loss.open();
+            await resigning;
+
+            sinon.assert.notCalled(updateOne);
+            expect(elector.isLeader).toBe(true);
+            await elector.stop();
+        });
+    });
 });
