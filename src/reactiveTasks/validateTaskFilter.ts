@@ -1,9 +1,12 @@
 import { Collection, Document } from 'mongodb';
-import { OnMistake, queryToExpression, UnsupportedFieldOperatorError } from './queryToExpression';
+import { inspect, isDeepStrictEqual } from 'util';
+import { isComputed, OnMistake, queryToExpression, UnsupportedFieldOperatorError } from './queryToExpression';
+import { findChangeEventMistake, simplifyCondition } from './simplifyCondition';
 
 /** Valid in a query and in an aggregation expression, so only the operands show which one it is. */
 const SHARED_OPERATORS = ['$and', '$or', '$not'];
 const QUERY_ONLY_OPERATORS = ['$nor', '$expr'];
+const LIST_OPERATORS = ['$and', '$or', '$nor'];
 
 const isObject = (value: unknown): value is Document => typeof value === 'object' && value !== null && !Array.isArray(value);
 
@@ -48,7 +51,7 @@ function markExpressions(node: unknown): unknown {
                 throw new Error(`'$not' takes exactly one condition.`);
             }
             marked[key] = markExpressions(Array.isArray(value) ? value[0] : value);
-        } else if (Array.isArray(value) && (key === '$and' || key === '$or' || key === '$nor')) {
+        } else if (Array.isArray(value) && LIST_OPERATORS.includes(key)) {
             marked[key] = value.map(markExpressions);
         } else {
             marked[key] = value;
@@ -109,24 +112,131 @@ export function normalizeTaskFilter(filter: Document | undefined, taskName: stri
     return expression === false ? { $literal: false } : (expression as Document);
 }
 
-/**
- * What 2.x has always made of a filter that is refused now, or null when 2.x refuses the filter too.
- * The result does not do what the filter says, but it can be a valid expression, so an app that has such a filter must still start.
- */
-export function translateWrongFilter(filter: Document): Document | null {
-    if (typeof filter !== 'object' || Array.isArray(filter)) {
-        return null;
+/** Only for a lone condition: with another one next to it, MongoDB may never evaluate it. */
+function failsForEveryDocument(expression: unknown): boolean {
+    const [[operator, operands] = []] = isObject(expression) ? Object.entries(expression) : [];
+    const [first, ...others]: unknown[] = Array.isArray(operands) ? operands : [operands];
+    if (operator === '$in') {
+        return !Array.isArray(others[0]) && !isComputed(others[0]);
     }
+    return operator !== undefined && SHARED_OPERATORS.includes(operator) && others.length === 0 && failsForEveryDocument(first);
+}
+
+/** What 2.x has always made of the filter. Undefined when 2.x refuses it or when the result fails for every document. */
+function translateLikeAlways(filter: Document): { expression: unknown; isUntranslated: boolean } | undefined {
+    if (typeof filter !== 'object' || Array.isArray(filter)) {
+        return undefined;
+    }
+    let expression: unknown;
+    let isUntranslated = false;
     try {
-        return queryToExpression(filter);
+        expression = queryToExpression(filter, null);
+        if (isObject(expression) && Object.keys(expression).length === 1 && expression.$expr) {
+            expression = expression.$expr;
+        }
     } catch (error) {
         const operators = Object.keys(filter);
-        const isRefused = error instanceof UnsupportedFieldOperatorError && !operators.includes('$not');
-        return operators.every((key) => key.startsWith('$')) && !isRefused ? filter : null;
+        const isMisuse = error instanceof UnsupportedFieldOperatorError && operators.every((key) => LIST_OPERATORS.includes(key));
+        if (isMisuse || operators.some((key) => !key.startsWith('$'))) {
+            return undefined;
+        }
+        expression = filter;
+        isUntranslated = true;
     }
+    return failsForEveryDocument(expression) ? undefined : { expression, isUntranslated };
+}
+
+export interface FilterForm {
+    filter: Document | undefined;
+    /** What the author of the filter should know, one message for each problem. */
+    mistakes: string[];
+}
+
+export interface TranslatedFilter {
+    /** The form that a released 2.x version runs. It must not change, even when it is wrong: the matching documents would change. */
+    established?: FilterForm;
+    /** What the filter says, for a filter that never worked. */
+    corrected?: FilterForm;
+    /** Why there is no corrected form. */
+    problem?: Error;
+}
+
+const describe = (expression: unknown): string => {
+    const text = inspect(expression, { depth: 8, breakLength: Infinity, compact: true });
+    return text.length > 500 ? `${text.slice(0, 500)}...` : text;
+};
+
+function explainEstablishedForm(expression: unknown, isUntranslated: boolean, problem?: Error): string {
+    const reading = !expression
+        ? 'It ignores the filter, so every document matches.'
+        : `It uses the expression ${describe(expression)}` +
+          (isUntranslated ? `, in which a query such as { status: 'active' } is only an object and counts as true.` : '.');
+    return (
+        `2.x does not read this filter as written. ${problem ? `${problem.message.replace(/^Task '.*?': /, '').replace(/\.?$/, '.')} ` : ''}${reading} ` +
+        `To get what it says, put every expression into '$expr', write '$not' without a list, and a regular expression as { $regex: /pattern/ }.`
+    );
+}
+
+function explainChangeEvent(expression: unknown): string[] {
+    const effect = findChangeEventMistake(expression);
+    return effect === undefined
+        ? []
+        : [
+              `'$$ROOT', '$$CURRENT' and '$getField' without 'input' mean the change event and not the document when a document changes, ` +
+                  `so a change ${effect}. Use field paths such as '$status'.`,
+          ];
+}
+
+/** Throws when neither form exists. */
+export function translateTaskFilter(filter: Document | undefined, taskName: string): TranslatedFilter {
+    if (!filter) {
+        return { established: { filter: undefined, mistakes: [] } };
+    }
+
+    const mistakes: string[] = [];
+    let corrected: Document | undefined;
+    let problem: Error | undefined;
+    try {
+        corrected = normalizeTaskFilter(filter, taskName, (mistake) => mistakes.push(mistake));
+        if (failsForEveryDocument(corrected)) {
+            problem = new Error(`Task '${taskName}': The filter fails for every document: '$in' needs an array.`);
+        }
+    } catch (error) {
+        problem = error as Error;
+    }
+
+    const always = translateLikeAlways(filter);
+    if (!always) {
+        if (problem) {
+            throw problem;
+        }
+        return { corrected: { filter: corrected, mistakes: [...mistakes, ...explainChangeEvent(corrected)] } };
+    }
+
+    const { expression, isUntranslated } = always;
+    const isAsWritten = !problem && isDeepStrictEqual(simplifyCondition(expression || {}), simplifyCondition(corrected));
+    return {
+        established: {
+            filter: expression as Document,
+            mistakes: [...(isAsWritten ? mistakes : [explainEstablishedForm(expression, isUntranslated, problem)]), ...explainChangeEvent(expression)],
+        },
+        corrected: problem ? undefined : { filter: corrected, mistakes: [...mistakes, ...explainChangeEvent(corrected)] },
+        problem,
+    };
 }
 
 export class ExpressionCheckUnavailableError extends Error {}
+
+// BadValue, FailedToParse, TypeMismatch, Overflow, InvalidPipelineOperator and ConversionFailure
+const PARSE_ERROR_CODES = [2, 9, 14, 15, 168, 241];
+
+/** Every other error is a problem of the server or of the connection. The numbered assertions of the parser have names like `Location15983`. */
+function isAboutExpression({ name, code, codeName }: Error & { code?: unknown; codeName?: string }): boolean {
+    if (typeof code !== 'number') {
+        return name.startsWith('BSON') || name === 'RangeError';
+    }
+    return PARSE_ERROR_CODES.includes(code) || codeName === `Location${code}`;
+}
 
 /**
  * Lets the server parse an expression without reading any document. One invalid
@@ -141,8 +251,7 @@ export async function findInvalidExpressionError(collection: Collection<Document
             await collection.aggregate([{ $match: { _id: { $in: [] } } }, { $project: { parsed: [parsed] } }]).toArray();
             return null;
         } catch (error) {
-            const isServerError = !(error as Error).name.startsWith('Mongo') || typeof (error as { code?: unknown }).code === 'number';
-            if (!isServerError) {
+            if (!isAboutExpression(error as Error)) {
                 throw new ExpressionCheckUnavailableError((error as Error).message);
             }
             return error as Error;

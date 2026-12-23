@@ -34,14 +34,14 @@ You can write a `filter` in two ways:
 -   **As a query**, like in `find()`: `{ status: 'paid', amount: { $gt: 100 } }`
 -   **As an [aggregation expression](https://www.mongodb.com/docs/manual/reference/operator/aggregation/)**: `{ $eq: ['$status', 'paid'] }`
 
-`$and`, `$or`, `$nor` and `$not` can combine both: `{ $and: [{ status: 'paid' }, { $gt: ['$amount', '$limit'] }] }`.
+To combine both, put the expression into `$expr`: `{ $and: [{ status: 'paid' }, { $expr: { $gt: ['$amount', '$limit'] } }] }`. Without `$expr`, the query part is [not checked](./configuration.md#filters-that-are-not-read-as-written).
 
 Mongodash translates a query to an aggregation expression. These query operators are supported:
 
 -   for a field: `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`, `$exists`, `$type`, `$size`, `$regex` with `$options`, and a regular expression as the value
 -   at the top level: `$and`, `$or`, `$nor`, `$not`, `$expr`
 
-`reactiveTask` refuses all other query operators, for example `$elemMatch`, `$all`, `$mod`, `$not` inside a field, `$text` or `$where`. Write such a condition as an aggregation expression. It also refuses an expression that MongoDB cannot run.
+`reactiveTask` refuses all other query operators, for example `$elemMatch`, `$all`, `$mod`, `$not` inside a field, `$text` or `$where`. Write such a condition as an aggregation expression. It also refuses an expression that MongoDB cannot run. The exception is a top-level `$not`, for example `{ $not: { amount: { $mod: [4, 2] } } }`: it is accepted, but [not read as written](./configuration.md#filters-that-are-not-read-as-written).
 
 ### How it differs from `find()`
 
@@ -54,21 +54,21 @@ const arrayOf = (path: string) => ({ $cond: [{ $isArray: path }, path, []] });
 
 | Filter | `find()` matches | The task matches | Write this instead |
 | :--- | :--- | :--- | :--- |
-| `{ n: { $lt: 5 } }`, `$lte` | numbers only | also documents where `n` is **missing** or `null` | `{ $and: [{ $isNumber: '$n' }, { n: { $lt: 5 } }] }` |
-| `{ n: { $gt: 5 } }`, `$gte` | numbers only | also strings, objects, arrays, booleans and dates | `{ $and: [{ $isNumber: '$n' }, { n: { $gt: 5 } }] }` |
+| `{ n: { $lt: 5 } }`, `$lte` | numbers only | also documents where `n` is **missing** or `null` | `{ $and: [{ $expr: { $isNumber: '$n' } }, { n: { $lt: 5 } }] }` |
+| `{ n: { $gt: 5 } }`, `$gte` | numbers only | also strings, objects, arrays, booleans and dates | `{ $and: [{ $expr: { $isNumber: '$n' } }, { n: { $gt: 5 } }] }` |
 | `{ at: { $lt: date } }`, `$lte` | dates only | also a **missing** field, `null`, numbers, strings and most other types | `{ at: { $type: 'date', $lt: date } }` |
 | `{ s: { $gt: 'a' } }` and other comparisons of strings | strings only | also other types, as above | `{ s: { $type: 'string', $gt: 'a' } }` |
 | `{ roles: 'admin' }`, where `roles` is an array, and `$in` | when one element matches | only when the **whole array** is equal | `{ $in: ['admin', arrayOf('$roles')] }` |
 | `{ scores: { $gt: 5 } }`, where `scores` is an array, and `$gte` | when one element matches | **every** array, also an empty one | `{ $anyElementTrue: [{ $map: { input: arrayOf('$scores'), as: 'n', in: { $gt: ['$$n', 5] } } }] }` |
 | `{ scores: { $lt: 5 } }`, where `scores` is an array, and `$lte` | when one element matches | **never** | the same with `$lt` |
 | `{ roles: /^a/ }` or `{ roles: { $type: 'string' } }`, where `roles` is an array | when one element matches | **never** | an expression with `$map`, as above |
-| `{ roles: { $ne: 'admin' } }`, where `roles` is an array, and `$nin` | arrays without this element | every array | `{ $not: [{ $in: ['admin', arrayOf('$roles')] }] }` |
+| `{ roles: { $ne: 'admin' } }`, where `roles` is an array, and `$nin` | arrays without this element | every array | `{ $not: { $in: ['admin', arrayOf('$roles')] } }` |
 | `{ 'items.sku': 'A' }`, where `items` is an array of objects | when one item matches | **never** | `{ $in: ['A', arrayOf('$items.sku')] }` |
 | `{ 'items.0.sku': 'A' }` | the first item | **never** | `{ $eq: [{ $let: { vars: { first: { $arrayElemAt: [arrayOf('$items'), 0] } }, in: '$$first.sku' } }, 'A'] }` |
 | `{ name: { $in: [/^a/, 'b'] } }` | the pattern and the value | only the value `'b'` | `{ $or: [{ name: /^a/ }, { name: 'b' }] }` |
 | `{ currency: '$usd' }`, some [strings that start with `$`](#strings-that-start-with-a-dollar-sign) | the text `$usd` | the value of the **field** `usd` | `{ currency: { $eq: { $literal: '$usd' } } }` |
-| `{ n: { $type: 2 } }`, `'number'`, a list of types | the type | **never** ([reported](./configuration.md#mistakes-that-are-only-reported)) | `{ n: { $type: 'string' } }`, `{ $isNumber: '$n' }`, `$or` |
-| `{ name: { $nin: [/^a/] } }` | all other names | every document ([reported](./configuration.md#mistakes-that-are-only-reported)) | `{ $nor: [{ name: /^a/ }] }` |
+| `{ n: { $type: 2 } }`, `'number'`, a list of types | the type | **never** ([reported](./configuration.md#filters-that-are-not-read-as-written)) | `{ n: { $type: 'string' } }`, `{ $isNumber: '$n' }`, `$or` |
+| `{ name: { $nin: [/^a/] } }` | all other names | every document ([reported](./configuration.md#filters-that-are-not-read-as-written)) | `{ $nor: [{ name: /^a/ }] }` |
 
 ### Strings that start with a dollar sign
 
@@ -77,7 +77,7 @@ In a filter written as a query, a string that starts with `$` can mean a field, 
 | String | Examples | Meaning |
 | :--- | :--- | :--- |
 | `$` and a valid field path | `'$limit'`, `'$price.usd'`, but also `'$100'` and `'$5.00'` | The value of this **field** in the same document. `{ amount: { $gt: '$limit' } }` compares two fields. |
-| `$$` and a letter | `'$$NOW'`, `'$$ROOT.limit'` | A **variable** of MongoDB. `{ dueAt: { $lte: '$$NOW' } }` compares with the current time. An unknown variable is refused. |
+| `$$` and a letter | `'$$NOW'` | A **variable** of MongoDB. `{ dueAt: { $lte: '$$NOW' } }` compares with the current time. An unknown variable is refused. Do not use `$$ROOT` and `$$CURRENT`, see [below](./configuration.md#filters-that-are-not-read-as-written). |
 | Anything else | `'$'`, `'$$'`, `'$$$'`, `'$5.'` | **Text**, as in `find()`. |
 
 The rule is the same inside `$in`, `$nin`, lists and objects.
@@ -88,7 +88,7 @@ Use `$literal` for text that looks like a field or a variable. Use it always whe
 filter: { currency: { $in: ['$', { $literal: '$usd' }] } }
 ```
 
-A regular expression such as `/^\$usd/` is always a pattern.
+A regular expression such as `/^\$usd/` is a pattern. Only when the pattern itself starts with `$`, write it with `$regex`: `{ currency: { $regex: /$|usd/ } }`.
 
 ### Expressions must not fail
 

@@ -31,20 +31,34 @@ you can use the following options:
 
 MongoDB checks the `filter` and the `watchProjection` during the registration. If the database is not reachable at that moment, `startReactiveTasks()` runs the check. A task that fails it there is left out, the error goes to `onError`, and the other tasks start.
 
-### Mistakes that are only reported
+### Filters that are not read as written
 
-Some mistakes break only the task that has them. Older versions accepted them without a word, so 2.x reports them through [`onError`](../error-handling.md#onerror) and keeps the behavior. **Version 3.0 will throw.**
+2.x translates a filter in its own way, and some filters do not get the meaning that they seem to have. A change of the meaning would change the matching documents of a running app, so **2.x keeps it** and reports the filter once at registration through [`onError`](../error-handling.md#onerror). **Version 3.0 will read filters exactly as `find()` does.**
+
+| Filter | What 2.x does | Write this instead |
+| :--- | :--- | :--- |
+| `{ $or: [{ status: 'paid' }, { $gt: ['$amount', 5] }] }`: an expression next to a query | The query part is not checked and counts as true. | `{ $or: [{ status: 'paid' }, { $expr: { $gt: ['$amount', 5] } }] }` |
+| `{ $not: [{ status: 'paid' }] }`: `$not` with a list | Mostly, every document matches. | `{ $not: { status: 'paid' } }` |
+| `{ $not: { amount: { $mod: [4, 2] } } }`: an unsupported operator of a field under `$not` | The fields are not checked. | `{ $ne: [{ $mod: ['$amount', 4] }, 2] }` |
+| `{ $and: { status: 'paid' } }`: `$and` or `$or` without a list | Every document matches. | `{ $and: [{ status: 'paid' }] }` |
+| `{ $expr: false }` | Every document matches. | `{ $expr: { $literal: false } }` |
+| `{ status: { $in: [/^act/] } }`, or `$gt` and `$gte` with a regular expression | The condition never matches. | `{ status: /^act/ }` |
+| `{ status: { $nin: [/^act/] } }`, or `$ne`, `$lt` and `$lte` with a regular expression | The condition matches every document. | `{ $nor: [{ status: /^act/ }] }` |
+| `{ status: 'paid', role: { $in: 'admin' } }`: `$in` or `$nin` without a list, next to another condition | **All the tasks stop** when MongoDB has to check it for a document. Without another condition, `reactiveTask` throws. | `{ status: 'paid', role: { $in: ['admin'] } }` |
+| `{ n: { $type: 'number' } }`, `2` or a list | The condition never matches. | `{ $isNumber: '$n' }`, or `$or` with one type name in each condition |
+| `{ tags: { $size: 1.5 } }`: anything else than a non-negative integer | The condition never matches. | |
+| `{ email: /$|x/ }`: a pattern that starts with `$`, and a `BSONRegExp` as the value | The condition never matches. | `{ email: { $regex: /$|x/ } }` |
+| `{ $eq: ['$$ROOT.status', 'paid'] }`: `$$ROOT`, `$$CURRENT` or `$getField` without `input` | A change is compared with the change event and not with the document, so it is missed. A [reconciliation](./reconciliation.md) finds the document. | `{ $eq: ['$status', 'paid'] }` |
+
+### Options that are only reported
+
+These mistakes break only the task that has them. 2.x reports them through `onError`. **Version 3.0 will throw.**
 
 | Mistake | What happens now |
 | :--- | :--- |
-| `$in` or `$gt` with a regular expression, for example `{ status: { $in: [/^act/] } }` | The condition never matches. |
-| `$nin`, `$ne` or `$lt` with a regular expression | The condition matches every document. |
-| `$type` with anything else than one type name, for example `'number'`, `2` or a list | The condition never matches. |
-| `$size` with anything else than a non-negative integer | The condition never matches. |
-| `$and` or `$or` without a list, `$not` with a list that does not have exactly one item | The filter does not check the fields as written. Mostly, every document matches. |
 | `cleanupPolicy` that is not an object, unknown `cleanupPolicy.deleteWhen` | The default is used. |
 | `evolution.handlerVersion: NaN` | It is ignored. |
-| `executionHistoryLimit` that is not an integer | The task never finishes, and its handler runs again and again. |
+| `executionHistoryLimit` that is not an integer | The integer part is used, or the default when it is not a number. |
 | `handler` that is not a function | Every run fails. |
 | `collection` from another database | The task runs for the collection of the same name in the default database. |
 | `collection` with an empty name, or a value without a name | The task never runs. |

@@ -14,7 +14,8 @@ you call are thrown from it directly (e.g. `init()` on a bad URI, or a
 failed `runCronTask()`); they are not routed through `onError`.
 
 `reactiveTask` also uses `onError` to report
-[mistakes that version 3.0 will refuse](./reactive-tasks/configuration.md#mistakes-that-are-only-reported).
+[filters that are not read as written](./reactive-tasks/configuration.md#filters-that-are-not-read-as-written)
+and [options with a mistake](./reactive-tasks/configuration.md#options-that-are-only-reported).
 
 ```typescript
 import { init, OnError } from 'mongodash';

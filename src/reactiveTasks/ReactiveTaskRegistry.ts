@@ -18,8 +18,8 @@ import {
     ReactiveTaskRecord,
     RetryPolicy,
 } from './ReactiveTaskTypes';
-import { findUnknownOptions, validateTaskDefinition } from './validateTaskDefinition';
-import { ExpressionCheckUnavailableError, findInvalidExpressionError, normalizeTaskFilter, translateWrongFilter } from './validateTaskFilter';
+import { findUnknownOptions, toHistoryLimit, validateTaskDefinition } from './validateTaskDefinition';
+import { ExpressionCheckUnavailableError, FilterForm, findInvalidExpressionError, TranslatedFilter, translateTaskFilter } from './validateTaskFilter';
 const debug = _debug('mongodash:ReactiveTaskRegistry');
 
 const { Duration } = require('@sapphire/duration');
@@ -76,17 +76,7 @@ export class ReactiveTaskRegistry {
         const onMistake: OnMistake = (mistake) => this.reportMistake(`Task '${taskDef.task}': ${mistake}`);
         validateTaskDefinition(taskDef, onMistake);
 
-        let normalizedFilter: Document | undefined;
-        let refusal: Error | null = null;
-        try {
-            normalizedFilter = normalizeTaskFilter(taskDef.filter, taskDef.task, onMistake);
-        } catch (error) {
-            refusal = error as Error;
-            normalizedFilter = translateWrongFilter(taskDef.filter!) ?? undefined;
-            if (!normalizedFilter) {
-                throw refusal;
-            }
-        }
+        const translatedFilter = translateTaskFilter(taskDef.filter, taskDef.task);
         let watchExpression: Document | string;
         try {
             watchExpression = compileWatchProjection(taskDef.watchProjection);
@@ -178,9 +168,9 @@ export class ReactiveTaskRegistry {
 
         const internalTask: ReactiveTaskInternal<Document> = {
             ...taskDef,
-            filter: normalizedFilter,
+            filter: (translatedFilter.established ?? translatedFilter.corrected)!.filter,
             debounceMs,
-            executionHistoryLimit: taskDef.executionHistoryLimit ?? 5,
+            executionHistoryLimit: toHistoryLimit(taskDef.executionHistoryLimit),
             retryStrategy,
             sourceCollection: collectionsMapEntry.sourceCollection,
             tasksCollection: collectionsMapEntry.tasksCollection,
@@ -208,7 +198,7 @@ export class ReactiveTaskRegistry {
 
         // The task is already stored: an app can call startReactiveTasks() without awaiting its registrations.
         const check = (): Promise<void> =>
-            this.checkExpressions(internalTask, taskDef.filter, refusal, watchExpression).catch((error) => {
+            this.checkExpressions(internalTask, translatedFilter, watchExpression).catch((error) => {
                 if (error instanceof ExpressionCheckUnavailableError) {
                     this.skippedChecks.set(internalTask.task, check);
                     return;
@@ -268,38 +258,40 @@ export class ReactiveTaskRegistry {
         this.onError(new Error(`${mistake} Version 3.0 will refuse it.`));
     }
 
-    /** Uses the expression of a wrong filter only when MongoDB accepts it: otherwise it would stop the change stream that all tasks share. */
-    private async checkExpressions(
-        task: ReactiveTaskInternal<Document>,
-        originalFilter: Document | undefined,
-        refusal: Error | null,
-        watchExpression: Document | string,
-    ): Promise<void> {
+    /** A released version runs the established form, so another one is used only when MongoDB cannot run it. Version 3.0 reads filters as find() does. */
+    private async chooseFilter(
+        { established, corrected, problem }: TranslatedFilter,
+        findRefusal: (filter: Document | undefined) => Promise<Error | null>,
+    ): Promise<FilterForm> {
+        if (established && !(await findRefusal(established.filter))) {
+            return established;
+        }
+        const refusal = corrected ? await findRefusal(corrected.filter) : problem!;
+        if (refusal) {
+            throw refusal;
+        }
+        return corrected!;
+    }
+
+    private async checkExpressions(task: ReactiveTaskInternal<Document>, translated: TranslatedFilter, watchExpression: Document | string): Promise<void> {
         const findRefusal = async (subject: string, expression: unknown): Promise<Error | null> => {
             const error = await findInvalidExpressionError(task.sourceCollection, expression);
             const reason = error?.message.split(' :: caused by :: ').pop();
             return error && new Error(`Task '${task.task}': MongoDB cannot run the ${subject}: ${reason}`);
         };
 
-        // The change stream reads the same filter one level deeper.
-        const findFilterRefusal = (filter: Document) => findRefusal('filter', [filter, prefixFilterKeys({ $expr: filter }, 'fullDocument').$expr]);
-
-        const [filterRefusal, watchRefusal] = await Promise.all([
-            refusal ?? (task.filter ? findFilterRefusal(task.filter) : null),
-            task.watchProjection ? findRefusal('watchProjection', watchExpression) : null,
-        ]);
-        const wrongFilter = filterRefusal && translateWrongFilter(originalFilter!);
-        if (filterRefusal && (!wrongFilter || (await findFilterRefusal(wrongFilter)))) {
-            throw filterRefusal;
-        }
+        const watchRefusal = task.watchProjection ? await findRefusal('watchProjection', watchExpression) : null;
         if (watchRefusal) {
             throw watchRefusal;
         }
-        if (filterRefusal) {
-            task.filter = wrongFilter!;
-            this.reportMistake(
-                `${filterRefusal.message.replace(/\.?$/, '.')} The filter does not check the fields as written now, so too many documents can match, or none.`,
-            );
+
+        const { filter, mistakes } = await this.chooseFilter(translated, async (form) =>
+            // The change stream reads the same filter one level deeper.
+            form ? findRefusal('filter', [form, prefixFilterKeys({ $expr: form }, 'fullDocument').$expr]) : null,
+        );
+        task.filter = filter;
+        for (const mistake of mistakes) {
+            this.onError(new Error(`Task '${task.task}': ${mistake} This stays so in 2.x. Version 3.0 will read filters exactly as find() does.`));
         }
     }
 
