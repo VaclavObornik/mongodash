@@ -373,7 +373,7 @@ export interface ReactiveTaskSchedulerOptions {
      * Optional unique identifier for this scheduler instance.
      * Used for leader election, metrics aggregation, and debugging.
      * If not provided, a random ObjectId hex string will be generated.
-     * Every running process needs a different value: processes that share one all become the leader.
+     * Every running process needs a different value: a new process takes the lead away from a running one with the same value.
      */
     instanceId?: string;
     /** Number of concurrent workers polling the DB. */

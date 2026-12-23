@@ -135,6 +135,6 @@ await init({
 ```
 
 > [!CAUTION]
-> **`instanceId` must be unique for every running process.** Two processes with the same `instanceId` cannot see each other: both become the leader, both read the change stream, and their metrics overwrite each other. Do not use a constant or only the name of the app. If you do not need readable names, leave the option out.
+> **`instanceId` must be unique for every running process.** When two processes have the same `instanceId`, the one that starts later takes the lead away from the other one, and their metrics overwrite each other. Do not use a constant or only the name of the app. If you do not need readable names, leave the option out.
 
 The polling, the batching and the leader lock (30 seconds, renewed every 10 seconds) have no options.
