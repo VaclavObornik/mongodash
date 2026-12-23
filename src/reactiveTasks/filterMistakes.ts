@@ -125,6 +125,12 @@ function explainConditions(node: unknown): string[] {
     if (typeof node === 'string' && node !== '') {
         return [`The text ${inspect(node)} in the place of a condition is read as fields named '0', '1' and so on. Write it as { $expr: ${inspect(node)} }.`];
     }
+    if (Array.isArray(node) && node.length > 0) {
+        return [`A list in the place of a condition is read as fields named '0', '1' and so on. Write { $and: [...] } instead of the list.`];
+    }
+    if (node === null || node === undefined || node === false || node === 0 || node === BigInt(0)) {
+        return [`The value ${node} in the place of a condition counts as true. Write it as { $expr: ${node} }.`];
+    }
     if (!isPlainObject(node)) {
         return [];
     }
