@@ -5,8 +5,8 @@ import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { prefixFilterKeys } from '../prefixFilterKeys';
 import { compileWatchProjection } from './compileWatchProjection';
+import { OnMistake } from './filterMistakes';
 import { findMetaKeyCollision } from './metaDocumentKeys';
-import { OnMistake } from './queryToExpression';
 import { ReactiveTaskRepository } from './ReactiveTaskRepository';
 import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 import {
@@ -266,7 +266,7 @@ export class ReactiveTaskRegistry {
         if (established && !(await findRefusal(established.filter))) {
             return established;
         }
-        const refusal = corrected ? await findRefusal(corrected.filter) : problem!;
+        const refusal = (corrected && (await findRefusal(corrected.filter))) || problem;
         if (refusal) {
             throw refusal;
         }

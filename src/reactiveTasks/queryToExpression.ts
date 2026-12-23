@@ -1,9 +1,7 @@
 import { Document, ObjectId } from 'mongodb';
-import { inspect } from 'util';
 import { isPlainObject } from '../prefixFilterKeys';
-
-/** Receives a mistake that 2.x has always accepted: what is wrong and what happens now. */
-export type OnMistake = (mistake: string) => void;
+import { checkOperand, OnMistake } from './filterMistakes';
+import { isComputed, parseRegExp } from './filterValues';
 
 export class UnsupportedFieldOperatorError extends Error {}
 
@@ -34,7 +32,7 @@ export function queryToExpression(query: Document, onMistake: OnMistake | null =
             // Logical Operators
             if (key === '$or' || key === '$and' || key === '$nor') {
                 if (!Array.isArray(value)) {
-                    throw new Error(`Value for '${key}' must be an array.`);
+                    throw new Error(`Value for '${key}' must be an array. Write '${key}' with a list of conditions.`);
                 }
                 const mapped = value.map((item) => queryToExpression(item, onMistake));
                 conditions.push({ [key]: mapped });
@@ -44,7 +42,7 @@ export function queryToExpression(query: Document, onMistake: OnMistake | null =
                 // If the user mixes $expr into a query, trust it (it's already an expression)
                 conditions.push(value);
             } else {
-                throw new Error(`Top-level operator '${key}' is not supported in simple filter conversion. Use Aggregation syntax.`);
+                throw new Error(`Operator '${key}' is not supported in a query. Put every expression into '$expr'.`);
             }
         } else {
             // Field condition
@@ -79,55 +77,6 @@ function regexMatchGuarded(rawFieldPath: string, regex: string | Document, optio
 /** A pattern such as /$^/ would be read as a field path. */
 const literalPattern = (source: string): string | Document => (source.startsWith('$') ? { $literal: source } : source);
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function parseRegExp(value: any): { source: string; flags: string } | null {
-    if (value instanceof RegExp) {
-        return { source: value.source, flags: value.flags };
-    }
-    return value?._bsontype === 'BSONRegExp' ? { source: value.pattern, flags: value.options } : null;
-}
-
-/** All results of the aggregation `$type`. It never returns a number or 'number', which the query `$type` accepts. */
-const TYPE_NAMES = [
-    'missing',
-    'double',
-    'string',
-    'object',
-    'array',
-    'binData',
-    'undefined',
-    'objectId',
-    'bool',
-    'date',
-    'null',
-    'regex',
-    'dbPointer',
-    'javascript',
-    'symbol',
-    'javascriptWithScope',
-    'int',
-    'timestamp',
-    'long',
-    'decimal',
-    'minKey',
-    'maxKey',
-];
-
-const BSON_NUMBERS = ['Int32', 'Long', 'Double', 'Decimal128'];
-
-/** MongoDB allows the fields of a DBRef (`$id`, `$ref`, `$db`) in a path, but not as its first part. */
-const FIELD_PATH = /^\$[^$.\0][^.\0]*(\.(\$(id|ref|db)|[^$.\0][^.\0]*))*$/;
-/** Also an unknown one: the server then refuses it, so a typo in `'$$NOW'` does not turn into text. */
-const VARIABLE = /^\$\$[a-z\u0080-\uffff]/i;
-
-/** `'$otherField'`, `'$$NOW'` or `{ $operator: ... }`: the value is known only when the filter runs. */
-export function isComputed(value: unknown): boolean {
-    if (typeof value === 'string') {
-        return FIELD_PATH.test(value) || VARIABLE.test(value);
-    }
-    return typeof value === 'object' && value !== null && Object.keys(value).some((key) => key.startsWith('$'));
-}
-
 /** Text such as `'$'` or `'$$$'` is no path or variable, and the server would refuse the whole filter because of it. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function quoteText(value: any): any {
@@ -141,68 +90,6 @@ function quoteText(value: any): any {
         return value.map(quoteText);
     }
     return isPlainObject(value) ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, quoteText(item)])) : value;
-}
-
-const REGEXP_OPERAND_RESULT: Record<string, string> = {
-    $ne: 'matches every document',
-    $gt: 'never matches',
-    $gte: 'never matches',
-    $lt: 'matches every document',
-    $lte: 'matches every document',
-    $in: 'never matches',
-    $nin: 'matches every document',
-};
-
-/** Refuses values that fail on every document and so stop the shared change stream, and reports those that only make no sense. */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function checkOperand(field: string, op: string, value: any, onMistake: OnMistake): void {
-    if (isComputed(value)) {
-        return;
-    }
-    const subject = `'${op}' on field '${field}'`;
-    if ((op === '$type' || op === '$size') && typeof value === 'string' && value.startsWith('$')) {
-        throw new Error(`Invalid value for ${subject}: ${inspect(value)}.`);
-    }
-
-    switch (op) {
-        case '$in':
-        case '$nin':
-            if (!Array.isArray(value)) {
-                throw new Error(`Invalid value for ${subject}: it must be an array. All the tasks stop when MongoDB has to check it for a document.`);
-            }
-            if (value.some(parseRegExp)) {
-                const result = value.every(parseRegExp) ? `The condition ${REGEXP_OPERAND_RESULT[op]} now` : 'It uses only the other values now';
-                onMistake(
-                    `${subject} does not support regular expressions, although find() does. ` +
-                        `${result}. Use $or or $nor with one regular expression for the field in each condition.`,
-                );
-            }
-            break;
-        case '$ne':
-        case '$gt':
-        case '$gte':
-        case '$lt':
-        case '$lte':
-            if (parseRegExp(value)) {
-                onMistake(`${subject} does not support a regular expression. The condition ${REGEXP_OPERAND_RESULT[op]} now.`);
-            }
-            break;
-        case '$type':
-            if (!TYPE_NAMES.includes(value)) {
-                onMistake(
-                    `${subject} got ${inspect(value)}, but it supports only one type name: ${TYPE_NAMES.join(', ')}. ` +
-                        `find() also accepts 'number', type numbers and lists. The condition never matches now. For more types use $or.`,
-                );
-            }
-            break;
-        case '$size': {
-            const isCount = typeof value === 'number' ? Number.isInteger(value) && value >= 0 : typeof value === 'bigint';
-            if (!isCount && !BSON_NUMBERS.includes(value?._bsontype)) {
-                onMistake(`${subject} must be a non-negative integer, got ${inspect(value)}. The condition never matches now.`);
-            }
-            break;
-        }
-    }
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -303,7 +190,7 @@ function parseFieldCondition(field: string, value: any, onMistake: OnMistake | n
 
                 default:
                     throw new UnsupportedFieldOperatorError(
-                        `Operator '${op}' on field '${field}' is not supported in simple filter conversion. Use Aggregation syntax.`,
+                        `Operator '${op}' on field '${field}' is not supported in simple filter conversion. Write this condition as an expression inside '$expr'.`,
                     );
             }
         }

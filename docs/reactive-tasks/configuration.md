@@ -49,6 +49,7 @@ MongoDB checks the `filter` and the `watchProjection` during the registration. I
 | `{ tags: { $size: 1.5 } }`: anything else than a non-negative integer | The condition never matches. | |
 | `{ email: /$|x/ }`: a pattern that starts with `$`, and a `BSONRegExp` as the value | The condition never matches. | `{ email: { $regex: /$|x/ } }` |
 | `{ $eq: ['$$ROOT.status', 'paid'] }`: `$$ROOT`, `$$CURRENT` or `$getField` without `input` | A change is compared with the change event and not with the document, so it is missed. A [reconciliation](./reconciliation.md) finds the document. | `{ $eq: ['$status', 'paid'] }` |
+| `{ currency: { $eq: { $const: '$usd' } } }`: text that starts with `$` in `$const` | A change is compared with another text, so it is missed. | `{ currency: { $eq: { $literal: '$usd' } } }` |
 
 ### Options that are only reported
 
