@@ -62,6 +62,13 @@ describe('cronTask - arguments', () => {
         expect(errors).toEqual([expect.stringContaining('The id of a cron task must be a string')]);
     });
 
+    it('rejects runCronTask() with an id that is not a string', async () => {
+        const taskId = new ObjectId() as any;
+        await mongodash.cronTask(taskId, distantFuture, handler);
+
+        await expect(mongodash.runCronTask(taskId)).rejects.toThrow(`The cron task '${taskId}' cannot run, because its id is not a string.`);
+    });
+
     it('does not report a registration that fails anyway', async () => {
         await expect(mongodash.cronTask(['task'] as any, distantFuture, handler)).rejects.toThrow();
         await expect(mongodash.cronTask('task', 'not an interval', undefined as any)).rejects.toThrow();
