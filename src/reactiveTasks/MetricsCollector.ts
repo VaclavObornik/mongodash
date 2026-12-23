@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import type { Document } from 'mongodb';
 import type { Counter, Gauge, Histogram, MetricObjectWithValues, MetricValue, Registry } from 'prom-client';
+import { getRealTime } from '../getRealTime';
 import { GlobalsCollection } from '../globalsCollection';
 import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
@@ -65,9 +66,6 @@ const HUNG_PUSH_INTERVALS = 7;
 const MIN_LIMIT_INTERVAL_MS = 1000;
 
 const MAX_INT32 = 2 ** 31 - 1;
-
-/** Fake timers of an application's tests replace `Date` and `performance`, but not this clock. */
-const getRealTime = (): number => process.uptime() * 1000;
 
 const PROCESS_ID = randomUUID();
 let lastRunNumber = 0;
