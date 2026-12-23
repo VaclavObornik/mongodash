@@ -1,7 +1,7 @@
 import { Document } from 'mongodb';
 
-// The server clock decides when a lock expires, so that a wrong clock of one instance cannot break it. Older versions
-// know only the plain field and the clock of the instance, so the server time is stored next to it.
+// A lock expires only when the clock of the server and the clock of the asking instance both say so. One wrong clock
+// cannot break it, and older versions, which know only the plain field and the clock of the instance, still work.
 
 export interface LockExpirationOptions {
     /** A TTL index deletes the document once the plain field passes, so it must not be in the past of the server. */
@@ -26,7 +26,9 @@ export function serverFieldOf(field: string): string {
 /** Aggregation expression, true also when the field is null or missing. */
 export function isLockExpired(field: string): Document {
     const serverField = serverFieldOf(field);
-    return {
-        $cond: [{ $eq: [`$${serverField}.value`, `$${field}`] }, { $lt: [`$${serverField}.serverTime`, '$$NOW'] }, { $lt: [`$${field}`, new Date()] }],
-    };
+    // The time of the request, not of its execution: after a stall of the database, a waiting request must not take a
+    // lock before the holder can renew it. The values differ when an older version has taken the lock since.
+    const isExpiredForClient = { $lt: [`$${field}`, new Date()] };
+    const isExpiredForServer = { $or: [{ $ne: [`$${serverField}.value`, `$${field}`] }, { $lt: [`$${serverField}.serverTime`, '$$NOW'] }] };
+    return { $and: [isExpiredForClient, isExpiredForServer] };
 }

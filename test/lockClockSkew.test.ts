@@ -23,8 +23,6 @@ interface LockUnderTest {
     take(): Promise<boolean>;
     /** Fields that 2.10.5 writes with the expiration. */
     oldVersionFields: object;
-    /** The index for polling is on the plain field, so that has to pass too. */
-    needsPlainField?: boolean;
 }
 
 describe('locks and the clocks of the instances', () => {
@@ -128,7 +126,6 @@ describe('locks and the clocks of the instances', () => {
             },
             take: async () => Boolean(await getReactiveTask().claim()),
             oldVersionFields: { status: 'processing', startedAt: new Date() },
-            needsPlainField: true,
         },
     };
 
@@ -156,13 +153,26 @@ describe('locks and the clocks of the instances', () => {
             expect(await lock.take()).toBe(false);
         });
 
-        it('expires by the clock of the server', async () => {
-            const clock = shiftClientClock(sandbox, SKEW_MS);
+        it('stays when only the clock of the server says that it expired', async () => {
             expect(await lock.take()).toBe(true);
-            clock.restore();
 
             await writeFields({ [`${lock.field}ByServer.serverTime`]: PAST });
-            expect(await lock.take()).toBe(!lock.needsPlainField);
+            expect(await lock.take()).toBe(false);
+        });
+
+        it('is refused to a request that was sent before the lock expired but arrived later', async () => {
+            const expiration = new Date(Math.max(Date.now(), await getServerTime(instance.mongodash)) + 500);
+            await writeFields({ [lock.field]: expiration, [`${lock.field}ByServer`]: { value: expiration, serverTime: expiration }, ...lock.oldVersionFields });
+            const collection = getCollection(lock.collection);
+            const findOneAndUpdate = collection.findOneAndUpdate.bind(collection);
+            sandbox.stub(collection, 'findOneAndUpdate').callsFake(async (...args: Parameters<typeof findOneAndUpdate>) => {
+                await waitUntil(async () => (await getServerTime(instance.mongodash)) > expiration.getTime() && Date.now() > expiration.getTime(), {
+                    intervalMs: 20,
+                });
+                return findOneAndUpdate(...args);
+            });
+
+            expect(await lock.take()).toBe(false);
         });
 
         it('expires when somebody moves the plain field to the past', async () => {
