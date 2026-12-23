@@ -123,6 +123,7 @@ The system follows a **Reactive (State-Based)** execution model. It works with t
 | The process dies while the handler runs | Another worker runs the whole handler again when the lock expires, 1 minute later by default (`visibilityTimeoutMs`). |
 | The process dies after the handler finished, but before the result was saved | The same: the handler runs again. |
 | The leader dies | Another instance becomes the leader in about 40 seconds. New changes are planned after that. Tasks that are already planned continue to run meanwhile. |
+| The leader gets no reply from MongoDB, for example because a connection was cut silently | It gives up the lead after 20 to 30 seconds. Then the same or another instance goes on. A slow query that MongoDB still works on does not cause this. |
 | No instance runs | The changes wait in the oplog of MongoDB and are processed after the next start. If the oplog does not reach back so far, a [reconciliation](./reconciliation.md) finds the documents that need a run. |
 
 **Order.** For one task and one document, the runs do not overlap as long as the worker can renew its lock, and a later run never sees an older state. There is no order between different documents, and no order between different tasks on the same document.

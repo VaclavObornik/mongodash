@@ -14,6 +14,8 @@ export class FaultyProxy {
     private keepCutting = false;
     private paused = false;
     private waiting: (() => void)[] = [];
+    private shouldSilence: Matcher | null = null;
+    private silenced: (() => void)[] | null = null;
 
     constructor() {
         this.server = createServer((client) => {
@@ -26,16 +28,26 @@ export class FaultyProxy {
                 this.sockets.add(socket);
                 socket.on('error', close).on('close', close);
             }
+            let isSilent = false;
+            const forward = (send: () => void) => {
+                if (isSilent && this.silenced) this.silenced.push(send);
+                else this.pass(send);
+            };
             client.on('data', (data) => {
+                if (this.shouldSilence?.(data as Buffer)) {
+                    this.shouldSilence = null;
+                    this.silenced = [];
+                    isSilent = true;
+                }
                 if (this.shouldCut?.(data as Buffer)) {
                     if (!this.keepCutting) this.shouldCut = null;
                     this.cuts++;
                     close();
                     return;
                 }
-                this.pass(() => upstream.write(data));
+                forward(() => upstream.write(data));
             });
-            upstream.on('data', (data) => this.pass(() => client.write(data)));
+            upstream.on('data', (data) => forward(() => client.write(data)));
         });
     }
 
@@ -60,6 +72,18 @@ export class FaultyProxy {
     public cutEvery(command: string | null): void {
         this.shouldCut = command === null ? null : toMatcher(command);
         this.keepCutting = command !== null;
+    }
+
+    /** Nothing gets through the connection that sends this command, until wake(). Resolves when that has happened. */
+    public async silenceNext(command: string | Matcher): Promise<void> {
+        this.shouldSilence = toMatcher(command);
+        await waitUntil(() => this.shouldSilence === null, { timeoutMs: 20_000, intervalMs: 5, message: `a connection was silenced by ${command}` });
+    }
+
+    public wake(): void {
+        const silenced = this.silenced ?? [];
+        this.silenced = null;
+        silenced.forEach((send) => send());
     }
 
     /** Keeps the connections open, but nothing gets through until resume(). */

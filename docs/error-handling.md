@@ -113,7 +113,7 @@ type OnInfo = (event: { message: string; code: string; [key: string]: unknown })
 | `CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR` | reactive | The change stream was interrupted. A single interruption heals on its own; a stream that keeps failing is also reported through `onError`, once per cause. |
 | `CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED` | reactive | Full-scan reconciliation began. |
 | `CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_FINISHED` | reactive | Full-scan reconciliation finished. |
-| `CODE_REACTIVE_TASK_LEADER_LOCK_LOST` | reactive | This instance was the leader and the lock expired on it. |
+| `CODE_REACTIVE_TASK_LEADER_LOCK_LOST` | reactive | This instance is not the leader any more: the lock expired on it, or it waited too long for a reply of MongoDB. |
 
 See [**Reactive tasks - Monitoring**](./reactive-tasks/monitoring.md) for
 the matching Prometheus metrics and

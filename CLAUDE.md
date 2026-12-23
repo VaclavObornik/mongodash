@@ -177,6 +177,15 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    election round that began before the release ignores its own result.
    A round also waits for the last `onLoseLeader()` before it starts the
    planner, so there are never two planners at once.
+   The lock is renewed whatever this work does, so every heartbeat asks
+   whether the planner is hung (`isHung`): some work got no reply for the lock
+   time minus one heartbeat, and `$currentOp` shows no operation of it. Slow
+   work is not hung. Each step that asks `isStopped()` after a reply counts as
+   progress, so a new await needs that question. A hung planner is abandoned:
+   the instance resigns, the next leadership gets a new `ReactiveTaskPlanner`,
+   and nothing waits for the old one. After an ordinary restart, the new run
+   still waits for a slow operation of the old one. Otherwise repeated restarts
+   would pile up slow queries.
 
 14. **A finished scan is worth nothing without a stream position.** The first
    stream stores `streamState.startOperationTime` before it opens and before
