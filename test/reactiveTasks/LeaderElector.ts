@@ -360,9 +360,13 @@ describe('LeaderElector', () => {
             const callbacks = { onBecomeLeader: sandbox.stub().resolves(), onLoseLeader: sandbox.stub().resolves() };
             const elector = createElector('inst1', callbacks, { lockHeartbeatMs: 60_000 });
             await elector.start();
+            const { leaderTimer } = elector as any;
 
             await elector.restart();
             await waitUntil(() => callbacks.onBecomeLeader.callCount === 2);
+
+            // Otherwise every restart would add one more series of rounds.
+            expect(leaderTimer._destroyed).toBe(true);
 
             sinon.assert.calledOnce(callbacks.onLoseLeader);
             expect(elector.isLeader).toBe(true);
