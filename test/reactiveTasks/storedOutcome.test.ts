@@ -120,6 +120,22 @@ describe('getErrorText', () => {
         expect(Number(process.hrtime.bigint() - startedAt) / 1e6).toBeLessThan(1000);
     });
 
+    it('replaces a function that carries an error', () => {
+        const carrier = Object.assign(() => undefined, { failure: error });
+
+        expect(getErrorText({ inner: carrier, plain: () => undefined, last: 1 })).toBe('{ inner: [Function], plain: [Function: plain], last: 1 }');
+    });
+
+    it('cuts the message of every nested error', () => {
+        const huge = new Error('x'.repeat(3_500_000));
+        const startedAt = process.hrtime.bigint();
+
+        const text = getErrorText({ errors: Array(30).fill(huge) });
+
+        expect(text).toHaveLength(MAX_LENGTH);
+        expect(Number(process.hrtime.bigint() - startedAt) / 1e6).toBeLessThan(1000);
+    });
+
     it('prints an object that contains itself', () => {
         const reason: Record<string, unknown> = { error };
         reason.self = reason;

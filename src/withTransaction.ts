@@ -4,7 +4,7 @@
 // If TransactionOptions is unused, I should remove it.
 import { ClientSession } from 'mongodb';
 import { getMongoClient } from './getMongoClient';
-import { getCurrentTransaction, isTransactionAborted } from './mongoCompatibility';
+import { getCurrentTransaction, isTransactionAborted, watchForAbort } from './mongoCompatibility';
 import { onError } from './OnError';
 
 export type PostCommitHook = () => void | Promise<void>;
@@ -24,7 +24,9 @@ export function registerPostCommitHook(session: ClientSession, hook: PostCommitH
         throw new Error("Post-commit hooks can be registered only for sessions created by mongodash's withTransaction function.");
     }
 
-    hooks.push({ hook, transaction: getCurrentTransaction(session) });
+    const transaction = getCurrentTransaction(session);
+    watchForAbort(transaction);
+    hooks.push({ hook, transaction });
 }
 
 /** The callback can abort and then go on with the same session, so its state at the end does not tell. */
