@@ -146,6 +146,33 @@ describe('Reactive tasks - instances with different filters at the same time', (
         expect(worker.errors).toEqual([
             expect.stringMatching(/^Reactive task 'task' is planned with another filter or watchProjection than this instance has/),
         ]);
+        expect(await globals.findOne({ yieldedRuns: { $exists: true } })).toBeNull();
+    });
+
+    it.each([
+        ['planned with that config', WIDE],
+        ['planned with a third config', { filter: { n: { $gte: -1 } } }],
+    ])('waits longer than an hour while an instance with the config of the leader works on such tasks, here one %s', async (_, plannedWith) => {
+        await startInstance(WIDE, 0);
+        await source.insertOne({ _id: 1, n: 1 });
+        await waitForCount(1, { status: 'pending' });
+        await tasks.updateOne({}, { $set: { yieldedSince: new Date(), triggerSignature: signatureOf(plannedWith) } });
+        const rightWorker = await startInstance(WIDE);
+        await waitForCount(1, { status: 'completed' });
+        await rightWorker.stop();
+        await source.insertOne({ _id: 2, n: 1 });
+        await waitForCount(1, { status: 'pending' });
+        await tasks.updateOne({ status: 'pending' }, { $set: { yieldedSince: new Date(Date.now() - 90 * MINUTE) } });
+
+        const worker = await startInstance(NARROW);
+        await waitUntil(() => worker.yielded.length > 0, { message: 'the task is left to others' });
+        const longAgo = new Date(Date.now() - 61 * MINUTE);
+        await globals.updateOne({ yieldedRuns: { $exists: true } }, { $set: { 'yieldedRuns.task': longAgo } });
+        await waitForCount(2, { status: 'completed' });
+
+        expect(rightWorker.finished).toEqual([1]);
+        expect(worker.started).toEqual([2]);
+        expect(worker.errors).toHaveLength(1);
     });
 
     it('takes a task that it left to others only once in a while, and takes other tasks in the meantime', async () => {
@@ -187,6 +214,21 @@ describe('Reactive tasks - instances with different filters at the same time', (
         expect(items).toEqual([expect.objectContaining({ status: 'pending', nextRunAt: items[0].yieldedSince })]);
     });
 
+    it('notes at most once a minute that an instance with the config of the leader works on such tasks', async () => {
+        await startInstance(WIDE, 0);
+        await source.insertMany([1, 2].map((_id) => ({ _id, n: 100 })));
+        await waitForCount(2, { status: 'pending' });
+        await tasks.updateMany({}, { $set: { yieldedSince: new Date() } });
+        const firstNote = new Date(0);
+
+        const replaceNote = () => globals.updateOne({ 'yieldedRuns.task': { $exists: true } }, { $set: { 'yieldedRuns.task': firstNote } });
+        const onRun = jest.fn().mockImplementationOnce(replaceNote);
+        await startInstance({ ...WIDE, onRun }, 1);
+        await waitForCount(2, { status: 'completed' });
+
+        expect(await globals.findOne({ yieldedRuns: { $exists: true } })).toMatchObject({ yieldedRuns: { task: firstNote } });
+    });
+
     it('takes a task that others have just left when its document matches here', async () => {
         await startInstance(WIDE, 0);
         await source.insertOne({ _id: 1, n: 1 });
@@ -197,6 +239,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
         await waitForCount(1, { status: 'completed' });
 
         expect(worker.finished).toEqual([1]);
+        expect(await globals.findOne({ yieldedRuns: { $exists: true } })).toBeNull();
     });
 
     it('finishes waiting tasks at once when the leader has another filter than before', async () => {

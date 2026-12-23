@@ -8,6 +8,7 @@ import { initPromise } from '../initPromise';
 import { omitUndefined } from '../omitUndefined';
 import { createIntervalFunction } from '../parseInterval';
 import { LeaderElector } from './LeaderElector';
+import { loadLeaderState, noteYieldedRun } from './leaderState';
 import { MetricsCollector } from './MetricsCollector';
 import { ReactiveTaskManager } from './ReactiveTaskManager';
 import { ReactiveTaskPlanner } from './ReactiveTaskPlanner';
@@ -23,7 +24,6 @@ import {
     ReactiveTaskSchedulerOptions,
 } from './ReactiveTaskTypes';
 import { ReactiveTaskWorker } from './ReactiveTaskWorker';
-import { loadLeaderSignature } from './triggerSignature';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 const debug = _debug('mongodash:reactiveTasks');
@@ -403,7 +403,8 @@ export class ReactiveTaskScheduler {
                 onTaskFound: (collectionName) => {
                     this.concurrentRunner!.speedUp(collectionName);
                 },
-                loadLeaderSignature: (taskName) => loadLeaderSignature(globalsCollection, taskName),
+                loadLeaderState: (taskName) => loadLeaderState(globalsCollection, taskName),
+                noteYieldedRun: (taskName) => noteYieldedRun(globalsCollection, taskName),
             },
             {
                 visibilityTimeoutMs: this.internalOptions.visibilityTimeoutMs,
