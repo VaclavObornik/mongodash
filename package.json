@@ -30,7 +30,7 @@
         "grafana"
     ],
     "scripts": {
-        "build": "tsc && npm run build --prefix dashboard",
+        "build": "tsc --sourceMap false && npm run build --prefix dashboard",
         "dev": "tsc --watch",
         "test": "run-p test:lint test:coverage test:exports --aggregate-output",
         "test:exports": "publint && attw . --pack",
