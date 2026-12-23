@@ -176,7 +176,8 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    the scan; the first saved token removes it. When both exist, the start
    time wins: older versions do not know it and saved their token without
    reading from it. Without any position, the reconciliation marks and
-   checkpoints are cleared, so everything is scanned again.
+   checkpoints are cleared, so everything is scanned again. A lost position
+   and the marks go in one update: older versions scan only without the marks.
    A saved position is dropped only when the server itself refuses it: codes
    280 and 286, or a failure that comes twice in a row and that plain
    commands without any filter pin on the position (`isPositionLost`). Never
