@@ -7,7 +7,7 @@ import { lockExpirationFields } from '../src/lockExpiration';
 import { LeaderElector } from '../src/reactiveTasks/LeaderElector';
 import { REACTIVE_TASK_META_DOC_ID } from '../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, waitUntil } from './testHelpers';
-import { getServerTime, shiftClientClock } from './testHelpersClock';
+import { getLaterClock, getServerTime, shiftClientClock } from './testHelpersClock';
 
 jest.setTimeout(15_000);
 
@@ -183,18 +183,25 @@ describe('locks and the clocks of the instances', () => {
         });
 
         it('is refused to a request that was sent before the lock expired but arrived later', async () => {
-            const expiration = new Date(Math.max(Date.now(), await getServerTime(instance.mongodash)) + 500);
-            await writeFields({ [lock.field]: expiration, [`${lock.field}ByServer`]: { value: expiration, serverTime: expiration }, ...lock.oldVersionFields });
+            const writeLock = (expiration: Date) =>
+                writeFields({ [lock.field]: expiration, [`${lock.field}ByServer`]: { value: expiration, serverTime: expiration }, ...lock.oldVersionFields });
+            await writeLock(new Date('2100-01-01'));
+            let delayedRequests = 0;
             const collection = getCollection(lock.collection);
             const findOneAndUpdate = collection.findOneAndUpdate.bind(collection);
             sandbox.stub(collection, 'findOneAndUpdate').callsFake(async (...args: Parameters<typeof findOneAndUpdate>) => {
-                await waitUntil(async () => (await getServerTime(instance.mongodash)) > expiration.getTime() && Date.now() > expiration.getTime(), {
-                    intervalMs: 20,
-                });
+                const isRequestForLock = Array.isArray(args[1]);
+                if (isRequestForLock && ++delayedRequests === 1) {
+                    const expiration = new Date((await getLaterClock(instance.mongodash)) + 1);
+                    await writeLock(expiration);
+                    const isExpired = async () => (await getServerTime(instance.mongodash)) > expiration.getTime() && Date.now() > expiration.getTime();
+                    await waitUntil(isExpired, { intervalMs: 5, message: 'the lock has expired' });
+                }
                 return findOneAndUpdate(...args);
             });
 
             expect(await lock.take()).toBe(false);
+            expect(delayedRequests).toBe(1);
         });
 
         it('expires when somebody moves the plain field to the past', async () => {

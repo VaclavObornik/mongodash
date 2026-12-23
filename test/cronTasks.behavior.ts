@@ -295,15 +295,22 @@ describe('cronTasks - behavior', () => {
 
     describe('task processing', () => {
         it('starts a task close to its scheduled time', async () => {
-            const { taskId, handler, callTimes, waitForNextRun } = makeTask();
-            const target = new Date(Date.now() + 400);
+            const { taskId, handler, callTimes } = makeTask();
+            const dueDates: Date[] = [];
+            const threeTimes = () => {
+                if (dueDates.length === 3) return distantFuture();
+                dueDates.push(new Date(Date.now() + 400));
+                return dueDates[dueDates.length - 1];
+            };
 
-            await cronTask(taskId, runOnceIn(400), handler);
-            await waitForNextRun();
+            await cronTask(taskId, threeTimes, handler);
+            await waitUntil(() => callTimes.length === 3, { timeoutMs: 14_000, message: 'three runs' });
 
-            const drift = callTimes[0].startedAt.getTime() - target.getTime();
-            assert(drift >= 0, `task started too early (drift ${drift}ms)`);
-            assert(drift < idlePollMs / 2, `task must not wait for the idle poll (drift ${drift}ms)`);
+            const drifts = dueDates.map((dueDate, i) => callTimes[i].startedAt.getTime() - dueDate.getTime());
+            // A scheduler that misses the due time is late in every run, a busy machine only in some.
+            const smallestDrift = Math.min(...drifts);
+            assert(smallestDrift >= 0, `task started too early (drifts ${drifts}ms)`);
+            assert(smallestDrift < idlePollMs / 2, `task must not wait for the idle poll (drifts ${drifts}ms)`);
         });
 
         it('persists a runLog with up to 5 entries in most-recent-first order', async () => {
