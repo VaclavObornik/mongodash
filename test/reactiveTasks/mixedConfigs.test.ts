@@ -1,5 +1,5 @@
 import { range } from 'lodash';
-import { Collection, Document, MongoClient } from 'mongodb';
+import { Binary, Collection, Document, MongoClient, MongoClientOptions } from 'mongodb';
 import * as Mongodash from '../../src';
 import { CODE_REACTIVE_TASK_YIELDED, REACTIVE_TASK_META_DOC_ID, ReactiveTask } from '../../src/reactiveTasks';
 import { ReactiveTaskOps } from '../../src/reactiveTasks/ReactiveTaskOps';
@@ -13,6 +13,7 @@ const { getConnectionString } = require('../../tools/testingDatabase');
 type Config = Pick<ReactiveTask<Document>, 'filter' | 'watchProjection' | 'retryPolicy' | 'evolution'> & {
     onRun?: (docId: number) => unknown;
     otherTasks?: string[];
+    clientOptions?: MongoClientOptions;
 };
 
 const MINUTE = 60 * 1000;
@@ -42,7 +43,10 @@ describe('Reactive tasks - instances with different filters at the same time', (
         isDatabaseClean = false;
     });
 
-    async function startInstance({ filter, watchProjection, retryPolicy, evolution, onRun, otherTasks = [] }: Config, reactiveTaskConcurrency = 5) {
+    async function startInstance(
+        { filter, watchProjection, retryPolicy, evolution, onRun, otherTasks = [], clientOptions }: Config,
+        reactiveTaskConcurrency = 5,
+    ) {
         const instance = getNewInstance();
         const errors: string[] = [];
         const started: number[] = [];
@@ -50,7 +54,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
         const yielded: string[] = [];
         instance.setOnError((error) => errors.push(error.message));
         const onInfo = ({ code, taskId }: Document) => code === CODE_REACTIVE_TASK_YIELDED && yielded.push(taskId);
-        await instance.initInstance({ runCronTasks: false, reactiveTaskConcurrency, onInfo }, isDatabaseClean);
+        await instance.initInstance({ runCronTasks: false, reactiveTaskConcurrency, onInfo, clientOptions } as any, isDatabaseClean);
         isDatabaseClean = true;
         instances.push(instance);
         const { mongodash } = instance;
@@ -80,7 +84,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
         return { mongodash, errors, started, finished, yielded, stop };
     }
     const normalize = ({ filter }: Config) => translateTaskFilter(filter as Document, 'task').established!.filter;
-    const configOf = (config: Config) => ({ filter: normalize(config), watchProjection: (config.watchProjection ?? {}) as Document });
+    const configOf = (config: Config) => ({ filter: normalize(config) || {}, watchProjection: (config.watchProjection ?? {}) as Document });
     const signatureOf = (config: Config) => createTriggerSignature(configOf(config));
     const setStoredConfig = (config: Config) =>
         globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { 'tasks.task.triggerConfig': configOf(config) } });
@@ -435,7 +439,14 @@ describe('Reactive tasks - instances with different filters at the same time', (
 
     it.each<[string, Config, boolean]>([
         ['that a version without signatures has stored', { filter: { $expr: { $regexMatch: { input: '$s', regex: /^A/gi } } } }, true],
+        ['that 2.x does not read as written', { filter: { $not: [{ s: 'abc' }] } }, true],
+        ['with a filter that 2.x ignores', { filter: { $expr: false } }, true],
         ['with an undefined value', { filter: { s: 'abc' }, watchProjection: { s: 1, other: undefined } as any }, false],
+        [
+            'with a UUID, when the client reads bytes as buffers',
+            { filter: { $expr: { $ne: ['$id', new Binary(Buffer.alloc(16), Binary.SUBTYPE_UUID)] } }, clientOptions: { promoteBuffers: true } },
+            false,
+        ],
     ])('does not scan the documents again for the same config %s', async (_, config, isStoredByOldVersion) => {
         const first = await startInstance(config, 0);
         await waitForReconciliation();
@@ -450,6 +461,26 @@ describe('Reactive tasks - instances with different filters at the same time', (
 
         expect(second.finished).toEqual([2]);
         expect(await tasks.countDocuments({})).toBe(1);
+    });
+
+    it('runs nothing after a stop that did not wait for the config of the leader', async () => {
+        await startInstance(WIDE, 0);
+        const worker = await startInstance(NARROW);
+        const { callbacks } = (worker.mongodash._scheduler as any).worker;
+        const { loadLeaderState } = callbacks;
+        let answer: (() => void) | undefined;
+        callbacks.loadLeaderState = async (task: string) => {
+            await new Promise<void>((resolve) => (answer = resolve));
+            return loadLeaderState(task);
+        };
+        await source.insertOne({ _id: 1, n: 100 });
+        await waitUntil(() => answer !== undefined, { message: 'the worker asks for the config of the leader' });
+
+        await worker.mongodash.stopReactiveTasks();
+        answer!();
+
+        await waitForCount(1, { status: 'pending', attempts: 0, nextRunAtByServer: { $exists: false } });
+        expect(worker.started).toEqual([]);
     });
 
     it('lets any instance finish a task that was retried by hand', async () => {

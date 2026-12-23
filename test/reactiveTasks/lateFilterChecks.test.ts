@@ -1,6 +1,7 @@
 import { Document } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { CODE_REACTIVE_TASK_PLANNER_STARTED, CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR } from '../../src';
+import { createTriggerSignature } from '../../src/reactiveTasks/triggerSignature';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 jest.setTimeout(30_000);
@@ -93,6 +94,10 @@ describe('reactiveTasks - filter checks that the database cannot run at first', 
         await waitUntil(() => processed.length === 2, { timeoutMs: 15000, message: 'the other tasks ran' });
 
         expect(processed.sort()).toEqual(['corrected-doc', 'healthy-doc']);
+        const { triggerSignature } = registry().getTask('corrected')!;
+        const { tasks } = (await instance.mongodash.getCollection<any>('_mongodash_globals').findOne({ 'tasks.corrected': { $exists: true } }))!;
+        expect(createTriggerSignature(tasks.corrected.triggerConfig)).toBe(triggerSignature);
+        expect(triggerSignature).toBe(createTriggerSignature({ filter: registry().getTask('corrected')!.filter as Document }));
         expect(registry().getTask('broken')).toBeUndefined();
         expect(errors.filter((error) => error.startsWith(`Task 'broken'`))).toEqual([expect.stringContaining('$eqq')]);
         // The running workers still ask for it.
