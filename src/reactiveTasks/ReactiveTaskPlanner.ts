@@ -32,6 +32,7 @@ import {
     REACTIVE_TASK_META_DOC_ID,
     ReactiveTaskInternal,
 } from './ReactiveTaskTypes';
+import { RepeatedFailures } from './RepeatedFailures';
 import { waitForInFlight } from './waitForInFlight';
 import stringify = require('fast-json-stable-stringify');
 
@@ -95,7 +96,8 @@ export class ReactiveTaskPlanner {
     private isFlushing = false;
     private streamProgress: StreamProgress = { lastToken: null, flushFailed: false, hasPosition: false };
     private streamFailuresInARow = 0;
-    private reportedFailureCauses = new Set<string>();
+    private streamFailures = new RepeatedFailures();
+    private isScanMissing = false;
     private metaDocId = REACTIVE_TASK_META_DOC_ID;
     private lastClusterTime: number | null = null;
 
@@ -165,7 +167,7 @@ export class ReactiveTaskPlanner {
 
         const isStopped = this.getIsStoppedTester();
         if (isStopped()) return;
-        await this.reconciler.reconcile(isStopped);
+        this.isScanMissing = !(await this.reconciler.reconcile(isStopped));
 
         // On its own: a failure here does not make the start fail.
         this.runInBackground(run, async () => {
@@ -234,7 +236,12 @@ export class ReactiveTaskPlanner {
 
         if (!this.backgroundWork) {
             const isStopped = this.getIsStoppedTester();
-            this.runInBackground(this.currentRun, () => this.reconciler.performPeriodicCleanup(isStopped));
+            this.runInBackground(this.currentRun, async () => {
+                if (this.isScanMissing && !isStopped()) {
+                    this.isScanMissing = !(await this.reconciler.reconcile(isStopped));
+                }
+                await this.reconciler.performPeriodicCleanup(isStopped);
+            });
         }
     }
 
@@ -312,7 +319,7 @@ export class ReactiveTaskPlanner {
             closesInARow = 0;
             this.streamProgress.hasPosition = true;
             this.streamFailuresInARow = 0;
-            this.reportedFailureCauses.clear();
+            this.streamFailures.reset();
         };
         // The driver closes the cursor also when it is about to resume the stream; only next() tells if that worked.
         stream.on('close', () => {
@@ -367,13 +374,10 @@ export class ReactiveTaskPlanner {
         this.reportRepeatedFailure(error);
     }
 
-    /** A single failure usually ends with the restart, so only a repeated one is an error. Each cause is reported once until the stream works again. */
+    /** A single failure usually ends with the restart, so only a repeated one is an error. */
     private reportRepeatedFailure(error: Error & { code?: unknown }): void {
         this.streamFailuresInARow += 1;
-        // Messages of network errors contain the number of the connection.
-        const cause = String(error.code ?? error.message.replace(/\d+/g, '#'));
-        if (this.streamFailuresInARow === 1 || this.reportedFailureCauses.has(cause)) return;
-        this.reportedFailureCauses.add(cause);
+        if (this.streamFailuresInARow === 1 || !this.streamFailures.shouldReport(error)) return;
         this.onError(
             Object.assign(
                 new Error(
@@ -717,8 +721,7 @@ export class ReactiveTaskPlanner {
             return;
         }
 
-        if (!this.reportedFailureCauses.has(HISTORY_LOST)) {
-            this.reportedFailureCauses.add(HISTORY_LOST);
+        if (this.streamFailures.shouldReport({ message: HISTORY_LOST })) {
             this.onError(new Error(`Critical error: Oplog history lost (ChangeStreamHistoryLost). Resetting Resume Token. Original error: ${error.message}`));
         }
 

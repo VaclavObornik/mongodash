@@ -1,9 +1,8 @@
 import { ChangeStream, Collection } from 'mongodb';
-import { AddressInfo, connect, createServer, Server, Socket } from 'net';
 import { createSandbox } from 'sinon';
 import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
-const { getConnectionString } = require('../../tools/testingDatabase');
+import { FaultyProxy } from '../testHelpersProxy';
 
 jest.setTimeout(30_000);
 
@@ -26,65 +25,13 @@ function createGate() {
     return { reached, open, fail, pass };
 }
 
-/** Forwards to the testing MongoDB and can cut the connection that sends a given command. */
-class CuttingProxy {
-    private readonly target = new URL(getConnectionString());
-    private readonly sockets = new Set<Socket>();
-    private readonly server: Server;
-    private cutCommand: string | null = null;
-    private keepCutting = false;
-
-    constructor() {
-        this.server = createServer((client) => {
-            const upstream = connect(Number(this.target.port), this.target.hostname);
-            const close = () => {
-                client.destroy();
-                upstream.destroy();
-            };
-            for (const socket of [client, upstream]) {
-                this.sockets.add(socket);
-                socket.on('error', close).on('close', close);
-            }
-            client.on('data', (data) => {
-                if (this.cutCommand && data.includes(this.cutCommand)) {
-                    if (!this.keepCutting) this.cutCommand = null;
-                    close();
-                    return;
-                }
-                upstream.write(data);
-            });
-            upstream.on('data', (data) => client.write(data));
-        });
-    }
-
-    async start(): Promise<string> {
-        await new Promise<void>((resolve) => this.server.listen(0, '127.0.0.1', resolve));
-        return `mongodb://127.0.0.1:${(this.server.address() as AddressInfo).port}${this.target.pathname}?directConnection=true`;
-    }
-
-    async cutNext(command: string): Promise<void> {
-        this.cutCommand = command;
-        await waitUntil(() => this.cutCommand === null, { intervalMs: 10, message: `a connection was cut by ${command}` });
-    }
-
-    cutEvery(command: string | null): void {
-        this.cutCommand = command;
-        this.keepCutting = command !== null;
-    }
-
-    stop(): void {
-        this.server.close();
-        this.sockets.forEach((socket) => socket.destroy());
-    }
-}
-
 describe('Reactive Tasks - failures of the change stream', () => {
     const sandbox = createSandbox();
     let instance: ReturnType<typeof getNewInstance>;
     let scheduler: any;
     let source: Collection<any>;
     let globals: Collection<any>;
-    let proxy: CuttingProxy;
+    let proxy: FaultyProxy;
     let handled: Set<string>;
     let infos: { code: string; message: string }[];
     let errors: Error[];
@@ -93,7 +40,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
     let wrapNext: (next: ChangeStream['next']) => Promise<any>;
 
     beforeEach(async () => {
-        proxy = new CuttingProxy();
+        proxy = new FaultyProxy();
         instance = getNewInstance();
         handled = new Set();
         infos = [];

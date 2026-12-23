@@ -91,17 +91,18 @@ describe('ReactiveTaskReconciler (unit)', () => {
             expect(updateOne).not.toHaveBeenCalled();
         });
 
-        it('surfaces a scan error via onError but still finishes the run', async () => {
+        it('surfaces a scan error once and does not say that the run is complete', async () => {
             const scanError = new Error('aggregate blew up');
             const entry = makeEntry(() => {
                 throw scanError;
             });
             const { reconciler, onInfo, onError } = buildReconciler({ entries: [entry] });
 
-            await reconciler.reconcile(() => false);
+            await expect(reconciler.reconcile(() => false)).resolves.toBe(false);
+            await expect(reconciler.reconcile(() => false)).resolves.toBe(false);
 
-            expect(onError).toHaveBeenCalledWith(scanError);
-            expect(finishedEmitted(onInfo)).toBe(true);
+            expect(onError.mock.calls).toEqual([[scanError]]);
+            expect(finishedEmitted(onInfo)).toBe(false);
         });
 
         it('surfaces a non-client-closed error even when a stop was requested', async () => {
@@ -142,7 +143,7 @@ describe('ReactiveTaskReconciler (unit)', () => {
             const updateOne = jest.fn().mockRejectedValue(new Error('meta write failed'));
             const { reconciler, onInfo, onError } = buildReconciler({ entries: [], updateOne });
 
-            await expect(reconciler.reconcile(() => false)).resolves.toBeUndefined();
+            await expect(reconciler.reconcile(() => false)).resolves.toBe(true);
 
             expect(finishedEmitted(onInfo)).toBe(true);
             expect(onError).not.toHaveBeenCalled();
