@@ -67,7 +67,7 @@ describe('reactiveTasks - filter validation', () => {
             ['an expression with a field in $in', { $in: ['vip', '$tags'] }],
             ['a query with a field in $in, which released versions run', { status: { $in: '$tags' } }],
             ['fields that are only compared in $nor', { $nor: [{ a: '$b' }, { c: { $in: ['$d', { $literal: '$e' }] } }, { f: { $exists: '$g' } }] }],
-            ['an expression that can fail in $expr', { $nor: [{ $expr: { $in: ['vip', '$tags'] } }] }],
+            ['an expression that can fail in $expr', { $nor: [{ $expr: { $gt: [{ $size: '$tags' }, 0] } }] }],
         ])('accepts %s', async (_name, filter) => {
             await register(filter);
             expect(instance.mongodash._scheduler.getRegistry().getTask('tested')).toBeDefined();
