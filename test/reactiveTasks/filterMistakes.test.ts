@@ -88,6 +88,18 @@ describe('reactiveTasks - reports about filters', () => {
         });
     });
 
+    it.each([false, null, undefined, 0, BigInt(0)])('that %s counts as true in the place of a condition', (value) => {
+        const reason = `2.x does not read this filter as written. The value ${value} in the place of a condition counts as true. Write it as { $expr: ${value} }.`;
+        for (const filter of [{ $and: [value, { a: 1 }] }, { $or: [value, { a: 1 }] }, { $and: [{ $not: value }, { a: 1 }] }]) {
+            expect(reportsOf(filter)).toEqual([expect.stringContaining(reason)]);
+        }
+    });
+
+    it.each([true, 5, -1, BigInt(1), NaN, '', {}, []])('but not when %p is true in both meanings', (value) => {
+        expect(reportsOf({ $and: [value, { a: 1 }] })).toEqual([]);
+        expect(reportsOf({ $or: [{ a: 1 }, value] })).toEqual([]);
+    });
+
     it.each<[string, Document, string]>([
         [
             '$$ROOT',
@@ -111,6 +123,17 @@ describe('reactiveTasks - reports about filters', () => {
 });
 
 describe('simplifyCondition', () => {
+    it.each([
+        ['with one long part', `$$ROOT.${'-'.repeat(100_000)}\n`],
+        ['with many parts', `$$CURRENT${'.a'.repeat(50_000)}\n`],
+        ['of a field', `$a${'.b-'.repeat(33_000)}.`],
+    ])('reads a path of 100,000 characters %s in no time', (_name, path) => {
+        const start = performance.now();
+        translateTaskFilter({ $eq: [path, 1] }, 'tested');
+        translateTaskFilter({ a: path }, 'tested');
+        expect(performance.now() - start).toBeLessThan(500);
+    });
+
     const test = { $eq: ['$a', 1] };
 
     it.each<[string, unknown, unknown]>([

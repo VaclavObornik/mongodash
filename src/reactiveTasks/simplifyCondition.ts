@@ -5,13 +5,18 @@ const MISSING = Symbol('missing');
 const COMPARISONS_WITH_MISSING: Record<string, boolean> = { $eq: false, $ne: true, $gt: false, $gte: false, $lt: true, $lte: true };
 const MIRRORED: Record<string, string> = { $gt: '$lt', $gte: '$lte', $lt: '$gt', $lte: '$gte' };
 
-const DOCUMENT_VARIABLE = /^\$\$(ROOT|CURRENT)(?:\.([^.]*).*)?$/;
+/** The parts of a path such as `$$ROOT.status`, or undefined for any other text. */
+function parseDocumentPath(text: string): { variable: string; field?: string } | undefined {
+    const [variable, field] = text.split('.', 2);
+    return variable === '$$ROOT' || variable === '$$CURRENT' ? { variable, field } : undefined;
+}
+
 const CHANGE_EVENT_FIELDS = new Set(
     '_id clusterTime collectionUUID documentKey fullDocument lsid ns nsType operationDescription operationType txnNumber updateDescription wallTime'.split(' '),
 );
 
 const isConstant = (value: unknown): boolean =>
-    typeof value === 'string' ? !value.startsWith('$') : value === null || ['number', 'boolean'].includes(typeof value);
+    typeof value === 'string' ? !value.startsWith('$') : value === null || ['number', 'boolean', 'bigint'].includes(typeof value);
 
 /** Also a date, an id, or a list of such values. */
 const isKnown = (value: unknown): boolean =>
@@ -20,7 +25,7 @@ const isKnown = (value: unknown): boolean =>
 
 /** The result of a value where MongoDB expects true or false, or the value itself when the result depends on the document. */
 function toCondition(value: unknown): unknown {
-    if (value === MISSING || value === undefined || value === null || value === false || value === 0) {
+    if (value === MISSING || value === undefined || value === null || value === false || value === 0 || value === BigInt(0)) {
         return false;
     }
     if (isConstant(value) || Array.isArray(value) || value === '$$ROOT' || value === '$$CURRENT') {
@@ -92,7 +97,7 @@ function simplifyOperator(operator: string, operands: unknown): unknown {
 
 function simplifyValue(value: unknown, isInChangeEvent: boolean): unknown {
     if (typeof value === 'string') {
-        const field = isInChangeEvent ? DOCUMENT_VARIABLE.exec(value)?.[2] : undefined;
+        const field = isInChangeEvent ? parseDocumentPath(value)?.field : undefined;
         return field !== undefined && !CHANGE_EVENT_FIELDS.has(field) ? MISSING : value;
     }
     if (Array.isArray(value)) {
@@ -128,8 +133,8 @@ export interface ChangeEventMistake {
 
 function collectUntranslated(value: unknown, variables: Set<string>, texts: Set<string>): void {
     if (typeof value === 'string') {
-        const [, variable] = DOCUMENT_VARIABLE.exec(value) ?? [];
-        if (variable) variables.add(`'$$${variable}'`);
+        const path = parseDocumentPath(value);
+        if (path) variables.add(`'${path.variable}'`);
         return;
     }
     if (typeof value !== 'object' || value === null) {
