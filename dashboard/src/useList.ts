@@ -5,13 +5,17 @@ import { useLoader } from './useLoader';
 
 const PAGE_SIZE = 20;
 
+export type UrlFilters = Record<string, string>;
+
 interface ListOptions<Response> {
     routeName: string;
     readFilters(query: LocationQuery): void;
-    writeFilters(): Record<string, string>;
-    request(page: { limit: number; skip: number }): Promise<Response>;
+    writeFilters(): UrlFilters;
+    request(page: { limit: number; skip: number }, filters: UrlFilters): Promise<Response>;
     onLoaded?(response: Response): void;
 }
+
+export const withoutBlanks = (filters: UrlFilters): UrlFilters => Object.fromEntries(Object.entries(filters).filter(([, value]) => value));
 
 export const queryText = (value: LocationQuery[string]): string => [value].flat()[0] ?? '';
 
@@ -27,20 +31,19 @@ export function useList<Response extends { items: unknown[]; total: number }>(op
     const items = ref([]) as unknown as Ref<Response['items']>;
     const total = ref(0);
     const page = ref(0);
+    /** What the URL selects. The form can already have more, such as a text that is still being typed. */
+    const applied = ref({ filters: {} as UrlFilters, page: 0 });
     let requested = '';
 
     // keep-alive leaves this view running after navigation, when the URL belongs to another view
     const ownsUrl = () => route.name === options.routeName;
-    const writeQuery = (): Record<string, string> => {
-        const query = { ...options.writeFilters(), page: page.value > 0 ? String(page.value + 1) : '' };
-        return Object.fromEntries(Object.entries(query).filter(([, value]) => value));
-    };
+    const writeQuery = () => withoutBlanks({ ...options.writeFilters(), page: page.value > 0 ? String(page.value + 1) : '' });
     const maxPage = computed(() => Math.max(Math.ceil(total.value / PAGE_SIZE) - 1, 0));
 
     const { loading, loadError, load } = useLoader(
         () => {
-            requested = ownsUrl() ? JSON.stringify(writeQuery()) : '';
-            return options.request({ limit: PAGE_SIZE, skip: page.value * PAGE_SIZE });
+            requested = ownsUrl() ? JSON.stringify(applied.value) : '';
+            return options.request({ limit: PAGE_SIZE, skip: applied.value.page * PAGE_SIZE }, applied.value.filters);
         },
         (response) => {
             total.value = response.total;
@@ -83,8 +86,9 @@ export function useList<Response extends { items: unknown[]; total: number }>(op
             }
             options.readFilters(query);
             page.value = readPage(query.page);
+            applied.value = { filters: withoutBlanks(options.writeFilters()), page: page.value };
             updateUrl();
-            if (JSON.stringify(writeQuery()) !== requested) load();
+            if (JSON.stringify(applied.value) !== requested) load();
         },
         { immediate: true },
     );

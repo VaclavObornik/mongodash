@@ -2,7 +2,7 @@
 import { ref, reactive, computed, onDeactivated } from 'vue'
 import { api } from '../api'
 import { refreshState, refreshAll, formatDateTime } from '../store'
-import { queryText, useList } from '../useList'
+import { queryText, useList, withoutBlanks, type UrlFilters } from '../useList'
 import { showError, showSuccess } from '../notices'
 import type { FacetStats, GetReactiveTasksResponse, ReactiveTaskRecord } from '@shared/types'
 import LiveTimeAgo from '../components/LiveTimeAgo.vue'
@@ -31,17 +31,22 @@ const statusOptions = Object.keys(statusGroups)
 const toShownStatus = (status: string) => statusOptions.find(option => statusGroups[option].some(stored => stored === status)) ?? status
 const toShownStatuses = (statuses: string) => [...new Set(statuses.split(',').filter(Boolean).map(toShownStatus))]
 
-// The list, the retry and its confirmation all use this filter
-const activeFilter = computed(() => ({
-  task: filters.task || undefined,
-  collection: filters.collection || undefined,
-  status: filters.statuses.flatMap(status => statusGroups[status] ?? [status]).join(',') || undefined,
-  errorMessage: filters.errorMessage || undefined,
-  hasError: filters.hasError ? 'true' : undefined,
-  sourceDocId: filters.sourceDocId || undefined
-}))
+const writeFilters = () => ({
+  task: filters.task,
+  collection: filters.collection,
+  status: filters.statuses.join(','),
+  sourceDocId: filters.sourceDocId,
+  errorMessage: filters.errorMessage,
+  hasError: filters.hasError ? 'true' : ''
+})
 
-const hasActiveFilters = computed<boolean>(() => Object.values(activeFilter.value).some(value => value !== undefined))
+const toStoredStatuses = (statuses: string) => statuses.split(',').flatMap(status => statusGroups[status] ?? [status]).join(',')
+const toApiFilter = ({ status, ...others }: UrlFilters): UrlFilters => ({ ...others, ...(status && { status: toStoredStatuses(status) }) })
+
+// The retry also takes a text that the table does not use yet. Its confirmation shows the filter and the count
+const activeFilter = computed(() => toApiFilter(withoutBlanks(writeFilters())))
+
+const hasActiveFilters = computed<boolean>(() => Object.keys(activeFilter.value).length > 0)
 
 const list = useList<GetReactiveTasksResponse>({
   routeName: 'reactive',
@@ -53,15 +58,8 @@ const list = useList<GetReactiveTasksResponse>({
     filters.errorMessage = queryText(query.errorMessage)
     filters.hasError = queryText(query.hasError) === 'true'
   },
-  writeFilters: () => ({
-    task: filters.task,
-    collection: filters.collection,
-    status: filters.statuses.join(','),
-    sourceDocId: filters.sourceDocId,
-    errorMessage: filters.errorMessage,
-    hasError: filters.hasError ? 'true' : ''
-  }),
-  request: (range) => api.reactive.list({ ...range, ...activeFilter.value }),
+  writeFilters,
+  request: (range, urlFilters) => api.reactive.list({ ...range, ...toApiFilter(urlFilters) }),
   onLoaded: (response) => {
     stats.value = response.stats
   }
