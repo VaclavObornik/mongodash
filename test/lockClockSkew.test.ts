@@ -252,6 +252,15 @@ describe('locks and the clocks of the instances', () => {
         expect(result).toBe('done');
     });
 
+    it('a running reactive task whose source changed is refused to an instance whose clock is ahead', async () => {
+        await locks['reactive task'].prepare!();
+        expect(await locks['reactive task'].take()).toBe(true);
+        await getCollection('source_tasks').updateOne({ status: 'processing' }, { $set: { status: 'processing_dirty' } });
+
+        shiftClientClock(sandbox, SKEW_MS);
+        expect(await locks['reactive task'].take()).toBe(false);
+    });
+
     it('the due time of a waiting reactive task follows the clock of the instance', async () => {
         await locks['reactive task'].prepare!();
         shiftClientClock(sandbox, SKEW_MS);
