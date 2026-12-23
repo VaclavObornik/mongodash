@@ -19,6 +19,7 @@ import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { isPlainObject, prefixFilterKeys } from '../prefixFilterKeys';
 import { getTokenTime } from './getTokenTime';
+import { isPlannerOperationRunning } from './isPlannerOperationRunning';
 import { buildUnescapedStateMigration, toMetaKey } from './metaDocumentKeys';
 import { ReactiveTaskOps } from './ReactiveTaskOps';
 import { ReactiveTaskReconciler } from './ReactiveTaskReconciler';
@@ -36,6 +37,7 @@ import {
     ReactiveTaskInternal,
 } from './ReactiveTaskTypes';
 import { getCause, RepeatedFailures } from './RepeatedFailures';
+import { ReplyWatch } from './ReplyWatch';
 import { CONFIG_READ_OPTIONS, createTriggerSignature, toStorable, TriggerConfig } from './triggerSignature';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
@@ -77,6 +79,9 @@ const MAX_CLOSES_IN_A_ROW = 10;
 /** So many full batches may wait for the running flush. Then the planner stops reading, which keeps the memory bounded. */
 const MAX_WAITING_BATCHES = 10;
 
+/** When the server does not tell what it is working on, only a silence that is so many times longer counts as a hang. */
+const PATIENCE_WITHOUT_AN_ANSWER = 10;
+
 /** One start() of the planner. Late steps check their own run, so that they do not touch a newer one. */
 type PlannerRun = { stopped: boolean };
 
@@ -90,7 +95,16 @@ interface StreamProgress {
     savedPosition: Document | null;
     /** The stream has delivered something, or the server has answered to a read. */
     hasWorked: boolean;
+    replies: ReplyWatch;
 }
+
+const createStreamProgress = (savedPosition: Document | null): StreamProgress => ({
+    lastToken: null,
+    flushFailed: false,
+    savedPosition,
+    hasWorked: false,
+    replies: new ReplyWatch(),
+});
 
 /**
  * Responsible for listening to MongoDB Change Stream events and planning tasks.
@@ -103,12 +117,16 @@ interface StreamProgress {
  * - Recovers from a lost oplog history (codes 280 and 286) with a full reconciliation.
  */
 export class ReactiveTaskPlanner {
+    /** Some work still waits for a reply that will not come. Such a planner must not start again: everything new would wait for that work. */
+    public isAbandoned = false;
+    private markAbandoned!: () => void;
+    private readonly abandoned = new Promise<void>((resolve) => (this.markAbandoned = resolve));
     private changeStream: ChangeStream | null = null;
     private taskBatch = new Map<string, FilteredChangeStreamDocument>();
     private batchFlushTimer: NodeJS.Timeout | null = null;
     private batchFirstEventTime: number | null = null;
     private isFlushing = false;
-    private streamProgress: StreamProgress = { lastToken: null, flushFailed: false, savedPosition: null, hasWorked: false };
+    private streamProgress = createStreamProgress(null);
     private lastFailureCause: string | null = null;
     /** A single failure usually ends with the restart, so only a repeated one is an error. */
     private streamFailures = new RepeatedFailures(1);
@@ -120,6 +138,8 @@ export class ReactiveTaskPlanner {
     private currentRun: PlannerRun = { stopped: true };
     /** The running start, reconciliation or cleanup; never rejects. */
     private backgroundWork: Promise<void> | null = null;
+    private backgroundReplies = new ReplyWatch();
+    private flushReplies = new ReplyWatch();
 
     private ops: ReactiveTaskOps;
     private reconciler: ReactiveTaskReconciler;
@@ -150,6 +170,7 @@ export class ReactiveTaskPlanner {
     public start(): void {
         const run: PlannerRun = { stopped: false };
         this.currentRun = run;
+        this.streamProgress = createStreamProgress(null);
         this.onInfo({
             message: `Reactive task planner started.`,
             code: CODE_REACTIVE_TASK_PLANNER_STARTED,
@@ -170,11 +191,51 @@ export class ReactiveTaskPlanner {
         );
     }
 
-    /** Resolves when no start, reconciliation or cleanup is running. */
+    /** Resolves when no start, reconciliation or cleanup is running, or when nobody waits for it any more. */
     public async waitForBackgroundWork(): Promise<void> {
-        while (this.backgroundWork) {
-            await this.backgroundWork;
+        while (this.backgroundWork && !this.isAbandoned) {
+            await Promise.race([this.backgroundWork, this.abandoned]);
         }
+    }
+
+    /**
+     * True when some work has waited so long for a reply that it will hardly come. A slow operation is not a hang:
+     * the server still knows it.
+     */
+    public async isHung(limitMs: number): Promise<boolean> {
+        const getSilentMs = () => Math.max(this.backgroundReplies.silentMs, this.flushReplies.silentMs, this.streamProgress.replies.silentMs);
+        if (getSilentMs() < limitMs) return false;
+
+        const isRunning = await this.isOperationRunning();
+        return !isRunning && getSilentMs() >= (isRunning === undefined ? PATIENCE_WITHOUT_AN_ANSWER * limitMs : limitMs);
+    }
+
+    /** Undefined when the server does not tell. */
+    private async isOperationRunning(limit?: StopLimit): Promise<boolean | undefined> {
+        let isRunning: boolean | undefined;
+        const question = isPlannerOperationRunning(this.registry.getAllEntries(), this.globalsCollection.namespace);
+        await waitForInFlight(
+            question.then((answer) => (isRunning = answer)),
+            limit,
+        );
+        return isRunning;
+    }
+
+    /** The work that is left ends at its next step and changes nothing any more. */
+    public abandon(): void {
+        if (this.isAbandoned) return;
+        this.currentRun.stopped = true;
+        this.isAbandoned = true;
+        this.markAbandoned();
+        this.changeStream?.close().catch(() => undefined);
+        this.changeStream = null;
+        clearTimeout(this.batchFlushTimer ?? undefined);
+    }
+
+    /** Every step of the background work asks this after each reply of the server. */
+    private isStopped(run: PlannerRun): boolean {
+        this.backgroundReplies.noteReply();
+        return run.stopped;
     }
 
     /** @param startTime Replaces the saved position. */
@@ -190,7 +251,7 @@ export class ReactiveTaskPlanner {
         this.runInBackground(run, async () => {
             if (isStopped()) return;
             await this.saveIdlePosition();
-            await this.reconciler.performPeriodicCleanup(isStopped);
+            await this.reconciler.performPeriodicCleanup(isStopped, this.abandoned);
         });
     }
 
@@ -200,7 +261,7 @@ export class ReactiveTaskPlanner {
      */
     private runInBackground(run: PlannerRun, work: () => Promise<void>, onFailed?: () => void): void {
         const current = Promise.resolve(this.backgroundWork)
-            .then(() => (run.stopped ? undefined : work()))
+            .then(() => (this.isStopped(run) ? undefined : work()))
             .catch((error) => {
                 if (!(run.stopped && isClientClosedError(error))) {
                     this.onError(error as Error);
@@ -212,6 +273,7 @@ export class ReactiveTaskPlanner {
             .then(() => {
                 if (this.backgroundWork === current) {
                     this.backgroundWork = null;
+                    this.backgroundReplies.end();
                 }
             });
         this.backgroundWork = current;
@@ -219,8 +281,15 @@ export class ReactiveTaskPlanner {
 
     public async stop(limit = new StopLimit()): Promise<void> {
         this.currentRun.stopped = true;
-        const closing = this.stopChangeStream();
-        await Promise.all([Promise.race([closing, waitForInFlight(closing, limit)]), waitForInFlight(this.backgroundWork, limit)]);
+        if (!this.isAbandoned) {
+            let isClosing = true;
+            const closing = this.stopChangeStream().finally(() => (isClosing = false));
+            // Work that has been silent for longer than the stop may wait will not end in that time either.
+            const isWorthWaiting = this.backgroundReplies.silentMs < limit.remainingMs;
+            await Promise.all([Promise.race([closing, waitForInFlight(closing, limit)]), isWorthWaiting && waitForInFlight(this.backgroundWork, limit)]);
+            // The next run waits for a slow operation, so that never two of them load the server.
+            if ((isClosing || this.backgroundWork) && (await this.isOperationRunning(limit)) === false) this.abandon();
+        }
         this.onInfo({
             message: `Reactive task planner stopped.`,
             code: CODE_REACTIVE_TASK_PLANNER_STOPPED,
@@ -229,7 +298,10 @@ export class ReactiveTaskPlanner {
 
     private getIsStoppedTester(): () => boolean {
         const changeStreamInstance = this.changeStream;
-        return () => this.changeStream !== changeStreamInstance || this.changeStream === null;
+        return () => {
+            this.backgroundReplies.noteReply();
+            return this.changeStream !== changeStreamInstance || this.changeStream === null;
+        };
     }
 
     public async saveResumeToken(token: ResumeToken, lastClusterTime?: Date): Promise<void> {
@@ -250,7 +322,8 @@ export class ReactiveTaskPlanner {
     }
 
     public async onHeartbeat(): Promise<void> {
-        await this.saveIdlePosition();
+        const saving = this.saveIdlePosition();
+        await Promise.race([saving, waitForInFlight(saving)]);
 
         if (!this.backgroundWork) {
             const isStopped = this.getIsStoppedTester();
@@ -258,7 +331,7 @@ export class ReactiveTaskPlanner {
                 if (this.isScanMissing && !isStopped()) {
                     this.isScanMissing = !(await this.reconciler.reconcile(isStopped));
                 }
-                await this.reconciler.performPeriodicCleanup(isStopped);
+                await this.reconciler.performPeriodicCleanup(isStopped, this.abandoned);
             });
         }
     }
@@ -275,7 +348,7 @@ export class ReactiveTaskPlanner {
     }
 
     private async startChangeStream(run: PlannerRun, startTime?: Timestamp | null): Promise<void> {
-        if (run.stopped) return;
+        if (this.isStopped(run)) return;
 
         if (this.changeStream) {
             await this.stopChangeStream();
@@ -294,11 +367,11 @@ export class ReactiveTaskPlanner {
             debug(`[ReactiveTaskPlanner] Watching database: ${dbToWatch.databaseName}`);
 
             // stop() does not wait for a slow start, and by now the client may be closed.
-            if (run.stopped) return;
+            if (this.isStopped(run)) return;
 
             const stream = dbToWatch.watch(pipeline, { ...position.options, fullDocument: 'updateLookup' });
             this.changeStream = stream;
-            this.streamProgress = { lastToken: null, flushFailed: false, savedPosition: position.isSaved ? position.options : null, hasWorked: false };
+            this.streamProgress = createStreamProgress(position.isSaved ? position.options : null);
             this.readChangeStream(stream).catch((error) => this.onError(error as Error));
         } catch (error) {
             this.onInfo({
@@ -320,6 +393,7 @@ export class ReactiveTaskPlanner {
      * drivers throw the error as an uncaught exception.
      */
     private async readChangeStream(stream: ChangeStream): Promise<void> {
+        const { replies } = this.streamProgress;
         let closesInARow = 0;
         let repliesSinceClose = 0;
         const onWorking = () => {
@@ -344,6 +418,7 @@ export class ReactiveTaskPlanner {
         });
         stream.on('resumeTokenChanged', () => {
             if (this.changeStream !== stream) return;
+            replies.noteReply();
             if (this.isEmpty) {
                 this.lastClusterTime = Date.now() / 1000;
             }
@@ -356,11 +431,13 @@ export class ReactiveTaskPlanner {
 
         try {
             while (this.changeStream === stream) {
+                replies.noteReply();
                 const change = (await stream.next()) as FilteredChangeStreamDocument;
                 if (this.changeStream !== stream) return;
                 onWorking();
                 this.enqueueTaskChange(change);
                 if (this.taskBatch.size >= MAX_WAITING_BATCHES * this.internalOptions.batchSize) {
+                    replies.end();
                     await this.runningFlush;
                 }
             }
@@ -369,6 +446,7 @@ export class ReactiveTaskPlanner {
             if (closesInARow === 0) {
                 this.callbacks.onStreamError();
             }
+            replies.noteReply();
             await this.handleStreamError(error as MongoError);
         }
     }
@@ -410,6 +488,7 @@ export class ReactiveTaskPlanner {
 
     private async stopChangeStream(): Promise<void> {
         const stream = this.changeStream;
+        const { replies } = this.streamProgress;
         // Cleared first: a new stream can be opened while this one is still closing.
         this.changeStream = null;
         if (stream) {
@@ -421,6 +500,7 @@ export class ReactiveTaskPlanner {
             });
         }
         await this.flushTaskBatch();
+        replies.end();
     }
 
     /** We assume all monitored collections are in the same database for now. */
@@ -478,7 +558,7 @@ export class ReactiveTaskPlanner {
     /** Returns null when the run was stopped meanwhile. */
     private async getStartPosition(run: PlannerRun): Promise<{ options: Document; isSaved: boolean } | null> {
         const metaDoc = (await this.globalsCollection.findOne({ _id: this.metaDocId })) as MetaDocument | null;
-        if (run.stopped) return null;
+        if (this.isStopped(run)) return null;
         const { startOperationTime, resumeToken } = metaDoc?.streamState ?? {};
         debug(`[Scheduler ${this.instanceId}] Saved position: `, { startOperationTime, resumeToken });
 
@@ -487,7 +567,7 @@ export class ReactiveTaskPlanner {
         if (resumeToken) return { options: { resumeAfter: resumeToken }, isSaved: true };
 
         const { operationTime } = await getMongoClient().db().command({ hello: 1 });
-        if (run.stopped) return null;
+        if (this.isStopped(run)) return null;
         if (!operationTime) {
             this.onInfo({
                 message: `Could not fetch operationTime. Starting standard watch.`,
@@ -600,14 +680,17 @@ export class ReactiveTaskPlanner {
         const { lastToken } = progress;
         const lastClusterTime = this.lastClusterTime ? new Date(this.lastClusterTime * 1000) : undefined; // Capture time associated with this batch (approx)
         this.isFlushing = true;
+        this.flushReplies.noteReply();
 
         try {
             const { idsByCollection, deletedIdsByTask } = this.groupEventsByCollection(events);
 
             await this.processDeletions(deletedIdsByTask);
+            this.flushReplies.noteReply();
             await this.executeUpsertOperations(idsByCollection);
+            this.flushReplies.noteReply();
 
-            if (lastToken && !progress.flushFailed) {
+            if (lastToken && !progress.flushFailed && !this.isAbandoned) {
                 await this.saveResumeToken(lastToken, lastClusterTime);
             }
         } catch (error) {
@@ -622,6 +705,7 @@ export class ReactiveTaskPlanner {
             }
         } finally {
             this.isFlushing = false;
+            this.flushReplies.end();
             this.batchFirstEventTime = null;
         }
     }
@@ -850,10 +934,10 @@ export class ReactiveTaskPlanner {
 
             let migrated = 0;
             for (const entry of pending) {
-                if (run.stopped) return;
+                if (this.isStopped(run)) return;
                 migrated += await entry.repository.migrateLegacyScheduledFields();
                 // Without the mark the next leader migrates the collection again, which changes nothing.
-                if (run.stopped) return;
+                if (this.isStopped(run)) return;
                 await this.globalsCollection.updateOne(
                     { _id: this.metaDocId },
                     { $addToSet: { legacyMigratedCollections: entry.tasksCollection.collectionName } },
@@ -881,14 +965,14 @@ export class ReactiveTaskPlanner {
         const metaDoc = await load();
         const migrations = this.registry.getAllTasks().flatMap(({ task }) => buildUnescapedStateMigration(metaDoc, task) ?? []);
         for (const migration of migrations) {
-            if (run.stopped) return null;
+            if (this.isStopped(run)) return null;
             await this.globalsCollection.updateOne({ _id: this.metaDocId }, migration);
         }
         return migrations.length > 0 ? load() : metaDoc;
     }
 
     private async checkEvolutionStrategies(run: PlannerRun): Promise<void> {
-        if (run.stopped) return;
+        if (this.isStopped(run)) return;
         const metaDoc = await this.loadMetaDocumentWithEscapedKeys(run);
         const storedTasks = metaDoc?.tasks || {};
         const update: Document = {};
@@ -898,7 +982,7 @@ export class ReactiveTaskPlanner {
         const allTasks = this.registry.getAllTasks();
 
         for (const taskDef of allTasks) {
-            if (run.stopped) return;
+            if (this.isStopped(run)) return;
             const taskName = taskDef.task;
             const defaultEvolution: EvolutionConfig = {
                 handlerVersion: 1,
@@ -924,13 +1008,13 @@ export class ReactiveTaskPlanner {
             needsUpdate = true;
         }
 
-        if (run.stopped) return;
+        if (this.isStopped(run)) return;
         // Before the config is stored: after a crash in between, the next start still sees the change.
         if (tasksToReconcile.length > 0) {
             await this.reconciler.markAsUnreconciled(tasksToReconcile);
         }
 
-        if (run.stopped) return;
+        if (this.isStopped(run)) return;
         if (needsUpdate) {
             debug.enabled && debug(`[DEBUG] Updating meta doc with: `, JSON.stringify(update, null, 2));
             await this.globalsCollection.updateOne({ _id: this.metaDocId }, update, { upsert: true });

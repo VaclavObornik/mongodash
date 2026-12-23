@@ -14,6 +14,7 @@ import { ReactiveTaskManager } from './ReactiveTaskManager';
 import { ReactiveTaskPlanner } from './ReactiveTaskPlanner';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import {
+    CODE_REACTIVE_TASK_LEADER_LOCK_LOST,
     CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
     PagedResult,
     PaginationOptions,
@@ -27,6 +28,9 @@ import { ReactiveTaskWorker } from './ReactiveTaskWorker';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 const debug = _debug('mongodash:reactiveTasks');
+
+/** A busy server can need a second or two for a reply. */
+const MIN_HANG_LIMIT_MS = 2000;
 
 // Re-export types for backward compatibility
 export {
@@ -310,6 +314,100 @@ export class ReactiveTaskScheduler {
 
         // Initialize components
 
+        // An election round can outlive stop(), so its callbacks must not touch the planner of a later run.
+        let taskPlanner = this.createPlanner();
+        this.taskPlanner = taskPlanner;
+        const hangLimitMs = Math.max(this.internalOptions.lockTtlMs - this.internalOptions.lockHeartbeatMs, MIN_HANG_LIMIT_MS);
+
+        const leaderElector = new LeaderElector(
+            globalsCollection,
+            this.instanceId,
+            {
+                lockTtlMs: this.internalOptions.lockTtlMs,
+                lockHeartbeatMs: this.internalOptions.lockHeartbeatMs,
+                metaDocId: REACTIVE_TASK_META_DOC_ID,
+            },
+            {
+                onBecomeLeader: async () => {
+                    // Counted on acquisition, not after a successful start: the
+                    // metric measures how often this instance took leadership,
+                    // and its whole purpose is to expose flapping. A start that
+                    // fails releases the lock and hands over - counting only
+                    // successful starts would hide exactly that churn.
+                    this.metricsCollector?.recordLeaderElection();
+                    const tasks = this.registry.getAllTasks();
+                    if (tasks.length === 0) {
+                        debug(`[Scheduler ${this.instanceId}] Became leader, but no tasks registered. Skipping planner start.`);
+                        return;
+                    }
+                    debug(`[Scheduler ${this.instanceId}] Became leader, starting planner.`);
+                    if (taskPlanner.isAbandoned) {
+                        taskPlanner = this.createPlanner();
+                        this.taskPlanner = taskPlanner;
+                    }
+                    taskPlanner.start();
+                },
+                onLoseLeader: async () => {
+                    debug(`[Scheduler ${this.instanceId}] Lost leader, stopping planner.`);
+                    await taskPlanner.stop();
+                },
+                onHeartbeat: async () => {
+                    await taskPlanner.onHeartbeat();
+                    if (!(await taskPlanner.isHung(hangLimitMs)) || run.stopped) return;
+
+                    onInfo({
+                        message: `The leader has been waiting for a reply of MongoDB for too long. It gives up the lead and does not wait for that reply any more.`,
+                        code: CODE_REACTIVE_TASK_LEADER_LOCK_LOST,
+                    });
+                    taskPlanner.abandon();
+                    leaderElector.resign().catch((error) => onError(error as Error));
+                },
+            },
+            onInfo,
+            onError,
+        );
+        this.leaderElector = leaderElector;
+
+        this.metricsCollector = new MetricsCollector(this.instanceId, this.registry, globalsCollection, this.leaderElector, this.options.monitoring, onError);
+
+        this.worker = new ReactiveTaskWorker(
+            this.instanceId,
+            this.registry,
+            {
+                onTaskFound: (collectionName) => {
+                    this.concurrentRunner!.speedUp(collectionName);
+                },
+                loadLeaderState: (taskName) => loadLeaderState(globalsCollection, taskName),
+                noteYieldedRun: (taskName) => noteYieldedRun(globalsCollection, taskName),
+            },
+            {
+                visibilityTimeoutMs: this.internalOptions.visibilityTimeoutMs,
+            },
+            this.options.reactiveTaskCaller,
+            this.options.reactiveTaskFilter,
+            this.metricsCollector,
+        );
+
+        // Start Leader Election
+        await leaderElector.start();
+        // The first reconciliation is part of the start.
+        await taskPlanner.waitForBackgroundWork();
+        if (run.stopped) return;
+
+        // Start Metrics Collector
+        if (this.metricsCollector) {
+            this.metricsCollector.start();
+        }
+
+        // Start Workers
+        concurrentRunner.start((collectionName) => this.worker!.tryRunATask(collectionName));
+
+        this.scheduleSkippedChecks(run);
+
+        debug(`[Scheduler ${this.instanceId}] Started with ${this.options.reactiveTaskConcurrency} workers.`);
+    }
+
+    private createPlanner(): ReactiveTaskPlanner {
         const taskPlanner = new ReactiveTaskPlanner(
             globalsCollection,
             this.instanceId,
@@ -351,86 +449,10 @@ export class ReactiveTaskScheduler {
             onInfo,
             onError,
         );
-        this.taskPlanner = taskPlanner;
-
         if (typeof this._forceDebounce === 'number') {
             taskPlanner.setForceDebounce(this._forceDebounce);
         }
-
-        this.leaderElector = new LeaderElector(
-            globalsCollection,
-            this.instanceId,
-            {
-                lockTtlMs: this.internalOptions.lockTtlMs,
-                lockHeartbeatMs: this.internalOptions.lockHeartbeatMs,
-                metaDocId: REACTIVE_TASK_META_DOC_ID,
-            },
-            {
-                // An election round can outlive stop(), so these must not touch the planner of a later run.
-                onBecomeLeader: async () => {
-                    // Counted on acquisition, not after a successful start: the
-                    // metric measures how often this instance took leadership,
-                    // and its whole purpose is to expose flapping. A start that
-                    // fails releases the lock and hands over - counting only
-                    // successful starts would hide exactly that churn.
-                    this.metricsCollector?.recordLeaderElection();
-                    const tasks = this.registry.getAllTasks();
-                    if (tasks.length === 0) {
-                        debug(`[Scheduler ${this.instanceId}] Became leader, but no tasks registered. Skipping planner start.`);
-                        return;
-                    }
-                    debug(`[Scheduler ${this.instanceId}] Became leader, starting planner.`);
-                    taskPlanner.start();
-                },
-                onLoseLeader: async () => {
-                    debug(`[Scheduler ${this.instanceId}] Lost leader, stopping planner.`);
-                    await taskPlanner.stop();
-                },
-                onHeartbeat: async () => {
-                    await taskPlanner.onHeartbeat();
-                },
-            },
-            onInfo,
-            onError,
-        );
-
-        this.metricsCollector = new MetricsCollector(this.instanceId, this.registry, globalsCollection, this.leaderElector, this.options.monitoring, onError);
-
-        this.worker = new ReactiveTaskWorker(
-            this.instanceId,
-            this.registry,
-            {
-                onTaskFound: (collectionName) => {
-                    this.concurrentRunner!.speedUp(collectionName);
-                },
-                loadLeaderState: (taskName) => loadLeaderState(globalsCollection, taskName),
-                noteYieldedRun: (taskName) => noteYieldedRun(globalsCollection, taskName),
-            },
-            {
-                visibilityTimeoutMs: this.internalOptions.visibilityTimeoutMs,
-            },
-            this.options.reactiveTaskCaller,
-            this.options.reactiveTaskFilter,
-            this.metricsCollector,
-        );
-
-        // Start Leader Election
-        await this.leaderElector.start();
-        // The first reconciliation is part of the start.
-        await taskPlanner.waitForBackgroundWork();
-        if (run.stopped) return;
-
-        // Start Metrics Collector
-        if (this.metricsCollector) {
-            this.metricsCollector.start();
-        }
-
-        // Start Workers
-        concurrentRunner.start((collectionName) => this.worker!.tryRunATask(collectionName));
-
-        this.scheduleSkippedChecks(run);
-
-        debug(`[Scheduler ${this.instanceId}] Started with ${this.options.reactiveTaskConcurrency} workers.`);
+        return taskPlanner;
     }
 
     /** A wrong filter stops the change stream of all tasks, so a check that the database could not run is repeated until it has run. */
@@ -485,6 +507,7 @@ export class ReactiveTaskScheduler {
             waitForInFlight(run.launching, limit),
             waitForInFlight(run.checking, limit),
         ]);
+        this.taskPlanner?.abandon();
 
         // Clear outstanding debounce timers AFTER the planner's final flush,
         // which can itself schedule one via onTaskPlanned. They are unref'd so

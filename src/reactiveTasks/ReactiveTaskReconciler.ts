@@ -232,7 +232,8 @@ export class ReactiveTaskReconciler {
         await this.globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, update, { upsert: true });
     }
 
-    public async performPeriodicCleanup(shouldStop: () => boolean): Promise<void> {
+    /** @param abandoned Gives the lock of the cleanup back also when the cleanup itself hangs. */
+    public async performPeriodicCleanup(shouldStop: () => boolean, abandoned: Promise<void> = new Promise(() => {})): Promise<void> {
         const now = Date.now();
 
         // Fast path: check in-memory cache first to avoid database query
@@ -256,49 +257,47 @@ export class ReactiveTaskReconciler {
         // Acquire lock to prevent parallel runs during deployment transitions
         const lockKey = `${REACTIVE_TASK_META_DOC_ID}:cleanup`;
         try {
-            await withLock(
-                lockKey,
-                async () => {
-                    // Double-check after acquiring lock
-                    const freshMetaDoc = (await this.globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID })) as MetaDocument | null;
-                    const freshLastCleanupDate = freshMetaDoc?.lastCleanupAt ? new Date(freshMetaDoc.lastCleanupAt) : undefined;
-
-                    const freshNextRun = this.internalOptions.getNextCleanupDate(freshLastCleanupDate);
-
-                    if (now < freshNextRun.getTime()) {
-                        this.nextCleanupTime = freshNextRun.getTime();
-                        return;
-                    }
-
-                    debug(`[Scheduler ${this.instanceId}] Starting periodic cleanup of orphaned tasks.`);
-
-                    const entries = this.registry.getAllEntries();
-                    for (const entry of entries) {
-                        for (const task of entry.tasks.values()) {
-                            if (shouldStop()) return;
-                            await entry.repository.deleteOrphanedTasks(
-                                task.task,
-                                entry.sourceCollection.collectionName,
-                                task.filter || {},
-                                task.cleanupPolicyParsed,
-                                shouldStop,
-                            );
-                        }
-                    }
-
-                    if (shouldStop()) return;
-                    // Update lastCleanupAt in meta document
-                    const cleanupTime = new Date();
-                    await this.globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { lastCleanupAt: cleanupTime } }, { upsert: true });
-
-                    // Update in-memory cache with next cleanup time
-                    this.nextCleanupTime = this.internalOptions.getNextCleanupDate(cleanupTime).getTime();
-                },
-                { maxWaitForLock: 1000, expireIn: 5 * 60 * 1000 },
-            );
+            await withLock(lockKey, () => Promise.race([this.cleanUp(now, shouldStop), abandoned]), { maxWaitForLock: 1000, expireIn: 5 * 60 * 1000 });
         } catch {
             // Lock already acquired by another process, skip this run
             debug(`[Scheduler ${this.instanceId}] Cleanup skipped - lock already acquired`);
         }
+    }
+
+    private async cleanUp(now: number, shouldStop: () => boolean): Promise<void> {
+        // Double-check after acquiring lock
+        const freshMetaDoc = (await this.globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID })) as MetaDocument | null;
+        const freshLastCleanupDate = freshMetaDoc?.lastCleanupAt ? new Date(freshMetaDoc.lastCleanupAt) : undefined;
+
+        const freshNextRun = this.internalOptions.getNextCleanupDate(freshLastCleanupDate);
+
+        if (now < freshNextRun.getTime()) {
+            this.nextCleanupTime = freshNextRun.getTime();
+            return;
+        }
+
+        debug(`[Scheduler ${this.instanceId}] Starting periodic cleanup of orphaned tasks.`);
+
+        const entries = this.registry.getAllEntries();
+        for (const entry of entries) {
+            for (const task of entry.tasks.values()) {
+                if (shouldStop()) return;
+                await entry.repository.deleteOrphanedTasks(
+                    task.task,
+                    entry.sourceCollection.collectionName,
+                    task.filter || {},
+                    task.cleanupPolicyParsed,
+                    shouldStop,
+                );
+            }
+        }
+
+        if (shouldStop()) return;
+        // Update lastCleanupAt in meta document
+        const cleanupTime = new Date();
+        await this.globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { lastCleanupAt: cleanupTime } }, { upsert: true });
+
+        // Update in-memory cache with next cleanup time
+        this.nextCleanupTime = this.internalOptions.getNextCleanupDate(cleanupTime).getTime();
     }
 }
