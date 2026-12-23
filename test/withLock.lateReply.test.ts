@@ -1,0 +1,117 @@
+import { Collection } from 'mongodb';
+import { createSandbox, SinonSpy } from 'sinon';
+import { getNewInstance, Instance, waitUntil } from './testHelpers';
+
+jest.setTimeout(20_000);
+
+const KEY = 'key';
+
+describe('withLock - a late reply of the server', () => {
+    const sandbox = createSandbox();
+    let instance: Instance;
+    let locks: Collection<any>;
+    let updateOne: SinonSpy;
+
+    beforeEach(async () => {
+        instance = getNewInstance();
+        await instance.initInstance({ runCronTasks: false });
+        locks = instance.mongodash.getCollection('locks') as Collection<any>;
+        updateOne = sandbox.spy(locks, 'updateOne');
+    });
+
+    afterEach(async () => {
+        sandbox.restore();
+        await instance.cleanUpInstance();
+    });
+
+    /** The server takes the lock at once, but the caller gets the reply only after the event. */
+    function delayNextReply(event: () => Promise<unknown>) {
+        const findOneAndUpdate = locks.findOneAndUpdate.bind(locks);
+        const stub = sandbox.stub(locks, 'findOneAndUpdate').callsFake(async (...args: Parameters<typeof findOneAndUpdate>) => {
+            stub.restore();
+            const reply = await findOneAndUpdate(...args);
+            await event();
+            return reply;
+        });
+    }
+
+    const waitMs = (ms: number) => {
+        const start = Date.now();
+        return waitUntil(() => Date.now() - start > ms, { intervalMs: 5 });
+    };
+
+    /** Takes the lock once it has expired and keeps it until the returned function is called. */
+    async function takeOver(): Promise<() => Promise<void>> {
+        let release!: () => void;
+        let holding!: Promise<void>;
+        await new Promise<void>((resolve, reject) => {
+            const callback = () => {
+                resolve();
+                return new Promise<void>((finish) => (release = finish));
+            };
+            holding = instance.mongodash.withLock(KEY, callback, { startingDelay: 10 });
+            holding.catch(reject);
+        });
+        return async () => {
+            release();
+            await holding;
+        };
+    }
+
+    it('the caller waits when the lock expired and another caller took it', async () => {
+        const events: string[] = [];
+        let releaseSecond!: () => Promise<void>;
+        delayNextReply(async () => {
+            releaseSecond = await takeOver();
+            events.push('second is in');
+        });
+
+        const first = instance.mongodash.withLock(KEY, async () => void events.push('first is in'), { expireIn: 300, maxWaitForLock: 5000 });
+        const refusals = async () => (await Promise.all(updateOne.returnValues)).filter(({ matchedCount }) => matchedCount === 0);
+        await waitUntil(async () => (await refusals()).length > 0 || events.includes('first is in'), { intervalMs: 5, message: 'the first caller goes on' });
+        events.push('second leaves');
+        await releaseSecond();
+        await first;
+
+        expect(events).toEqual(['second is in', 'second leaves', 'first is in']);
+    });
+
+    it('the caller is refused when it does not want to wait', async () => {
+        const { withLock, isLockAlreadyAcquiredError } = instance.mongodash;
+        let releaseSecond!: () => Promise<void>;
+        delayNextReply(async () => (releaseSecond = await takeOver()));
+        const callback = sandbox.spy(async () => undefined);
+
+        const outcome = await withLock(KEY, callback, { expireIn: 300, maxWaitForLock: 0 }).catch((error) => error);
+
+        expect(isLockAlreadyAcquiredError(outcome, KEY)).toBe(true);
+        expect(callback.callCount).toBe(0);
+        await releaseSecond();
+    });
+
+    it('the lock is renewed before the callback when nobody took it', async () => {
+        let acquired: any;
+        delayNextReply(async () => {
+            acquired = await locks.findOne({ _id: KEY });
+            await waitMs(1000);
+        });
+
+        const held = await instance.mongodash.withLock(KEY, () => locks.findOne({ _id: KEY }), { expireIn: 4000 });
+
+        expect(held.lockId).toEqual(acquired.lockId);
+        expect(held.expiresAt.getTime()).toBeGreaterThanOrEqual(acquired.expiresAt.getTime() + 1000);
+        expect(held.expiresAtByServer.serverTime.getTime()).toBeGreaterThan(acquired.expiresAtByServer.serverTime.getTime());
+    });
+
+    it.each([
+        ['is in time', 15_000],
+        ['cannot be late, because the lock never protects anything', -5],
+    ])('no extra request is sent when the reply %s', async (_name, expireIn) => {
+        delayNextReply(() => waitMs(20));
+        let requests = NaN;
+
+        await instance.mongodash.withLock(KEY, async () => void (requests = updateOne.callCount), { expireIn });
+
+        expect(requests).toBe(0);
+    });
+});
