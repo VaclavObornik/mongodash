@@ -37,10 +37,9 @@ describe('reactiveTasks - validation of the task options', () => {
     describe('refused values', () => {
         it.each<[string, Record<string, unknown>, RegExp]>([
             ['a missing name', { task: undefined }, /invalid 'task' name/],
-            ['a name that is a number', { task: 5 }, /invalid 'task' name/],
             ['a name with a null character', { task: 'a\0b' }, /invalid 'task' name/],
             ['a missing collection', { collection: undefined }, /'collection' must be/],
-            ['a collection that is not an object', { collection: 5 }, /'collection' must be/],
+            ['a collection of null', { collection: null }, /'collection' must be/],
             ['a debounce of NaN', { debounce: NaN }, /'debounce' must be a non-negative number/],
             ['an infinite debounce', { debounce: Infinity }, /'debounce' must be a non-negative number/],
             ['a debounce of null', { debounce: null }, /'debounce'/],
@@ -50,10 +49,10 @@ describe('reactiveTasks - validation of the task options', () => {
     });
 
     // Older drivers refuse the name on their own, so the registration cannot be used here.
-    it('only reports an empty collection name', () => {
+    it.each<unknown>(['', 5, {}])('only reports a collection of %j', (collection) => {
         const mistakes: string[] = [];
-        validateTaskDefinition({ task: 'tested', collection: '', handler: async () => {} }, (mistake) => mistakes.push(mistake));
-        expect(mistakes).toEqual([expect.stringMatching(/'collection' is an empty name/)]);
+        validateTaskDefinition({ task: 'tested', collection, handler: async () => {} } as any, (mistake) => mistakes.push(mistake));
+        expect(mistakes).toEqual([expect.stringMatching(/'collection' must be .* The task never runs now\./)]);
     });
 
     it('accepts a collection of the default database', async () => {
