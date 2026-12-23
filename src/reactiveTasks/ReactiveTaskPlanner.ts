@@ -58,6 +58,7 @@ export interface PlannerCallbacks {
     onRequestRestart?: () => void;
     /** Fired when the start failed. Callers should let another instance become the leader. */
     onStartFailed?: () => void;
+    getLockFilter?: () => Document;
 }
 
 /** The server cannot continue from the saved resume token: ChangeStreamFatalError (token not found) and ChangeStreamHistoryLost. */
@@ -151,7 +152,8 @@ export class ReactiveTaskPlanner {
         private onError: OnError = defaultOnError,
     ) {
         this.ops = new ReactiveTaskOps(registry, callbacks.onTaskPlanned);
-        this.reconciler = new ReactiveTaskReconciler(instanceId, globalsCollection, registry, this.ops, onInfo, internalOptions, onError);
+        const updateState = (update: Document) => this.updateState(update);
+        this.reconciler = new ReactiveTaskReconciler(instanceId, globalsCollection, registry, this.ops, onInfo, internalOptions, updateState, onError);
     }
 
     public updateOptions(options: Partial<typeof this.internalOptions>): void {
@@ -948,6 +950,14 @@ export class ReactiveTaskPlanner {
         return migrations.length > 0 ? load() : metaDoc;
     }
 
+    /** For configs, marks and checkpoints. One that reaches the server late must not change what the next leader has stored. */
+    private async updateState(update: Document): Promise<void> {
+        const run = this.currentRun;
+        const lockFilter = this.callbacks.getLockFilter?.();
+        const { matchedCount } = await this.globalsCollection.updateOne({ _id: this.metaDocId, ...lockFilter }, update, { upsert: !lockFilter });
+        if (lockFilter && matchedCount === 0 && !run.stopped) this.callbacks.onRequestRestart?.();
+    }
+
     private async checkEvolutionStrategies(run: PlannerRun): Promise<void> {
         if (this.isStopped(run)) return;
         const metaDoc = await this.loadMetaDocumentWithEscapedKeys(run);
@@ -994,7 +1004,7 @@ export class ReactiveTaskPlanner {
         if (this.isStopped(run)) return;
         if (needsUpdate) {
             debug.enabled && debug(`[DEBUG] Updating meta doc with: `, JSON.stringify(update, null, 2));
-            await this.globalsCollection.updateOne({ _id: this.metaDocId }, update, { upsert: true });
+            await this.updateState(update);
         } else {
             debug(`[DEBUG] No updates needed for meta doc.`);
         }

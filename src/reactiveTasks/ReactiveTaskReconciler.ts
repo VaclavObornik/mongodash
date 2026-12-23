@@ -35,6 +35,7 @@ export class ReactiveTaskReconciler {
         private ops: ReactiveTaskOps,
         private onInfo: OnInfo,
         private internalOptions: { batchSize: number; batchIntervalMs: number; minBatchIntervalMs: number; getNextCleanupDate: (date?: Date) => Date },
+        private updateState: (update: Document) => Promise<void>,
         private onError: OnError = defaultOnError,
     ) {}
 
@@ -133,17 +134,13 @@ export class ReactiveTaskReconciler {
                         if (ids.length > 0 && !shouldStop()) {
                             const lastProcessedId = ids[ids.length - 1];
                             const updatePath = `reconciliationState.${toMetaKey(collectionName)}`;
-                            await this.globalsCollection.updateOne(
-                                { _id: REACTIVE_TASK_META_DOC_ID },
-                                {
-                                    $set: {
-                                        [`${updatePath}.lastId`]: lastProcessedId,
-                                        [`${updatePath}.taskNames`]: Array.from(tasksToReconcile),
-                                        [`${updatePath}.updatedAt`]: new Date(),
-                                    },
+                            await this.updateState({
+                                $set: {
+                                    [`${updatePath}.lastId`]: lastProcessedId,
+                                    [`${updatePath}.taskNames`]: Array.from(tasksToReconcile),
+                                    [`${updatePath}.updatedAt`]: new Date(),
                                 },
-                                { upsert: true },
-                            );
+                            });
                         }
                     },
                     {
@@ -180,7 +177,8 @@ export class ReactiveTaskReconciler {
                     update.$set[`reconciliation.${toMetaKey(taskName)}`] = true;
                 }
 
-                await this.globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, update, { upsert: true });
+                await this.updateState(update);
+                if (shouldStop()) return false;
             } catch (error) {
                 debug(`[Scheduler ${this.instanceId}] Error reconciling collection: ${entry.tasksCollection.collectionName}`, error);
                 // A closed client after a requested stop is the normal shutdown
@@ -229,7 +227,7 @@ export class ReactiveTaskReconciler {
                 update.$unset[`reconciliationState.${toMetaKey(sourceCollection.collectionName)}`] = '';
             }
         }
-        await this.globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, update, { upsert: true });
+        await this.updateState(update);
     }
 
     /** @param abandoned Gives the lock of the cleanup back also when the cleanup itself hangs. */

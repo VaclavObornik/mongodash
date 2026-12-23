@@ -444,6 +444,7 @@ export class ReactiveTaskScheduler {
                 onRequestRestart: () => {
                     this.leaderElector?.forceLoseLeader();
                 },
+                getLockFilter: () => this.leaderElector!.lockFilter,
                 onStartFailed: () => {
                     this.leaderElector?.resign().catch((error) => onError(error as Error));
                 },
