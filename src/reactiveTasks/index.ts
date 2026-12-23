@@ -84,7 +84,7 @@ export type InitOptions = {
 let globalsCollection: GlobalsCollection;
 
 /** One start() call; `launching` is pending until that call has finished. */
-type SchedulerRun = { stopped: boolean; launching: Promise<void> | null; checkTimer?: NodeJS.Timeout };
+type SchedulerRun = { stopped: boolean; launching: Promise<void> | null; checkTimer?: NodeJS.Timeout; checking: Promise<void> | null };
 
 /**
  * Main scheduler class implementing the described logic.
@@ -110,7 +110,7 @@ export class ReactiveTaskScheduler {
     private _instanceId?: string;
 
     // Internal state
-    private currentRun: SchedulerRun = { stopped: true, launching: null };
+    private currentRun: SchedulerRun = { stopped: true, launching: null, checking: null };
     // Settles when the last stop() has finished; never rejects.
     private stopPromise: Promise<void> = Promise.resolve();
 
@@ -259,7 +259,7 @@ export class ReactiveTaskScheduler {
             throw new Error('Scheduler is not configured. Call configure() first.');
         }
 
-        const run: SchedulerRun = { stopped: false, launching: null };
+        const run: SchedulerRun = { stopped: false, launching: null, checking: null };
         this.currentRun = run;
         run.launching = this.launch(run, this.concurrentRunner);
         try {
@@ -429,18 +429,23 @@ export class ReactiveTaskScheduler {
         debug(`[Scheduler ${this.instanceId}] Started with ${this.options.reactiveTaskConcurrency} workers.`);
     }
 
-    /**
-     * A wrong filter stops the change stream of all tasks, so a check that the database could not run is repeated until it has run.
-     * The stream needs no restart here: it has failed because of that filter, and the next leader election opens it again.
-     */
+    /** A wrong filter stops the change stream of all tasks, so a check that the database could not run is repeated until it has run. */
     private scheduleSkippedChecks(run: SchedulerRun): void {
         if (run.stopped || !this.registry.hasSkippedChecks) return;
 
-        run.checkTimer = setTimeout(async () => {
-            await this.registry.finishExpressionChecks();
-            this.scheduleSkippedChecks(run);
+        run.checkTimer = setTimeout(() => {
+            run.checking = this.repeatSkippedChecks(run);
         }, this.internalOptions.lockHeartbeatMs);
         run.checkTimer.unref?.();
+    }
+
+    private async repeatSkippedChecks(run: SchedulerRun): Promise<void> {
+        const hasChanged = await this.registry.finishExpressionChecks();
+        if (hasChanged && !run.stopped) {
+            // The change stream was opened with the old filters.
+            await this.leaderElector?.restart();
+        }
+        this.scheduleSkippedChecks(run);
     }
 
     /**
@@ -474,6 +479,7 @@ export class ReactiveTaskScheduler {
             this.taskPlanner?.stop(limit),
             this.metricsCollector?.stop(workersDone, limit),
             waitForInFlight(run.launching, limit),
+            waitForInFlight(run.checking, limit),
         ]);
 
         // Clear outstanding debounce timers AFTER the planner's final flush,
