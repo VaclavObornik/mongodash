@@ -337,7 +337,12 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null): Promise<Locked
         return null;
     }
 
-    const run: LockedRun = { task: state.tasks.get(document._id)!, startedAt };
+    const task = state.tasks.get(document._id);
+    if (!task) {
+        // An id such as an ObjectId comes back from the database as another object, so its task never runs.
+        return null;
+    }
+    const run: LockedRun = { task, startedAt };
 
     if (!enforcedTask && !state.runCronTasks) {
         // the stopCronTasks has been called during finding a task, rollback the lock

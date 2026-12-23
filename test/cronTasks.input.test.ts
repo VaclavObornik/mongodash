@@ -50,6 +50,18 @@ describe('cronTask - arguments', () => {
         await expect(mongodash.runCronTask('task')).rejects.toThrow('task.task is not a function');
     });
 
+    it('does not report every attempt to run a task whose id is not a string', async () => {
+        await mongodash.cronTask(new ObjectId() as any, () => new Date(), handler);
+        await mongodash.cronTask('another', distantFuture, handler);
+
+        mongodash.startCronTasks();
+        const cronTasks = mongodash.getCollection<any>('cronTasks');
+        await waitUntil(() => cronTasks.findOne({ lockedTill: { $ne: null } }), { intervalMs: 10, message: 'the task is found' });
+        await mongodash.runCronTask('another');
+
+        expect(errors).toEqual([expect.stringContaining('The id of a cron task must be a string')]);
+    });
+
     it('does not report a registration that fails anyway', async () => {
         await expect(mongodash.cronTask(['task'] as any, distantFuture, handler)).rejects.toThrow();
         await expect(mongodash.cronTask('task', 'not an interval', undefined as any)).rejects.toThrow();
