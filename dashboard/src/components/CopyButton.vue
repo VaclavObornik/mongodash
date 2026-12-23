@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { showError } from '../notices'
+import { formatId } from '../store'
 
 const props = defineProps<{ value: unknown }>()
 
@@ -10,7 +11,7 @@ const copied = ref(false)
 
 async function copy() {
   try {
-    await navigator.clipboard.writeText(typeof props.value === 'string' ? props.value : JSON.stringify(props.value))
+    await navigator.clipboard.writeText(formatId(props.value))
     copied.value = true
     setTimeout(() => (copied.value = false), 1500)
   } catch (err) {

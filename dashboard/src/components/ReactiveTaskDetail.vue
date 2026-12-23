@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { ReactiveTaskRecord } from '@shared/types'
-import { refreshState } from '../store'
+import { formatId, refreshState } from '../store'
 import CopyButton from './CopyButton.vue'
 import DetailTime from './DetailTime.vue'
 import TaskStatus from './TaskStatus.vue'
@@ -32,7 +32,7 @@ const times = computed(() => {
       <dt>Collection</dt>
       <dd>{{ collection ?? '-' }}</dd>
       <dt>Source Doc ID</dt>
-      <dd><code>{{ record.sourceDocId }}</code> <CopyButton :value="record.sourceDocId" /></dd>
+      <dd><code>{{ formatId(record.sourceDocId) }}</code> <CopyButton :value="record.sourceDocId" /></dd>
       <dt>Status</dt>
       <dd><TaskStatus :status="record.status" /></dd>
       <dt>Attempts</dt>

@@ -146,6 +146,8 @@ export function formatDateTime(date: Date | string | number): string {
     return result;
 }
 
+export const formatId = (id: unknown): string => (typeof id === 'string' ? id : JSON.stringify(id));
+
 function startTimer() {
     stopTimer();
     intervalId = setInterval(() => refreshAll({ background: true }), refreshState.intervalSeconds.value * 1000);

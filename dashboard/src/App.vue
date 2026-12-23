@@ -479,6 +479,7 @@ h1 {
   font-family: var(--font-mono);
   margin: 0 0 8px 0;
   padding: 4px 8px;
+  overflow-wrap: anywhere;
   color: var(--text-secondary);
   text-decoration: none;
   cursor: pointer;
@@ -722,12 +723,15 @@ tr:last-child td { border-bottom: none; }
 
 .clickable { cursor: pointer; }
 
-.detail-link {
-  color: inherit;
-  overflow-wrap: anywhere;
+.detail-link { color: inherit; }
+
+.id-cell {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
 }
 
-.error-message {
+.clamped {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
