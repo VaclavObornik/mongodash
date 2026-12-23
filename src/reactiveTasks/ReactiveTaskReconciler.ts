@@ -115,7 +115,8 @@ export class ReactiveTaskReconciler {
             ];
 
             if (resume && lastId) {
-                pipeline.unshift({ $match: { _id: { $gt: lastId } } });
+                // $gt would match only ids of the same type, and so lose the documents with an id of another one.
+                pipeline.unshift({ $match: { _id: { $not: { $lte: lastId } } } });
             }
 
             try {
