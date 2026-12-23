@@ -35,6 +35,8 @@ The key is always converted to a string internally, so `100` and `"100"` are con
 
 The lock is acquired for an amount of time (see expireIn option). If the callback lasts too long, the lock is prolonged automatically.
 
+The callback starts only when MongoDB confirmed the lock within a fifth of `expireIn` (3 seconds by default). If MongoDB is slower several times in a row, `withLock` treats the lock as occupied. So do not use an `expireIn` close to the response time of your database.
+
 The result of `withLock` is always the result of the callback: its value, or the error it threw. If the lock cannot be released afterwards, the problem goes to [`onError`](./error-handling.md#onerror), and the lock ends on its own when it expires. Until then, nobody else can get it.
 
 ## Usable even in scalable (multi-instance) applications
@@ -48,7 +50,7 @@ A lock expires only when two clocks say so: the clock of the MongoDB server and 
 
 A wrong clock can delay the moment when another process takes over the lock of a process that crashed. The delay is about as long as the clocks differ: with a difference of one hour, it can take an hour longer. The lock of `withLock` is free sooner when the clock of the MongoDB server is ahead, because MongoDB deletes expired locks about once a minute.
 
-A holder must also reach MongoDB to renew its lock. If the database does not respond for longer than the lock time, a caller that asks for the lock for the first time during that outage can get it, although the holder still runs. Callers that were already waiting do not get it.
+A holder must also reach MongoDB to renew its lock. If the database does not respond for longer than the lock time, a caller that asks for the lock for the first time during that outage can get it, although the holder still runs. Callers that were already waiting are refused at first, but their next attempt can still win when it arrives before the holder renews its lock.
 
 There is one more exception. MongoDB deletes expired locks of `withLock` on its own, and it looks only at its own clock. If that clock jumps ahead by more than four fifths of `expireIn` (12 seconds by default), MongoDB can delete a lock that is still held. This can happen when a member of the replica set with a wrong clock becomes the primary, so keep the clocks of the members synchronised.
 
