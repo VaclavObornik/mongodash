@@ -19,7 +19,7 @@ const list = useList<GetCronTasksResponse>({
   writeFilters: () => ({ filter: filter.value }),
   request: (range, filters) => api.cron.list({ ...range, ...filters })
 })
-const { items, page, maxPage, paginationInfo, loading, loadError, goToPage, applyFilters, applyFiltersSoon } = list
+const { items, page, maxPage, paginationInfo, loading, loadError, isStale, goToPage, applyFilters, applyFiltersSoon } = list
 
 async function triggerTask(id: string) {
   try {
@@ -125,7 +125,7 @@ onUnmounted(() => {
               <span v-else class="text-secondary">Never run</span>
             </td>
             <td class="actions-cell">
-              <button class="btn btn-secondary" style="white-space: nowrap;" @click="triggerTask(item._id)" :disabled="isRunning(item)">Run Now</button>
+              <button class="btn btn-secondary" style="white-space: nowrap;" @click="triggerTask(item._id)" :disabled="isRunning(item) || isStale">Run Now</button>
             </td>
           </tr>
         </tbody>

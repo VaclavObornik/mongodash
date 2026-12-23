@@ -403,6 +403,7 @@ interface SentRequest {
             ['3', 'Showing 41-41 of 41', '?page=3'],
             ['4', 'Showing 41-41 of 41', '?page=3'],
             ['1e9', 'Showing 41-41 of 41', '?page=3'],
+            ['1e20', 'Showing 1-20 of 41', ''],
             ['1', 'Showing 1-20 of 41', ''],
             ['0', 'Showing 1-20 of 41', ''],
             ['-1', 'Showing 1-20 of 41', ''],
@@ -713,6 +714,29 @@ interface SentRequest {
         await open('/reactive');
         await click('Retry now', all('tbody tr')[1]);
         expect(sent('POST', '/reactive/retry').map(({ body }) => body)).toEqual([{ task: 't', _id: '1' }]);
+    });
+
+    it.each([
+        ['/reactive', 'Retry now', '/reactive?task=other'],
+        ['/cron', 'Run Now', '/cron?filter=other'],
+    ])('has no row button for rows of another filter (%s)', async (url, label, filtered) => {
+        await open(url);
+        const rowButtons = () => all('tbody tr').map((tableRow) => button(label, tableRow).disabled);
+        const working = answer;
+        const answers: Array<() => void> = [];
+        answer = (request) => (request.path === '/info' ? emptyInfo : new Promise((resolve) => answers.push(() => resolve(working(request)))));
+
+        void dashboard.router.push(filtered);
+        await waitUntil(() => answers.length === 1, { pollIntervalMs: 5 });
+        expect(rowButtons()).toEqual([true, true, true]);
+        await act(() => answers[0]());
+        expect(rowButtons()).toEqual([false, false, false]);
+
+        answer = () => Promise.reject(new Error('Service Unavailable'));
+        await refresh();
+        expect(rowButtons()).toEqual([false, false, false]);
+        await goTo(url);
+        expect(rowButtons()).toEqual([true, true, true]);
     });
 
     it('triggers the cron task of the clicked row, unless it runs', async () => {

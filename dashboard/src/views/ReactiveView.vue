@@ -64,7 +64,7 @@ const list = useList<GetReactiveTasksResponse>({
     stats.value = response.stats
   }
 })
-const { items, page, maxPage, paginationInfo, loading, loadError, goToPage, applyFilters, applyFiltersSoon } = list
+const { items, page, maxPage, paginationInfo, loading, loadError, isStale, goToPage, applyFilters, applyFiltersSoon } = list
 
 function toggleStatus(status: string) {
   filters.statuses = filters.statuses.includes(status) ? filters.statuses.filter(selected => selected !== status) : [...filters.statuses, status]
@@ -296,7 +296,7 @@ function getStatusCount(status: string) {
             </td>
             <td>{{ item.attempts }}</td>
             <td class="actions-cell">
-              <button class="btn btn-secondary btn-action" style="white-space: nowrap;" @click="retrySingle(item.task, String(item._id))">Retry now</button>
+              <button class="btn btn-secondary btn-action" style="white-space: nowrap;" @click="retrySingle(item.task, String(item._id))" :disabled="isStale">Retry now</button>
             </td>
           </tr>
         </tbody>
