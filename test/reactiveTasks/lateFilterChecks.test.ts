@@ -90,6 +90,8 @@ describe('reactiveTasks - filter checks that the database cannot run at first', 
         expect(processed.sort()).toEqual(['corrected-doc', 'healthy-doc']);
         expect(registry().getTask('broken')).toBeUndefined();
         expect(errors.filter((error) => error.startsWith(`Task 'broken'`))).toEqual([expect.stringContaining('$eqq')]);
+        // The running workers still ask for it.
+        expect(registry().getEntry('brokenSource').tasks.size).toBe(0);
     });
 
     it('takes a wrong filter out when the change stream has not failed because of it yet', async () => {
