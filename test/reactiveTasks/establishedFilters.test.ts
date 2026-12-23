@@ -105,9 +105,19 @@ describe('reactiveTasks - filters keep the result of the released versions', () 
 });
 
 describe('reactiveTasks - the stored form of a filter', () => {
-    it('keeps an $expr that a released version did not unwrap, and does not report it', () => {
-        const filter = { a: { $options: '' }, $expr: { $expr: { $eq: ['$b', 1] } } };
-        expect(translateTaskFilter(filter, 'tested').established).toEqual({ filter: { $expr: { $eq: ['$b', 1] } }, mistakes: [] });
+    const expression = { $eq: ['$b', 1] };
+    const isA = { $eq: [{ $ifNull: ['$a', null] }, 'a'] };
+
+    it.each<[string, Document, Document]>([
+        ['a query', { a: 'a' }, isA],
+        ['an expression', expression, expression],
+        ['$expr', { $expr: expression }, expression],
+        ['$expr next to a query', { a: 'a', $expr: expression }, { $and: [isA, expression] }],
+        ['$expr in $or', { $or: [{ a: 'a' }, { $expr: expression }] }, { $or: [isA, expression] }],
+        ['a nested $expr', { $expr: { $expr: expression } }, expression],
+        ['a nested $expr next to a field', { a: { $options: '' }, $expr: { $expr: expression } }, { $expr: expression }],
+    ])('is the same as in version 2.10.12 for %s, so an upgrade starts no scan', (_name, filter, stored) => {
+        expect(translateTaskFilter(filter, 'tested').established).toEqual({ filter: stored, mistakes: [] });
     });
 
     it('is kept when $in has no list and MongoDB may skip it because of the condition next to it', () => {
