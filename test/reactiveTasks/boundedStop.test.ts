@@ -56,7 +56,8 @@ describe('Reactive Tasks - a stop while the server does not answer', () => {
 
     async function expectHandles(id: string) {
         await source.insertOne({ _id: id });
-        await waitUntil(() => handled.includes(id), { timeoutMs: 15000, message: `${id} was handled` });
+        const isOutcomeStored = async () => (await tasks.findOne({ sourceDocId: id }))?.status === 'completed';
+        await waitUntil(isOutcomeStored, { timeoutMs: 15000, message: `${id} was handled` });
     }
 
     async function measureStop(): Promise<number> {
