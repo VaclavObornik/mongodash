@@ -561,6 +561,23 @@ interface SentRequest {
             expect(sent('POST', '/reactive/retry')).toEqual([]);
         });
 
+        it.each<[string, boolean, string, string, number]>([
+            ['is closed by a click beside it', false, 'dialog', 'dialog', 1],
+            ['stays open when a text selection ends beside it', true, 'dialog p', 'dialog', 1],
+            ['stays open when a text selection starts beside it', true, 'dialog', 'dialog p', 1],
+            ['stays open when a double click ends beside it', true, 'dialog', 'dialog', 2],
+        ])('%s', async (_name, staysOpen, pressed, released, detail) => {
+            await open('/reactive');
+            await click('Retry All');
+            const send = (type: string, selector: string) => all(selector)[0].dispatchEvent(new browserPage.MouseEvent(type, { bubbles: true, detail }));
+            await act(() => {
+                send('mousedown', pressed);
+                send('mouseup', released);
+                send('click', 'dialog');
+            });
+            expect(all('dialog')).toHaveLength(staysOpen ? 1 : 0);
+        });
+
         it('does not open when the tasks cannot be counted, and says why', async () => {
             await open('/reactive');
             answer = () => Promise.reject(new Error('down'));
