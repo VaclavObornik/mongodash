@@ -343,6 +343,7 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null): Promise<Locked
     const task = state.tasks.get(document._id);
     if (!task) {
         // An id such as an ObjectId comes back from the database as another object, so its task never runs.
+        enforcedTask?.reject(new Error(`The cron task '${document._id}' cannot run, because its id is not a string.`));
         return null;
     }
     const run: LockedRun = { task, startedAt };
