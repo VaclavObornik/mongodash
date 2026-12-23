@@ -87,21 +87,30 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
         await collection.deleteOne({ _id: stringKey, lockId });
     };
 
+    const getExpirationFields = () => lockExpirationFields(expirationKey, expireIn, { ttlIndexed: true });
+
     let lastAcquireDuration = 0;
     const acquireLock = async () => {
         // debug('acquireLock called');
         const start = Date.now();
-        let lock: LockDocument | null | undefined;
+        let isAcquired: boolean;
         try {
             // $expr is not allowed in the filter of an upsert, so the update itself keeps a lock that is still valid.
             // A document without an expiration is not a lock: the upsert then fails with a duplicate key.
-            const newLock = { _id: '$_id', lockId, ...lockExpirationFields(expirationKey, expireIn, { ttlIndexed: true }) };
+            const newLock = { _id: '$_id', lockId, ...getExpirationFields() };
             const result = await collection.findOneAndUpdate(
                 { _id: stringKey, [expirationKey]: { $type: 'date' } },
                 [{ $replaceWith: { $cond: [isLockExpired(expirationKey), newLock, '$$ROOT'] } }],
                 { upsert: true, returnDocument: 'after', includeResultMetadata: true } as CompatibleFindOneAndUpdateOptions,
             );
-            lock = (result as unknown as CompatibleModifyResult<LockDocument>).value;
+            isAcquired = lockId.equals((result as unknown as CompatibleModifyResult<LockDocument>).value?.lockId);
+
+            const isReplyLate = expireIn > 0 && Date.now() - start > expireIn / 5;
+            if (isAcquired && isReplyLate) {
+                // The lock may have expired meanwhile, and another caller may hold it.
+                const { matchedCount } = await collection.updateOne({ _id: stringKey, lockId }, [{ $set: getExpirationFields() }]);
+                isAcquired = matchedCount > 0;
+            }
         } catch (err) {
             if ([11000, 11001].includes(<number>(err as MongoError).code)) {
                 throw new LockAlreadyAcquiredError(key);
@@ -112,7 +121,7 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
             lastAcquireDuration = Date.now() - start;
             // debug(`lastAcquireDuration: ${lastAcquireDuration}`);
         }
-        if (!lock || !lockId.equals(lock.lockId)) {
+        if (!isAcquired) {
             throw new LockAlreadyAcquiredError(key);
         }
     };
