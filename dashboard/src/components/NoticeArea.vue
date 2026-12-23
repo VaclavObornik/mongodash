@@ -21,7 +21,7 @@ function dismiss(id: number) {
   <div ref="area" class="notice-area" tabindex="-1">
     <div v-for="region in regions" :key="region.role" :role="region.role">
       <div v-for="notice in region.notices" :key="notice.id" class="notice" :class="notice.kind">
-        <span>{{ notice.text }}</span>
+        <span class="notice-text">{{ notice.text }}</span>
         <button type="button" class="notice-dismiss" aria-label="Dismiss" @click="dismiss(notice.id)">&times;</button>
       </div>
     </div>
@@ -35,6 +35,8 @@ function dismiss(id: number) {
   bottom: 20px;
   z-index: 100;
   width: min(420px, calc(100vw - 40px));
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
   outline: none;
 }
 
@@ -50,6 +52,11 @@ function dismiss(id: number) {
   border: 1px solid;
   border-radius: 8px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+}
+
+.notice-text {
+  max-height: 30vh;
+  overflow-y: auto;
 }
 
 .notice.success { background: #f0fdf4; color: #166534; border-color: #bbf7d0; }

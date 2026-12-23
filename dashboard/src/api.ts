@@ -20,12 +20,24 @@ const getApiBase = () => {
 
 const API_BASE = getApiBase();
 
-function readApiError(text: string): string | undefined {
+const MAX_ERROR_LENGTH = 300;
+
+function parseError(body: string): unknown {
     try {
-        return JSON.parse(text).error;
+        return JSON.parse(body).error;
     } catch {
         return undefined;
     }
+}
+
+/** The API answers with `{ error }`, but a proxy in front of it can answer with anything, such as a whole HTML page. */
+function describeError({ status, statusText }: Response, body: string): string {
+    const error = parseError(body);
+    if (error && typeof error === 'string') return error;
+    const line = body.replace(/\s+/g, ' ').trim();
+    const text = /^[<{[]/.test(line) ? '' : line;
+    const reason = text.length > MAX_ERROR_LENGTH ? `${text.slice(0, MAX_ERROR_LENGTH)}…` : text || statusText;
+    return `API Error ${status}${reason && `: ${reason}`}`;
 }
 
 async function fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> {
@@ -38,8 +50,7 @@ async function fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> 
     });
 
     if (!res.ok) {
-        const text = await res.text();
-        throw new Error(readApiError(text) ?? `API Error ${res.status}: ${text}`);
+        throw new Error(describeError(res, await res.text()));
     }
 
     return res.json();

@@ -70,7 +70,7 @@ interface SentRequest {
             try {
                 return new Response(JSON.stringify(await answer(request)));
             } catch (error) {
-                return new Response((error as Error).message, { status: 503 });
+                return new Response((error as Error).message, { status: 503, statusText: 'Service Unavailable' });
             } finally {
                 pendingRequests--;
             }
@@ -292,6 +292,18 @@ interface SentRequest {
             answer = () => Promise.reject(new Error(JSON.stringify({ error: 'The database is down' })));
             await refresh();
             expect(view().loadError.value).toBe('The database is down');
+        });
+
+        it.each([
+            ['a proxy page', '<html>\n<h1>502 Bad Gateway</h1>', 'API Error 503: Service Unavailable'],
+            ['an error that is not a text', '{"error":{"code":5}}', 'API Error 503: Service Unavailable'],
+            ['no text', '', 'API Error 503: Service Unavailable'],
+            ['a long text of more lines', 'no\n  route '.repeat(100), `API Error 503: ${'no route '.repeat(34).slice(0, 300)}…`],
+        ])('shows a short reason for %s', async (_name, body, shown) => {
+            await open(url);
+            answer = () => Promise.reject(new Error(body));
+            await refresh();
+            expect(all('.load-error').map(textOf)[0]).toContain(` ${shown}`);
         });
 
         it('stays on the next page when an answer for the previous one comes late', async () => {
