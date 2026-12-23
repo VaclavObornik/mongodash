@@ -525,10 +525,10 @@ export class ReactiveTaskScheduler {
     /** Waits without a limit until the running tasks have stored their outcome, but for a hanging poll only for a bounded time. */
     private async stopWorkers(limit: StopLimit): Promise<void> {
         const worker = this.worker;
+        worker?.refuseNewTasks();
         const workersEnd = this.concurrentRunner!.stop();
         await waitForInFlight(workersEnd, limit);
         if (!worker) return;
-        worker.refuseNewTasks();
         await worker.waitForTasks();
         limit.extendFrom(worker.lastTaskEndedAt);
         await waitForInFlight(workersEnd, limit);

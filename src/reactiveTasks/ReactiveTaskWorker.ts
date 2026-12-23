@@ -1,6 +1,7 @@
 import * as _debug from 'debug';
 import { Document, Filter, FindOptions } from 'mongodb';
-import { createContinuousLock } from '../createContinuousLock';
+import { createContinuousLock, getRenewalDelay } from '../createContinuousLock';
+import { startStopwatch } from '../getRealTime';
 import { onError } from '../OnError';
 import { onInfo } from '../OnInfo';
 import { compileWatchProjection, orderFields } from './compileWatchProjection';
@@ -78,7 +79,7 @@ export class ReactiveTaskWorker {
         this.taskCaller = taskCaller || ((task) => task());
     }
 
-    /** stop() does not wait for a poll that hangs, so a poll that answers later must not run what it found. */
+    /** A poll that answers after stop() was called must not run what it found. */
     public refuseNewTasks(): void {
         this.isRefusingTasks = true;
     }
@@ -90,9 +91,15 @@ export class ReactiveTaskWorker {
         }
     }
 
-    private async runTask(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>, work: () => Promise<void>): Promise<void> {
-        // The questions before a run take time, and stop() waits for them only a while.
-        if (this.isRefusingTasks) {
+    private async runTask(
+        taskRecord: ReactiveTaskRecord<Document>,
+        taskDef: ReactiveTaskInternal<Document>,
+        getClaimAgeMs: () => number,
+        work: () => Promise<void>,
+    ): Promise<void> {
+        // The questions before a run take time. A stop can come meanwhile, and the lock must last until its first renewal.
+        const { visibilityTimeoutMs } = this.internalOptions;
+        if (this.isRefusingTasks || getClaimAgeMs() >= visibilityTimeoutMs - getRenewalDelay(visibilityTimeoutMs)) {
             await taskDef.repository.returnTask(taskRecord);
             return;
         }
@@ -158,13 +165,14 @@ export class ReactiveTaskWorker {
      * does not match here is left to an instance with that filter. It is finished without a run only when this instance has it.
      */
     private async runOrYield(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<void> {
+        const getClaimAgeMs = startStopwatch();
         const hasOwnConfig = !taskRecord.triggerSignature || taskRecord.triggerSignature === taskDef.triggerSignature;
         const leader = hasOwnConfig ? undefined : await this.askForLeader(taskRecord.task);
         const hasRightConfig = hasOwnConfig || (leader !== undefined && this.hasConfigOfLeader(taskDef, leader));
 
         if (hasRightConfig || this.isRefusingTasks || !(await this.matchesOnlyElsewhere(taskRecord, taskDef))) {
             if (hasRightConfig && taskRecord.yieldedSince) await this.noteYieldedRun(taskRecord.task);
-            await this.runTask(taskRecord, taskDef, async () => {
+            await this.runTask(taskRecord, taskDef, getClaimAgeMs, async () => {
                 const run = { wasSkipped: false };
                 await this.processTask(taskRecord, taskDef, run);
                 if (run.wasSkipped) await this.takeBackSkip(taskRecord, taskDef);
@@ -176,7 +184,7 @@ export class ReactiveTaskWorker {
         const waitingSince = Math.max(taskRecord.yieldedSince?.getTime() ?? now, leader?.yieldedRunAt?.getTime() ?? 0);
         if (leader && now - waitingSince >= MAX_YIELD_MS) {
             this.reportAbandonedConfig(taskRecord.task);
-            await this.runTask(taskRecord, taskDef, () => this.processTask(taskRecord, taskDef));
+            await this.runTask(taskRecord, taskDef, getClaimAgeMs, () => this.processTask(taskRecord, taskDef));
             return;
         }
 
