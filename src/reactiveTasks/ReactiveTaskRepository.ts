@@ -53,6 +53,12 @@ export class ReactiveTaskRepository<T extends Document> {
         return this.indexesPromise;
     }
 
+    public async recreateIndexes(): Promise<void> {
+        this.indexesExist = false;
+        this.indexesPromise = null;
+        await this.initPromise;
+    }
+
     /** No further index is created until the next read of `initPromise`, which begins again. */
     public stopIndexCreation(): void {
         if (!this.indexesExist) {

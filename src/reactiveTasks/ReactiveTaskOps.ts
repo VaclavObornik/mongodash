@@ -27,6 +27,11 @@ function isPlanningUniqueViolation(err: any): boolean {
     return PLANNING_INDEX_NAME.test(message) || PLANNING_UNIQUE_KEYS.every((k) => new RegExp(`\\b${k}\\b`).test(message));
 }
 
+/** `$merge` found no unique index on its `on` fields. */
+function isMissingIndexError(error: unknown): boolean {
+    return (error as { code?: unknown })?.code === 51183;
+}
+
 /**
  * True only for the expected duplicate-key race on the `{ sourceDocId, task }`
  * index that `$merge` relies on. Any other unique-index violation (an
@@ -113,6 +118,11 @@ export class ReactiveTaskOps {
                     );
                 }
                 debug(`Error executing pipeline for ${collectionName}: `, error);
+                if (isMissingIndexError(error) && attempt < maxAttempts) {
+                    // The tasks collection was dropped, and its indexes with it.
+                    await entry.repository.recreateIndexes();
+                    continue;
+                }
                 throw error;
             }
         }
