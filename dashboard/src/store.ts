@@ -1,5 +1,6 @@
 import { ref, computed } from 'vue';
 import { api } from './api';
+import { useLoader } from './useLoader';
 
 // Version for local storage schema - increment when storage format changes
 const STORAGE_VERSION = '2';
@@ -71,29 +72,19 @@ export const refreshState = {
     timezoneSuffix,
 };
 
-let lastInfoRequested = 0;
-let lastInfoShown = 0;
+const { load: loadInfo } = useLoader(api.info, (info) => {
+    refreshState.databaseName.value = info.databaseName;
+    refreshState.reactiveTasks.value = info.reactiveTasks || [];
+    refreshState.cronTasks.value = info.cronTasks || [];
+});
 
-export async function fetchInfo() {
-    const current = ++lastInfoRequested;
-    try {
-        const info = await api.info();
-        // Answers can come in another order than the requests.
-        if (current < lastInfoShown) return;
-        lastInfoShown = current;
-        refreshState.databaseName.value = info.databaseName;
-        refreshState.reactiveTasks.value = info.reactiveTasks || [];
-        refreshState.cronTasks.value = info.cronTasks || [];
-    } catch (e) {
-        console.error('Failed to fetch info', e);
-    }
-}
+export const fetchInfo = () => loadInfo('refresh');
 
-/** Reloads the counts in the sidebar and the tables of the open views. `background` is for the timer: a table that is still loading is left alone. */
+/** Reloads the counts in the sidebar and the tables of the open views. `background` is for the timer: what is still loading is left alone. */
 export async function refreshAll({ background = false } = {}) {
     (background ? refreshState.backgroundTrigger : refreshState.trigger).value++;
     refreshState.lastRefresh.value = new Date();
-    await fetchInfo();
+    await loadInfo(background ? 'background' : 'refresh');
 }
 
 let intervalId: ReturnType<typeof setInterval> | null = null;

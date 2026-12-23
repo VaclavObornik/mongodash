@@ -151,17 +151,23 @@ interface SentRequest {
         expect(shownNotices()).toEqual([]);
     });
 
-    it('never replaces newer counts of the sidebar with an older answer', async () => {
+    it('has one request for the sidebar at a time, and one more after an action', async () => {
         await open('/reactive');
         const answers: Array<(databaseName: string) => void> = [];
         answer = ({ path, query }) =>
             path === '/info' ? new Promise((resolve) => answers.push((databaseName) => resolve({ ...emptyInfo, databaseName }))) : page(3, query);
-        const loads = [dashboard.store.fetchInfo(), dashboard.store.fetchInfo()];
-        answers[1]('newer');
-        await loads[1];
+        const { refreshAll, refreshState } = dashboard.store;
+        const loads = [refreshAll({ background: true }), refreshAll({ background: true }), refreshAll()];
+        await vue.nextTick();
+        expect(answers).toHaveLength(1);
         answers[0]('older');
-        await loads[0];
-        expect(dashboard.store.refreshState.databaseName.value).toBe('newer');
+        await waitUntil(() => answers.length === 2, { pollIntervalMs: 5 });
+        expect(refreshState.databaseName.value).toBe('older');
+        void refreshAll({ background: true });
+        answers[1]('newer');
+        await Promise.all(loads);
+        expect(refreshState.databaseName.value).toBe('newer');
+        expect(answers).toHaveLength(2);
     });
 
     it('says why a cron task was not triggered', async () => {
