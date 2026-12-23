@@ -1,6 +1,7 @@
 import { GlobalsCollection } from '../globalsCollection';
 import { toMetaKey } from './metaDocumentKeys';
-import { MetaDocument, REACTIVE_TASK_META_DOC_ID } from './ReactiveTaskTypes';
+import { REACTIVE_TASK_META_DOC_ID } from './ReactiveTaskTypes';
+import { readMetaDocument } from './readMetaDocument';
 import { CONFIG_READ_OPTIONS, createTriggerSignature } from './triggerSignature';
 
 export interface LeaderState {
@@ -12,11 +13,8 @@ export interface LeaderState {
 
 export async function loadLeaderState(globalsCollection: GlobalsCollection, taskName: string): Promise<LeaderState> {
     const key = toMetaKey(taskName);
-    const metaDoc = (await globalsCollection.findOne(
-        { _id: REACTIVE_TASK_META_DOC_ID },
-        // An older state could name the previous leader.
-        { projection: { [`tasks.${key}.triggerConfig`]: 1, [`yieldedRuns.${key}`]: 1 }, readPreference: 'primary', ...CONFIG_READ_OPTIONS },
-    )) as MetaDocument | null;
+    const projection = { [`tasks.${key}.triggerConfig`]: 1, [`yieldedRuns.${key}`]: 1 };
+    const metaDoc = await readMetaDocument(globalsCollection, { projection, ...CONFIG_READ_OPTIONS });
     const triggerConfig = metaDoc?.tasks?.[key]?.triggerConfig;
     return { signature: triggerConfig && createTriggerSignature(triggerConfig), yieldedRunAt: metaDoc?.yieldedRuns?.[key] };
 }

@@ -180,14 +180,16 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    A round also waits for the last `onLoseLeader()` before it starts the
    planner, so there are never two planners at once.
    The lock is renewed whatever this work does, so every heartbeat asks
-   whether the planner is hung (`isHung`): some work got no reply for the lock
-   time minus one heartbeat, and `$currentOp` shows no operation of it. Slow
-   work is not hung. Each step that asks `isStopped()` after a reply counts as
-   progress, so a new await needs that question. A hung planner is abandoned:
+   how long some work has been without a reply (`silentMs`). Each step that
+   asks `isStopped()` after a reply counts as progress, so a new await needs
+   that question. After `hangLimitMs` (5 minutes) the planner is abandoned:
    the instance resigns, the next leadership gets a new `ReactiveTaskPlanner`,
-   and nothing waits for the old one. After an ordinary restart, the new run
-   still waits for a slow operation of the old one. Otherwise repeated restarts
-   would pile up slow queries.
+   and nothing waits for the old one. The limit doubles with every such end,
+   so an operation that is only slow gets the time it needs. Do not try to
+   recognize slow operations by `$currentOp` instead: the first read of a
+   change stream and the writes of a `$merge` look different there, and a
+   wrong guess stops all planning. After an ordinary restart, the new run
+   waits for the operation of the old one, or slow queries would pile up.
 
 14. **A finished scan is worth nothing without a stream position.** The first
    stream stores `streamState.startOperationTime` before it opens and before
@@ -234,10 +236,12 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    its layout, because older versions read it too. Both are made from the
    filter that the pipelines use (`task.filter`, never the one the user wrote),
    and a late filter check that changes it must renew the signature.
-   It ignores the order of keys, so the worker compares the watched values in
-   the order of its own projection (`orderFields`). The planner compares them as
-   they are: a comparison that ignores the order made planning several times
-   slower, because `$merge` parses `whenMatched` for every record.
+   The order of keys counts, because MongoDB compares objects with it. Only the
+   fields that a `watchProjection` lists have none, so the worker compares the
+   watched values in the order of its own projection (`orderFields`). The
+   planner compares them as they are: a comparison that ignores the order made
+   planning several times slower, because `$merge` parses `whenMatched` for
+   every record.
 
 18. **The config of the leader decides who may finish a task without a run.**
     A worker with another config than the record (`triggerSignature`) and the
@@ -256,11 +260,13 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
     claim of such an instance starts at the beginning again to notice another
     leader. The claim query of a healthy instance does not change.
 
-20. **Reactive tasks read only from the primary** (`getPrimaryCollection`),
-    whatever the client says. With `readPreference=secondaryPreferred`, even
-    the planning `$merge` runs on a secondary (MongoDB 5+). One that is behind
-    does not have the change yet, so the task was not planned, or its document
-    did not match. Only the queries behind the metrics have their own option.
+20. **Reactive tasks read documents and state from the primary**
+    (`getPrimaryCollection`), whatever the client says. With
+    `readPreference=secondaryPreferred`, even the planning `$merge` runs on a
+    secondary (MongoDB 5+). One that is behind does not have the change yet, so
+    the task was not planned, or its document did not match. The queries behind
+    the metrics have their own option, and the change stream may read from a
+    secondary, because it delivers only changes that the primary has.
 
 ## Public API surface
 

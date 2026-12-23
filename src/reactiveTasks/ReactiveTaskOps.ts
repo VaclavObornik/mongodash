@@ -72,7 +72,12 @@ export class ReactiveTaskOps {
         return this._forceDebounceMs;
     }
 
-    public async executePlanningPipeline(collectionName: string, sourceDocIds: unknown[], allowedTaskNames?: Set<string>): Promise<void> {
+    public async executePlanningPipeline(
+        collectionName: string,
+        sourceDocIds: unknown[],
+        allowedTaskNames?: Set<string>,
+        shouldStop: () => boolean = () => false,
+    ): Promise<void> {
         debug(`executePlanningPipeline called for ${collectionName} with ${sourceDocIds.length} ids`);
         const entry = this.registry.getEntry(collectionName);
         if (!entry) {
@@ -104,6 +109,7 @@ export class ReactiveTaskOps {
                 break;
             } catch (error) {
                 if (isDuplicateKeyError(error)) {
+                    if (shouldStop()) return;
                     if (attempt < maxAttempts) {
                         debug(`Duplicate key during planning for ${collectionName} (benign race), retry ${attempt}.`);
                         continue;
@@ -121,6 +127,7 @@ export class ReactiveTaskOps {
                 if (isMissingIndexError(error) && attempt < maxAttempts) {
                     // The tasks collection was dropped, and its indexes with it.
                     await entry.repository.recreateIndexes();
+                    if (shouldStop()) throw error;
                     continue;
                 }
                 throw error;

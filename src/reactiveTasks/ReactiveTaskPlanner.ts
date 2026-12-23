@@ -19,7 +19,6 @@ import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { isPlainObject, prefixFilterKeys } from '../prefixFilterKeys';
 import { getTokenTime } from './getTokenTime';
-import { isPlannerOperationRunning } from './isPlannerOperationRunning';
 import { buildUnescapedStateMigration, toMetaKey } from './metaDocumentKeys';
 import { ReactiveTaskOps } from './ReactiveTaskOps';
 import { ReactiveTaskReconciler } from './ReactiveTaskReconciler';
@@ -36,6 +35,7 @@ import {
     REACTIVE_TASK_META_DOC_ID,
     ReactiveTaskInternal,
 } from './ReactiveTaskTypes';
+import { readMetaDocument } from './readMetaDocument';
 import { getCause, RepeatedFailures } from './RepeatedFailures';
 import { ReplyWatch } from './ReplyWatch';
 import { CONFIG_READ_OPTIONS, createTriggerSignature, toStorable, TriggerConfig } from './triggerSignature';
@@ -78,9 +78,6 @@ const MAX_CLOSES_IN_A_ROW = 10;
 
 /** So many full batches may wait for the running flush. Then the planner stops reading, which keeps the memory bounded. */
 const MAX_WAITING_BATCHES = 10;
-
-/** When the server does not tell what it is working on, only a silence that is so many times longer counts as a hang. */
-const PATIENCE_WITHOUT_AN_ANSWER = 10;
 
 /** One start() of the planner. Late steps check their own run, so that they do not touch a newer one. */
 type PlannerRun = { stopped: boolean };
@@ -198,27 +195,9 @@ export class ReactiveTaskPlanner {
         }
     }
 
-    /**
-     * True when some work has waited so long for a reply that it will hardly come. A slow operation is not a hang:
-     * the server still knows it.
-     */
-    public async isHung(limitMs: number): Promise<boolean> {
-        const getSilentMs = () => Math.max(this.backgroundReplies.silentMs, this.flushReplies.silentMs, this.streamProgress.replies.silentMs);
-        if (getSilentMs() < limitMs) return false;
-
-        const isRunning = await this.isOperationRunning();
-        return !isRunning && getSilentMs() >= (isRunning === undefined ? PATIENCE_WITHOUT_AN_ANSWER * limitMs : limitMs);
-    }
-
-    /** Undefined when the server does not tell. */
-    private async isOperationRunning(limit?: StopLimit): Promise<boolean | undefined> {
-        let isRunning: boolean | undefined;
-        const question = isPlannerOperationRunning(this.registry.getAllEntries(), this.globalsCollection.namespace);
-        await waitForInFlight(
-            question.then((answer) => (isRunning = answer)),
-            limit,
-        );
-        return isRunning;
+    /** How long the work that waits the longest has been without a reply of the server. */
+    public get silentMs(): number {
+        return Math.max(this.backgroundReplies.silentMs, this.flushReplies.silentMs, this.streamProgress.replies.silentMs);
     }
 
     /** The work that is left ends at its next step and changes nothing any more. */
@@ -282,13 +261,10 @@ export class ReactiveTaskPlanner {
     public async stop(limit = new StopLimit()): Promise<void> {
         this.currentRun.stopped = true;
         if (!this.isAbandoned) {
-            let isClosing = true;
-            const closing = this.stopChangeStream().finally(() => (isClosing = false));
+            const closing = this.stopChangeStream();
             // Work that has been silent for longer than the stop may wait will not end in that time either.
             const isWorthWaiting = this.backgroundReplies.silentMs < limit.remainingMs;
             await Promise.all([Promise.race([closing, waitForInFlight(closing, limit)]), isWorthWaiting && waitForInFlight(this.backgroundWork, limit)]);
-            // The next run waits for a slow operation, so that never two of them load the server.
-            if ((isClosing || this.backgroundWork) && (await this.isOperationRunning(limit)) === false) this.abandon();
         }
         this.onInfo({
             message: `Reactive task planner stopped.`,
@@ -557,7 +533,7 @@ export class ReactiveTaskPlanner {
 
     /** Returns null when the run was stopped meanwhile. */
     private async getStartPosition(run: PlannerRun): Promise<{ options: Document; isSaved: boolean } | null> {
-        const metaDoc = (await this.globalsCollection.findOne({ _id: this.metaDocId })) as MetaDocument | null;
+        const metaDoc = await readMetaDocument(this.globalsCollection, undefined, this.metaDocId);
         if (this.isStopped(run)) return null;
         const { startOperationTime, resumeToken } = metaDoc?.streamState ?? {};
         debug(`[Scheduler ${this.instanceId}] Saved position: `, { startOperationTime, resumeToken });
@@ -785,7 +761,7 @@ export class ReactiveTaskPlanner {
         const results = await Promise.allSettled(
             entries.map(async ([collectionName, ids]) => {
                 if (ids.size === 0) return;
-                await this.ops.executePlanningPipeline(collectionName, Array.from(ids));
+                await this.ops.executePlanningPipeline(collectionName, Array.from(ids), undefined, () => this.isAbandoned);
             }),
         );
 
@@ -833,7 +809,7 @@ export class ReactiveTaskPlanner {
     private async findTimeOfRefusedToken(): Promise<Timestamp | null | undefined> {
         if (!this.streamProgress.savedPosition?.resumeAfter) return null;
         try {
-            const metaDoc = (await this.globalsCollection.findOne({ _id: this.metaDocId })) as MetaDocument | null;
+            const metaDoc = await readMetaDocument(this.globalsCollection, undefined, this.metaDocId);
             const time = getTokenTime(metaDoc?.streamState?.resumeToken);
             const refusal = time && (await this.askForRefusal({ startAtOperationTime: time }, false));
             if (refusal === undefined || TEMPORARY_ERROR_CODES.includes(refusal)) return undefined;
@@ -928,7 +904,7 @@ export class ReactiveTaskPlanner {
      */
     private async migrateLegacyTaskRecords(run: PlannerRun): Promise<void> {
         try {
-            const metaDoc = (await this.globalsCollection.findOne({ _id: this.metaDocId })) as MetaDocument | null;
+            const metaDoc = await readMetaDocument(this.globalsCollection, undefined, this.metaDocId);
             const alreadyMigrated = new Set(metaDoc?.legacyMigratedCollections ?? []);
 
             const pending = this.registry.getAllEntries().filter((entry) => !alreadyMigrated.has(entry.tasksCollection.collectionName));
@@ -962,7 +938,7 @@ export class ReactiveTaskPlanner {
 
     /** Every task is moved in its own update: paths of names like `a.b` and `a.b.c` would conflict in one. */
     private async loadMetaDocumentWithEscapedKeys(run: PlannerRun): Promise<MetaDocument | null> {
-        const load = async () => (await this.globalsCollection.findOne({ _id: this.metaDocId }, CONFIG_READ_OPTIONS)) as MetaDocument | null;
+        const load = () => readMetaDocument(this.globalsCollection, CONFIG_READ_OPTIONS, this.metaDocId);
         const metaDoc = await load();
         const migrations = this.registry.getAllTasks().flatMap(({ task }) => buildUnescapedStateMigration(metaDoc, task) ?? []);
         for (const migration of migrations) {

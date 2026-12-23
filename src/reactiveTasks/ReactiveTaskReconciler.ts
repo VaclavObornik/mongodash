@@ -12,9 +12,9 @@ import {
     CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_FINISHED,
     CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED,
     isClientClosedError,
-    MetaDocument,
     REACTIVE_TASK_META_DOC_ID,
 } from './ReactiveTaskTypes';
+import { readMetaDocument } from './readMetaDocument';
 import { RepeatedFailures } from './RepeatedFailures';
 
 const debug = _debug('mongodash:reactiveTasks:reconciler');
@@ -51,7 +51,7 @@ export class ReactiveTaskReconciler {
             taskCount: this.registry.getAllTasks().length,
         });
 
-        const metaDoc = (await this.globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID })) as MetaDocument | null;
+        const metaDoc = await readMetaDocument(this.globalsCollection);
         debug(`[Scheduler ${this.instanceId}] Meta doc loaded:`, metaDoc);
 
         // Iterate over all tasks and reconcile
@@ -127,7 +127,7 @@ export class ReactiveTaskReconciler {
                     (doc) => doc._id, // Transform to ID
                     async (ids) => {
                         if (shouldStop()) return;
-                        await this.ops.executePlanningPipeline(entry.tasksCollection.collectionName, ids, tasksToReconcile);
+                        await this.ops.executePlanningPipeline(entry.tasksCollection.collectionName, ids, tasksToReconcile, shouldStop);
 
                         // Update Checkpoint
                         if (ids.length > 0 && !shouldStop()) {
@@ -242,7 +242,7 @@ export class ReactiveTaskReconciler {
         }
 
         // Slow path: query database to get accurate lastCleanupAt
-        const metaDoc = (await this.globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID })) as MetaDocument | null;
+        const metaDoc = await readMetaDocument(this.globalsCollection);
         if (shouldStop()) return;
         const lastCleanupDate = metaDoc?.lastCleanupAt ? new Date(metaDoc.lastCleanupAt) : undefined;
 
@@ -266,7 +266,7 @@ export class ReactiveTaskReconciler {
 
     private async cleanUp(now: number, shouldStop: () => boolean): Promise<void> {
         // Double-check after acquiring lock
-        const freshMetaDoc = (await this.globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID })) as MetaDocument | null;
+        const freshMetaDoc = await readMetaDocument(this.globalsCollection);
         const freshLastCleanupDate = freshMetaDoc?.lastCleanupAt ? new Date(freshMetaDoc.lastCleanupAt) : undefined;
 
         const freshNextRun = this.internalOptions.getNextCleanupDate(freshLastCleanupDate);
