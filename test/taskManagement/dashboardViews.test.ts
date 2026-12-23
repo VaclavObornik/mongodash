@@ -195,6 +195,24 @@ interface SentRequest {
         expect(shownNotices()).toEqual([error]);
     });
 
+    it('keeps the three newest notices, which can be dismissed one by one or all at once', async () => {
+        await open('/reactive');
+        answer = ({ body }) => Promise.reject(new Error((body as { _id: string })._id));
+        const shown = () => all('.notice-text').map((notice) => textOf(notice).split(': ').pop());
+        await reactive().retrySingle('t', '1');
+        await act(() => undefined);
+        expect(button('Dismiss all')).toBeUndefined();
+
+        for (const id of ['2', '3', '4']) await reactive().retrySingle('t', id);
+        await act(() => undefined);
+        expect(shown()).toEqual(['2', '3', '4']);
+        await act(() => all('.notice-dismiss')[1].click());
+        expect(shown()).toEqual(['2', '4']);
+        await click('Dismiss all');
+        expect(shown()).toEqual([]);
+        expect(browserPage.document.activeElement).toBe(all('.notice-area')[0]);
+    });
+
     describe.each([
         ['reactive tasks', '/reactive', reactive],
         ['cron tasks', '/cron', cron],
