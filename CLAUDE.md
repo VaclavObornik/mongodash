@@ -36,6 +36,10 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
   - `runnerStopPromise` prevents rapid stop+start from leaving the runner
     wedged (runnerStarted=true but no live workers). ensureStarted chains
     on a pending stop before firing a new start.
+  - `runCronTask()` inside a cron handler needs another worker, so it can
+    block all of them. `src/nestedCronCalls.ts` finds such calls with
+    `AsyncLocalStorage`, but 2.x only reports them: whether the handler waits
+    for the call cannot be known for sure, and some of these calls work.
   - `ConcurrentRunner.start()` resets each source's nextRunAt +
     currentBackoff, and the poll-scoped `poll.setNextRunAt()` can only
     move the next poll earlier if the schedule changed since that poll
