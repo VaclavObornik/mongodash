@@ -883,6 +883,14 @@ export class ReactiveTaskPlanner {
             if (logicChanged) needsUpdate = true;
         }
 
+        // This leader does not plan the tasks it does not have. The next leader that has them sees a new config and scans their documents.
+        const plannedKeys = new Set(allTasks.map(({ task }) => toMetaKey(task)));
+        for (const [key, state] of Object.entries(storedTasks)) {
+            if (plannedKeys.has(key) || !state?.triggerConfig) continue;
+            update.$unset = { ...update.$unset, [`tasks.${key}.triggerConfig`]: '' };
+            needsUpdate = true;
+        }
+
         if (run.stopped) return;
         // Before the config is stored: after a crash in between, the next start still sees the change.
         if (tasksToReconcile.length > 0) {

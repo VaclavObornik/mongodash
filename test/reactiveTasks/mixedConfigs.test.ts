@@ -303,6 +303,23 @@ describe('Reactive tasks - instances with different filters at the same time', (
         await waitForCount(1, { yieldedSince: { $exists: false }, yieldedUntil: { $exists: false } });
     });
 
+    it('scans the documents of a task again after a leader that did not have the task', async () => {
+        const config = { ...WIDE, watchProjection: { n: 1 } };
+        const firstNew = await startInstance({ ...config, otherTasks: ['added'] });
+        await source.insertOne({ _id: 1, n: 1 });
+        await waitForCount(2, { status: 'completed' });
+        await firstNew.stop();
+        const old = await startInstance(config);
+        await source.insertOne({ _id: 2, n: 1 });
+        await waitForCount(3, { status: 'completed' });
+        await old.stop();
+
+        const secondNew = await startInstance({ ...config, otherTasks: ['added'] });
+        await waitForCount(1, { task: 'added', sourceDocId: 2, status: 'completed' });
+
+        expect(secondNew.finished).toEqual([2]);
+    });
+
     it.each<[string, Config, boolean]>([
         ['that a version without signatures has stored', { filter: { $expr: { $regexMatch: { input: '$s', regex: /^A/gi } } } }, true],
         ['with an undefined value', { filter: { s: 'abc' }, watchProjection: { s: 1, other: undefined } as any }, false],
