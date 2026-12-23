@@ -5,14 +5,7 @@ import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
 import { LeaderElector } from './LeaderElector';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
-import {
-    isClientClosedError,
-    MetaDocument,
-    REACTIVE_TASK_META_DOC_ID,
-    ReactiveTaskSchedulerOptions,
-    ReactiveTaskStatus,
-    RegistryDocument,
-} from './ReactiveTaskTypes';
+import { MetaDocument, REACTIVE_TASK_META_DOC_ID, ReactiveTaskSchedulerOptions, ReactiveTaskStatus, RegistryDocument } from './ReactiveTaskTypes';
 import { waitForInFlight } from './waitForInFlight';
 
 // ============================================================================
@@ -355,10 +348,7 @@ export class MetricsCollector {
 
     private async pushLastMetrics(): Promise<void> {
         await this.pushInFlight;
-        const localMetrics = await this.getLocalMetricsAsJson();
-        if (localMetrics) {
-            await this.publishMetricsToGlobalRegistry(localMetrics, null);
-        }
+        await this.publishMetricsToGlobalRegistry(await this.localPromRegistry!.getMetricsAsJSON(), null);
     }
 
     // ========================================================================
@@ -615,8 +605,8 @@ export class MetricsCollector {
                 maxTimeMS: Math.min(Math.ceil(MAX_WRITE_INTERVALS * this.limitIntervalMs), MAX_INT32),
             });
         } catch (e) {
-            const closedWhileStopping = !this.pushInterval && isClientClosedError(e);
-            if (!this.stopped && !closedWhileStopping) {
+            // During a stop a push is only best effort: the client may be closing already.
+            if (this.pushInterval) {
                 this.onError(e as Error);
             }
         }
