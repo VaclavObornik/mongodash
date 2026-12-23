@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onDeactivated } from 'vue'
 import { api } from '../api'
-import { refreshState, refreshAll, formatDateTime } from '../store'
+import { refreshState, refreshAll, formatDateTime, formatId } from '../store'
 import { statusGroups, statusOptions, toShownStatus, toShownStatuses, toStoredStatuses } from '../statuses'
 import { queryText, useList, withoutBlanks, type UrlFilters } from '../useList'
 import { useDetail } from '../useDetail'
@@ -232,8 +232,10 @@ function getStatusCount(status: string) {
               <small class="text-secondary" style="white-space: nowrap;">#{{ String(item._id).substring(0,8) }}...</small>
             </td>
             <td>
-              <router-link class="detail-link" :to="linkTo(String(item._id))" replace title="Open the details"><code>{{ item.sourceDocId }}</code></router-link>
-              <CopyButton :value="item.sourceDocId" />
+              <div class="id-cell">
+                <router-link class="detail-link clamped" :to="linkTo(String(item._id))" replace :title="formatId(item.sourceDocId)"><code>{{ formatId(item.sourceDocId) }}</code></router-link>
+                <CopyButton :value="item.sourceDocId" />
+              </div>
             </td>
             <td>
               <TaskStatus :status="item.status" />
@@ -253,7 +255,7 @@ function getStatusCount(status: string) {
                 <div v-if="item.lastError" class="error-text" :title="String(item.lastError)">
                   Error {{ item.lastFinalizedAt ? 'at ' + formatDateTime(item.lastFinalizedAt) : '' }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small>
                   <div v-if="item.lastFinalizedAt" class="text-secondary"><LiveTimeAgo :date="item.lastFinalizedAt" /></div>
-                  <div class="error-message">{{ item.lastError }}</div>
+                  <div class="clamped">{{ item.lastError }}</div>
                 </div>
                 <div v-if="item.lastSuccess">
                   <span>Last success: {{ formatDateTime(item.lastSuccess.at) }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small></span>

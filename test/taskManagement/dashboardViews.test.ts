@@ -1017,6 +1017,17 @@ interface SentRequest {
         });
     });
 
+    it.each(['/reactive', '/cron'])('shortens a long id and a long error in the rows of %s, with the full text in the tooltip', async (url) => {
+        const [id, error] = ['id', 'error'].map((text) => `${text} `.repeat(500));
+        const row = { _id: id, task: 'ship', sourceDocId: id, status: 'failed', nextRunAt: '2100-01-01T00:00:00.000Z', isRegistered: true };
+        const items = [{ ...row, lastError: error, lastRun: { startedAt: row.nextRunAt, finishedAt: row.nextRunAt, error } }];
+        answer = ({ path }) => (path === '/info' ? emptyInfo : { items, total: 1, stats: { statuses: [], errorCount: 0 } });
+        await open(url);
+        const shortened = all('tbody .clamped');
+        expect(shortened.map(textOf)).toEqual([id.trim(), error.trim()]);
+        expect(shortened.map((element) => element.closest('[title]').title)).toEqual([id, error]);
+    });
+
     it('shows and hides the sidebar by a button, and remembers it in the browser tab', async () => {
         await open('/reactive');
         const isOpen = () => [all('.sidebar')[0].classList.contains('open'), all('.sidebar-toggle')[0].getAttribute('aria-expanded')];

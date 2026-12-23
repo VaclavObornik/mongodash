@@ -94,8 +94,10 @@ onUnmounted(() => {
           </tr>
           <tr v-for="item in items" :key="item._id" class="clickable" @click="openFromRow($event, item._id)">
             <td>
-              <router-link class="detail-link" :to="linkTo(item._id)" replace title="Open the details"><strong>{{ item._id }}</strong></router-link>
-              <span v-if="!item.isRegistered" title="Not registered on this instance"> ⚠️</span>
+              <div class="id-cell">
+                <router-link class="detail-link clamped" :to="linkTo(item._id)" replace :title="item._id"><strong>{{ item._id }}</strong></router-link>
+                <span v-if="!item.isRegistered" title="Not registered on this instance">⚠️</span>
+              </div>
             </td>
             <td>
               <span class="status-badge" :class="getStatusClass(item)">{{ item.status }}</span>
@@ -121,7 +123,7 @@ onUnmounted(() => {
                 <div v-else-if="item.lastRun.error" class="error-text" :title="item.lastRun.error">
                   Failed at {{ formatDateTime(item.lastRun.finishedAt) }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small>
                   <div class="text-secondary"><LiveTimeAgo :date="item.lastRun.finishedAt" /></div>
-                  <div class="error-message">{{ item.lastRun.error }}</div>
+                  <div class="clamped">{{ item.lastRun.error }}</div>
                 </div>
                 <div v-else>
                   Success: {{ formatDateTime(item.lastRun.finishedAt) }} <small class="text-secondary">{{ refreshState.timezoneSuffix.value }}</small>
