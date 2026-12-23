@@ -1,6 +1,8 @@
 import { range } from 'lodash';
 import { Collection, Document, MongoClient } from 'mongodb';
+import * as Mongodash from '../../src';
 import { CODE_REACTIVE_TASK_YIELDED, REACTIVE_TASK_META_DOC_ID, ReactiveTask } from '../../src/reactiveTasks';
+import { ReactiveTaskOps } from '../../src/reactiveTasks/ReactiveTaskOps';
 import { createTriggerSignature } from '../../src/reactiveTasks/triggerSignature';
 import { translateTaskFilter } from '../../src/reactiveTasks/validateTaskFilter';
 import { getEndOfYieldedTimes, toYieldedTime } from '../../src/reactiveTasks/yieldedTime';
@@ -78,9 +80,10 @@ describe('Reactive tasks - instances with different filters at the same time', (
         return { mongodash, errors, started, finished, yielded, stop };
     }
     const normalize = ({ filter }: Config) => translateTaskFilter(filter as Document, 'task').established!.filter;
-    const signatureOf = (config: Config) => createTriggerSignature({ filter: normalize(config) });
+    const configOf = (config: Config) => ({ filter: normalize(config), watchProjection: (config.watchProjection ?? {}) as Document });
+    const signatureOf = (config: Config) => createTriggerSignature(configOf(config));
     const setStoredConfig = (config: Config) =>
-        globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { 'tasks.task.triggerConfig': { filter: normalize(config), watchProjection: {} } } });
+        globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { 'tasks.task.triggerConfig': configOf(config) } });
     async function skipChangesSoFar() {
         await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $unset: { streamState: '' } });
         const { operationTime } = await client.db().command({ hello: 1 });
@@ -248,20 +251,60 @@ describe('Reactive tasks - instances with different filters at the same time', (
         expect(thirdNew.started).toEqual([]);
     });
 
-    it('gives a finished task back when the leader changed during the run', async () => {
-        const planner = await startInstance(WIDE, 0);
-        await source.insertOne({ _id: 1, n: 1 });
-        await waitForCount(1, { status: 'pending' });
-        await setStoredConfig(NARROW);
-        const { lastObservedValues } = (await tasks.findOne({}))!;
+    describe('when a leader with another config starts during the run', () => {
+        const OLD: Config = { filter: { active: true }, watchProjection: { n: 1 } };
+        const NEW: Config = { filter: { n: { $gte: 0 } }, watchProjection: { n: 1 } };
 
-        const worker = await startInstance({ ...NARROW, onRun: () => setStoredConfig(WIDE) });
-        await waitForCount(1, { status: 'pending', yieldedSince: { $exists: true } });
+        /** What a new leader does: it stores its config and scans the documents. */
+        async function scanAsLeader(config: Config, { mongodash }: { mongodash: typeof Mongodash }) {
+            await setStoredConfig(config);
+            await new ReactiveTaskOps(mongodash._scheduler.getRegistry(), () => {}).executePlanningPipeline('items', [1]);
+        }
 
-        expect(worker.started).toEqual([1]);
-        expect(worker.finished).toEqual([]);
-        expect(await tasks.findOne({})).toMatchObject({ lastObservedValues, attempts: 0, triggerSignature: signatureOf(WIDE) });
-        expect(planner.errors).toEqual([]);
+        it.each<[string, Config]>([
+            ['its own config', OLD],
+            ['the config of the new leader', NEW],
+        ])('does not finish a task planned with %s as skipped', async (_, plannedWith) => {
+            const planners = { old: await startInstance(OLD, 0), new: await startInstance(NEW, 0) };
+            await source.insertOne({ _id: 1, n: 1, active: true });
+            await waitForCount(1, { status: 'pending' });
+            await scanAsLeader(plannedWith, plannedWith === OLD ? planners.old : planners.new);
+            await setStoredConfig(OLD);
+
+            const onRun = async () => {
+                await source.updateOne({ _id: 1 }, { $set: { active: false } });
+                await scanAsLeader(NEW, planners.new);
+            };
+            const worker = await startInstance({ ...OLD, onRun });
+            await waitForCount(1, { status: 'pending', yieldedSince: { $exists: true } });
+
+            expect(worker.started).toEqual([1]);
+            expect(await tasks.findOne({})).toMatchObject({ lastObservedValues: { n: 1 }, attempts: 0, triggerSignature: signatureOf(NEW) });
+            const newWorker = await startInstance(NEW);
+            await waitForCount(1, { status: 'completed' });
+            expect(newWorker.finished).toEqual([1]);
+        });
+
+        it.each<[string, Document | null]>([
+            ['of a deleted document', null],
+            ['that the new leader does not select either', { _id: 1, n: -1 }],
+        ])('finishes a task %s', async (_, newDocument) => {
+            await startInstance(OLD, 0);
+            const newPlanner = await startInstance(NEW, 0);
+            const onRun = async (docId: number) => {
+                if (docId !== 1) return;
+                if (newDocument) await source.replaceOne({ _id: 1 }, newDocument);
+                await scanAsLeader(NEW, newPlanner);
+                if (!newDocument) await source.deleteOne({ _id: 1 });
+            };
+            const worker = await startInstance({ ...OLD, onRun });
+            await source.insertOne({ _id: 1, n: 1, active: true });
+            await waitForCount(1, { sourceDocId: 1, status: 'completed' });
+            await source.insertOne({ _id: 2, n: 2, active: true });
+            await waitForCount(1, { sourceDocId: 2, status: 'completed' });
+
+            expect(worker.started).toEqual([1, 2]);
+        });
     });
 
     it.each<[string, Document]>([
