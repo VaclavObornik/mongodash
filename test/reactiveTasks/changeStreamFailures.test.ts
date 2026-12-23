@@ -311,6 +311,24 @@ describe('Reactive Tasks - failures of the change stream', () => {
             await expectUndisturbed(2);
             expect(errors.map(({ message }) => message)).toContain('late failure');
         });
+
+        it('keeps the new run when the last flush of the old one fails', async () => {
+            await startAndHandleOne();
+            const gate = createGate();
+            const previous = planner();
+            sandbox.stub(previous.ops, 'executePlanningPipeline').callsFake(() => gate.pass());
+            await source.insertOne({ _id: 'unplanned' });
+            await gate.reached;
+            await instance.mongodash.stopReactiveTasks();
+            await instance.mongodash.startReactiveTasks();
+
+            gate.fail(new Error('late failure'));
+            await previous.runningFlush;
+
+            await waitUntil(() => handled.has('unplanned'), { message: 'the unplanned change was handled' });
+            await expectUndisturbed(2);
+            expect(errors).toEqual([]);
+        });
     });
 
     describe('when the oplog no longer contains the saved position', () => {
