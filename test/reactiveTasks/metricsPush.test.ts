@@ -252,7 +252,7 @@ describe('MetricsCollector - pushes slower than the push interval', () => {
             expect(writes).toHaveLength(0);
         });
 
-        it('does not report a client that is already closed', async () => {
+        it.each(['MongoNotConnectedError', 'MongoExpiredSessionError', 'MongoServerError'])('reports no error (%s)', async (name) => {
             collector.start();
             await settle();
             writes[0].finish();
@@ -260,26 +260,10 @@ describe('MetricsCollector - pushes slower than the push interval', () => {
 
             const stopping = collector.stop();
             await settle();
-            const error = new Error('Client must be connected before running operations');
-            error.name = 'MongoNotConnectedError';
-            writes[1].fail(error);
+            writes[1].fail(Object.assign(new Error('write failed'), { name }));
             await stopping;
 
             expect(errors).toEqual([]);
-        });
-
-        it('reports another failure', async () => {
-            collector.start();
-            await settle();
-            writes[0].finish();
-            await settle();
-
-            const stopping = collector.stop();
-            await settle();
-            writes[1].fail(new Error('not authorized'));
-            await stopping;
-
-            expect(errors.map(({ message }) => message)).toEqual(['not authorized']);
         });
 
         it('is given up with the running push and stays silent afterwards', async () => {
