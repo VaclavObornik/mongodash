@@ -16,6 +16,7 @@ import {
     ReactiveTaskCaller,
     ReactiveTaskContext,
     ReactiveTaskFilter,
+    ReactiveTaskInternal,
     ReactiveTaskRecord,
     TaskConditionFailedError,
 } from './ReactiveTaskTypes';
@@ -75,8 +76,8 @@ export class ReactiveTaskWorker {
         }
     }
 
-    private async runTask(taskRecord: ReactiveTaskRecord<Document>): Promise<void> {
-        const running = this.processTask(taskRecord);
+    private async runTask(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<void> {
+        const running = this.processTask(taskRecord, taskDef);
         this.runningTasks.add(running);
         try {
             await running;
@@ -124,19 +125,25 @@ export class ReactiveTaskWorker {
         }
         if (taskRecord) {
             this.callbacks.onTaskFound(collectionName);
-            await this.runTask(taskRecord);
+            // Not from the registry: a late check of the filter can remove the task there at any time.
+            await this.runTask(
+                taskRecord,
+                tasks.find(({ task }) => task === taskRecord.task)!,
+            );
         }
     }
 
-    private async isCompletedByThisRun(taskRecord: ReactiveTaskRecord<Document>, session: import('mongodb').ClientSession): Promise<boolean> {
-        const { tasksCollection } = this.registry.getTask(taskRecord.task)!;
+    private async isCompletedByThisRun(
+        taskRecord: ReactiveTaskRecord<Document>,
+        { tasksCollection }: ReactiveTaskInternal<Document>,
+        session: import('mongodb').ClientSession,
+    ): Promise<boolean> {
         const { _id, startedAt } = taskRecord;
         const status: Filter<ReactiveTaskRecord<Document>>['status'] = { $nin: ['processing', 'processing_dirty'] };
         return (await tasksCollection.findOne({ _id, startedAt, status }, { session })) !== null;
     }
 
-    private async processTask(taskRecord: ReactiveTaskRecord<Document>): Promise<void> {
-        const taskDef = this.registry.getTask(taskRecord.task)!;
+    private async processTask(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<void> {
         const tasksCollection = taskDef.tasksCollection;
 
         let deferredTo: Date | undefined;
@@ -239,7 +246,7 @@ export class ReactiveTaskWorker {
                 const session = options?.session;
                 // The driver repeats a transaction after a temporary error. The first completion is
                 // rolled back then, and another worker may have taken the task meanwhile.
-                if (isManuallyFinalized && (!session || (await this.isCompletedByThisRun(taskRecord, session)))) {
+                if (isManuallyFinalized && (!session || (await this.isCompletedByThisRun(taskRecord, taskDef, session)))) {
                     return; // Idempotent
                 }
 
