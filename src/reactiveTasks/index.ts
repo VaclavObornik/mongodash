@@ -425,15 +425,15 @@ export class ReactiveTaskScheduler {
         debug(`[Scheduler ${this.instanceId}] Started with ${this.options.reactiveTaskConcurrency} workers.`);
     }
 
-    /**
-     * A wrong filter stops the change stream of all tasks, so a check that the database could not run is repeated until it has run.
-     * The stream needs no restart here: it has failed because of that filter, and the next leader election opens it again.
-     */
+    /** A wrong filter stops the change stream of all tasks, so a check that the database could not run is repeated until it has run. */
     private scheduleSkippedChecks(run: SchedulerRun): void {
         if (run.stopped || !this.registry.hasSkippedChecks) return;
 
         run.checkTimer = setTimeout(async () => {
-            await this.registry.finishExpressionChecks();
+            const hasChanged = await this.registry.finishExpressionChecks();
+            if (hasChanged && !run.stopped) {
+                await this.leaderElector?.restart();
+            }
             this.scheduleSkippedChecks(run);
         }, this.internalOptions.lockHeartbeatMs);
         run.checkTimer.unref?.();

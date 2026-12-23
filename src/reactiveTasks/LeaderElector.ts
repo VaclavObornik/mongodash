@@ -39,6 +39,7 @@ export class LeaderElector {
     // The election round currently in flight (if any). stop() awaits it so a
     // leadership acquired concurrently with shutdown is observed and released.
     private currentLoopPromise: Promise<void> | null = null;
+    private losing: Promise<void> | null = null;
 
     constructor(
         private globalsCollection: GlobalsCollection,
@@ -58,7 +59,8 @@ export class LeaderElector {
     public async start(): Promise<void> {
         if (this.isRunning) return;
         this.isRunning = true;
-        await this.runLeaderElectionLoop();
+        this.currentLoopPromise = this.runElectionRound();
+        await this.currentLoopPromise;
     }
 
     public async stop(): Promise<void> {
@@ -98,31 +100,38 @@ export class LeaderElector {
         if (!this._isLeader) return;
         this._isLeader = false;
         // Fire-and-forget: we are sync and the caller does not await.
-        this.callbacks.onLoseLeader().catch((err) => this.onError(err as Error));
+        this.losing = this.callbacks.onLoseLeader().catch((err) => this.onError(err as Error));
     }
 
-    private async runLeaderElectionLoop(): Promise<void> {
-        const loop = async () => {
-            try {
-                await this.tryAcquireLock();
+    /** Gives up the leadership and runs for it again at once, not at the next heartbeat. */
+    public async restart(): Promise<void> {
+        this.forceLoseLeader();
+        // The planner must not start again while it is still starting or stopping.
+        await Promise.all([this.currentLoopPromise, this.losing]);
+        if (!this.isRunning || this.currentLoopPromise) return;
 
-                if (this._isLeader) {
-                    await this.callbacks.onHeartbeat();
-                }
-            } catch (error) {
-                this.onError(error as Error);
-            } finally {
-                this.currentLoopPromise = null;
-                if (this.isRunning) {
-                    this.leaderTimer = setTimeout(() => {
-                        this.currentLoopPromise = loop();
-                    }, this.options.lockHeartbeatMs);
-                }
+        clearTimeout(this.leaderTimer ?? undefined);
+        this.currentLoopPromise = this.runElectionRound();
+    }
+
+    /** Every round plans the next one. */
+    private async runElectionRound(): Promise<void> {
+        try {
+            await this.tryAcquireLock();
+
+            if (this._isLeader) {
+                await this.callbacks.onHeartbeat();
             }
-        };
-
-        this.currentLoopPromise = loop();
-        await this.currentLoopPromise;
+        } catch (error) {
+            this.onError(error as Error);
+        } finally {
+            this.currentLoopPromise = null;
+            if (this.isRunning) {
+                this.leaderTimer = setTimeout(() => {
+                    this.currentLoopPromise = this.runElectionRound();
+                }, this.options.lockHeartbeatMs);
+            }
+        }
     }
 
     private async tryAcquireLock(): Promise<void> {

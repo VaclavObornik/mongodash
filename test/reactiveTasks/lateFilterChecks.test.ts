@@ -96,20 +96,27 @@ describe('reactiveTasks - filter checks that the database cannot run at first', 
         expect(registry().getEntry('brokenSource').tasks.size).toBe(0);
     });
 
-    it('takes a wrong filter out when the change stream has not failed because of it yet', async () => {
-        await register('broken', { $eqq: ['$a', 1] });
+    it.each<[string, Document, string[]]>([
+        ['was taken out', { $eqq: ['$a', 1] }, ['healthy-doc']],
+        ['got another filter', { $nor: [{ a: 1 }] }, ['healthy-doc', 'late-doc']],
+    ])('runs the tasks at once after a task %s, without waiting for the next leader election', async (_name, filter, expected) => {
+        await register('late', filter);
         await register('healthy', { a: 1 });
-        const checks = sandbox.spy(registry(), 'finishExpressionChecks');
+        const { internalOptions } = instance.mongodash._scheduler as any;
+        internalOptions.lockHeartbeatMs = 60_000;
         onInfo = (code) => {
-            if (code === CODE_REACTIVE_TASK_PLANNER_STARTED) answerCheck = async () => {};
+            // The election has its interval by now, so this one is only for the checks.
+            if (code === CODE_REACTIVE_TASK_PLANNER_STARTED) internalOptions.lockHeartbeatMs = 100;
         };
         await instance.mongodash.startReactiveTasks();
-        await waitUntil(() => !registry().hasSkippedChecks, { timeoutMs: 15000, message: 'all the checks have run' });
+        await waitUntil(() => infoCodes.includes(CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR), { timeoutMs: 15000, message: 'the filter stopped the stream' });
         await instance.mongodash.getCollection<any>('healthySource').insertOne({ _id: 'doc', a: 1 });
-        await waitUntil(() => processed.length === 1, { timeoutMs: 15000, message: 'the healthy task ran' });
+        await instance.mongodash.getCollection<any>('lateSource').insertOne({ _id: 'doc', a: 2 });
 
-        expect(checks.callCount).toBeGreaterThan(1);
-        expect(registry().getTask('broken')).toBeUndefined();
+        answerCheck = async () => {};
+        await waitUntil(() => processed.length === expected.length, { timeoutMs: 15000, message: 'the tasks ran' });
+
+        expect(processed.sort()).toEqual(expected);
     });
 
     it('lets a new start wait for the check that a stopped start has left behind', async () => {

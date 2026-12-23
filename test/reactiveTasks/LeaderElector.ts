@@ -349,7 +349,88 @@ describe('LeaderElector', () => {
         expect(onError.firstCall.args[0].message).toBe('Release lock failed');
     });
 
-    it('should call onError from runLeaderElectionLoop catch block', async () => {
+    describe('restart', () => {
+        const createPending = () => {
+            let finish = () => {};
+            const pending = new Promise<void>((resolve) => (finish = resolve));
+            return { pending, finish };
+        };
+
+        it('should lose and win the leadership at once', async () => {
+            const callbacks = { onBecomeLeader: sandbox.stub().resolves(), onLoseLeader: sandbox.stub().resolves() };
+            const elector = createElector('inst1', callbacks, { lockHeartbeatMs: 60_000 });
+            await elector.start();
+
+            await elector.restart();
+            await waitUntil(() => callbacks.onBecomeLeader.callCount === 2);
+
+            sinon.assert.calledOnce(callbacks.onLoseLeader);
+            expect(elector.isLeader).toBe(true);
+            await elector.stop();
+        });
+
+        it('should run for the leadership at once when it was lost before', async () => {
+            const onBecomeLeader = sandbox.stub().resolves();
+            const elector = createElector('inst1', { onBecomeLeader }, { lockHeartbeatMs: 60_000 });
+            await elector.start();
+            elector.forceLoseLeader();
+
+            await elector.restart();
+            await waitUntil(() => onBecomeLeader.callCount === 2);
+            await elector.stop();
+        });
+
+        it('should wait until the work of the lost leadership has ended', async () => {
+            const { pending, finish } = createPending();
+            const onBecomeLeader = sandbox.stub().resolves();
+            const elector = createElector('inst1', { onBecomeLeader, onLoseLeader: () => pending }, { lockHeartbeatMs: 60_000 });
+            await elector.start();
+            const rounds = sandbox.spy(elector as any, 'runElectionRound');
+
+            const restarted = elector.restart();
+            await new Promise((resolve) => setImmediate(resolve));
+            expect(rounds.callCount).toBe(0);
+            finish();
+            await restarted;
+
+            expect(rounds.callCount).toBe(1);
+            await elector.stop();
+        });
+
+        it('should not start a round after a stop', async () => {
+            const { pending, finish } = createPending();
+            const elector = createElector('inst1', { onLoseLeader: () => pending });
+            await elector.start();
+            const restarted = elector.restart();
+            await elector.stop();
+            const rounds = sandbox.spy(elector as any, 'runElectionRound');
+            finish();
+            await restarted;
+
+            expect(rounds.callCount).toBe(0);
+        });
+
+        it('should leave it to the round of a heartbeat that is running already', async () => {
+            const losing = createPending();
+            const becoming = createPending();
+            const onBecomeLeader = sandbox.stub().resolves();
+            const elector = createElector('inst1', { onBecomeLeader, onLoseLeader: () => losing.pending }, { lockHeartbeatMs: 50 });
+            await elector.start();
+            onBecomeLeader.returns(becoming.pending);
+
+            const restarted = elector.restart();
+            await waitUntil(() => onBecomeLeader.callCount === 2);
+            const rounds = sandbox.spy(elector as any, 'runElectionRound');
+            losing.finish();
+            await restarted;
+
+            expect(rounds.callCount).toBe(0);
+            becoming.finish();
+            await elector.stop();
+        });
+    });
+
+    it('should call onError when an election round fails', async () => {
         const callbacks = {
             onBecomeLeader: sandbox.stub().resolves(),
             onLoseLeader: sandbox.stub().resolves(),
