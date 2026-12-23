@@ -300,6 +300,28 @@ describe('ReactiveTaskRepository', () => {
             expect(executionStats.totalKeysExamined).toBeLessThanOrEqual(2);
         });
 
+        it.each([
+            ['behind', -1],
+            ['ahead', 1],
+        ])('lets an instance claim the task at once when its clock is one hour %s', async (_, direction) => {
+            await repository.yieldTask(await claimPlanned());
+            const HOUR = 60 * 60 * 1000;
+            sandbox.useFakeTimers({ now: Date.now() + direction * HOUR, toFake: ['Date'] });
+
+            expect(await claim()).toMatchObject({ sourceDocId: 'doc' });
+        });
+
+        it('keeps its place when a stopped worker gives a claimed task back', async () => {
+            const yieldedSince = new Date(2000);
+            const record = await claimPlanned({ yieldedSince });
+
+            await repository.returnTask(record);
+
+            const { startedAt, nextRunAt, ...others } = await readRecord();
+            expect(others).toEqual({ ...PLANNED, _id: record._id, yieldedSince, nextRunAt: undefined });
+            expect(nextRunAt).toEqual(toYieldedTime(startedAt!));
+        });
+
         it('is forgotten when the run defers the task', async () => {
             const record = await claimPlanned({ yieldedSince: new Date(2000) });
 

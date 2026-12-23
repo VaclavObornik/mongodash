@@ -199,7 +199,10 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    when the last task ends (the last metrics push follows). A poll can answer
    after the stop: then the worker gives the claimed task back
    (`refuseNewTasks`), and a late `ConcurrentRunner` worker belongs to its own
-   run, so it cannot join the next one.
+   run, so it cannot join the next one. The questions about the config of the
+   leader (invariant 18) belong to the poll, so `runTask` checks for the stop
+   once more; a skip that is taken back belongs to the outcome.
+
 16. **A task finished without a run is not done.** When `getDocument` finds no
    matching document, the completion stores `lastObservedValues: null`, so the
    next planning that selects the document sees a change (an event, a scan, or
@@ -210,7 +213,9 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    check of the stored config and the signature on the records. It must be
    equal before and after a BSON round trip, on every driver: otherwise every
    leader start scans the source collections. The stored `triggerConfig` keeps
-   its layout, because older versions read it too.
+   its layout, because older versions read it too. Both are made from the
+   filter that the pipelines use (`task.filter`, never the one the user wrote),
+   and a late filter check that changes it must renew the signature.
    It ignores the order of keys, so the comparisons of watched values ignore the
    order of the fields too (`createSameValuesExpression`, `orderFields`).
 

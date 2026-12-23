@@ -55,7 +55,7 @@ During a rolling deploy, instances with the old and with the new `filter` or `wa
 *   When the leader changes back to the old version, for example after a crash of the first new instance, tasks that only the new `filter` selects are finished without a run. They are planned again as soon as an instance with the new configuration is the leader. This needs `reconcileOnTriggerChange: true` (the default).
 
 > [!IMPORTANT]
-> This works only when **every** instance has mongodash 2.11.NEXT or newer. An older instance still finishes such a task without a run. So first deploy the new version of mongodash, and change a `filter` or a `watchProjection` in a later deploy.
+> This works only when **every** instance has mongodash 2.12.0 or newer. An older instance still finishes such a task without a run. So first deploy the new version of mongodash, and change a `filter` or a `watchProjection` in a later deploy.
 
 A task can wait as long as instances with the configuration of the leader work on such tasks. If none of them starts one for an hour, the waiting tasks run where they are, and `onError` reports it once per task and instance. The document does not match there, so `getDocument()` ends the run, and **usually the task is finished without any work**. It is planned again with the next change of the document or the next scan. This happens when the leader has no workers of its own (`reactiveTaskConcurrency: 0`) and all other instances have another configuration. It also happens when all workers with the right configuration are busy with other tasks, or pause the task with `throttleAll()`, for more than an hour.
 

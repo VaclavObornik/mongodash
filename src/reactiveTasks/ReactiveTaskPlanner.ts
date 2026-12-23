@@ -34,7 +34,7 @@ import {
     ReactiveTaskInternal,
 } from './ReactiveTaskTypes';
 import { getCause, RepeatedFailures } from './RepeatedFailures';
-import { createTriggerSignature, toStorable, TriggerConfig } from './triggerSignature';
+import { CONFIG_READ_OPTIONS, createTriggerSignature, toStorable, TriggerConfig } from './triggerSignature';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 const debug = _debug('mongodash:reactiveTasks:planner');
@@ -844,7 +844,7 @@ export class ReactiveTaskPlanner {
 
     /** Every task is moved in its own update: paths of names like `a.b` and `a.b.c` would conflict in one. */
     private async loadMetaDocumentWithEscapedKeys(run: PlannerRun): Promise<MetaDocument | null> {
-        const load = async () => (await this.globalsCollection.findOne({ _id: this.metaDocId })) as MetaDocument | null;
+        const load = async () => (await this.globalsCollection.findOne({ _id: this.metaDocId }, CONFIG_READ_OPTIONS)) as MetaDocument | null;
         const metaDoc = await load();
         const migrations = this.registry.getAllTasks().flatMap(({ task }) => buildUnescapedStateMigration(metaDoc, task) ?? []);
         for (const migration of migrations) {

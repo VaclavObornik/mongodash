@@ -7,8 +7,15 @@ export interface TriggerConfig {
     watchProjection?: Document;
 }
 
-/** Only these flags reach the server. BSON has the flag `g` as `s`. */
-const toStoredFlags = (flags: string) => ['g', 'i', 'm'].filter((flag) => flags.includes(flag)).join('');
+/** Without these options, the settings of the client could change a config that is read back. */
+export const CONFIG_READ_OPTIONS = { bsonRegExp: true, promoteBuffers: false, promoteValues: true, promoteLongs: true };
+
+/** BSON stores only these flags of a RegExp, and `g` as `s`. */
+const toBsonOptions = (flags: string) =>
+    ['g', 'i', 'm']
+        .filter((flag) => flags.includes(flag))
+        .join('')
+        .replace('g', 's');
 
 /** The text of a value must be the same before it is stored and after it is read back, with every driver version. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -21,7 +28,7 @@ function toText(value: any): string {
 
     if (Array.isArray(value)) return `[${Array.from(value, toText).join()}]`;
     if (types.isDate(value)) return `date(${value.getTime() || 0})`;
-    if (types.isRegExp(value)) return toRegExpText(value.source, value.flags);
+    if (types.isRegExp(value)) return toRegExpText(value.source, toBsonOptions(value.flags));
     if (types.isUint8Array(value)) return toBinaryText(value, 0);
 
     const type = String(value._bsontype ?? '').toLowerCase();
@@ -37,7 +44,7 @@ function toText(value: any): string {
         case 'bsonsymbol':
             return JSON.stringify(String(value));
         case 'bsonregexp':
-            return toRegExpText(value.pattern, value.options.replace('s', 'g'));
+            return toRegExpText(value.pattern, value.options);
         case 'code':
             return `code(${JSON.stringify(String(value.code))},${toText(value.scope ?? {})})`;
         case 'uuid':
@@ -50,7 +57,7 @@ function toText(value: any): string {
     }
 }
 
-const toRegExpText = (source: string, flags: string) => `regexp(${JSON.stringify(source.replace(/\\\//g, '/'))},${toStoredFlags(flags)})`;
+const toRegExpText = (source: string, options: string) => `regexp(${JSON.stringify(source.replace(/\\\//g, '/'))},${[...options].sort().join('')})`;
 
 const toBinaryText = (bytes: Uint8Array, subType: number) => `binary(${subType},${Buffer.from(bytes).toString('base64')})`;
 
