@@ -347,6 +347,35 @@ interface SentRequest {
             expect(answers).toHaveLength(2);
         });
 
+        it('keeps a page change that an answer for the page before would undo', async () => {
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
+            await open(`${url}?page=2`);
+            const answers: Array<(total: number) => void> = [];
+            answer = ({ query }) => new Promise((resolve) => answers.push((total) => resolve(page(total, query))));
+            const refreshed = view().list.load('refresh');
+            answers[0](40);
+            view().goToPage(2);
+            await refreshed;
+            await waitUntil(() => answers.length === 2, { pollIntervalMs: 5 });
+            await act(() => answers[1](41));
+            expect(currentUrl()).toBe(`${url}?page=3`);
+            expect(view().paginationInfo.value).toBe('Showing 41-41 of 41');
+        });
+
+        it('goes one page back from a linked page before the first answer', async () => {
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(0, query));
+            await open(url);
+            const answers: Array<() => void> = [];
+            answer = ({ query }) => new Promise((resolve) => answers.push(() => resolve(page(60, query))));
+            await dashboard.router.push(`${url}?page=3`);
+            await waitUntil(() => answers.length === 1, { pollIntervalMs: 5 });
+            view().goToPage(1);
+            await waitUntil(() => answers.length === 2, { pollIntervalMs: 5 });
+            await act(() => answers.forEach((send) => send()));
+            expect(currentUrl()).toBe(`${url}?page=2`);
+            expect(view().paginationInfo.value).toBe('Showing 21-40 of 60');
+        });
+
         it('goes to the last page when the current one is gone', async () => {
             let total = 41;
             answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(total, query));
