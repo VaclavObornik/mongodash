@@ -1,6 +1,6 @@
 import * as _debug from 'debug';
 import { Collection, Document } from 'mongodb';
-import { getCollection } from '../getCollection';
+import { getPrimaryCollection } from '../getCollection';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { prefixFilterKeys } from '../prefixFilterKeys';
@@ -174,7 +174,7 @@ export class ReactiveTaskRegistry {
             sourceCollectionName,
             this.getAllEntries().map((entry) => entry.sourceCollection.collectionName),
         );
-        const sourceCollection = getCollection<Document>(sourceCollectionName);
+        const sourceCollection = getPrimaryCollection<Document>(sourceCollectionName);
         const requestedDb = typeof taskDef.collection === 'string' ? undefined : taskDef.collection.dbName;
         if (requestedDb && sourceCollection.dbName && requestedDb !== sourceCollection.dbName) {
             onMistake(
@@ -184,7 +184,7 @@ export class ReactiveTaskRegistry {
         }
 
         if (!this.map.has(sourceCollectionName)) {
-            const tasksCollection = getCollection<ReactiveTaskRecord<Document>>(tasksCollectionName);
+            const tasksCollection = getPrimaryCollection<ReactiveTaskRecord<Document>>(tasksCollectionName);
             const repository = new ReactiveTaskRepository(tasksCollection, this.onInfo, this.onError);
             const entry: TaskMapEntry = {
                 sourceCollection,
