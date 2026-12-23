@@ -23,7 +23,7 @@ interface LockUnderTest {
     prepare?(): Promise<void>;
     /** Tries to take the lock and keeps it until the end of the test. */
     take(): Promise<boolean>;
-    /** Fields that 2.10.5 writes with the expiration. */
+    /** Fields that a version without the server time writes with the expiration. */
     oldVersionFields: object;
 }
 
@@ -77,6 +77,10 @@ describe('locks and the clocks of the instances', () => {
             field: 'expiresAt',
             ttlMs: 15 * 1000,
             ttlIndexed: true,
+            prepare: async () => {
+                await instance.mongodash.withLock('another key', async () => undefined);
+                await getCollection('locks').dropIndex('expiresAtIndex'); // it would delete an expired lock at a random moment
+            },
             take: () => hold((holder) => instance.mongodash.withLock('key', holder, { maxWaitForLock: 0 }), /already acquired/),
             oldVersionFields: { lockId: new ObjectId() },
         },
@@ -200,7 +204,7 @@ describe('locks and the clocks of the instances', () => {
             expect(await lock.take()).toBe(true);
         });
 
-        it('stores the plain field by the clock of the instance, as 2.10.5 expects', async () => {
+        it('stores the plain field by the clock of the instance, as older versions expect', async () => {
             shiftClientClock(sandbox, SKEW_MS);
             const takenAt = Date.now();
             expect(await lock.take()).toBe(true);
@@ -210,7 +214,7 @@ describe('locks and the clocks of the instances', () => {
             expect(expiration).toBeLessThanOrEqual(Date.now() + lock.ttlMs);
         });
 
-        describe('held by an instance of 2.10.5', () => {
+        describe('held by an instance of an older version', () => {
             it('stays with it when the clock of the server is ahead of both instances', async () => {
                 shiftClientClock(sandbox, -SKEW_MS);
                 await takeByOldVersion(new Date(Date.now() + lock.ttlMs));

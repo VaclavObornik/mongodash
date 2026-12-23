@@ -94,7 +94,7 @@ describe('LeaderElector - runs of the same instance', () => {
         expect(elector.isLeader).toBe(true);
     });
 
-    it('a restarted instance takes over the lock written by its 2.10.5 version at once', async () => {
+    it('a restarted instance takes over the lock written by its older version at once', async () => {
         await writeLock({ expiresAt: new Date(Date.now() + 30000), instanceId: INSTANCE_ID });
 
         const elector = createElector();
@@ -113,7 +113,7 @@ describe('LeaderElector - runs of the same instance', () => {
         expect([older.isLeader, newer.isLeader]).toEqual([false, true]);
     });
 
-    it('does not release a lock that its 2.10.5 version took meanwhile', async () => {
+    it('does not release a lock that its older version took meanwhile', async () => {
         const elector = createElector();
         await elector.start();
         const lock = { expiresAt: new Date(Date.now() + 30000), instanceId: INSTANCE_ID };

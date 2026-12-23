@@ -87,7 +87,7 @@ describe('withLock - a holder that lost its lock', () => {
 
     it.each([
         ['this version', () => hold(LONG_MS)],
-        ['2.10.5', takeOverByOldVersion],
+        ['an older version', takeOverByOldVersion],
     ])('does not shorten the lock of a new holder with %s', async (_version, takeOver) => {
         const renewals = holdRenewals();
         const releaseFirst = await hold(SHORT_MS);
