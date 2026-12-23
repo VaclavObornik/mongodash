@@ -35,7 +35,7 @@ The key is always converted to a string internally, so `100` and `"100"` are con
 
 The lock is acquired for an amount of time (see expireIn option). If the callback lasts too long, the lock is prolonged automatically.
 
-The callback starts only when MongoDB confirmed the lock in less than 80 % of `expireIn` (12 seconds by default). After a slower answer, the lock would expire before its first renewal arrives, so `withLock` asks again. If MongoDB is that slow four times in a row, the lock counts as occupied.
+The callback starts only when MongoDB confirmed the lock in less than 80 % of `expireIn` (12 seconds by default). After a slower answer, the lock would expire before its first renewal arrives, so `withLock` asks again, up to three times and not longer than `maxWaitForLock`. If MongoDB stays that slow, the promise is rejected with [`LockAlreadyAcquiredError`](./error-handling.md), although nobody else holds the lock.
 
 The result of `withLock` is always the result of the callback: its value, or the error it threw. If the lock cannot be released afterwards, the problem goes to [`onError`](./error-handling.md#onerror), and the lock ends on its own when it expires. Until then, nobody else can get it.
 
@@ -54,7 +54,7 @@ A holder must also reach MongoDB to renew its lock. If the database does not res
 
 There is one more exception. MongoDB deletes expired locks of `withLock` on its own, and it looks only at its own clock. If that clock jumps ahead by more than four fifths of `expireIn` (12 seconds by default), MongoDB can delete a lock that is still held. This can happen when a member of the replica set with a wrong clock becomes the primary, so keep the clocks of the members synchronised.
 
-Versions before 2.10.NEXT compare only the clocks of the application servers. If you upgrade one instance after another, those clocks matter until all instances are upgraded.
+Versions before 2.11.2 compare only the clocks of the application servers. If you upgrade one instance after another, those clocks matter until all instances are upgraded.
 
 ## Options
 

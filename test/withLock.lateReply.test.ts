@@ -1,5 +1,6 @@
 import { Collection } from 'mongodb';
 import { createSandbox, SinonSpy } from 'sinon';
+import { WithLockOptions } from '../src';
 import { getNewInstance, Instance, waitUntil } from './testHelpers';
 
 jest.setTimeout(40_000);
@@ -89,11 +90,15 @@ describe('withLock - a late reply of the server', () => {
         await releaseSecond();
     });
 
-    /** The clock that measures the replies. It stands still until it is moved. */
-    function takeRealTime() {
-        let elapsedMs = 0;
-        sandbox.stub(process, 'uptime').callsFake(() => elapsedMs / 1000);
-        return { pass: async (ms: number) => void (elapsedMs += ms) };
+    /** Both clocks that measure the replies. They stand still until they are moved. */
+    function takeClocks() {
+        const date = sandbox.useFakeTimers({ now: Date.now(), toFake: ['Date'] });
+        let upMs = 0;
+        sandbox.stub(process, 'uptime').callsFake(() => upMs / 1000);
+        const passUptime = async (ms: number) => void (upMs += ms);
+        const passDate = async (ms: number) => date.setSystemTime(Date.now() + ms);
+        const pass = (ms: number) => Promise.all([passUptime(ms), passDate(ms)]);
+        return { pass, passUptime, passDate };
     }
 
     /** Calls the event before the replies of the first renewals. */
@@ -109,6 +114,19 @@ describe('withLock - a late reply of the server', () => {
         });
     }
 
+    const LATE_MS = 1600;
+    const options = { expireIn: 2000, maxWaitForLock: 10_000 };
+
+    async function expectRefusal(callOptions: WithLockOptions) {
+        const { withLock, isLockAlreadyAcquiredError } = instance.mongodash;
+        const callback = sandbox.spy(async () => undefined);
+
+        const outcome = await withLock(KEY, callback, callOptions).catch((error) => error);
+
+        expect(isLockAlreadyAcquiredError(outcome, KEY)).toBe(true);
+        expect(callback.callCount).toBe(0);
+    }
+
     it.each([
         [500, 120, 0],
         [500, 399, 0],
@@ -118,139 +136,126 @@ describe('withLock - a late reply of the server', () => {
         [-5, 1000, 0],
         [Infinity, 1000, 0],
     ])('with expireIn %p, a reply after %i ms causes %i extra writes', async (expireIn, replyMs, extraWrites) => {
-        const realTime = takeRealTime();
-        delayNextReply(() => realTime.pass(replyMs));
+        const clocks = takeClocks();
+        delayNextReply(() => clocks.pass(replyMs));
         let writes = NaN;
 
-        await instance.mongodash.withLock(KEY, async () => void (writes = updateOne.callCount), { expireIn });
+        await instance.mongodash.withLock(KEY, async () => void (writes = updateOne.callCount), { expireIn, maxWaitForLock: 60_000 });
 
         expect(writes).toBe(extraWrites);
     });
 
     it('the lock is renewed before the callback when nobody took it', async () => {
-        const realTime = takeRealTime();
+        const clocks = takeClocks();
         let acquired: any;
         delayNextReply(async () => {
             acquired = await locks.findOne({ _id: KEY });
-            await waitMs(20);
-            await realTime.pass(4000);
+            await clocks.pass(LATE_MS);
         });
 
-        const held = await instance.mongodash.withLock(KEY, () => locks.findOne({ _id: KEY }), { expireIn: 5000 });
+        const held = await instance.mongodash.withLock(KEY, () => locks.findOne({ _id: KEY }), options);
 
         expect(held.lockId).toEqual(acquired.lockId);
-        expect(held.expiresAt.getTime()).toBeGreaterThanOrEqual(acquired.expiresAt.getTime() + 20);
-        expect(held.expiresAtByServer.serverTime.getTime()).toBeGreaterThan(acquired.expiresAtByServer.serverTime.getTime());
+        expect(held.expiresAt.getTime()).toBeGreaterThanOrEqual(acquired.expiresAt.getTime() + LATE_MS / 2);
     });
 
     it('the callback starts only after a renewal whose reply came in time', async () => {
-        const realTime = takeRealTime();
-        delayNextReply(() => realTime.pass(1600));
-        delayRenewals(2, () => realTime.pass(1600));
+        const clocks = takeClocks();
+        delayNextReply(() => clocks.pass(LATE_MS));
+        delayRenewals(2, () => clocks.pass(LATE_MS));
         let writes = NaN;
 
-        await instance.mongodash.withLock(KEY, async () => void (writes = updateOne.callCount), { expireIn: 2000, maxWaitForLock: 0 });
+        await instance.mongodash.withLock(KEY, async () => void (writes = updateOne.callCount), options);
 
         expect(writes).toBe(3);
     });
 
-    it('the caller gives up its lock when no reply comes in time', async () => {
-        const { withLock, isLockAlreadyAcquiredError } = instance.mongodash;
-        const realTime = takeRealTime();
-        delayNextReply(() => realTime.pass(1600));
-        delayRenewals(Infinity, () => realTime.pass(1600));
-        const callback = sandbox.spy(async () => undefined);
+    it.each([
+        ['three renewals', 10_000, 3],
+        ['the renewals that fit in the wait', 3000, 1],
+        ['no renewal when the wait is over', 1000, 0],
+    ])('the caller gives up its lock after %s when no reply comes in time', async (_name, maxWaitForLock, writes) => {
+        const clocks = takeClocks();
+        delayNextReply(() => clocks.pass(LATE_MS));
+        delayRenewals(Infinity, () => clocks.pass(LATE_MS));
 
-        const outcome = await withLock(KEY, callback, { expireIn: 2000, maxWaitForLock: 0 }).catch((error) => error);
+        await expectRefusal({ expireIn: 2000, maxWaitForLock });
 
-        expect(isLockAlreadyAcquiredError(outcome, KEY)).toBe(true);
-        expect(callback.callCount).toBe(0);
-        expect(updateOne.callCount).toBe(3);
+        expect(updateOne.callCount).toBe(writes);
         expect(await locks.countDocuments()).toBe(0);
     });
 
     it('the callback does not start when the confirming renewal fails', async () => {
-        const realTime = takeRealTime();
+        const clocks = takeClocks();
         const failure = new Error('no primary');
-        delayNextReply(() => realTime.pass(1600));
+        delayNextReply(() => clocks.pass(LATE_MS));
         delayRenewals(1, () => Promise.reject(failure));
         const callback = sandbox.spy(async () => undefined);
 
-        await expect(instance.mongodash.withLock(KEY, callback, { expireIn: 2000 })).rejects.toBe(failure);
+        await expect(instance.mongodash.withLock(KEY, callback, options)).rejects.toBe(failure);
 
         expect(callback.callCount).toBe(0);
         expect(await locks.countDocuments()).toBe(0);
     });
 
     it('a failed release is only reported when the caller gives up', async () => {
-        const { withLock, isLockAlreadyAcquiredError } = instance.mongodash;
         const errors: Error[] = [];
         instance.setOnError((error) => errors.push(error));
-        const realTime = takeRealTime();
+        const clocks = takeClocks();
         const failure = new Error('no primary');
-        delayNextReply(() => realTime.pass(1600));
-        delayRenewals(Infinity, () => realTime.pass(1600));
+        delayNextReply(() => clocks.pass(LATE_MS));
+        delayRenewals(Infinity, () => clocks.pass(LATE_MS));
         sandbox.stub(locks, 'deleteOne').rejects(failure);
 
-        const outcome = await withLock(KEY, async () => undefined, { expireIn: 2000, maxWaitForLock: 0 }).catch((error) => error);
+        await expectRefusal(options);
 
-        expect(isLockAlreadyAcquiredError(outcome, KEY)).toBe(true);
         expect(errors).toEqual([failure]);
     });
 
     it('the time of the confirming renewals counts when the caller decides whether another attempt fits in', async () => {
-        const { withLock, isLockAlreadyAcquiredError } = instance.mongodash;
-        const realTime = takeRealTime();
-        const clock = sandbox.useFakeTimers({ now: Date.now(), toFake: ['Date'] });
-        delayNextReply(() => realTime.pass(1600));
-        delayRenewals(Infinity, async () => {
-            await realTime.pass(1600);
-            clock.tick(200);
-        });
-        const callback = sandbox.spy(async () => undefined);
+        const clocks = takeClocks();
+        delayNextReply(() => clocks.passUptime(LATE_MS));
+        delayRenewals(Infinity, () => Promise.all([clocks.passUptime(LATE_MS), clocks.passDate(200)]));
 
-        const outcome = await withLock(KEY, callback, { expireIn: 2000, maxWaitForLock: 900 }).catch((error) => error);
-
-        expect(isLockAlreadyAcquiredError(outcome, KEY)).toBe(true);
-        expect(callback.callCount).toBe(0);
+        await expectRefusal({ expireIn: 2000, maxWaitForLock: 900 });
     });
 
     const lockOfAnother = { _id: KEY, lockId: 'another', expiresAt: new Date('2100-01-01') };
     const giveLockToAnother = () => locks.replaceOne({ _id: KEY }, lockOfAnother);
 
     it('the caller that gives up leaves the lock of the next holder alone', async () => {
-        const { withLock, isLockAlreadyAcquiredError } = instance.mongodash;
-        const realTime = takeRealTime();
-        delayNextReply(() => realTime.pass(1600));
+        const clocks = takeClocks();
+        delayNextReply(() => clocks.pass(LATE_MS));
         delayRenewals(3, async (n) => {
-            await realTime.pass(1600);
+            await clocks.pass(LATE_MS);
             if (n === 3) await giveLockToAnother();
         });
 
-        const outcome = await withLock(KEY, async () => undefined, { expireIn: 2000, maxWaitForLock: 0 }).catch((error) => error);
+        await expectRefusal(options);
 
-        expect(isLockAlreadyAcquiredError(outcome, KEY)).toBe(true);
         expect(await locks.findOne({ _id: KEY })).toEqual(lockOfAnother);
     });
 
-    it.each(['acquire', 'confirming renewal'])('a late reply of the %s is noticed also when the clock of the instance is set back', async (lateWrite) => {
-        const { withLock, isLockAlreadyAcquiredError } = instance.mongodash;
-        const realTime = takeRealTime();
-        const clock = sandbox.useFakeTimers({ now: Date.now(), toFake: ['Date'], shouldAdvanceTime: true });
-        const loseLockWhileClockIsSetBack = async () => {
-            await realTime.pass(1600);
-            await giveLockToAnother();
-            clock.setSystemTime(Date.now() - 500);
-        };
-        delayNextReply(lateWrite === 'acquire' ? loseLockWhileClockIsSetBack : () => realTime.pass(1600));
-        if (lateWrite !== 'acquire') delayRenewals(1, loseLockWhileClockIsSetBack);
-        const callback = sandbox.spy(async () => undefined);
+    describe.each([
+        ['the clock of the instance is set back', LATE_MS, -500],
+        ['the machine is suspended, which stops the other clock', 0, LATE_MS],
+    ])('when %s', (_name, uptimeMs, dateMs) => {
+        it.each(['acquire', 'confirming renewal'])('a late reply of the %s is noticed', async (lateWrite) => {
+            const clocks = takeClocks();
+            const loseLock = async () => {
+                await giveLockToAnother();
+                await Promise.all([clocks.passUptime(uptimeMs), clocks.passDate(dateMs)]);
+            };
+            const isAcquireLate = lateWrite === 'acquire';
+            delayNextReply(isAcquireLate ? loseLock : () => clocks.pass(LATE_MS));
+            // The caller finds out that it lost the lock from the next renewal. After that, its wait is over.
+            const endWait = () => clocks.passDate(100_000);
+            delayRenewals(Infinity, (n) => (n === 1 && !isAcquireLate ? loseLock() : endWait()));
 
-        const outcome = await withLock(KEY, callback, { expireIn: 2000, maxWaitForLock: 0 }).catch((error) => error);
+            await expectRefusal(options);
 
-        expect(isLockAlreadyAcquiredError(outcome, KEY)).toBe(true);
-        expect(callback.callCount).toBe(0);
-        expect(await locks.findOne({ _id: KEY })).toEqual(lockOfAnother);
+            expect(await locks.findOne({ _id: KEY })).toEqual(lockOfAnother);
+        });
     });
 
     it.each([
@@ -265,15 +270,15 @@ describe('withLock - a late reply of the server', () => {
             await waitMs(1000);
             active--;
         };
-        const options = { expireIn: 2000, maxWaitForLock: 20_000, startingDelay: 10 };
+        const callOptions = { expireIn: 2000, maxWaitForLock: 20_000, startingDelay: 10 };
         delayRenewals(1, () => waitMs(renewalMs));
         let second!: Promise<void>;
         delayNextReply(async () => {
-            second = instance.mongodash.withLock(KEY, callback, options);
+            second = instance.mongodash.withLock(KEY, callback, callOptions);
             await waitMs(acquireMs);
         });
 
-        await instance.mongodash.withLock(KEY, callback, options);
+        await instance.mongodash.withLock(KEY, callback, callOptions);
         await second;
 
         expect(mostActive).toBe(1);

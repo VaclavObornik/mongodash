@@ -4,7 +4,7 @@
 import { Collection, MongoError, ObjectId } from 'mongodb';
 import { createContinuousLock, getRenewalDelay } from './createContinuousLock';
 import { getCollection } from './getCollection';
-import { getRealTime } from './getRealTime';
+import { startStopwatch } from './getRealTime';
 import { isLockExpired, lockExpirationFields } from './lockExpiration';
 import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult } from './mongoCompatibility';
 import { onError } from './OnError';
@@ -98,7 +98,7 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
     const acquireLock = async () => {
         // debug('acquireLock called');
         const start = Date.now();
-        let sentAt = getRealTime();
+        let getReplyMs = startStopwatch();
         let isAcquired: boolean;
         try {
             // $expr is not allowed in the filter of an upsert, so the update itself keeps a lock that is still valid.
@@ -111,13 +111,14 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
             );
             isAcquired = lockId.equals((result as unknown as CompatibleModifyResult<LockDocument>).value?.lockId);
 
-            for (let n = 0; isAcquired && getRealTime() - sentAt >= maxReplyMs; n++) {
-                if (n === maxLateRenewals) {
+            for (let n = 0; isAcquired && getReplyMs() >= maxReplyMs; n++) {
+                const isWaitOver = Date.now() >= maxDate.getTime();
+                if (isWaitOver || n === maxLateRenewals) {
                     await releaseLock().catch(onError);
                     isAcquired = false;
                     break;
                 }
-                sentAt = getRealTime();
+                getReplyMs = startStopwatch();
                 const { matchedCount } = await collection.updateOne({ _id: stringKey, lockId }, [{ $set: getExpirationFields() }]);
                 isAcquired = matchedCount > 0;
             }
