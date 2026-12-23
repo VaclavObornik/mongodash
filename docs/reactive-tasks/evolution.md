@@ -51,7 +51,7 @@ When the scheduler starts, it compares the current `filter` and `watchProjection
 During a rolling deploy, instances with the old and with the new `filter` or `watchProjection` run at the same time. Only one of them, the leader, plans tasks, and its configuration decides which documents get a task.
 
 *   An instance runs a task planned with another configuration when the document matches its own `filter` too.
-*   Otherwise it leaves the task, without a call of the handler, to an instance with the configuration of the leader. `onInfo` reports this with the code `CODE_REACTIVE_TASK_YIELDED`.
+*   Otherwise it leaves the task, without a call of the handler, to an instance with the configuration of the leader. `onInfo` reports this with the code `CODE_REACTIVE_TASK_YIELDED`. In the database, such a task has a `nextRunAt` 50 years in the past, so that the right instance takes it first. `getReactiveTasks()` and the dashboard show the real time.
 *   When the leader changes back to the old version, for example after a crash of the first new instance, tasks that only the new `filter` selects are finished without a run. They are planned again as soon as an instance with the new configuration is the leader. This needs `reconcileOnTriggerChange: true` (the default).
 
 > [!IMPORTANT]

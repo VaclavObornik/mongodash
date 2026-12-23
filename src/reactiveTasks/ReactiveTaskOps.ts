@@ -211,7 +211,6 @@ export class ReactiveTaskOps {
                                 // A finished record is not rewritten only because the config changed.
                                 triggerSignature: { $cond: [{ $or: ['$hasChanged', isUnfinished] }, '$$new.triggerSignature', '$triggerSignature'] },
                                 yieldedSince: { $cond: [isPlannedAnew, '$$REMOVE', '$yieldedSince'] },
-                                yieldedUntil: { $cond: [isPlannedAnew, '$$REMOVE', '$yieldedUntil'] },
                                 updatedAt: {
                                     $cond: { if: '$hasChanged', then: '$$new.updatedAt', else: '$updatedAt' },
                                 },
@@ -291,6 +290,11 @@ export class ReactiveTaskOps {
                                                         else: '$$new.nextRunAt',
                                                     },
                                                 },
+                                            },
+                                            // A task planned with another config waits in line again, not among the yielded ones.
+                                            {
+                                                case: { $and: [isPlannedAnew, { $eq: ['$status', 'pending'] }, { $gt: ['$yieldedSince', null] }] },
+                                                then: '$dueAt',
                                             },
                                         ],
                                         default: '$nextRunAt',

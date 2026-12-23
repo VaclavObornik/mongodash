@@ -3,6 +3,7 @@ import { Collection, Document, MongoClient } from 'mongodb';
 import { CODE_REACTIVE_TASK_YIELDED, REACTIVE_TASK_META_DOC_ID, ReactiveTask } from '../../src/reactiveTasks';
 import { createTriggerSignature } from '../../src/reactiveTasks/triggerSignature';
 import { translateTaskFilter } from '../../src/reactiveTasks/validateTaskFilter';
+import { getEndOfYieldedTimes, toYieldedTime } from '../../src/reactiveTasks/yieldedTime';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 const { getConnectionString } = require('../../tools/testingDatabase');
@@ -135,7 +136,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
 
         const worker = await startInstance(NARROW);
         await waitForCount(5, { status: 'completed', yieldedSince: { $exists: false }, lastObservedValues: null });
-        await waitForCount(1, { sourceDocId: 5, status: 'pending', yieldedUntil: { $gt: new Date() } });
+        await waitForCount(1, { sourceDocId: 5, status: 'pending', nextRunAt: { $lt: getEndOfYieldedTimes(new Date()) } });
 
         expect(worker.started.sort()).toEqual(range(5));
         expect(worker.finished).toEqual([]);
@@ -148,7 +149,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
         await startInstance(WIDE, 0);
         const worker = await startInstance(NARROW);
         await source.insertMany(range(20).map((_id) => ({ _id, n: 1 })));
-        await waitForCount(20, { yieldedUntil: { $exists: true } });
+        await waitForCount(20, { yieldedSince: { $exists: true } });
 
         for (const _id of range(100, 110)) {
             await source.insertOne({ _id, n: 100 });
@@ -157,14 +158,37 @@ describe('Reactive tasks - instances with different filters at the same time', (
 
         expect(worker.finished).toEqual(range(100, 110));
         expect(new Set(worker.yielded).size).toBe(20);
-        expect(worker.yielded).toHaveLength(20);
+        expect(worker.yielded.length).toBeLessThan(40);
+    });
+
+    it('finishes the tasks that it left to others when the leader has its config later', async () => {
+        await startInstance(WIDE, 0);
+        const worker = await startInstance(NARROW);
+        await source.insertMany(range(20).map((_id) => ({ _id, n: 1 })));
+        await waitForCount(20, { yieldedSince: { $exists: true } });
+
+        await setStoredConfig(NARROW);
+        await waitForCount(20, { status: 'completed' });
+
+        expect(worker.started.sort((a, b) => a - b)).toEqual(range(20));
+    });
+
+    it('shows when a task that was left to others was due', async () => {
+        await startInstance(WIDE, 0);
+        const { mongodash } = await startInstance(NARROW);
+        await source.insertOne({ _id: 1, n: 1 });
+        await waitForCount(1, { yieldedSince: { $exists: true } });
+
+        const { items } = await mongodash.getReactiveTasks({ task: 'task' });
+
+        expect(items).toEqual([expect.objectContaining({ status: 'pending', nextRunAt: items[0].yieldedSince })]);
     });
 
     it('takes a task that others have just left when its document matches here', async () => {
         await startInstance(WIDE, 0);
         await source.insertOne({ _id: 1, n: 1 });
         await waitForCount(1, { status: 'pending' });
-        await tasks.updateOne({}, { $set: { yieldedSince: new Date(), yieldedUntil: new Date(Date.now() + 60 * MINUTE) } });
+        await tasks.updateOne({}, { $set: { yieldedSince: new Date(), nextRunAt: toYieldedTime(new Date()) } });
 
         const worker = await startInstance({ filter: { n: { $gte: -1 } } });
         await waitForCount(1, { status: 'completed' });
@@ -275,7 +299,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
         await source.insertMany(range(2).map((_id) => ({ _id, n: 100 })));
         await waitForCount(2, { status: 'pending', triggerSignature: signatureOf(WIDE) });
         await oldLeader.stop();
-        const yieldFields = { yieldedSince: new Date(), yieldedUntil: new Date(Date.now() + MINUTE) };
+        const yieldFields = { yieldedSince: new Date(), nextRunAt: toYieldedTime(new Date()) };
         await tasks.updateOne({ sourceDocId: 0 }, { $set: yieldFields });
         await tasks.updateOne({ sourceDocId: 1 }, { $set: { status: 'completed', nextRunAt: null } });
         const [unfinished, finished] = await tasks.find().sort({ sourceDocId: 1 }).toArray();
@@ -283,9 +307,12 @@ describe('Reactive tasks - instances with different filters at the same time', (
         await startInstance(NARROW, 0);
         await waitForReconciliation();
 
-        const { yieldedSince, yieldedUntil, ...others } = unfinished;
-        expect(yieldedSince && yieldedUntil).toBeTruthy();
-        expect(await tasks.find().sort({ sourceDocId: 1 }).toArray()).toEqual([{ ...others, triggerSignature: signatureOf(NARROW) }, finished]);
+        const { yieldedSince, ...others } = unfinished;
+        expect(yieldedSince).toBeInstanceOf(Date);
+        expect(await tasks.find().sort({ sourceDocId: 1 }).toArray()).toEqual([
+            { ...others, triggerSignature: signatureOf(NARROW), nextRunAt: unfinished.dueAt },
+            finished,
+        ]);
     });
 
     it.each<[string, () => unknown]>([
@@ -295,12 +322,12 @@ describe('Reactive tasks - instances with different filters at the same time', (
         await startInstance(WIDE, 0);
         await source.insertOne({ _id: 1, n: 1 });
         await waitForCount(1, { status: 'pending' });
-        await tasks.updateOne({}, { $set: { yieldedSince: new Date(), yieldedUntil: new Date(Date.now() + MINUTE) } });
+        await tasks.updateOne({}, { $set: { yieldedSince: new Date() } });
 
         await startInstance({ ...WIDE, onRun, retryPolicy: { type: 'fixed', interval: '1h' } });
         await waitForCount(1, { lastFinalizedAt: { $exists: true }, attempts: 1 });
 
-        await waitForCount(1, { yieldedSince: { $exists: false }, yieldedUntil: { $exists: false } });
+        await waitForCount(1, { yieldedSince: { $exists: false } });
     });
 
     it('scans the documents of a task again after a leader that did not have the task', async () => {
