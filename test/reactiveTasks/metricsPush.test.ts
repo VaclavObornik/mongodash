@@ -226,6 +226,18 @@ describe('MetricsCollector - pushes slower than the push interval', () => {
             expect(getMessages()).toEqual([expect.stringContaining('running for 7500 ms')]);
         });
 
+        it('is reported once, also when the hanging write fails in the end', async () => {
+            collector.start();
+            await settle();
+            advance(10 * PUSH_INTERVAL_MS);
+            expect(errors).toHaveLength(1);
+
+            writes[0].fail(new Error('operation exceeded time limit'));
+            await settle();
+
+            expect(getMessages()).toEqual([expect.stringContaining('has been running for')]);
+        });
+
         it('is reported again when the next push hangs too', async () => {
             collector.start();
             await settle();
