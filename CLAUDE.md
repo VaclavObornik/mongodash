@@ -167,7 +167,8 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    One piece runs at a time, `stop()` waits for it (bounded), and the
    scheduler's `start()` waits for the first one, because users rely on it.
    A failed start must release the lock (`LeaderElector.resign`): an
-   instance that cannot start its planner must not keep the leadership.
+   instance that cannot start its planner must not keep the leadership. An
+   election round that began before the release ignores its own result.
 
 14. **A finished scan is worth nothing without a stream position.** The first
    stream stores `streamState.startOperationTime` before it opens and before
