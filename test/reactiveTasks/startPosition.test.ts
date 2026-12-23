@@ -211,8 +211,21 @@ describe('Reactive Tasks - the position of the first change stream', () => {
 
         it.each<[number, string, (context: Context) => Promise<unknown>]>([
             [260, 'of an invalidated stream', readInvalidateToken],
+            [15, 'without its end', async (context) => ({ _data: (await readToken(context))._data.slice(0, 20) })],
+        ])('goes on from the time of the token after error %i, for a token %s', async (_code, _name, createToken) => {
+            const instance = await createInstance();
+            await finishScanAndLeave(instance, async () => ({ resumeToken: await createToken(instance) }));
+            await instance.source.insertOne({ _id: 'missed' });
+
+            await instance.start();
+
+            await waitUntilHandled('missed');
+            expect(errors).toEqual([]);
+        });
+
+        it.each<[number, string, (context: Context) => Promise<unknown>]>([
             [9, 'that is not hexadecimal', async () => ({ _data: 'not a token' })],
-            [15, 'that was cut short', async (context) => ({ _data: (await readToken(context))._data.slice(0, 20) })],
+            [15, 'that is cut within its time', async (context) => ({ _data: (await readToken(context))._data.slice(0, 10) })],
             [14, 'of a wrong type', async () => ({ _data: 5 })],
             [40647, 'that is empty', async () => ({})],
         ])('starts again and scans everything after error %i, for a token %s', async (_code, _name, createToken) => {

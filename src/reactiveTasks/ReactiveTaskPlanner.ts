@@ -9,6 +9,7 @@ import {
     Document,
     MongoError,
     ResumeToken,
+    Timestamp,
 } from 'mongodb';
 import { getMongoClient } from '../getMongoClient';
 import { GlobalsCollection } from '../globalsCollection';
@@ -17,6 +18,7 @@ import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { isPlainObject, prefixFilterKeys } from '../prefixFilterKeys';
+import { getTokenTime } from './getTokenTime';
 import { buildUnescapedStateMigration, toMetaKey } from './metaDocumentKeys';
 import { ReactiveTaskOps } from './ReactiveTaskOps';
 import { ReactiveTaskReconciler } from './ReactiveTaskReconciler';
@@ -175,9 +177,10 @@ export class ReactiveTaskPlanner {
         }
     }
 
-    private async openStreamAndScan(run: PlannerRun): Promise<void> {
+    /** @param startTime Replaces the saved position. */
+    private async openStreamAndScan(run: PlannerRun, startTime?: Timestamp | null): Promise<void> {
         // The stream goes first, so that no change is missed between the scan and the stream.
-        await this.startChangeStream(run);
+        await this.startChangeStream(run, startTime);
 
         const isStopped = this.getIsStoppedTester();
         if (isStopped()) return;
@@ -271,7 +274,7 @@ export class ReactiveTaskPlanner {
         }
     }
 
-    private async startChangeStream(run: PlannerRun): Promise<void> {
+    private async startChangeStream(run: PlannerRun, startTime?: Timestamp | null): Promise<void> {
         if (run.stopped) return;
 
         if (this.changeStream) {
@@ -279,7 +282,7 @@ export class ReactiveTaskPlanner {
         }
 
         try {
-            const position = await this.getStartPosition(run);
+            const position = startTime ? { options: { startAtOperationTime: startTime }, isSaved: true } : await this.getStartPosition(run);
             if (!position) return;
 
             const pipeline = this.getChangeStreamPipeline();
@@ -722,7 +725,7 @@ export class ReactiveTaskPlanner {
         throw new Error(`${context}: ${failures.length} of ${results.length} operation(s) failed. Errors: ${failures.join('; ')}`);
     }
 
-    private async isPositionLost(error: MongoError, run: PlannerRun): Promise<boolean> {
+    private async isPositionRefused(error: MongoError, run: PlannerRun): Promise<boolean> {
         const { savedPosition, hasWorked } = this.streamProgress;
         if (RESUME_POINT_LOST_CODES.includes(error.code)) return hasWorked || savedPosition !== null;
 
@@ -736,6 +739,23 @@ export class ReactiveTaskPlanner {
         const refusal = await ask(savedPosition);
         if (!refusal || TEMPORARY_ERROR_CODES.includes(refusal)) return false;
         return (await ask({})) === null && (await ask(savedPosition)) === refusal;
+    }
+
+    /**
+     * The server also refuses a token when only the filters changed and no longer select its event. The time of the
+     * token is good then. Returns null when the server refuses it too, and undefined when it did not answer.
+     */
+    private async findTimeOfRefusedToken(): Promise<Timestamp | null | undefined> {
+        if (!this.streamProgress.savedPosition?.resumeAfter) return null;
+        try {
+            const metaDoc = (await this.globalsCollection.findOne({ _id: this.metaDocId })) as MetaDocument | null;
+            const time = getTokenTime(metaDoc?.streamState?.resumeToken);
+            const refusal = time && (await this.askForRefusal({ startAtOperationTime: time }, false));
+            if (refusal === undefined || TEMPORARY_ERROR_CODES.includes(refusal)) return undefined;
+            return refusal === null ? time : null;
+        } catch {
+            return undefined;
+        }
     }
 
     /**
@@ -759,10 +779,10 @@ export class ReactiveTaskPlanner {
 
     private async handleStreamError(error: MongoError): Promise<void> {
         const run = this.currentRun;
-        const isPositionLost = await this.isPositionLost(error, run);
+        const startTime = (await this.isPositionRefused(error, run)) && !run.stopped ? await this.findTimeOfRefusedToken() : undefined;
         if (run.stopped) return;
 
-        if (!isPositionLost) {
+        if (startTime === undefined) {
             this.reportStreamFailure(error);
             // The restart stops a running scan, which does not need the stream: when it never opens, the scan is all that works.
             await waitForInFlight(this.backgroundWork);
@@ -773,7 +793,7 @@ export class ReactiveTaskPlanner {
         }
 
         const isHistoryLost = RESUME_POINT_LOST_CODES.includes(error.code);
-        if (this.lostPositions.shouldReport({ message: POSITION_LOST })) {
+        if (!startTime && this.lostPositions.shouldReport({ message: POSITION_LOST })) {
             const reason = isHistoryLost ? 'Oplog history lost (ChangeStreamHistoryLost)' : 'The change stream cannot continue from the saved position';
             this.onError(new Error(`Critical error: ${reason}. Resetting Resume Token. Original error: ${error.message}`));
         }
@@ -783,21 +803,34 @@ export class ReactiveTaskPlanner {
         this.runInBackground(
             run,
             async () => {
-                // In one update: when an older version takes over right after it, only the missing marks make it scan.
-                await this.globalsCollection.updateOne(
-                    { _id: this.metaDocId },
-                    { $unset: { 'streamState.resumeToken': '', 'streamState.startOperationTime': '', reconciliation: '', reconciliationState: '' } },
-                );
-                this.onInfo({
-                    message: `${isHistoryLost ? 'Oplog' : 'Position in the change stream'} lost, triggering reconciliation...`,
-                    code: CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED,
-                });
-
-                await this.openStreamAndScan(run);
+                if (startTime) {
+                    this.onInfo({
+                        message:
+                            `MongoDB does not accept the saved position of the change stream any more. This is normal after a task was removed or its filter changed. ` +
+                            `The change stream goes on from the time of that position, so no change is missed.`,
+                        code: CODE_REACTIVE_TASK_PLANNER_STARTED,
+                        operationTime: startTime,
+                    });
+                } else {
+                    await this.forgetLostPosition(isHistoryLost);
+                }
+                await this.openStreamAndScan(run, startTime);
             },
             () => this.callbacks.onStartFailed?.(),
         );
         await this.waitForBackgroundWork();
+    }
+
+    private async forgetLostPosition(isHistoryLost: boolean): Promise<void> {
+        // In one update: when an older version takes over right after it, only the missing marks make it scan.
+        await this.globalsCollection.updateOne(
+            { _id: this.metaDocId },
+            { $unset: { 'streamState.resumeToken': '', 'streamState.startOperationTime': '', reconciliation: '', reconciliationState: '' } },
+        );
+        this.onInfo({
+            message: `${isHistoryLost ? 'Oplog' : 'Position in the change stream'} lost, triggering reconciliation...`,
+            code: CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED,
+        });
     }
 
     /**
