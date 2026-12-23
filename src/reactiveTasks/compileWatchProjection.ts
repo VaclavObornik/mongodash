@@ -74,27 +74,6 @@ function hasFields(projection: unknown): projection is Document {
     return keys.length > 0 && !keys.some((key) => key.startsWith('$'));
 }
 
-/** The order matters in a comparison of MongoDB, but it only says how somebody wrote the watchProjection. */
-export function hasOrderOfFields(projection: unknown): boolean {
-    return hasFields(projection) && (Object.keys(projection).length > 1 || Object.values(projection).some(hasOrderOfFields));
-}
-
-/** An expression that is true when both paths have the same watched values, in any order of the fields. */
-export function createSameValuesExpression(projection: unknown, first: string, second: string): Document {
-    if (!hasFields(projection)) return { $eq: [first, second] };
-
-    const isObject = (path: string) => ({ $eq: [{ $type: path }, 'object'] });
-    // `$objectToArray` fails for other types, and MongoDB may evaluate it although the check before it in `$and` is false.
-    const getKeys = (path: string) => ({ $map: { input: { $objectToArray: { $cond: [isObject(path), path, {}] } }, in: '$$this.k' } });
-    return {
-        $and: [
-            isObject(first),
-            { $setEquals: [getKeys(first), getKeys(second)] },
-            ...Object.entries(projection).map(([key, value]) => createSameValuesExpression(value, `${first}.${key}`, `${second}.${key}`)),
-        ],
-    };
-}
-
 /** Brings stored watched values into the order of the fields in the projection. */
 export function orderFields<T>(values: T, projection: unknown): T {
     if (!isPlainObject(values) || !hasFields(projection)) return values;

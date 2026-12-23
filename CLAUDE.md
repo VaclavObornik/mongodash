@@ -232,8 +232,10 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    its layout, because older versions read it too. Both are made from the
    filter that the pipelines use (`task.filter`, never the one the user wrote),
    and a late filter check that changes it must renew the signature.
-   It ignores the order of keys, so the comparisons of watched values ignore the
-   order of the fields too (`createSameValuesExpression`, `orderFields`).
+   It ignores the order of keys, so the worker compares the watched values in
+   the order of its own projection (`orderFields`). The planner compares them as
+   they are: a comparison that ignores the order made planning several times
+   slower, because `$merge` parses `whenMatched` for every record.
 
 18. **The config of the leader decides who may finish a task without a run.**
     A worker with another config than the record (`triggerSignature`) and the

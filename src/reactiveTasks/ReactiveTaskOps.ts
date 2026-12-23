@@ -1,8 +1,7 @@
 import * as _debug from 'debug';
 import { Document } from 'mongodb';
-import { compileWatchProjection, createSameValuesExpression, hasOrderOfFields } from './compileWatchProjection';
+import { compileWatchProjection } from './compileWatchProjection';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
-import { ReactiveTaskInternal } from './ReactiveTaskTypes';
 
 const debug = _debug('mongodash:reactiveTasks:ops');
 
@@ -137,18 +136,6 @@ export class ReactiveTaskOps {
         }
     }
 
-    private createChangeExpression(tasks: ReactiveTaskInternal<Document>[]): Document {
-        const differs = { $ne: ['$lastObservedValues', '$$new.lastObservedValues'] };
-        const branches = tasks
-            .map(({ task, watchProjection }) => ({ task, projection: compileWatchProjection(watchProjection) }))
-            .filter(({ projection }) => hasOrderOfFields(projection))
-            .map(({ task, projection }) => ({
-                case: { $eq: ['$$new.task', { $literal: task }] },
-                then: createSameValuesExpression(projection, '$lastObservedValues', '$$new.lastObservedValues'),
-            }));
-        return branches.length > 0 ? { $and: [differs, { $not: [{ $switch: { branches, default: false } }] }] } : differs;
-    }
-
     private generatePlanningPipeline(entry: ReturnType<ReactiveTaskRegistry['getEntry']>, matchFilter?: Document, allowedTaskNames?: Set<string>): Document[] {
         let tasks = Array.from(entry.tasks.values());
 
@@ -210,10 +197,11 @@ export class ReactiveTaskOps {
                     into: entry.tasksCollection.collectionName,
                     on: ['task', 'sourceDocId'],
                     whenNotMatched: 'insert',
+                    // Parsed for every record, so its size must not depend on the number of tasks.
                     whenMatched: [
                         {
                             $set: {
-                                hasChanged: this.createChangeExpression(tasks),
+                                hasChanged: { $ne: ['$lastObservedValues', '$$new.lastObservedValues'] },
                             },
                         },
                         {
