@@ -17,7 +17,7 @@ const list = useList<GetCronTasksResponse>({
     filter.value = queryText(query.filter)
   },
   writeFilters: () => ({ filter: filter.value }),
-  request: (range) => api.cron.list({ ...range, filter: filter.value || undefined })
+  request: (range, filters) => api.cron.list({ ...range, ...filters })
 })
 const { items, page, maxPage, paginationInfo, loading, loadError, goToPage, applyFilters, applyFiltersSoon } = list
 

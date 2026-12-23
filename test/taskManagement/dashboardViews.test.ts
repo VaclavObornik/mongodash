@@ -421,6 +421,16 @@ interface SentRequest {
             expect(sent('GET', listPath)).toEqual([]);
         });
 
+        it.each(['trigger', 'backgroundTrigger'])('is not filtered by an unfinished text (%s of the refresh)', async (trigger) => {
+            await open(url);
+            requests = [];
+            type('Search ID...', 'night');
+            await act(() => dashboard.store.refreshState[trigger].value++);
+            type('Search ID...', '');
+            await runTimers();
+            expect(requests.map(({ query }) => query)).toEqual([{ limit: '20', skip: '0' }]);
+        });
+
         it('filters by a typed text once, after the last key', async () => {
             await open(`${url}?page=1`);
             requests = [];
