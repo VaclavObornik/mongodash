@@ -36,7 +36,8 @@ export class LeaderElector {
     // Unlike _isLeader, stays true after forceLoseLeader() or a failed renewal.
     private holdsLock = false;
     // Grows with every run, so an election write of a stopped run that lands late cannot take the lock from a newer run.
-    private runId = 0;
+    // Null until the first election round that reaches the database.
+    private runId: number | null = null;
     private leaderTimer: NodeJS.Timeout | null = null;
     private metaDocId = REACTIVE_TASK_META_DOC_ID;
     // The election round currently in flight (if any). stop() awaits it so a
@@ -61,14 +62,7 @@ export class LeaderElector {
     public async start(): Promise<void> {
         if (this.isRunning) return;
         this.isRunning = true;
-        try {
-            this.runId = await this.allocateRunId();
-        } catch (error) {
-            this.isRunning = false;
-            throw error;
-        }
-        if (!this.isRunning) return;
-
+        this.runId = null;
         await this.runLeaderElectionLoop();
     }
 
@@ -149,6 +143,10 @@ export class LeaderElector {
     private async tryAcquireLock(): Promise<void> {
         try {
             debug(`[Scheduler ${this.instanceId}] Trying to acquire lock on ${this.metaDocId} in ${this.globalsCollection.collectionName}`);
+
+            this.runId ??= await this.allocateRunId();
+            // A number that a stopped run got late can be higher than the one of a newer run.
+            if (!this.isRunning) return;
 
             // Without $literal an id that starts with "$" would be read as a field path.
             const instanceId = { $literal: this.instanceId };

@@ -114,9 +114,10 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    field would miss it.
 
 9. **The leader lock belongs to one run of an instance** (`lock.runId`), not
-   to the instance. Every start takes the next number of `leaderRunCounter` in
-   the same meta document, so a newer run takes the lock of an older run of
-   the same instance at once, never the other way round. The election write of
+   to the instance. The first election round after a start takes the next
+   number of `leaderRunCounter` in the same meta document (a failure is a
+   failed round, not a failed start), so a newer run takes the lock of an
+   older run of the same instance at once, never the other way round. The election write of
    a stopped run may therefore land at any time without harm to a newer run.
    No clock can order the runs: the time of the server goes back when the
    primary changes. Nothing may reset the counter, and it must not move into

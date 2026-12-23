@@ -229,12 +229,9 @@ describe('LeaderElector', () => {
         // @ts-ignore - accessing private property for test
         elector.onError = onError;
 
-        // Only the election is an update pipeline; the numbering of the runs before it works.
-        const findOneAndUpdate = globalsCollection.findOneAndUpdate.bind(globalsCollection);
-        sandbox.stub(globalsCollection, 'findOneAndUpdate').callsFake((async (...args: Parameters<typeof findOneAndUpdate>) => {
-            if (Array.isArray(args[1])) throw new Error('DB Error');
-            return findOneAndUpdate(...args);
-        }) as any);
+        // Mock globalsCollection.findOneAndUpdate to throw
+        const _originalFindOneAndUpdate = globalsCollection.findOneAndUpdate;
+        sandbox.stub(globalsCollection, 'findOneAndUpdate').rejects(new Error('DB Error'));
 
         await elector.start();
 
