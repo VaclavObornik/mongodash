@@ -27,6 +27,12 @@ describe('reactiveTasks - reports about filters', () => {
                     `Now the whole filter is used as the expression { '$not': { a: { '$mod': [ 4, 2 ] } } }, ${counts}`,
             ],
             [
+                '$and in a list of $not',
+                { $not: [{ $and: [{ a: 1 }] }] },
+                `'$not' with a list is not supported in a query. Write '$not' without a list. ` +
+                    `Now the whole filter is used as the expression { '$not': [ { '$and': [ { a: 1 } ] } ] }, ${counts}`,
+            ],
+            [
                 '$expr with false',
                 { $expr: false },
                 `It ignores the filter, so every document matches. To match no document, write { $expr: { $literal: false } }.`,
