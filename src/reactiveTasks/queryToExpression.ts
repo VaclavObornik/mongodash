@@ -17,8 +17,10 @@ export class UnsupportedFieldOperatorError extends Error {}
  * - Existence: $exists
  *
  * THROWS error on unsupported operators (like $elemMatch, $all, $xyz) to avoid silent failures.
+ *
+ * @param onMistake With null, the values are not checked and stay as they are, which is what 2.x has always done.
  */
-export function queryToExpression(query: Document, onMistake: OnMistake = () => {}): Document {
+export function queryToExpression(query: Document, onMistake: OnMistake | null = () => {}): Document {
     if (!query || Object.keys(query).length === 0) {
         return {};
     }
@@ -119,7 +121,7 @@ const FIELD_PATH = /^\$[^$.\0][^.\0]*(\.(\$(id|ref|db)|[^$.\0][^.\0]*))*$/;
 const VARIABLE = /^\$\$[a-z\u0080-\uffff]/i;
 
 /** `'$otherField'`, `'$$NOW'` or `{ $operator: ... }`: the value is known only when the filter runs. */
-function isComputed(value: unknown): boolean {
+export function isComputed(value: unknown): boolean {
     if (typeof value === 'string') {
         return FIELD_PATH.test(value) || VARIABLE.test(value);
     }
@@ -166,7 +168,7 @@ function checkOperand(field: string, op: string, value: any, onMistake: OnMistak
         case '$in':
         case '$nin':
             if (!Array.isArray(value)) {
-                throw new Error(`Invalid value for ${subject}: it must be an array.`);
+                throw new Error(`Invalid value for ${subject}: it must be an array. All the tasks stop when MongoDB has to check it for a document.`);
             }
             if (value.length > 0 && value.every(parseRegExp)) {
                 onMistake(
@@ -203,13 +205,15 @@ function checkOperand(field: string, op: string, value: any, onMistake: OnMistak
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function parseFieldCondition(field: string, value: any, onMistake: OnMistake): Document | null {
+function parseFieldCondition(field: string, value: any, onMistake: OnMistake | null): Document | null {
     const rawFieldPath = `$${field}`;
     const ifNullFieldPath = { $ifNull: [rawFieldPath, null] };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const quote = (operand: any) => (onMistake ? quoteText(operand) : operand);
 
     const regExp = parseRegExp(value);
-    if (regExp) {
-        return regexMatchGuarded(rawFieldPath, literalPattern(regExp.source), regExp.flags);
+    if (regExp && (onMistake || value instanceof RegExp)) {
+        return regexMatchGuarded(rawFieldPath, onMistake ? literalPattern(regExp.source) : regExp.source, regExp.flags);
     }
 
     // 1. Equality / Direct Value
@@ -222,7 +226,7 @@ function parseFieldCondition(field: string, value: any, onMistake: OnMistake): D
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (value as any)._bsontype === 'ObjectId' // Handling different ObjectId implementations
     ) {
-        return { $eq: [ifNullFieldPath, quoteText(value)] };
+        return { $eq: [ifNullFieldPath, quote(value)] };
     }
 
     const valueKeys = Object.keys(value);
@@ -233,8 +237,10 @@ function parseFieldCondition(field: string, value: any, onMistake: OnMistake): D
     if (isOperatorObject) {
         const fieldConditions: Document[] = [];
         for (const op of valueKeys) {
-            checkOperand(field, op, value[op], onMistake);
-            const opVal = quoteText(value[op]);
+            if (onMistake) {
+                checkOperand(field, op, value[op], onMistake);
+            }
+            const opVal = quote(value[op]);
 
             switch (op) {
                 case '$eq':
@@ -272,7 +278,7 @@ function parseFieldCondition(field: string, value: any, onMistake: OnMistake): D
                 case '$regex': {
                     // { name: { $regex: 'val', $options: 'i' } }
                     const pattern = parseRegExp(opVal);
-                    if (pattern?.flags) {
+                    if (pattern?.flags && onMistake) {
                         // $regexMatch refuses flags in the pattern when there is an `options` argument.
                         fieldConditions.push(regexMatchGuarded(rawFieldPath, literalPattern(pattern.source), value['$options'] || pattern.flags));
                     } else {
@@ -309,6 +315,6 @@ function parseFieldCondition(field: string, value: any, onMistake: OnMistake): D
         }
         return { $and: fieldConditions };
     } else {
-        return { $eq: [ifNullFieldPath, quoteText(value)] };
+        return { $eq: [ifNullFieldPath, quote(value)] };
     }
 }
