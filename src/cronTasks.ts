@@ -65,6 +65,7 @@ export const CODE_CRON_TASK_STARTED = 'cronTaskStarted';
 export const CODE_CRON_TASK_FINISHED = 'cronTaskFinished';
 export const CODE_CRON_TASK_SCHEDULED = 'cronTaskScheduled';
 export const CODE_CRON_TASK_FAILED = 'cronTaskFailed';
+export const CODE_CRON_TASK_LOCK_LOST = 'cronTaskLockLost';
 
 // const debug = _debug('mongodash:cronTasks');
 const debug = (..._args: unknown[]) => {};
@@ -357,7 +358,17 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null): Promise<Locked
 async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
     const { task } = run;
     const ownerFilter = getOwnRunFilter(run);
-    const stopContinuousLock = createContinuousLock(state.collection, task.taskId, 'lockedTill', lockTime, { ownerFilter });
+    let isLockLost = false;
+    const onLockLost = () => {
+        if (isLockLost) return;
+        isLockLost = true;
+        onInfo({
+            message: `Cron task '${task.taskId}' lost its lock. Another run may have started, so the result of this one is not stored.`,
+            taskId: task.taskId,
+            code: CODE_CRON_TASK_LOCK_LOST,
+        });
+    };
+    const stopContinuousLock = createContinuousLock(state.collection, task.taskId, 'lockedTill', lockTime, { ownerFilter, onLockLost });
 
     const processTheTask = async () => {
         debug(`processing task ${task.taskId} `);
@@ -400,6 +411,7 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
             });
 
             nextRunScheduled = matchedCount > 0;
+            if (!nextRunScheduled) onLockLost();
         } finally {
             if (enforcedTask) {
                 if (taskError) {

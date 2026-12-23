@@ -83,6 +83,7 @@ type OnInfo = (event: { message: string; code: string; [key: string]: unknown })
 | `CODE_CRON_TASK_FINISHED` | cron | Handler returned successfully. |
 | `CODE_CRON_TASK_FAILED` | cron | Handler threw. The same error is also passed to `onError`. |
 | `CODE_CRON_TASK_SCHEDULED` | cron | Task scheduled for next run. |
+| `CODE_CRON_TASK_LOCK_LOST` | cron | A running task lost its lock, and another instance may run it at the same time. The result of this run is not stored. |
 | `CODE_REACTIVE_TASK_STARTED` | reactive | Handler about to be invoked. |
 | `CODE_REACTIVE_TASK_FINISHED` | reactive | Handler succeeded (or skipped via `TaskConditionFailedError`). |
 | `CODE_REACTIVE_TASK_FAILED` | reactive | Handler threw. |

@@ -12,6 +12,7 @@ import { reset as withLockReset } from './withLock';
 export {
     CODE_CRON_TASK_FAILED,
     CODE_CRON_TASK_FINISHED,
+    CODE_CRON_TASK_LOCK_LOST,
     CODE_CRON_TASK_SCHEDULED,
     CODE_CRON_TASK_STARTED,
     CronPagedResult,
