@@ -1,5 +1,6 @@
 import { BSONRegExp, Document } from 'mongodb';
 import { createSandbox } from 'sinon';
+import { translateTaskFilter } from '../../src/reactiveTasks/validateTaskFilter';
 import { getNewInstance, waitUntil } from '../testHelpers';
 import { createPlanningProbe } from '../testHelpersReactive';
 
@@ -101,6 +102,13 @@ describe('reactiveTasks - filters keep the result of the released versions', () 
             expect(reports.every((report) => report.endsWith('This stays so in 2.x. Version 3.0 will read filters exactly as find() does.'))).toBe(true);
         },
     );
+});
+
+describe('reactiveTasks - the stored form of a filter', () => {
+    it('keeps an $expr that a released version did not unwrap, and does not report it', () => {
+        const filter = { a: { $options: '' }, $expr: { $expr: { $eq: ['$b', 1] } } };
+        expect(translateTaskFilter(filter, 'tested').established).toEqual({ filter: { $expr: { $eq: ['$b', 1] } }, mistakes: [] });
+    });
 });
 
 describe('reactiveTasks - a check of the filter that fails for another reason', () => {
