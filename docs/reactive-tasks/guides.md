@@ -101,7 +101,7 @@ This also happens when a document is **deleted**, even if every document has the
 filter: { $gt: [{ $size: arrayOf('$tags') }, 0] }
 ```
 
-A filter written as a query with plain values is safe: `{ tags: { $size: 1 } }` does not match a document without `tags`, and it does not fail.
+A filter written as a query with plain values is safe: `{ tags: { $size: 1 } }` does not match a document without `tags`, and it does not fail. A value from the document can fail: `{ status: { $in: '$tags' } }` needs an array in `tags`. Write `{ $in: ['$status', arrayOf('$tags')] }` instead. Inside `$nor` or next to an expression, `reactiveTask` refuses such a query.
 
 ## Execution Model & Guarantees
 

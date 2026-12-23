@@ -34,9 +34,9 @@ const CASES: Case[] = [
     ],
     ['$type "number"', { a: { $type: 'number' } }, [], /'\$type' on field 'a' got 'number'.* never matches now/],
     ['$ne with a regular expression', { a: { $ne: /^act/ } }, every, /'\$ne' on field 'a'.* matches every document now/],
-    ['$$ROOT', { $eq: ['$$ROOT.a', 'active'] }, ['active'], /mean the change event .* so a change never matches/, []],
-    ['$getField without input', { $eq: [{ $getField: 'a' }, 'active'] }, ['active'], /mean the change event .* so a change never matches/, []],
-    ['$$ROOT compared with a field', { $eq: ['$$ROOT.a', '$a'] }, every, /mean the change event .* so a change can be missed/, ['other']],
+    ['$$ROOT', { $eq: ['$$ROOT.a', 'active'] }, ['active'], /means the change event .* so a change never matches/, []],
+    ['$getField without input', { $eq: [{ $getField: 'a' }, 'active'] }, ['active'], /means the change event .* so a change never matches/, []],
+    ['$$ROOT compared with a field', { $eq: ['$$ROOT.a', '$a'] }, every, /means the change event .* so a change can be missed/, ['other']],
 
     ['$$ROOT where nothing gets lost', { $ne: ['$$ROOT.a', 'active'] }, ['number', 'other', 'text']],
     ['a constant next to a query', { $and: [true, { a: 'active' }] }, ['active']],

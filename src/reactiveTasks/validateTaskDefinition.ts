@@ -1,6 +1,6 @@
 import { Document } from 'mongodb';
 import { inspect } from 'util';
-import { OnMistake } from './queryToExpression';
+import { OnMistake } from './filterMistakes';
 import { CleanupDeleteWhen, CleanupPolicy, ReactiveTask, RetryPolicy } from './ReactiveTaskTypes';
 
 type KeyOfUnion<T> = T extends unknown ? keyof T : never;
