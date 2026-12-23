@@ -3,6 +3,7 @@ import { GlobalsCollection } from '../../src/globalsCollection';
 import { LeaderElector } from '../../src/reactiveTasks/LeaderElector';
 import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
+import { isLeaderRunNumbering } from '../testHelpersReactive';
 
 jest.setTimeout(15_000);
 
@@ -58,7 +59,8 @@ describe('LeaderElector - runs of the same instance', () => {
             expect(await readLock()).toBeUndefined();
         }
 
-        expect(runIds).toEqual([1, 2, 3]);
+        expect(runIds[1]).toBeGreaterThan(runIds[0]);
+        expect(runIds[2]).toBeGreaterThan(runIds[1]);
     });
 
     it('gives different numbers to processes that start at the same time', async () => {
@@ -66,8 +68,9 @@ describe('LeaderElector - runs of the same instance', () => {
 
         await Promise.all(starting.map((elector) => elector.start()));
 
-        expect(starting.map(getRunId).sort((a, b) => a - b)).toEqual(starting.map((_, i) => i + 1));
-        expect((await readLock())!.runId).toBe(20);
+        const runIds = starting.map(getRunId);
+        expect(new Set(runIds).size).toBe(20);
+        expect((await readLock())!.runId).toBe(Math.max(...runIds));
     });
 
     it('leads also with a client that returns numbers as objects', async () => {
@@ -85,7 +88,7 @@ describe('LeaderElector - runs of the same instance', () => {
         const findOneAndUpdate = globalsCollection.findOneAndUpdate.bind(globalsCollection);
         const steps: string[] = [];
         sandbox.stub(globalsCollection, 'findOneAndUpdate').callsFake((async (...args: Parameters<typeof findOneAndUpdate>) => {
-            steps.push(Array.isArray(args[1]) ? 'election' : 'numbering');
+            steps.push(isLeaderRunNumbering(args[1]) ? 'numbering' : 'election');
             if (steps.length <= 2) throw new Error('no primary');
             return findOneAndUpdate(...args);
         }) as any);
@@ -106,10 +109,11 @@ describe('LeaderElector - runs of the same instance', () => {
     it('an elector that starts again gets a new number', async () => {
         const elector = createElector();
         await elector.start();
+        const firstRunId = getRunId(elector);
         await elector.stop();
         await elector.start();
 
-        expect((await readLock())!.runId).toBe(2);
+        expect((await readLock())!.runId).toBeGreaterThan(firstRunId);
     });
 
     it.each([
@@ -129,7 +133,7 @@ describe('LeaderElector - runs of the same instance', () => {
         const findOneAndUpdate = globalsCollection.findOneAndUpdate.bind(globalsCollection);
         let isHeld = false;
         sandbox.stub(globalsCollection, 'findOneAndUpdate').callsFake((async (...args: Parameters<typeof findOneAndUpdate>) => {
-            const currentStep = Array.isArray(args[1]) ? 'election' : 'numbering';
+            const currentStep = isLeaderRunNumbering(args[1]) ? 'numbering' : 'election';
             if (isHeld || currentStep !== step) return findOneAndUpdate(...args);
             isHeld = true;
             if (heldAt === 'before') await hold();
@@ -170,6 +174,62 @@ describe('LeaderElector - runs of the same instance', () => {
         await elector.start();
 
         expect(elector.isLeader).toBe(true);
+    });
+
+    const FUTURE = Date.now() + 60 * 60 * 1000; // a number from the time before the clock of the server went back
+
+    it.each([
+        ['the counter', { leaderRunCounter: FUTURE }],
+        ['the lock, when the counter got lost', { lock: { expiresAt: new Date(FUTURE), instanceId: INSTANCE_ID, runId: FUTURE } }],
+        ['the counter, when the lock is older', { leaderRunCounter: FUTURE, lock: { expiresAt: new Date(FUTURE), instanceId: INSTANCE_ID, runId: 1 } }],
+    ])('a new run goes on from the number in %s', async (_name, fields) => {
+        await globalsCollection.insertOne({ _id: REACTIVE_TASK_META_DOC_ID, ...fields });
+
+        const elector = createElector();
+        await elector.start();
+
+        expect(getRunId(elector)).toBe(FUTURE + 1);
+        expect(elector.isLeader).toBe(true);
+    });
+
+    describe.each([
+        ['before', async () => undefined],
+        ['after', async () => void (await waitUntil(readLock, { intervalMs: 5, message: 'the leader wrote its lock back' }))],
+    ])('when the meta document is dropped while a run leads, %s its next heartbeat', (_name, waitForHeartbeat) => {
+        const dropWhileLeading = async () => {
+            const leader = createElector({ lockHeartbeatMs: 50 });
+            await leader.start();
+            await globalsCollection.deleteOne({ _id: REACTIVE_TASK_META_DOC_ID });
+            await waitForHeartbeat();
+            return leader;
+        };
+
+        it('only the newest of the later runs leads', async () => {
+            const electors = [await dropWhileLeading()];
+            for (let i = 0; i < 2; i++) {
+                electors.push(createElector({ lockHeartbeatMs: 50 }));
+                await electors[i + 1].start();
+                expect(electors[i + 1].isLeader).toBe(true);
+                await waitUntil(() => !electors[i].isLeader, { intervalMs: 5, message: 'the older run steps down' });
+            }
+
+            const { serverTime } = (await readLock())!.expiresAtByServer!;
+            await waitUntil(async () => (await readLock())!.expiresAtByServer!.serverTime > serverTime, { intervalMs: 5, message: 'a renewal' });
+            expect(electors.map(({ isLeader }) => isLeader)).toEqual([false, false, true]);
+        });
+
+        it('a restart after a crash leads at once', async () => {
+            const crashed = await dropWhileLeading();
+            const document = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID });
+            await crashed.stop();
+            await globalsCollection.deleteOne({ _id: REACTIVE_TASK_META_DOC_ID });
+            if (document) await globalsCollection.insertOne(document);
+
+            const restarted = createElector();
+            await restarted.start();
+
+            expect(restarted.isLeader).toBe(true);
+        });
     });
 
     it('a restarted instance takes over the lock written by its older version at once', async () => {

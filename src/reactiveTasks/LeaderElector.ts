@@ -68,11 +68,13 @@ export class LeaderElector {
 
     /** The counter is stored outside of the lock, because a release removes the lock. */
     private async allocateRunId(): Promise<number> {
-        const result = (await this.globalsCollection.findOneAndUpdate(
-            { _id: this.metaDocId },
-            { $inc: { leaderRunCounter: 1 } },
-            { upsert: true, returnDocument: 'after', includeResultMetadata: true },
-        )) as unknown as ModifyResult<MetaDocument>;
+        // The time of the server can go back, and the counter can get lost, but hardly both at once.
+        const lastRunId = { $max: ['$leaderRunCounter', '$lock.runId', { $toLong: '$$NOW' }] };
+        const result = (await this.globalsCollection.findOneAndUpdate({ _id: this.metaDocId }, [{ $set: { leaderRunCounter: { $add: [lastRunId, 1] } } }], {
+            upsert: true,
+            returnDocument: 'after',
+            includeResultMetadata: true,
+        })) as unknown as ModifyResult<MetaDocument>;
         return Number(result.value!.leaderRunCounter);
     }
 

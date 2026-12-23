@@ -8,6 +8,7 @@ import { LeaderElector } from '../src/reactiveTasks/LeaderElector';
 import { REACTIVE_TASK_META_DOC_ID } from '../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, waitUntil } from './testHelpers';
 import { getLaterClock, getServerTime, shiftClientClock } from './testHelpersClock';
+import { isLeaderRunNumbering } from './testHelpersReactive';
 
 jest.setTimeout(15_000);
 
@@ -190,7 +191,7 @@ describe('locks and the clocks of the instances', () => {
             const collection = getCollection(lock.collection);
             const findOneAndUpdate = collection.findOneAndUpdate.bind(collection);
             sandbox.stub(collection, 'findOneAndUpdate').callsFake(async (...args: Parameters<typeof findOneAndUpdate>) => {
-                const isRequestForLock = Array.isArray(args[1]);
+                const isRequestForLock = !isLeaderRunNumbering(args[1]);
                 if (isRequestForLock && ++delayedRequests === 1) {
                     const expiration = new Date((await getLaterClock(instance.mongodash)) + 1);
                     await writeLock(expiration);
