@@ -212,6 +212,26 @@ describe('withLock - a late reply of the server', () => {
         expect(errors).toEqual([failure]);
     });
 
+    it('the next attempt takes the lock anew when the previous one failed to release it', async () => {
+        instance.setOnError(() => undefined);
+        const clocks = takeClocks();
+        delayNextReply(() => clocks.pass(LATE_MS));
+        delayRenewals(3, () => clocks.pass(LATE_MS));
+        const deleteOne = sandbox.stub(locks, 'deleteOne').rejects(new Error('no primary'));
+        let remainingMs = NaN;
+
+        await instance.mongodash.withLock(
+            KEY,
+            async () => {
+                expect(deleteOne.callCount).toBe(1);
+                remainingMs = (await locks.findOne({ _id: KEY })).expiresAt.getTime() - Date.now();
+            },
+            { expireIn: 2000, maxWaitForLock: 60_000 },
+        );
+
+        expect(remainingMs).toBe(2000);
+    });
+
     it('the time of the confirming renewals counts when the caller decides whether another attempt fits in', async () => {
         const clocks = takeClocks();
         delayNextReply(() => clocks.passUptime(LATE_MS));
