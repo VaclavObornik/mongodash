@@ -39,7 +39,7 @@ function containsExpression(node: unknown): boolean {
 /** Marks the aggregation expressions between the conditions of a query with `$expr`, so that both keep their meaning. */
 function markExpressions(node: unknown): unknown {
     if (!isObject(node)) {
-        return typeof node === 'string' || node === true ? { $expr: node } : node;
+        return { $expr: node };
     }
     const keys = Object.keys(node);
     if (keys.length === 1 && isExpressionOperator(keys[0])) {

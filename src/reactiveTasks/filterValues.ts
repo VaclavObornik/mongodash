@@ -38,6 +38,11 @@ function canFail(value: unknown): boolean {
     return Object.entries(value).some(([key, item]) => key !== '$literal' && key !== '$const' && (key.startsWith('$') || canFail(item)));
 }
 
+const isConstant = (value: unknown): value is object => {
+    const keys = isPlainObject(value) ? Object.keys(value as object) : [];
+    return keys.length === 1 && (keys[0] === '$literal' || keys[0] === '$const');
+};
+
 /** The part of a condition for a field that fails for some documents, for example `'$in'` with a path to a field that is no array. */
 export function findFalliblePart(condition: unknown): string | undefined {
     const operators = isPlainObject(condition) ? Object.entries(condition as object) : [];
@@ -48,10 +53,10 @@ export function findFalliblePart(condition: unknown): string | undefined {
         switch (operator) {
             case '$in':
             case '$nin':
-                return !Array.isArray(value) || canFail(value);
+                return !Array.isArray(isConstant(value) ? Object.values(value)[0] : value) || canFail(value);
             case '$regex':
             case '$options':
-                return isComputed(value) || canFail(value);
+                return !isConstant(value) && (isComputed(value) || canFail(value));
             default:
                 return canFail(value);
         }
