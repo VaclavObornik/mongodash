@@ -256,6 +256,12 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
     claim of such an instance starts at the beginning again to notice another
     leader. The claim query of a healthy instance does not change.
 
+20. **Reactive tasks read only from the primary** (`getPrimaryCollection`),
+    whatever the client says. With `readPreference=secondaryPreferred`, even
+    the planning `$merge` runs on a secondary (MongoDB 5+). One that is behind
+    does not have the change yet, so the task was not planned, or its document
+    did not match. Only the queries behind the metrics have their own option.
+
 ## Public API surface
 
 Keep this list in sync when adding/removing exports:

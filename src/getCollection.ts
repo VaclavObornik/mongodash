@@ -1,6 +1,6 @@
 'use strict';
 
-import { Collection, Document } from 'mongodb';
+import { Collection, CollectionOptions, Document } from 'mongodb';
 import { getMongoClient } from './getMongoClient';
 
 export type CollectionFactory = <T extends Document>(name: string) => Collection<T> | null;
@@ -29,6 +29,15 @@ export function reset(): void {
 let depthCallCounter = 0;
 
 export function getCollection<T extends Document>(name: string): Collection<T> {
+    return openCollection(name);
+}
+
+/** For decisions that need the newest version of a document. A secondary may not have it yet. */
+export function getPrimaryCollection<T extends Document>(name: string): Collection<T> {
+    return openCollection(name, { readPreference: 'primary' });
+}
+
+function openCollection<T extends Document>(name: string, options?: CollectionOptions): Collection<T> {
     try {
         depthCallCounter++;
         if (collectionFactory && depthCallCounter === 1) {
@@ -37,7 +46,7 @@ export function getCollection<T extends Document>(name: string): Collection<T> {
                 return collection;
             }
         }
-        return getMongoClient().db().collection<T>(name);
+        return getMongoClient().db().collection<T>(name, options);
     } finally {
         depthCallCounter--;
     }

@@ -1,6 +1,6 @@
 import { Collection } from 'mongodb';
 import { beginInit as beginCronTasksInit, InitOptions as CronTasksInitOptions, init as initCronTasks } from './cronTasks';
-import { getCollection, InitOptions as GetCollectionInitOptions, reset as getCollectionReset, init as initGetCollection } from './getCollection';
+import { InitOptions as GetCollectionInitOptions, reset as getCollectionReset, getPrimaryCollection, init as initGetCollection } from './getCollection';
 import { InitOptions as GetMongoClientInitOptions, init as initMongoClient } from './getMongoClient';
 import { GlobalsCollection } from './globalsCollection';
 import { rejectInitPromise, resolveInitPromise } from './initPromise';
@@ -180,7 +180,7 @@ async function initInternal(options: InitOptions): Promise<void> {
 
     let globalsCollection: GlobalsCollection;
     if (!options.globalsCollection || typeof options.globalsCollection === 'string') {
-        globalsCollection = getCollection(options.globalsCollection ?? '_mongodash_globals') as unknown as GlobalsCollection;
+        globalsCollection = getPrimaryCollection(options.globalsCollection ?? '_mongodash_globals') as unknown as GlobalsCollection;
     } else {
         globalsCollection = options.globalsCollection as unknown as GlobalsCollection;
     }
