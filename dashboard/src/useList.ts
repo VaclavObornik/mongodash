@@ -21,7 +21,7 @@ export const queryText = (value: LocationQuery[string]): string => [value].flat(
 
 function readPage(value: LocationQuery[string]): number {
     const page = Number(queryText(value));
-    return Number.isInteger(page) && page > 0 ? page - 1 : 0;
+    return Number.isInteger(page) && Number.isSafeInteger(page * PAGE_SIZE) && page > 0 ? page - 1 : 0;
 }
 
 /** A table with filters and pages. Every change goes to the URL first, and one watcher of the URL loads the data. */
@@ -34,6 +34,10 @@ export function useList<Response extends { items: unknown[]; total: number }>(op
     /** What the URL selects. The form can already have more, such as a text that is still being typed. */
     const applied = ref({ filters: {} as UrlFilters, page: 0 });
     let requested = '';
+    let asked = '';
+    const shown = ref('');
+    /** True while the rows belong to another filter or page than the URL, so a button of a row would act on the wrong list. */
+    const isStale = computed(() => JSON.stringify(applied.value) !== shown.value);
 
     // keep-alive leaves this view running after navigation, when the URL belongs to another view
     const ownsUrl = () => route.name === options.routeName;
@@ -46,7 +50,8 @@ export function useList<Response extends { items: unknown[]; total: number }>(op
 
     const { loading, loadError, load } = useLoader(
         () => {
-            requested = ownsUrl() ? JSON.stringify(applied.value) : '';
+            asked = JSON.stringify(applied.value);
+            requested = ownsUrl() ? asked : '';
             return options.request({ limit: PAGE_SIZE, skip: applied.value.page * PAGE_SIZE }, applied.value.filters);
         },
         (response) => {
@@ -58,6 +63,7 @@ export function useList<Response extends { items: unknown[]; total: number }>(op
                 return;
             }
             items.value = response.items;
+            shown.value = asked;
             options.onLoaded?.(response);
         },
     );
@@ -104,5 +110,5 @@ export function useList<Response extends { items: unknown[]; total: number }>(op
         return `Showing ${start}-${Math.min(start + PAGE_SIZE - 1, total.value)} of ${total.value}`;
     });
 
-    return { items, total, page, maxPage, paginationInfo, loading, loadError, load, goToPage, applyFilters: updateUrl, applyFiltersSoon };
+    return { items, total, page, maxPage, paginationInfo, loading, loadError, isStale, load, goToPage, applyFilters: updateUrl, applyFiltersSoon };
 }
