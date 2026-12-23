@@ -41,6 +41,7 @@ describe('ReactiveTaskRepository', () => {
             debounceMs: 100,
             retryStrategy: new ReactiveTaskRetryStrategy({ type: 'fixed', interval: '1s' }),
             executionHistoryLimit: 5,
+            triggerSignature: 'signature',
             handler: async () => {
                 // noop
             },

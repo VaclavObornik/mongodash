@@ -60,8 +60,7 @@
     "dependencies": {
         "@sapphire/duration": "^1.2.0",
         "cron-parser": "^5.5.0",
-        "debug": "^4.4.3",
-        "fast-json-stable-stringify": "^2.1.0"
+        "debug": "^4.4.3"
     },
     "peerDependencies": {
         "@prometheus-io/client": ">=0.16",

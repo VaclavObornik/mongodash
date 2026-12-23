@@ -18,6 +18,7 @@ import {
     ReactiveTaskRecord,
     RetryPolicy,
 } from './ReactiveTaskTypes';
+import { createTriggerSignature } from './triggerSignature';
 import { findUnknownOptions, toHistoryLimit, validateTaskDefinition } from './validateTaskDefinition';
 import { ExpressionCheckUnavailableError, FilterForm, findInvalidExpressionError, TranslatedFilter, translateTaskFilter } from './validateTaskFilter';
 const debug = _debug('mongodash:ReactiveTaskRegistry');
@@ -198,12 +199,14 @@ export class ReactiveTaskRegistry {
 
         const collectionsMapEntry = this.map.get(sourceCollectionName)!;
 
+        const { filter } = (translatedFilter.established ?? translatedFilter.corrected)!;
         const internalTask: ReactiveTaskInternal<Document> = {
             ...taskDef,
-            filter: (translatedFilter.established ?? translatedFilter.corrected)!.filter,
+            filter,
             debounceMs,
             executionHistoryLimit: toHistoryLimit(taskDef.executionHistoryLimit),
             retryStrategy,
+            triggerSignature: createTriggerSignature({ filter, watchProjection: taskDef.watchProjection as Document | undefined }),
             sourceCollection: collectionsMapEntry.sourceCollection,
             tasksCollection: collectionsMapEntry.tasksCollection,
             initPromise: collectionsMapEntry.repository.initPromise,
@@ -321,6 +324,7 @@ export class ReactiveTaskRegistry {
             form ? findRefusal('filter', [form, prefixFilterKeys({ $expr: form }, 'fullDocument').$expr]) : null,
         );
         task.filter = filter;
+        task.triggerSignature = createTriggerSignature({ filter, watchProjection: task.watchProjection as Document | undefined });
         for (const mistake of mistakes) {
             this.onError(new Error(`Task '${task.task}': ${mistake} This stays so in 2.x. Version 3.0 will read filters exactly as find() does.`));
         }

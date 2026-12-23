@@ -16,7 +16,7 @@ import { EJSON, getTimestampSeconds } from '../mongoCompatibility';
 import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
-import { prefixFilterKeys } from '../prefixFilterKeys';
+import { isPlainObject, prefixFilterKeys } from '../prefixFilterKeys';
 import { buildUnescapedStateMigration, toMetaKey } from './metaDocumentKeys';
 import { ReactiveTaskOps } from './ReactiveTaskOps';
 import { ReactiveTaskReconciler } from './ReactiveTaskReconciler';
@@ -34,8 +34,8 @@ import {
     ReactiveTaskInternal,
 } from './ReactiveTaskTypes';
 import { getCause, RepeatedFailures } from './RepeatedFailures';
+import { createTriggerSignature, toStorable, TriggerConfig } from './triggerSignature';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
-import stringify = require('fast-json-stable-stringify');
 
 const debug = _debug('mongodash:reactiveTasks:planner');
 
@@ -397,11 +397,11 @@ export class ReactiveTaskPlanner {
     private describeSuspectedFilters(message: string): string {
         // Such a message repeats the whole pipeline, with the operators of every task.
         if (message.includes('$changeStream')) return '';
-        const operators = message.match(/\$[a-z]\w*/gi) ?? [];
-        const tasks = this.registry.getAllTasks().filter(({ filter }) => {
-            const text = stringify(filter ?? {});
-            return operators.some((operator) => text.includes(`"${operator}":`));
-        });
+        const operators: string[] = message.match(/\$[a-z]\w*/gi) ?? [];
+        const usesOperator = (value: unknown): boolean =>
+            (Array.isArray(value) || isPlainObject(value)) &&
+            Object.entries(value as object).some(([key, item]) => operators.includes(key) || usesOperator(item));
+        const tasks = this.registry.getAllTasks().filter(({ filter }) => usesOperator(filter));
         return tasks.length > 0 ? ` (used in the filter of: ${tasks.map(({ task }) => task).join(', ')})` : '';
     }
 
@@ -902,18 +902,13 @@ export class ReactiveTaskPlanner {
         taskName: string,
         taskDef: ReactiveTaskInternal<Document>,
         evolution: EvolutionConfig,
-        storedState: { triggerConfig?: { filter: Document; watchProjection: Document }; handlerVersion?: number },
+        storedState: { triggerConfig?: TriggerConfig; handlerVersion?: number },
         update: Document,
         tasksToReconcile: string[],
     ): boolean {
-        const currentTriggerConfig = {
-            filter: taskDef.filter || {},
-            watchProjection: taskDef.watchProjection || {},
-        };
-        const currentTriggerSig = stringify(currentTriggerConfig);
-        const storedTriggerSig = storedState?.triggerConfig ? stringify(storedState.triggerConfig) : null;
+        const storedTriggerSig = storedState?.triggerConfig ? createTriggerSignature(storedState.triggerConfig) : null;
 
-        if (currentTriggerSig !== storedTriggerSig) {
+        if (taskDef.triggerSignature !== storedTriggerSig) {
             const shouldReconcile = evolution.reconcileOnTriggerChange !== false;
             const msg = storedTriggerSig === null ? `Initial trigger config captured for [${taskName}].` : `Trigger config changed for [${taskName}].`;
 
@@ -925,7 +920,10 @@ export class ReactiveTaskPlanner {
             }
 
             if (!update.$set) update.$set = {};
-            update.$set[`tasks.${toMetaKey(taskName)}.triggerConfig`] = currentTriggerConfig;
+            update.$set[`tasks.${toMetaKey(taskName)}.triggerConfig`] = toStorable({
+                filter: taskDef.filter || {},
+                watchProjection: taskDef.watchProjection || {},
+            });
             return true;
         }
         return false;
