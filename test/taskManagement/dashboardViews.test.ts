@@ -590,7 +590,7 @@ interface SentRequest {
         });
 
         it('that changes nothing loads nothing', async () => {
-            await open('/reactive?task=ship');
+            await goTo('/reactive?task=ship');
             requests = [];
             await act(() => reactive().applyFilters());
             expect(requests).toEqual([]);
