@@ -48,7 +48,7 @@ export class ReactiveTaskRegistry {
     private expressionChecks: Promise<void>[] = [];
     /** Checks that could not ask the database, by the name of the task. */
     private skippedChecks = new Map<string, () => Promise<void>>();
-    private lastChecks: Promise<unknown> = Promise.resolve();
+    private lastChecks: Promise<void> = Promise.resolve();
 
     constructor(onInfo: OnInfo = defaultOnInfo, onError: OnError = defaultOnError) {
         this.onInfo = onInfo;
@@ -67,36 +67,30 @@ export class ReactiveTaskRegistry {
     /**
      * Matters for registrations that nobody awaited, or that ran without a connection to the database.
      * The calls run one after another, so a start waits for the checks that an earlier, stopped one has left behind.
-     *
-     * @returns Whether a task got another filter or was removed.
      */
-    public finishExpressionChecks(): Promise<boolean> {
+    public finishExpressionChecks(): Promise<void> {
         const run = () => this.runSkippedChecks();
-        const checks = this.lastChecks.then(run, run);
-        this.lastChecks = checks;
-        return checks;
+        this.lastChecks = this.lastChecks.then(run, run);
+        return this.lastChecks;
     }
 
-    private async runSkippedChecks(): Promise<boolean> {
+    private async runSkippedChecks(): Promise<void> {
         await Promise.allSettled(this.expressionChecks);
-        const changes = await Promise.all(
+        await Promise.all(
             Array.from(this.skippedChecks, async ([taskName, check]) => {
-                const task = this.tasksByIdentifiers.get(taskName)!;
-                const { filter } = task;
+                const { sourceCollection } = this.tasksByIdentifiers.get(taskName)!;
                 try {
                     await check();
                 } catch (error) {
-                    if (error instanceof ExpressionCheckUnavailableError) return false;
+                    if (error instanceof ExpressionCheckUnavailableError) return;
                     // The entry of the collection stays, because running workers and the planner can still ask for it.
                     this.tasksByIdentifiers.delete(taskName);
-                    this.getEntry(task.sourceCollection.collectionName).tasks.delete(taskName);
+                    this.getEntry(sourceCollection.collectionName).tasks.delete(taskName);
                     this.onError(error as Error);
                 }
                 this.skippedChecks.delete(taskName);
-                return !this.tasksByIdentifiers.has(taskName) || task.filter !== filter;
             }),
         );
-        return changes.includes(true);
     }
 
     public async addTask(taskDef: ReactiveTask<Document>): Promise<void> {
