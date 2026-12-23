@@ -35,7 +35,7 @@ The key is always converted to a string internally, so `100` and `"100"` are con
 
 The lock is acquired for an amount of time (see expireIn option). If the callback lasts too long, the lock is prolonged automatically.
 
-The callback starts only when MongoDB confirmed the lock within a fifth of `expireIn` (3 seconds by default). If MongoDB is slower several times in a row, `withLock` treats the lock as occupied. So do not use an `expireIn` close to the response time of your database.
+The callback starts only when MongoDB confirmed the lock in less than 40 % of `expireIn` (6 seconds by default). After a slower answer, the lock could expire before its first renewal arrives, so `withLock` asks again. If MongoDB is that slow four times in a row, the lock counts as occupied.
 
 The result of `withLock` is always the result of the callback: its value, or the error it threw. If the lock cannot be released afterwards, the problem goes to [`onError`](./error-handling.md#onerror), and the lock ends on its own when it expires. Until then, nobody else can get it.
 
