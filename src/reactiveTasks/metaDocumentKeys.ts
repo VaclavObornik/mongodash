@@ -7,7 +7,9 @@ type StoredTaskState = Partial<NonNullable<MetaDocument['tasks']>[string]>;
  * Field name for a task or collection name in the meta document. A dot would create a nested
  * field; a leading `$` and an empty name are not valid in an update path.
  */
-export function toMetaKey(name: string): string {
+export function toMetaKey(value: string): string {
+    // Untyped code can use a number as a name.
+    const name = String(value);
     if (name === '') return '%';
     if (!name.includes('.') && !name.startsWith('$')) return name;
     return name.replace(/[%.]|^\$/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
@@ -28,7 +30,7 @@ function readPath(map: unknown, path: string): unknown {
  */
 export function buildUnescapedStateMigration(metaDoc: MetaDocument | null, taskName: string): Document | null {
     const key = toMetaKey(taskName);
-    if (!metaDoc || key === taskName) return null;
+    if (!metaDoc || key === String(taskName)) return null;
 
     const $set: Document = {};
     const $unset: Document = {};
