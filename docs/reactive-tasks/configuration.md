@@ -42,7 +42,7 @@ MongoDB checks the `filter` and the `watchProjection` during the registration. I
 | `{ $not: { amount: { $mod: [4, 2] } } }`: an unsupported operator of a field under `$not` | The fields are not checked. | `{ $ne: [{ $mod: ['$amount', 4] }, 2] }` |
 | `{ $and: { status: 'paid' } }`: `$and` or `$or` without a list | Every document matches. | `{ $and: [{ status: 'paid' }] }` |
 | `{ $expr: false }` | Every document matches. | `{ $expr: { $literal: false } }` |
-| `{ status: { $in: [/^act/] } }`, or `$gt` and `$gte` with a regular expression | The condition never matches. | `{ status: /^act/ }` |
+| `{ status: { $in: [/^act/] } }`, or `$gt` and `$gte` with a regular expression | The regular expression never matches. | `{ status: /^act/ }` |
 | `{ status: { $nin: [/^act/] } }`, or `$ne`, `$lt` and `$lte` with a regular expression | The condition matches every document. | `{ $nor: [{ status: /^act/ }] }` |
 | `{ status: 'paid', role: { $in: 'admin' } }`: `$in` or `$nin` without a list, next to another condition | **All the tasks stop** when MongoDB has to check it for a document. Without another condition, `reactiveTask` throws. | `{ status: 'paid', role: { $in: ['admin'] } }` |
 | `{ n: { $type: 'number' } }`, `2` or a list | The condition never matches. | `{ $isNumber: '$n' }`, or `$or` with one type name in each condition |

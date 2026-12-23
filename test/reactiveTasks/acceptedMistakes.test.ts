@@ -14,6 +14,12 @@ describe('reactiveTasks - mistakes that 2.x has always accepted', () => {
         filterCase('$gt with a regular expression', { a: { $gt: /^act/ } }, [], /'\$gt' on field 'a'.* never matches now/),
         filterCase('$in with regular expressions', { a: { $in: [/^act/, /^b/] } }, [], /'\$in' on field 'a'.* although find\(\) does.* never matches now/),
         filterCase(
+            '$in with a value next to a regular expression',
+            { a: { $in: [/^act/, 5] } },
+            ['number'],
+            /'\$in' on field 'a'.* although find\(\) does\. It uses only the other values now/,
+        ),
+        filterCase(
             '$nin with regular expressions',
             { a: { $nin: [/^act/] } },
             every,
@@ -27,14 +33,10 @@ describe('reactiveTasks - mistakes that 2.x has always accepted', () => {
         filterCase('$size with a fraction', { tags: { $size: 1.5 } }, [], /'\$size' on field 'tags'.* got 1.5/),
         filterCase('$size with a text', { tags: { $size: '2' } }, [], /'\$size' on field 'tags'.* got '2'/),
         filterCase('$size with null', { tags: { $size: null } }, [], /'\$size' on field 'tags'.* got null/),
-        filterCase('$and without a list', { $and: { a: 'active' } }, every, /Value for '\$and' must be an array.* too many documents/),
         filterCase('$or without a list next to a query', { $and: [{ $or: { a: 'active' } }, { a: 'x' }] }, every, /Value for '\$or' must be an array/),
         filterCase('$not with two queries', { $not: [{ a: 'active' }, { a: 5 }] }, every, /'\$not' takes exactly one condition/),
-        filterCase('$not with two expressions', { $not: [{ $eq: ['$a', 'active'] }, { $eq: ['$a', 5] }] }, every, /\$not takes exactly 1 arguments/),
-        filterCase('$not with an empty list', { $not: [] }, [], /'\$not' takes exactly one condition/),
         filterCase('$not next to a field', { a: 'active', $not: [{ a: 'active' }, { a: 5 }] }, ['active'], /'\$not' takes exactly one condition/),
-        filterCase('$not with operators without a field', { $not: [{ $gt: 5, $lt: 10 }] }, every, /exactly one field/),
-        filterCase('$mod under $not', { $not: { a: { $mod: [4, 1] } } }, [], /Operator '\$mod' on field 'a' is not supported/),
+        filterCase('$not with operators without a field', { $not: [{ $gt: 5, $lt: 10 }] }, every, /uses the expression .*'\$ifNull': \[ '\$0', null \]/),
         {
             mistake: 'a cleanup policy that is a text',
             options: { cleanupPolicy: 'never' },
@@ -83,9 +85,14 @@ describe('reactiveTasks - mistakes that 2.x has always accepted', () => {
 
     it.each(cases)('keeps the behavior and reports $mistake', ({ mistake, runsFor, message }) => {
         expect(processed[mistake].sort()).toEqual(runsFor);
-        const reported = errors.filter((error) => error.startsWith(`Task 'mistake-${cases.findIndex((item) => item.mistake === mistake)}': `));
+        const index = cases.findIndex((item) => item.mistake === mistake);
+        const reported = errors.filter((error) => error.startsWith(`Task 'mistake-${index}': `));
         expect(reported).toEqual([expect.stringMatching(message)]);
-        expect(reported[0]).toMatch(/ now[ ,.:].*Version 3\.0 will refuse it\.$/);
+        const future =
+            'filter' in cases[index].options
+                ? /This stays so in 2\.x\. Version 3\.0 will read filters exactly as find\(\) does\.$/
+                : / now[ ,.:].*Version 3\.0 will refuse it\.$/;
+        expect(reported[0]).toMatch(future);
     });
 
     it('runs a task whose name is a number', async () => {

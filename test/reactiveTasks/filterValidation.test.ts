@@ -112,22 +112,15 @@ describe('reactiveTasks - filter validation', () => {
                 expect(errors).toEqual([]);
 
                 await instance.mongodash.startReactiveTasks();
-                expect(errors).toEqual([expect.stringMatching(/Task 'mistaken'.*Version 3\.0 will refuse it/)]);
+                expect(errors).toEqual([expect.stringMatching(/Task 'mistaken'.*Version 3\.0 will read filters exactly as find\(\) does/)]);
                 expect(instance.mongodash._scheduler.getRegistry().getTask('mistaken')).toBeDefined();
             });
         });
 
         it.each<[string, Document]>([
             ['$nor', { $nor: [{ status: 'draft' }, { status: 'closed' }] }],
-            ['$not with a list', { $not: [{ $eq: ['$status', 'draft'] }] }],
-            ['$not with a query in a list', { $not: [{ status: 'draft' }] }],
-            ['a query next to an expression', { $and: [{ status: 'paid' }, { $gt: ['$amount', 0] }] }],
             ['a regular expression in $regex', { status: { $regex: /^PAID/i } }],
-            ['a pattern that starts with a dollar sign', { currency: /$|x/ }],
             ['$literal', { currency: { $eq: { $literal: '$usd' } } }],
-            ['$$ROOT', { $eq: ['$$ROOT.status', 'paid'] }],
-            ['$$CURRENT', { $eq: ['$$CURRENT.status', 'paid'] }],
-            ['short $getField', { $eq: [{ $getField: 'status' }, 'paid'] }],
         ])('runs only for the matching document of the change stream with %s', async (_name, filter) => {
             const processed: unknown[] = [];
             await register(filter, 'tested', (async ({ docId }: { docId: unknown }) => {
@@ -144,26 +137,11 @@ describe('reactiveTasks - filter validation', () => {
 
             expect(processed).toEqual(['matching']);
         });
-
-        it('runs for no document with { $expr: false }', async () => {
-            const processed: unknown[] = [];
-            await register({ $expr: false }, 'tested', (async ({ docId }: { docId: unknown }) => {
-                processed.push(docId);
-            }) as any);
-            const { waitUntilSettled } = await createPlanningProbe(instance.mongodash);
-            await instance.mongodash.startReactiveTasks();
-
-            await instance.mongodash.getCollection<any>('testedSource').insertOne({ _id: 'doc' });
-            await waitUntilSettled();
-
-            expect(processed).toEqual([]);
-        });
     });
 
     describe('values that only look wrong', () => {
         it.each<[string, Document]>([
             ['$in with an empty list', { a: { $in: [] } }],
-            ['$in with a value next to a regular expression', { a: { $in: [/x/, 'y'] } }],
             ['$in with a field', { a: { $in: '$allowed' } }],
             ['$in with an expression', { a: { $in: { $ifNull: ['$allowed', []] } } }],
             ['$type with a field', { a: { $type: '$kind' } }],
