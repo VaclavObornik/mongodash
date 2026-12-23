@@ -43,7 +43,6 @@ export class LeaderElector {
     // The election round currently in flight (if any). stop() awaits it so a
     // leadership acquired concurrently with shutdown is observed and released.
     private currentLoopPromise: Promise<void> | null = null;
-    private lastResignation: Promise<void> | null = null;
     /** The last onLoseLeader(); never rejects. */
     private losing: Promise<void> | null = null;
 
@@ -133,8 +132,10 @@ export class LeaderElector {
         if (this._isLeader) {
             await this.loseLeadership();
         }
-        this.lastResignation = this.releaseLock();
-        await this.lastResignation;
+        const releasing = this.releaseLock();
+        // The next round gets a higher number. So a release that lands late cannot remove its lock, and nobody has to wait for it.
+        this.runId = null;
+        await releasing;
     }
 
     /** Gives up the leadership and runs for it again at once, not at the next heartbeat. */
@@ -168,14 +169,11 @@ export class LeaderElector {
     }
 
     private async tryAcquireLock(): Promise<void> {
-        // A release in flight could remove the lock that this round acquires.
-        await this.lastResignation;
-        if (!this.isRunning) return;
-        const { lastResignation } = this;
         try {
             debug(`[Scheduler ${this.instanceId}] Trying to acquire lock on ${this.metaDocId} in ${this.globalsCollection.collectionName}`);
 
             this.runId ??= await this.allocateRunId();
+            const { runId } = this;
             // A number that a stopped run got late can be higher than the one of a newer run.
             if (!this.isRunning) return;
 
@@ -191,10 +189,10 @@ export class LeaderElector {
                                         isLockExpired('lock.expiresAt'),
                                         { $eq: ['$lock.expiresAt', null] },
                                         { $eq: ['$lock', null] },
-                                        { $and: [{ $eq: ['$lock.instanceId', instanceId] }, { $lte: ['$lock.runId', this.runId] }] },
+                                        { $and: [{ $eq: ['$lock.instanceId', instanceId] }, { $lte: ['$lock.runId', runId] }] },
                                     ],
                                 },
-                                then: { ...lockExpirationFields('expiresAt', this.options.lockTtlMs), instanceId, runId: this.runId },
+                                then: { ...lockExpirationFields('expiresAt', this.options.lockTtlMs), instanceId, runId },
                                 else: '$lock',
                             },
                         },
@@ -210,7 +208,7 @@ export class LeaderElector {
 
             const lock = result.value?.lock;
             // A client with promoteValues: false returns numbers as objects.
-            this.holdsLock = lock?.instanceId === this.instanceId && Number(lock.runId) === this.runId;
+            this.holdsLock = lock?.instanceId === this.instanceId && Number(lock.runId) === runId;
 
             // The planner must not start again while it is still stopping.
             if (!this._isLeader) await this.losing;
@@ -220,8 +218,8 @@ export class LeaderElector {
             // the planner as it is being torn down); release the lock if this
             // round just wrote it so it is not held for a full TTL. The same goes
             // for a late answer to a round that began before resign().
-            if (!this.isRunning || this.lastResignation !== lastResignation) {
-                await this.releaseLock();
+            if (!this.isRunning || this.runId !== runId) {
+                await this.releaseLock(runId);
                 return;
             }
 
@@ -261,19 +259,19 @@ export class LeaderElector {
         }
     }
 
-    private async releaseLock(): Promise<void> {
+    private async releaseLock(runId = this.runId): Promise<void> {
         if (!this.holdsLock) return;
+        this.holdsLock = false;
 
         try {
             await this.globalsCollection.updateOne(
                 {
                     _id: this.metaDocId,
                     'lock.instanceId': this.instanceId,
-                    'lock.runId': this.runId,
+                    'lock.runId': runId,
                 },
                 { $unset: { lock: '' } },
             );
-            this.holdsLock = false;
             debug(`[Scheduler ${this.instanceId}] Leader lock released.`);
         } catch (error) {
             const closedErrorAfterStop = !this.isRunning && isClientClosedError(error);
