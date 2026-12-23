@@ -534,35 +534,7 @@ describe('LeaderElector', () => {
             await Promise.all([elector1.stop(), elector2.stop()]);
         });
 
-        it('lets no election round overtake the release of the lock', async () => {
-            const elector = createElector('inst1', {}, { lockHeartbeatMs: 50 });
-            await elector.start();
-            const events: string[] = [];
-            const release = createGate();
-            const acquire = globalsCollection.findOneAndUpdate.bind(globalsCollection) as any;
-            const updateOne = globalsCollection.updateOne.bind(globalsCollection) as any;
-            sandbox.stub(globalsCollection, 'updateOne').callsFake((async (...args: unknown[]) => {
-                await release.pass();
-                await updateOne(...args);
-                events.push('released');
-            }) as any);
-
-            const resigning = elector.resign();
-            await release.reached;
-            sandbox.stub(globalsCollection, 'findOneAndUpdate').callsFake((async (...args: unknown[]) => {
-                events.push('acquiring');
-                return acquire(...args);
-            }) as any);
-            await waitUntil(() => (elector as any).currentLoopPromise !== null);
-            release.open();
-            await resigning;
-            await waitUntil(() => elector.isLeader);
-
-            expect(events.slice(0, 2)).toEqual(['released', 'acquiring']);
-            await elector.stop();
-        });
-
-        it('does not acquire the lock again when the instance is stopped before the release has ended', async () => {
+        it('leads again although the release has not ended, and keeps the lock when it lands late', async () => {
             const elector = createElector('inst1', {}, { lockHeartbeatMs: 50 });
             await elector.start();
             const release = createGate();
@@ -571,17 +543,17 @@ describe('LeaderElector', () => {
                 await release.pass();
                 return updateOne(...args);
             }) as any);
+
             const resigning = elector.resign();
             await release.reached;
-            const acquire = sandbox.spy(globalsCollection, 'findOneAndUpdate');
-            await waitUntil(() => (elector as any).currentLoopPromise !== null);
-            const round = (elector as any).currentLoopPromise;
-
-            await elector.stop();
+            const { runId } = (await readLock())!;
+            await waitUntil(() => elector.isLeader);
             release.open();
-            await Promise.all([resigning, round]);
+            await resigning;
 
-            sinon.assert.notCalled(acquire);
+            expect((await readLock())?.runId).toBeGreaterThan(Number(runId));
+            await elector.stop();
+            expect(await readLock()).toBeUndefined();
         });
 
         it('releases the lock only after the planner has stopped', async () => {

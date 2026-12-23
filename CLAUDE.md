@@ -173,8 +173,10 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    One piece runs at a time, `stop()` waits for it (bounded), and the
    scheduler's `start()` waits for the first one, because users rely on it.
    A failed start must release the lock (`LeaderElector.resign`): an
-   instance that cannot start its planner must not keep the leadership. An
-   election round that began before the release ignores its own result.
+   instance that cannot start its planner must not keep the leadership. After
+   that, the next election round gets a new `runId`. So a round that began
+   before ignores its own result, a release that lands late removes nothing,
+   and no round has to wait for a release that can hang.
    A round also waits for the last `onLoseLeader()` before it starts the
    planner, so there are never two planners at once.
    The lock is renewed whatever this work does, so every heartbeat asks
