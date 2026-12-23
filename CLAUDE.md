@@ -211,6 +211,8 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    equal before and after a BSON round trip, on every driver: otherwise every
    leader start scans the source collections. The stored `triggerConfig` keeps
    its layout, because older versions read it too.
+   It ignores the order of keys, so the comparisons of watched values ignore the
+   order of the fields too (`createSameValuesExpression`, `orderFields`).
 
 18. **The config of the leader decides who may finish a task without a run.**
     A worker with another config than the record (`triggerSignature`) and the

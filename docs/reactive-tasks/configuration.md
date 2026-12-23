@@ -20,7 +20,7 @@ you can use the following options:
 | `collection` | `string \| Collection` | **Required**. The MongoDB collection to watch. It must be in the default database of the connection. |
 | `handler` | `(context) => Promise<void>` | **Required**. Async function to process the task. Use `context.getDocument()` to get the document. |
 | `filter` | `Document` | Standard Query (e.g., `{ status: 'pending' }`) OR Aggregation Expression (e.g., `{ $eq: ['$status', 'pending'] }`). Not every query operator is supported, and some behave differently than in `find()`. See [Filter syntax](./guides.md#filter-syntax). |
-| `watchProjection` | `Document` | MongoDB Projection. Task only re-triggers if the projected result changes. Supports inclusion `{ a: 1 }` and computed fields. Exclusion style (`{ a: 0 }`) is rejected, as are keys with `__proto__`, `constructor` or `prototype` path segments. |
+| `watchProjection` | `Document` | MongoDB Projection. Task only re-triggers if the projected result changes. The order of the fields does not matter. Supports inclusion `{ a: 1 }` and computed fields. Exclusion style (`{ a: 0 }`) is rejected, as are keys with `__proto__`, `constructor` or `prototype` path segments. |
 | `debounce` | `number \| string` | How long to wait after a change (ms or duration string). Every further change starts the wait again. Default: `1000`. Useful to group rapid updates. |
 | `retryPolicy` | `RetryPolicy` | Configuration for retries on failure. See [Retry Policy](./policy-retry.md). |
 | `cleanupPolicy` | `CleanupPolicy` | Configuration for automatic cleanup of orphaned task records. See [Cleanup Policy](./policy-cleanup.md). |
