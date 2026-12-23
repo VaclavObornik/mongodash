@@ -1,6 +1,6 @@
 import { inspect } from 'util';
 import { isPlainObject } from '../prefixFilterKeys';
-import { isComputed, parseRegExp } from './filterValues';
+import { isComputed, isKnownAsNoList, parseRegExp } from './filterValues';
 import { ChangeEventMistake } from './simplifyCondition';
 
 /** Receives a mistake that 2.x has always accepted: what is wrong and what happens now. */
@@ -58,10 +58,16 @@ const REGEXP_OPERAND_RESULT: Record<string, string> = {
 /** Refuses values that fail on every document and so stop the shared change stream, and reports those that only make no sense. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function checkOperand(field: string, op: string, value: any, onMistake: OnMistake): void {
+    const subject = `'${op}' on field '${field}'`;
+    if ((op === '$in' || op === '$nin') && isKnownAsNoList(value)) {
+        throw new InvalidOperandError(
+            `Invalid value for ${subject}: it must be an array. All the tasks stop when MongoDB has to check it for a document. ` +
+                `Write '${op}' with a list of values.`,
+        );
+    }
     if (isComputed(value)) {
         return;
     }
-    const subject = `'${op}' on field '${field}'`;
     if ((op === '$type' || op === '$size') && typeof value === 'string' && value.startsWith('$')) {
         throw new Error(`Invalid value for ${subject}: ${inspect(value)}.`);
     }
@@ -69,12 +75,6 @@ export function checkOperand(field: string, op: string, value: any, onMistake: O
     switch (op) {
         case '$in':
         case '$nin':
-            if (!Array.isArray(value)) {
-                throw new InvalidOperandError(
-                    `Invalid value for ${subject}: it must be an array. All the tasks stop when MongoDB has to check it for a document. ` +
-                        `Write '${op}' with a list of values.`,
-                );
-            }
             if (value.some(parseRegExp)) {
                 const result = value.every(parseRegExp) ? `The condition ${REGEXP_OPERAND_RESULT[op]} now` : 'It uses only the other values now';
                 onMistake(
