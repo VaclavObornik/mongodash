@@ -405,14 +405,18 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             const retried = sandbox.spy(tasks, 'createIndex');
             const { command } = dbPrototype();
             const gate = createGate();
+            let checked = false;
             sandbox.stub(dbPrototype(), 'command').callsFake(async function (this: unknown, ...args: any[]) {
                 const result = await command.apply(this, args);
-                if (args[0].hello) await gate.pass();
+                if (args[0].hello) {
+                    checked = true;
+                    await gate.pass();
+                }
                 return result;
             });
 
             const starting = instance.mongodash.startReactiveTasks();
-            await gate.reached;
+            await waitUntil(() => checked);
             await instance.mongodash.stopReactiveTasks();
             await instance.mongodash.getMongoClient().close();
             gate.open();
@@ -426,7 +430,7 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             const gate = createGate();
             holdPoints['the replica set check'](gate);
             const starting = instance.mongodash.startReactiveTasks();
-            await gate.reached;
+            await waitUntil(() => dbPrototype().command.called);
 
             await instance.mongodash.stopReactiveTasks();
             await instance.mongodash.getMongoClient().close();
