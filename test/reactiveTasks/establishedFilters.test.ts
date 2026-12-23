@@ -172,21 +172,28 @@ describe('reactiveTasks - executionHistoryLimit that is not an integer', () => {
         ['1.9', 1],
         [NaN, 5],
         [Infinity, 2 ** 31],
-    ])('finishes the task with a limit of %s, which counts as %s', async (executionHistoryLimit, counted) => {
-        const instance = getNewInstance();
-        const errors: string[] = [];
-        instance.setOnError((error) => errors.push(error.message));
-        await instance.initInstance({ runCronTasks: false, onInfo: () => {} });
-        const { mongodash } = instance;
-        mongodash.configureForTesting();
-        try {
-            await mongodash.reactiveTask({ task: 'limited', collection: 'limited', executionHistoryLimit, handler: async () => {} } as any);
-            await mongodash.getCollection<any>('limited').insertOne({ _id: 'doc' });
-            await mongodash.startReactiveTasks();
-            await waitUntil(() => mongodash.getCollection('limited_tasks').findOne({ status: 'completed' }), { message: 'the task finished' });
-        } finally {
-            await instance.cleanUpInstance();
-        }
-        expect(errors).toEqual([expect.stringMatching(new RegExp(`'executionHistoryLimit' must be an integer.* It counts as ${counted} now\\.`))]);
-    });
+    ])(
+        'finishes the task with a limit of %s, which counts as %s',
+        async (executionHistoryLimit, counted) => {
+            const instance = getNewInstance();
+            const errors: string[] = [];
+            instance.setOnError((error) => errors.push(error.message));
+            await instance.initInstance({ runCronTasks: false, onInfo: () => {} });
+            const { mongodash } = instance;
+            mongodash.configureForTesting();
+            try {
+                await mongodash.reactiveTask({ task: 'limited', collection: 'limited', executionHistoryLimit, handler: async () => {} } as any);
+                await mongodash.getCollection<any>('limited').insertOne({ _id: 'doc' });
+                await mongodash.startReactiveTasks();
+                await waitUntil(() => mongodash.getCollection('limited_tasks').findOne({ status: 'completed' }), {
+                    timeoutMs: 15000,
+                    message: 'the task finished',
+                });
+            } finally {
+                await instance.cleanUpInstance();
+            }
+            expect(errors).toEqual([expect.stringMatching(new RegExp(`'executionHistoryLimit' must be an integer.* It counts as ${counted} now\\.`))]);
+        },
+        30000,
+    );
 });

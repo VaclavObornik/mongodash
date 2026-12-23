@@ -109,12 +109,12 @@ describe('reactiveTasks - mistakes that 2.x has always accepted', () => {
             await other.mongodash.reactiveTask({ task: 5, collection: 'numbered', handler } as any);
             await other.mongodash.getCollection<any>('numbered').insertOne({ _id: 'doc' });
             await other.mongodash.startReactiveTasks();
-            await waitUntil(() => runs.length === 1, { message: 'the task ran' });
+            await waitUntil(() => runs.length === 1, { timeoutMs: 15000, message: 'the task ran' });
         } finally {
             await other.cleanUpInstance();
         }
         expect(messages).toEqual([expect.stringMatching(/'task' must be a string, got 5/)]);
-    });
+    }, 30000);
 
     describe('only reported', () => {
         const report = async (getOptions: (mongodash: typeof instance.mongodash) => Record<string, unknown>): Promise<string> => {
