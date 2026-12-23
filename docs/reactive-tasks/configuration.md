@@ -29,7 +29,7 @@ you can use the following options:
 
 `reactiveTask` throws when a value would stop all the tasks, for example when the `filter` has a mistyped operator. An unknown option is ignored. [`onInfo`](../error-handling.md#oninfo) reports it once for each task, with the code `CODE_REACTIVE_TASK_UNKNOWN_OPTIONS`.
 
-MongoDB checks the `filter` and the `watchProjection` during the registration. If the database is not reachable at that moment, `startReactiveTasks()` runs the check. A task that fails it there is left out, the error goes to `onError`, and the other tasks start.
+MongoDB checks the `filter` and the `watchProjection` during the registration. If the database is not reachable at that moment, `startReactiveTasks()` runs the check. A task that fails it there is left out, the error goes to `onError`, and the other tasks start. If the check is not possible at the start either, the tasks start without it, and mongodash repeats it in the background until it has run; a task that fails it then is taken out in the same way.
 
 ### Filters that are not read as written
 
@@ -42,6 +42,7 @@ MongoDB checks the `filter` and the `watchProjection` during the registration. I
 | `{ $not: { amount: { $mod: [4, 2] } } }`: an unsupported operator of a field under `$not` | The fields are not checked. | `{ $ne: [{ $mod: ['$amount', 4] }, 2] }` |
 | `{ $and: { status: 'paid' } }`: `$and` or `$or` without a list | Every document matches. | `{ $and: [{ status: 'paid' }] }` |
 | `{ $expr: false }` | Every document matches. | `{ $expr: { $literal: false } }` |
+| `{ $and: [false, { status: 'paid' }] }`: `false`, `null` or `0` in the place of a condition | It counts as true. | `{ $and: [{ $expr: false }, { status: 'paid' }] }` |
 | `{ status: { $in: [/^act/] } }`, or `$gt` and `$gte` with a regular expression | The regular expression never matches. | `{ status: /^act/ }` |
 | `{ status: { $nin: [/^act/] } }`, or `$ne`, `$lt` and `$lte` with a regular expression | The condition matches every document. | `{ $nor: [{ status: /^act/ }] }` |
 | `{ status: 'paid', role: { $in: 'admin' } }`: `$in` or `$nin` without a list, next to another condition | **All the tasks stop** when MongoDB has to check it for a document. Without another condition, `reactiveTask` throws. | `{ status: 'paid', role: { $in: ['admin'] } }` |

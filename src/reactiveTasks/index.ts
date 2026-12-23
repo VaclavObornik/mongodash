@@ -84,7 +84,7 @@ export type InitOptions = {
 let globalsCollection: GlobalsCollection;
 
 /** One start() call; `launching` is pending until that call has finished. */
-type SchedulerRun = { stopped: boolean; launching: Promise<void> | null };
+type SchedulerRun = { stopped: boolean; launching: Promise<void> | null; checkTimer?: NodeJS.Timeout };
 
 /**
  * Main scheduler class implementing the described logic.
@@ -420,7 +420,24 @@ export class ReactiveTaskScheduler {
         // Start Workers
         concurrentRunner.start((collectionName) => this.worker!.tryRunATask(collectionName));
 
+        this.scheduleSkippedChecks(run);
+
         debug(`[Scheduler ${this.instanceId}] Started with ${this.options.reactiveTaskConcurrency} workers.`);
+    }
+
+    /** A wrong filter stops the change stream of all tasks, so a check that the database could not run is repeated until it has run. */
+    private scheduleSkippedChecks(run: SchedulerRun): void {
+        if (run.stopped || !this.registry.hasSkippedChecks) return;
+
+        run.checkTimer = setTimeout(async () => {
+            const hasChanged = await this.registry.finishExpressionChecks();
+            if (hasChanged && !run.stopped) {
+                // The change stream was built with the old filters.
+                this.leaderElector?.forceLoseLeader();
+            }
+            this.scheduleSkippedChecks(run);
+        }, this.internalOptions.lockHeartbeatMs);
+        run.checkTimer.unref?.();
     }
 
     /**
@@ -433,6 +450,7 @@ export class ReactiveTaskScheduler {
         }
         const run = this.currentRun;
         run.stopped = true;
+        clearTimeout(run.checkTimer);
         const shutdown = this.shutDown(run);
         this.stopPromise = shutdown.catch(() => undefined);
         await shutdown;

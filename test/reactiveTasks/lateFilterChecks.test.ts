@@ -1,0 +1,154 @@
+import { Document } from 'mongodb';
+import { createSandbox } from 'sinon';
+import { CODE_REACTIVE_TASK_PLANNER_STARTED, CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR } from '../../src';
+import { getNewInstance, waitUntil } from '../testHelpers';
+
+jest.setTimeout(30_000);
+
+describe('reactiveTasks - filter checks that the database cannot run at first', () => {
+    const sandbox = createSandbox();
+    let instance: ReturnType<typeof getNewInstance>;
+    let errors: string[];
+    let infoCodes: string[];
+    let onInfo: (code: string) => void;
+    let processed: string[];
+    /** What happens when mongodash asks the database to check a filter. The planning of tasks is not affected. */
+    let answerCheck: () => Promise<void>;
+
+    const unavailable = async () => {
+        throw Object.assign(new Error('connection closed'), { name: 'MongoNetworkError' });
+    };
+
+    beforeEach(async () => {
+        instance = getNewInstance();
+        errors = [];
+        infoCodes = [];
+        onInfo = () => {};
+        processed = [];
+        answerCheck = unavailable;
+        instance.setOnError((error) => errors.push(error.message));
+        await instance.initInstance({
+            runCronTasks: false,
+            onInfo: ({ code }) => {
+                infoCodes.push(code);
+                onInfo(code);
+            },
+        });
+        instance.mongodash.configureForTesting();
+        (instance.mongodash._scheduler as any).internalOptions.lockHeartbeatMs = 100;
+    });
+
+    afterEach(async () => {
+        await instance.cleanUpInstance();
+        sandbox.restore();
+    });
+
+    const registry = () => instance.mongodash._scheduler.getRegistry();
+
+    const register = async (task: string, filter: Document) => {
+        const source = instance.mongodash.getCollection(`${task}Source`);
+        const aggregate = source.aggregate.bind(source) as any;
+        sandbox.stub(source, 'aggregate').callsFake((pipeline: any, options: any) => {
+            const cursor = aggregate(pipeline, options);
+            if (!pipeline[1]?.$project?.parsed) return cursor;
+            return { toArray: () => answerCheck().then(() => cursor.toArray()) } as any;
+        });
+        const handler = async ({ docId }: { docId: unknown }) => {
+            processed.push(`${task}-${docId}`);
+        };
+        await instance.mongodash.reactiveTask({ task, collection: `${task}Source`, filter, handler });
+    };
+
+    it('starts and runs the task while the check stays impossible', async () => {
+        await register('healthy', { a: 1 });
+        await instance.mongodash.startReactiveTasks();
+        await instance.mongodash.getCollection<any>('healthySource').insertOne({ _id: 'doc', a: 1 });
+
+        await waitUntil(() => processed.length === 1, { timeoutMs: 15000, message: 'the task ran' });
+
+        expect(registry().hasSkippedChecks).toBe(true);
+        expect(errors).toEqual([]);
+
+        const { currentRun } = instance.mongodash._scheduler as any;
+        await instance.mongodash.stopReactiveTasks();
+        expect(currentRun.checkTimer._destroyed).toBe(true);
+    });
+
+    it('repeats the check after the start, takes a wrong filter out and runs the other tasks', async () => {
+        await register('broken', { $eqq: ['$a', 1] });
+        await register('corrected', { $nor: [{ a: 1 }] });
+        await register('healthy', { a: 1 });
+        await instance.mongodash.startReactiveTasks();
+        await waitUntil(() => infoCodes.includes(CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR), { timeoutMs: 15000, message: 'the filter stopped the stream' });
+
+        answerCheck = async () => {};
+        await waitUntil(() => !registry().hasSkippedChecks, { timeoutMs: 15000, message: 'all the checks have run' });
+        await instance.mongodash.getCollection<any>('healthySource').insertOne({ _id: 'doc', a: 1 });
+        await instance.mongodash.getCollection<any>('correctedSource').insertOne({ _id: 'doc', a: 2 });
+        await waitUntil(() => processed.length === 2, { timeoutMs: 15000, message: 'the other tasks ran' });
+
+        expect(processed.sort()).toEqual(['corrected-doc', 'healthy-doc']);
+        expect(registry().getTask('broken')).toBeUndefined();
+        expect(errors.filter((error) => error.startsWith(`Task 'broken'`))).toEqual([expect.stringContaining('$eqq')]);
+    });
+
+    it('takes a wrong filter out when the change stream has not failed because of it yet', async () => {
+        await register('broken', { $eqq: ['$a', 1] });
+        await register('healthy', { a: 1 });
+        const checks = sandbox.spy(registry(), 'finishExpressionChecks');
+        onInfo = (code) => {
+            if (code === CODE_REACTIVE_TASK_PLANNER_STARTED) answerCheck = async () => {};
+        };
+        await instance.mongodash.startReactiveTasks();
+        await waitUntil(() => !registry().hasSkippedChecks, { timeoutMs: 15000, message: 'all the checks have run' });
+        await instance.mongodash.getCollection<any>('healthySource').insertOne({ _id: 'doc', a: 1 });
+        await waitUntil(() => processed.length === 1, { timeoutMs: 15000, message: 'the healthy task ran' });
+
+        expect(checks.callCount).toBeGreaterThan(1);
+        expect(registry().getTask('broken')).toBeUndefined();
+    });
+
+    it('lets a new start wait for the check that a stopped start has left behind', async () => {
+        await register('broken', { $eqq: ['$a', 1] });
+        await register('healthy', { a: 1 });
+        const checks = sandbox.spy(registry(), 'finishExpressionChecks');
+        let finishCheck = () => {};
+        const pendingCheck = new Promise<void>((resolve) => (finishCheck = resolve));
+        let isPending = false;
+        answerCheck = () => {
+            isPending = true;
+            return pendingCheck;
+        };
+        const firstStart = instance.mongodash.startReactiveTasks();
+        await waitUntil(() => isPending, { message: 'the first start checks the filters' });
+        await instance.mongodash.stopReactiveTasks();
+        answerCheck = unavailable;
+        await register('late', { $eqqq: ['$a', 1] });
+        answerCheck = async () => {};
+
+        const tasksOfPlanner: string[][] = [];
+        onInfo = (code) => {
+            if (code !== CODE_REACTIVE_TASK_PLANNER_STARTED) return;
+            tasksOfPlanner.push(
+                registry()
+                    .getAllTasks()
+                    .map(({ task }) => task),
+            );
+        };
+        const secondStart = instance.mongodash.startReactiveTasks();
+        await waitUntil(() => checks.callCount === 2, { message: 'the second start checks the filters' });
+        const isWaiting = await Promise.race([
+            checks.secondCall.returnValue.then(() => false),
+            new Promise<boolean>((resolve) => setImmediate(() => resolve(true))),
+        ]);
+        finishCheck();
+        await Promise.all([firstStart, secondStart]);
+        await instance.mongodash.getCollection<any>('healthySource').insertOne({ _id: 'doc', a: 1 });
+        await waitUntil(() => processed.length === 1, { timeoutMs: 15000, message: 'the healthy task ran' });
+
+        expect(isWaiting).toBe(true);
+        expect(tasksOfPlanner[0]).toEqual(['healthy']);
+        expect(errors.sort()).toEqual([expect.stringMatching(/Task 'broken'.*\$eqq/), expect.stringMatching(/Task 'late'.*\$eqqq/)]);
+        expect(infoCodes).not.toContain(CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR);
+    });
+});
