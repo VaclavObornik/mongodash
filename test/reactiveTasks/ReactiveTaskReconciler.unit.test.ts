@@ -41,6 +41,7 @@ function buildReconciler(options: {
     const ops = { executePlanningPipeline: jest.fn() };
     const onInfo = jest.fn();
     const onError = jest.fn();
+    const updateState = jest.fn().mockResolvedValue(undefined);
     const ReconcilerClass = options.ReconcilerClass ?? ReactiveTaskReconciler;
     const reconciler = new ReconcilerClass(
         'unit-instance',
@@ -54,9 +55,10 @@ function buildReconciler(options: {
             minBatchIntervalMs: 10,
             getNextCleanupDate: options.getNextCleanupDate ?? ((date?: Date) => new Date((date?.getTime() ?? 0) + 1)),
         },
+        updateState,
         onError,
     );
-    return { reconciler, globals, registry, ops, onInfo, onError, findOne, updateOne };
+    return { reconciler, globals, registry, ops, onInfo, onError, findOne, updateOne, updateState };
 }
 
 const finishedEmitted = (onInfo: AnyFn) => onInfo.mock.calls.some((call) => call[0]?.code === CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_FINISHED);
@@ -152,15 +154,15 @@ describe('ReactiveTaskReconciler (unit)', () => {
 
     describe('markAsUnreconciled', () => {
         it('is a no-op for an empty task list', async () => {
-            const { reconciler, updateOne } = buildReconciler({});
+            const { reconciler, updateState } = buildReconciler({});
             await reconciler.markAsUnreconciled([]);
-            expect(updateOne).not.toHaveBeenCalled();
+            expect(updateState).not.toHaveBeenCalled();
         });
 
         it('unsets the reconciliation flag for each task', async () => {
-            const { reconciler, updateOne } = buildReconciler({});
+            const { reconciler, updateState } = buildReconciler({});
             await reconciler.markAsUnreconciled(['a', 'b']);
-            expect(updateOne).toHaveBeenCalledWith(expect.anything(), { $unset: { 'reconciliation.a': '', 'reconciliation.b': '' } }, { upsert: true });
+            expect(updateState).toHaveBeenCalledWith({ $unset: { 'reconciliation.a': '', 'reconciliation.b': '' } });
         });
     });
 

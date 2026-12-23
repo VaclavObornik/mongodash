@@ -1,5 +1,5 @@
 import * as _debug from 'debug';
-import { ModifyResult } from 'mongodb';
+import { Document, ModifyResult } from 'mongodb';
 import { GlobalsCollection } from '../globalsCollection';
 import { isLockExpired, lockExpirationFields } from '../lockExpiration';
 import { defaultOnError, OnError } from '../OnError';
@@ -59,6 +59,11 @@ export class LeaderElector {
 
     public get isLeader(): boolean {
         return this._isLeader;
+    }
+
+    /** Matches the document of the planner only while this instance holds the lock. */
+    public get lockFilter(): Document {
+        return { 'lock.instanceId': this.instanceId, 'lock.runId': this.runId };
     }
 
     public async start(): Promise<void> {
