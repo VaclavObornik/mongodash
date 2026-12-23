@@ -616,6 +616,18 @@ export async function scheduleCronTaskImmediately(taskId: TaskId): Promise<void>
     }
 }
 
+/** Says why a registered task can never work. */
+function getRegistrationMistake(taskId: unknown, task: unknown): string | null {
+    // Numbers, booleans and null pass: they work for untyped callers. Other ids come back from the database changed.
+    if (taskId !== null && !['string', 'number', 'boolean'].includes(typeof taskId)) {
+        return `The id of a cron task must be a string, not a value of the type ${typeof taskId}. The task will never run. Version 3.0 refuses such an id.`;
+    }
+    if (typeof task !== 'function') {
+        return `The cron task '${taskId}' must be a function, not a value of the type ${typeof task}. Every run will fail. Version 3.0 refuses such a task.`;
+    }
+    return null;
+}
+
 export async function cronTask(taskId: TaskId, interval: Interval, task: TaskFunction): Promise<void> {
     await initPromise;
 
@@ -636,6 +648,8 @@ export async function cronTask(taskId: TaskId, interval: Interval, task: TaskFun
         intervalFunction,
     });
     debug(`task ${taskId} has been registered`);
+    const mistake = getRegistrationMistake(taskId, task);
+    if (mistake) onError(new TypeError(mistake));
 
     // Start the scheduler before (and independently of) index creation. The
     // per-task `lockedTill` lock makes polling correct without the indexes -
