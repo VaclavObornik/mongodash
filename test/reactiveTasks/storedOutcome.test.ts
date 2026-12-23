@@ -268,6 +268,7 @@ describe('Reactive tasks - storing the outcome of a run', () => {
             const record = await waitForEnd();
 
             expect(record).toMatchObject({ status: 'failed', attempts: 1, nextRunAt: null, executionHistory: [] });
+            expect(record).not.toHaveProperty('nextRunAtByServer');
             expect(record.lastError).toMatch(new RegExp(`^${NOT_STORED}.+`));
             expect(runs).toBe(1);
             expect(errors.map(({ code }) => code)).toEqual([undefined, expect.any(Number)]);

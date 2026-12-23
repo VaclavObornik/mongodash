@@ -3,6 +3,7 @@ import { Collection, ObjectId } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { createContinuousLock } from '../src/createContinuousLock';
 import { GlobalsCollection } from '../src/globalsCollection';
+import { lockExpirationFields } from '../src/lockExpiration';
 import { LeaderElector } from '../src/reactiveTasks/LeaderElector';
 import { REACTIVE_TASK_META_DOC_ID } from '../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, waitUntil } from './testHelpers';
@@ -18,6 +19,7 @@ interface LockUnderTest {
     documentId: string;
     field: string;
     ttlMs: number;
+    ttlIndexed?: boolean;
     prepare?(): Promise<void>;
     /** Tries to take the lock and keeps it until the end of the test. */
     take(): Promise<boolean>;
@@ -74,6 +76,7 @@ describe('locks and the clocks of the instances', () => {
             documentId: 'key',
             field: 'expiresAt',
             ttlMs: 15 * 1000,
+            ttlIndexed: true,
             take: () => hold((holder) => instance.mongodash.withLock('key', holder, { maxWaitForLock: 0 }), /already acquired/),
             oldVersionFields: { lockId: new ObjectId() },
         },
@@ -158,6 +161,21 @@ describe('locks and the clocks of the instances', () => {
 
             await writeFields({ [`${lock.field}ByServer.serverTime`]: PAST });
             expect(await lock.take()).toBe(false);
+        });
+
+        it.each([-1000, 0, 1000])('is free after a crash once both clocks say that it expired (clock of the crashed instance off by %i ms)', async (skewMs) => {
+            const clock = shiftClientClock(sandbox, skewMs);
+            const crashedLock = lockExpirationFields(lock.field, 500, { ttlIndexed: lock.ttlIndexed });
+            clock.restore();
+            const writeLock = [{ $set: { ...crashedLock, ...lock.oldVersionFields } }];
+            await getCollection(lock.collection).updateOne({ _id: lock.documentId }, writeLock, { upsert: true });
+            const plain = await readField(lock.field);
+            const { serverTime } = await readField(`${lock.field}ByServer`);
+
+            await waitUntil(() => lock.take(), { timeoutMs: 10_000, intervalMs: 20, message: 'the lock is free' });
+
+            expect(Date.now()).toBeGreaterThan(plain.getTime());
+            expect(await getServerTime(instance.mongodash)).toBeGreaterThan(serverTime.getTime());
         });
 
         it('is refused to a request that was sent before the lock expired but arrived later', async () => {
