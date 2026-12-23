@@ -46,6 +46,21 @@ When the scheduler starts, it compares the current `filter` and `watchProjection
     > [!WARNING]
     > **Dynamic Filters (e.g., `$$NOW`)**: If your filter uses time-based expressions to "widen" the range automatically over time (e.g. `{ $expr: { $lte: ['$releaseDate', '$$NOW'] } }`), this does **NOT** trigger reconciliation. The scheduler only detects changes to the *filter definition object*. Documents that match purely because time has passed (without a data change) will **not** be picked up. For time-based triggers, use a [Cron Task](../cron-tasks.md).
 
+### Rolling deploys
+
+During a rolling deploy, instances with the old and with the new `filter` or `watchProjection` run at the same time. Only one of them, the leader, plans tasks, and its configuration decides which documents get a task.
+
+*   An instance runs a task planned with another configuration when the document matches its own `filter` too.
+*   Otherwise it leaves the task, without a call of the handler, to an instance with the configuration of the leader. `onInfo` reports this with the code `CODE_REACTIVE_TASK_YIELDED`.
+*   When the leader changes back to the old version, for example after a crash of the first new instance, tasks that only the new `filter` selects are finished without a run. They are planned again as soon as an instance with the new configuration is the leader. This needs `reconcileOnTriggerChange: true` (the default).
+
+> [!IMPORTANT]
+> This works only when **every** instance has mongodash 2.11.2 or newer. An older instance still finishes such a task without a run. So first deploy the new version of mongodash, and change a `filter` or a `watchProjection` in a later deploy.
+
+If no instance with the configuration of the leader takes the task for an hour, it runs where it is, and `onError` reports it once per task and instance. The document does not match there, so `getDocument()` ends the run, and **usually the task is finished without any work**. It is planned again with the next change of the document or the next scan. This happens when the leader has no workers of its own (`reactiveTaskConcurrency: 0`) and all other instances have another configuration.
+
+Two deployments must not use the same task name with different filters all the time. Give such tasks different names.
+
 ## 2. Logic Evolution (Handler Versioning)
 
 Sometimes you fix a bug in your handler and want to retry failed tasks, or you implement a new feature (e.g. generic data migration) and want to re-run the task for *every* document.

@@ -6,6 +6,7 @@ import { onInfo } from '../OnInfo';
 import { compileWatchProjection } from './compileWatchProjection';
 import { getErrorText } from './getErrorText';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
+import { ReactiveTaskRepository } from './ReactiveTaskRepository';
 import {
     CODE_REACTIVE_TASK_DEFER_IGNORED,
     CODE_REACTIVE_TASK_FAILED,
@@ -13,6 +14,7 @@ import {
     CODE_REACTIVE_TASK_LOCK_LOST,
     CODE_REACTIVE_TASK_STARTED,
     CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION,
+    CODE_REACTIVE_TASK_YIELDED,
     ReactiveTaskCaller,
     ReactiveTaskContext,
     ReactiveTaskFilter,
@@ -25,9 +27,16 @@ import { MetricsCollector } from './MetricsCollector';
 
 export interface WorkerCallbacks {
     onTaskFound: (collectionName: string) => void;
+    loadLeaderSignature: (taskName: string) => Promise<string | undefined>;
 }
 
 const debug = _debug('mongodash:reactiveTasks:worker');
+
+/** An idle instance that can run the task polls at least once in this time (`maxPollMs`). */
+const MIN_RESERVATION_MS = 10 * 1000;
+const MAX_RESERVATION_MS = 5 * 60 * 1000;
+/** Longer than a usual rolling deploy. */
+const MAX_YIELD_MS = 60 * 60 * 1000;
 
 /** A rejection without an error must still count as a failure: an empty value means "no error" further on. */
 function toFailure(reason: unknown): Error {
@@ -51,6 +60,8 @@ export class ReactiveTaskWorker {
     private runningTasks = new Set<Promise<void>>();
     private isRefusingTasks = false;
     public lastTaskEndedAt = 0;
+    private skipsYieldedUntil = 0;
+    private tasksWithAbandonedConfig = new Set<string>();
 
     constructor(
         private instanceId: string,
@@ -69,15 +80,20 @@ export class ReactiveTaskWorker {
         this.isRefusingTasks = true;
     }
 
-    /** Includes the write of the outcome: without it the task would run again. */
+    /** Includes the write of the outcome, and of a skip that is taken back: without them the task would run again, or never. */
     public async waitForTasks(): Promise<void> {
         while (this.runningTasks.size > 0) {
             await Promise.all([...this.runningTasks].map((task) => task.catch(() => undefined)));
         }
     }
 
-    private async runTask(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<void> {
-        const running = this.processTask(taskRecord, taskDef);
+    private async runTask(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>, work: () => Promise<void>): Promise<void> {
+        // The questions before a run take time, and stop() waits for them only a while.
+        if (this.isRefusingTasks) {
+            await taskDef.repository.returnTask(taskRecord);
+            return;
+        }
+        const running = work();
         this.runningTasks.add(running);
         try {
             await running;
@@ -118,6 +134,7 @@ export class ReactiveTaskWorker {
         const taskRecord = await entry.repository.findAndLockNextTask(tasks, {
             visibilityTimeoutMs: this.internalOptions.visibilityTimeoutMs,
             isStopped: () => this.isRefusingTasks,
+            skipsYielded: now < this.skipsYieldedUntil,
         });
         if (taskRecord && this.isRefusingTasks) {
             await entry.repository.returnTask(taskRecord);
@@ -126,11 +143,102 @@ export class ReactiveTaskWorker {
         if (taskRecord) {
             this.callbacks.onTaskFound(collectionName);
             // Not from the registry: a late check of the filter can remove the task there at any time.
-            await this.runTask(
+            await this.runOrYield(
                 taskRecord,
                 tasks.find(({ task }) => task === taskRecord.task)!,
             );
         }
+    }
+
+    /**
+     * In a rolling deploy, instances have different filters, and the filter of the leader decides. A task whose document
+     * does not match here is left to an instance with that filter. It is finished without a run only when this instance has it.
+     */
+    private async runOrYield(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<void> {
+        const { repository } = taskDef;
+        const run = () => this.runTask(taskRecord, taskDef, () => this.processTask(taskRecord, taskDef));
+        if (!taskRecord.triggerSignature || taskRecord.triggerSignature === taskDef.triggerSignature) {
+            await run();
+            return;
+        }
+
+        if (await this.hasConfigOfLeader(taskDef)) {
+            await this.runTask(taskRecord, taskDef, async () => {
+                await this.processTask(taskRecord, taskDef);
+                if (!(await this.hasConfigOfLeader(taskDef))) {
+                    // The reconciliation of the new leader may have passed the record before it was finished.
+                    await repository.updateTasks(
+                        { _id: taskRecord._id, startedAt: taskRecord.startedAt, status: 'completed', lastObservedValues: null },
+                        { $set: { status: 'pending', attempts: 0, nextRunAt: new Date(), lastObservedValues: taskRecord.lastObservedValues } },
+                    );
+                }
+            });
+            return;
+        }
+
+        if (this.isRefusingTasks || !(await this.matchesOnlyElsewhere(taskRecord, taskDef))) {
+            await run();
+            return;
+        }
+
+        const yieldedForMs = taskRecord.yieldedSince ? Date.now() - taskRecord.yieldedSince.getTime() : 0;
+        if (yieldedForMs >= MAX_YIELD_MS) {
+            this.reportAbandonedConfig(taskRecord.task);
+            await run();
+            return;
+        }
+
+        this.skipsYieldedUntil = Date.now() + MAX_RESERVATION_MS;
+        if (await repository.yieldTask(taskRecord, Math.min(Math.max(yieldedForMs, MIN_RESERVATION_MS), MAX_RESERVATION_MS))) {
+            onInfo({
+                message: `Reactive task '${taskRecord.task}' left to an instance with the filter and watchProjection of the leader.`,
+                taskId: taskRecord._id.toString(),
+                code: CODE_REACTIVE_TASK_YIELDED,
+            });
+        }
+    }
+
+    private async matchesOnlyElsewhere(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<boolean> {
+        const isFound = async (query: Filter<Document>) => (await taskDef.sourceCollection.findOne(query, { projection: { _id: 1 } })) !== null;
+        try {
+            return !(await isFound(this.createDocumentQuery(taskRecord, taskDef))) && (await isFound({ _id: taskRecord.sourceDocId }));
+        } catch {
+            // The run of the handler meets the same error and counts it as a failure.
+            return false;
+        }
+    }
+
+    /** Also true when no leader has stored a config: there is nobody to leave the task to. */
+    private async hasConfigOfLeader({ task, triggerSignature }: ReactiveTaskInternal<Document>): Promise<boolean> {
+        return ((await this.callbacks.loadLeaderSignature(task)) ?? triggerSignature) === triggerSignature;
+    }
+
+    private createDocumentQuery(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Filter<Document> {
+        const queryConditions: Filter<Document>[] = [{ _id: taskRecord.sourceDocId }];
+        if (taskDef.filter) {
+            queryConditions.push({ $expr: taskDef.filter });
+        }
+
+        if (taskRecord.lastObservedValues && Object.keys(taskRecord.lastObservedValues).length > 0) {
+            // Optimistic Locking: Ensure watched values match what triggered the task
+            // We use the same projection logic as the planner to compare current DB state vs snapshot
+            const projectionExpr = compileWatchProjection(taskDef.watchProjection);
+            queryConditions.push({ $expr: { $eq: [projectionExpr, { $literal: taskRecord.lastObservedValues }] } });
+        }
+
+        return (queryConditions.length > 1 ? { $and: queryConditions } : queryConditions[0]) as Filter<Document>;
+    }
+
+    private reportAbandonedConfig(taskName: string): void {
+        if (this.tasksWithAbandonedConfig.has(taskName)) return;
+        this.tasksWithAbandonedConfig.add(taskName);
+        onError(
+            new Error(
+                `Reactive task '${taskName}' is planned with another filter or watchProjection than this instance has, ` +
+                    `and no instance with that config has run it for an hour. It runs here now, although the document does not match. ` +
+                    `Use the same filter and watchProjection in every instance.`,
+            ),
+        );
     }
 
     private async isCompletedByThisRun(
@@ -216,20 +324,7 @@ export class ReactiveTaskWorker {
             docId: taskRecord.sourceDocId,
             watchedValues: taskRecord.lastObservedValues || null,
             getDocument: async (options?: FindOptions) => {
-                const queryConditions: Filter<Document>[] = [{ _id: taskRecord.sourceDocId }];
-                if (taskDef.filter) {
-                    queryConditions.push({ $expr: taskDef.filter });
-                }
-
-                if (taskRecord.lastObservedValues && Object.keys(taskRecord.lastObservedValues).length > 0) {
-                    // Optimistic Locking: Ensure watched values match what triggered the task
-                    // We use the same projection logic as the planner to compare current DB state vs snapshot
-                    const projectionExpr = compileWatchProjection(taskDef.watchProjection);
-                    queryConditions.push({ $expr: { $eq: [projectionExpr, { $literal: taskRecord.lastObservedValues }] } });
-                }
-
-                const query = (queryConditions.length > 1 ? { $and: queryConditions } : queryConditions[0]) as Filter<Document>;
-                const sourceDoc = await taskDef.sourceCollection.findOne(query, options);
+                const sourceDoc = await taskDef.sourceCollection.findOne(this.createDocumentQuery(taskRecord, taskDef), options);
 
                 wasSkipped = !sourceDoc;
                 if (!sourceDoc) {

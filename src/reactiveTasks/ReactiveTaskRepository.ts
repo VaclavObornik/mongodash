@@ -104,7 +104,7 @@ export class ReactiveTaskRepository<T extends Document> {
 
     public async findAndLockNextTask(
         taskDefs: ReactiveTaskInternal<T>[],
-        options: { visibilityTimeoutMs: number; isStopped?: () => boolean },
+        options: { visibilityTimeoutMs: number; isStopped?: () => boolean; skipsYielded?: boolean },
     ): Promise<ReactiveTaskRecord<T> | null> {
         const now = new Date();
 
@@ -117,6 +117,10 @@ export class ReactiveTaskRepository<T extends Document> {
             // While a task is processed, nextRunAt is the expiration of its lock.
             $or: [{ status: { $nin: ['processing', 'processing_dirty'] } }, { $expr: isLockExpired('nextRunAt') }],
         };
+        if (options.skipsYielded) {
+            const signatures = taskDefs.map((c) => c.triggerSignature);
+            filter.$and = [{ $or: [{ yieldedUntil: { $not: { $gt: now } } }, { triggerSignature: { $in: signatures } }] }] as Filter<ReactiveTaskRecord<T>>[];
+        }
 
         const update: Document[] = [
             {
@@ -240,6 +244,11 @@ export class ReactiveTaskRepository<T extends Document> {
             updateSet.lastObservedValues = { $cond: { if: { $eq: ['$status', 'processing_dirty'] }, then: '$lastObservedValues', else: null } };
         }
 
+        if (taskRecord.yieldedSince) {
+            updateSet.yieldedSince = '$$REMOVE';
+            updateSet.yieldedUntil = '$$REMOVE';
+        }
+
         const durationMs = executionStats?.durationMs ?? 0;
         const historyEntry = {
             at: new Date(),
@@ -348,7 +357,7 @@ export class ReactiveTaskRepository<T extends Document> {
                 // dueAt: not changed
                 attempts: 0,
             },
-            $unset: { [serverFieldOf('nextRunAt')]: '' },
+            $unset: { [serverFieldOf('nextRunAt')]: '', ...(taskRecord.yieldedSince ? { yieldedSince: '', yieldedUntil: '' } : {}) },
         } as UpdateFilter<ReactiveTaskRecord<T>>);
 
         return result.matchedCount > 0;
@@ -416,6 +425,33 @@ export class ReactiveTaskRepository<T extends Document> {
             matchedCount: result.matchedCount,
             modifiedCount: result.modifiedCount,
         };
+    }
+
+    /**
+     * Gives a claimed task back for an instance with another config, as if it had not been claimed.
+     * Returns `false` when this worker no longer owns the record, like the finalize path.
+     */
+    public async yieldTask(taskRecord: ReactiveTaskRecord<T>, reservedForMs: number): Promise<boolean> {
+        const now = new Date();
+        const ifUnchanged = (value: unknown, otherwise: string) => ({ $cond: [{ $eq: ['$status', 'processing'] }, value, otherwise] });
+
+        const result = await this.tasksCollection.updateOne(
+            { _id: taskRecord._id, startedAt: taskRecord.startedAt, status: { $in: ['processing', 'processing_dirty'] } } as Filter<ReactiveTaskRecord<T>>,
+            [
+                {
+                    $set: {
+                        status: 'pending',
+                        // The planner may have set it to 0 since the claim.
+                        attempts: { $max: [0, { $subtract: ['$attempts', 1] }] },
+                        nextRunAt: ifUnchanged(now, '$dueAt'),
+                        yieldedSince: ifUnchanged({ $ifNull: ['$yieldedSince', now] }, '$$REMOVE'),
+                        yieldedUntil: ifUnchanged(new Date(now.getTime() + reservedForMs), '$$REMOVE'),
+                    },
+                },
+                { $unset: serverFieldOf('nextRunAt') },
+            ],
+        );
+        return result.matchedCount > 0;
     }
 
     public async resetTasksForUpgrade(taskName: string, mode: 'failed' | 'all'): Promise<{ modifiedCount: number }> {

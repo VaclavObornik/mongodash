@@ -100,6 +100,9 @@ export interface ReactiveTaskRecord<T = Document> {
     lastError?: string | null; // Last error that occurred
     lastFinalizedAt?: Date | null; // When the task was last finalized (completed or failed)
     lastObservedValues?: Record<string, unknown> | null; // Values of watched fields from the last run; null when no run has seen them
+    triggerSignature?: string; // Identifies the filter and watchProjection the task was planned with
+    yieldedSince?: Date; // Since when instances with another filter or watchProjection have been leaving the task to others
+    yieldedUntil?: Date; // Until then, only instances that have not left such a task to others lately take it
     lastSuccess?: {
         at: Date;
         durationMs: number;
@@ -434,6 +437,8 @@ export const CODE_REACTIVE_TASK_STARTED = 'reactiveTaskStarted';
 export const CODE_REACTIVE_TASK_FINISHED = 'reactiveTaskFinished';
 export const CODE_REACTIVE_TASK_FAILED = 'reactiveTaskFailed';
 export const CODE_REACTIVE_TASK_LOCK_LOST = 'reactiveTaskLockLost';
+/** The task was left to an instance that has the same filter and watchProjection as the leader. */
+export const CODE_REACTIVE_TASK_YIELDED = 'reactiveTaskYielded';
 /** The handler threw after it had already durably completed the task via `markCompleted()`. */
 export const CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION = 'reactiveTaskThrewAfterCompletion';
 /** `deferCurrent()` was called after `markCompleted()`; the defer is ignored. */

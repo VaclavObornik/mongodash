@@ -101,6 +101,7 @@ type OnInfo = (event: { message: string; code: string; [key: string]: unknown })
 | `CODE_REACTIVE_TASK_FINISHED` | reactive | Handler succeeded (or skipped via `TaskConditionFailedError`). |
 | `CODE_REACTIVE_TASK_FAILED` | reactive | Handler threw. The same error is also passed to `onError`. |
 | `CODE_REACTIVE_TASK_LOCK_LOST` | reactive | A long-running worker's lock was stolen by another; the worker is backing off. |
+| `CODE_REACTIVE_TASK_YIELDED` | reactive | A task was left to an instance with the same `filter` and `watchProjection` as the leader. Normal during a [rolling deploy](./reactive-tasks/evolution.md#rolling-deploys). |
 | `CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION` | reactive | Handler threw after `markCompleted()`. The task stays completed. |
 | `CODE_REACTIVE_TASK_DEFER_IGNORED` | reactive | Handler called `deferCurrent()` after `markCompleted()`. The task stays completed. |
 | `CODE_REACTIVE_TASK_LEGACY_MIGRATION` | reactive | Task records from a version older than 2.3.1 were converted. |

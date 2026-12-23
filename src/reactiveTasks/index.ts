@@ -23,6 +23,7 @@ import {
     ReactiveTaskSchedulerOptions,
 } from './ReactiveTaskTypes';
 import { ReactiveTaskWorker } from './ReactiveTaskWorker';
+import { loadLeaderSignature } from './triggerSignature';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 const debug = _debug('mongodash:reactiveTasks');
@@ -48,6 +49,7 @@ export {
     CODE_REACTIVE_TASK_STARTED,
     CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION,
     CODE_REACTIVE_TASK_UNKNOWN_OPTIONS,
+    CODE_REACTIVE_TASK_YIELDED,
     DocumentFilter,
     EvolutionConfig,
     PagedResult,
@@ -401,6 +403,7 @@ export class ReactiveTaskScheduler {
                 onTaskFound: (collectionName) => {
                     this.concurrentRunner!.speedUp(collectionName);
                 },
+                loadLeaderSignature: (taskName) => loadLeaderSignature(globalsCollection, taskName),
             },
             {
                 visibilityTimeoutMs: this.internalOptions.visibilityTimeoutMs,

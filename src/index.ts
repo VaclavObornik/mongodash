@@ -62,6 +62,7 @@ export {
     CODE_REACTIVE_TASK_STARTED,
     CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION,
     CODE_REACTIVE_TASK_UNKNOWN_OPTIONS,
+    CODE_REACTIVE_TASK_YIELDED,
     countReactiveTasks,
     DocumentFilter,
     EvolutionConfig,
