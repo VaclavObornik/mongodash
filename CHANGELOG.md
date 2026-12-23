@@ -1,3 +1,123 @@
+## [2.12.0](https://github.com/VaclavObornik/mongodash/compare/v2.11.2...v2.12.0) (2026-12-23)
+
+Reactive tasks: no lost changes, checked filters, safe rolling deploys
+([#540](https://github.com/VaclavObornik/mongodash/pull/540)).
+
+An upgrade needs no change in your code, and no filter that runs today selects
+other documents. A downgrade to 2.11 is safe.
+
+### Planning and recovery
+
+- **Changes are no longer lost when the client reads from secondaries**, for
+  example with `readPreference=secondaryPreferred` in the connection string. A
+  secondary that is behind does not have the newest change yet. So the task was
+  not planned, or was finished without a run, and nothing was reported.
+  Reactive tasks now read documents and task records only from the primary. The
+  queries behind the metrics keep their own option.
+- **A deploy that removes a task no longer stops all reactive tasks.** After
+  such a deploy, or after one with a narrower filter, MongoDB can refuse the
+  saved position of the change stream. The leader now goes on from the time of
+  that position, without a scan. Before, it could try the same position again
+  and again, and new changes were not seen any more.
+- **Changes are no longer lost** in these cases:
+  - They were written before the first change stream had saved its position,
+    for example right after the first start.
+  - MongoDB does not have them any more, because the app was stopped for longer
+    than the oplog reaches back. The leader now notices this, scans the
+    collections and reports it once through `onError`.
+  - The scan of a collection failed in the middle. It is now repeated until it
+    is complete.
+- A long scan or cleanup no longer costs the leader its lock, unless one single
+  query takes more than 5 minutes. Before, a second instance could start the
+  same scan.
+- When the leader gets no reply from MongoDB, for example because a connection
+  was cut silently, it gives up the lead after about 5 minutes and starts
+  again. Before, an app with only one instance could plan no tasks until its
+  restart.
+- A change stream that keeps failing is reported once through `onError`, with
+  the names of the tasks whose filter can be the reason. Before, only `onInfo`
+  told about it. With the drivers 4.1 and 4.17, some of these failures ended
+  the process.
+- An expression that needs a field, such as `{ $size: '$tags' }`, no longer
+  stops all tasks when a document is deleted.
+- A large backlog no longer fills the memory: the leader reads changes only as
+  fast as it can plan them. `processInBatches` loads at most 1000 documents at
+  once.
+- `stopReactiveTasks()` takes at most about 2 seconds when MongoDB does not
+  answer. It still waits for the running handlers, and now also until their
+  results are stored, however long that takes.
+- When the collection of the task records is dropped while the app runs, its
+  indexes are created again. Before, nothing was planned after that.
+- `markCompleted({ session })` could save the work twice when the driver
+  repeated the transaction. It now completes the task once, and throws when
+  another worker has taken the task, so that the transaction aborts.
+
+### Filters and options
+
+- `reactiveTask` refuses a filter, a `watchProjection`, a `debounce` or a task
+  name that would stop all reactive tasks, for example a mistyped operator. It
+  also refuses a query that takes the value of `$in`, `$nin` or `$regex` from
+  the document, when 2.11 did not run that filter. Without a database
+  connection, the check runs later; a task that fails it is left out and
+  reported, and the other tasks go on at once.
+- Filters that stopped all reactive tasks now work: `$nor`, text such as `'$'`
+  or `'$5.'`, and `$regex: /x/i`.
+- **A filter that is not read as written is reported once through `onError`**,
+  with what it is read as and how to write it. 3.0 will read every filter
+  exactly as `find()` does. Reported are, for example, an expression next to a
+  query without `$expr`, `$not` with a list, regular expressions in `$in`, and
+  `$type: 'number'`. The
+  [configuration page](https://vaclavobornik.github.io/mongodash/reactive-tasks/configuration#filters-that-are-not-read-as-written)
+  has the whole list and shows what to write instead.
+- Also reported now and refused in 3.0: a wrong `cleanupPolicy`,
+  `handlerVersion: NaN`, an `executionHistoryLimit` that is not a whole number,
+  a missing handler, a collection of another database or without a name, and a
+  task name that is not a string.
+- Unknown task options are reported through `onInfo`, with the right name when
+  it looks like a typo.
+- A fractional `executionHistoryLimit` no longer repeats the task forever.
+- After a deploy that only changes the order of the fields in a
+  `watchProjection`, waiting tasks are no longer finished without a run.
+- A new order of the keys in a `filter` counts as a change now and causes one
+  scan, because MongoDB compares objects with the order of their fields.
+- Retry delays accept numbers (milliseconds), and a `retryPolicy` object is no
+  longer changed.
+
+### Rolling deploys
+
+- **A deploy with a changed `filter` or `watchProjection` no longer loses
+  tasks.** While old and new instances run together, an instance leaves a task
+  that its own filter does not select to an instance with the filter of the
+  leader. Before, it finished the task without a run. This works only when
+  every instance has 2.12.0, so deploy the new version first and change filters
+  in a later deploy.
+- When `getDocument()` finds no matching document, the task does not count as
+  done. It runs when the document matches the filter again, also when the
+  watched fields have the same values as before.
+- When an instance without a task was the leader, the next leader that has the
+  task scans its documents.
+
+### Other
+
+- Types: the filter types of the public signatures are exported, also from
+  `mongodash/testing`; task queries and whitelists accept ids of any type.
+- The package contains the license, no longer ships source maps, and has one
+  dependency less.
+- New event codes: `CODE_REACTIVE_TASK_YIELDED` (a task was left to an instance
+  with the filter of the leader) and `CODE_REACTIVE_TASK_UNKNOWN_OPTIONS`.
+- New internal fields: `triggerSignature` and `yieldedSince` in the task
+  records, `yieldedRuns` and `streamState.startOperationTime` in the document
+  of the planner. A task that was left to another instance has a `nextRunAt`
+  50 years in the past in the database; `getReactiveTasks()` and the dashboard
+  show the real time.
+- Known limits:
+  - With `reconcileOnTriggerChange: false`, tasks that were finished without a
+    run during a rolling deploy run only after the next change of the document.
+  - In a fleet with 2.11 instances, those take the tasks that were left to
+    others first, and can finish them without a run.
+  - A task whose `filter` or `watchProjection` contains `undefined` is scanned
+    once after the upgrade. Its handler does not run again.
+
 ## [2.11.2](https://github.com/VaclavObornik/mongodash/compare/v2.11.1...v2.11.2) (2026-12-23)
 
 Locks and cron tasks ([#538](https://github.com/VaclavObornik/mongodash/pull/538)).
