@@ -622,8 +622,8 @@ export class MetricsCollector {
                 maxTimeMS: Math.min(Math.ceil(MAX_WRITE_INTERVALS * this.limitIntervalMs), MAX_INT32),
             });
         } catch (e) {
-            // During a stop a push is only best effort: the client may be closing already.
-            if (this.pushInterval) {
+            // During a stop a push is only best effort: the client may be closing already. A hanging push was reported.
+            if (this.pushInterval && !this.hangReported) {
                 this.onError(e as Error);
             }
         }
