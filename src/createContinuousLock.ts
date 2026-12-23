@@ -4,6 +4,10 @@ import { onError } from './OnError';
 
 type StopContinuousLock = () => Promise<void>;
 
+export function getRenewalDelay(lockTime: number): number {
+    return lockTime / 5;
+}
+
 export interface CreateContinuousLockOptions<DocumentType> extends LockExpirationOptions {
     /**
      * Initial value of the lock property written by whoever acquired the lock.
@@ -82,7 +86,7 @@ export function createContinuousLock<DocumentType extends { _id: string | Object
                     }
                 }
             })();
-        }, lockTime / 5);
+        }, getRenewalDelay(lockTime));
     }
 
     scheduleLockProlong();

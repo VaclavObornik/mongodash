@@ -2,7 +2,7 @@
 
 // import * as _debug from 'debug';
 import { Collection, MongoError, ObjectId } from 'mongodb';
-import { createContinuousLock } from './createContinuousLock';
+import { createContinuousLock, getRenewalDelay } from './createContinuousLock';
 import { getCollection } from './getCollection';
 import { isLockExpired, lockExpirationFields } from './lockExpiration';
 import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult } from './mongoCompatibility';
@@ -90,6 +90,8 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
 
     const getExpirationFields = () => lockExpirationFields(expirationKey, expireIn, { ttlIndexed: true });
     const canExpire = Number.isFinite(expireIn) && expireIn > 0; // with other values the lock protects nothing
+    // After a reply that took t, expireIn - t is left. The first renewal needs its delay and about t again to arrive.
+    const maxReplyMs = canExpire ? (expireIn - getRenewalDelay(expireIn)) / 2 : Infinity;
 
     let lastAcquireDuration = 0;
     const acquireLock = async () => {
@@ -107,9 +109,8 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
             );
             isAcquired = lockId.equals((result as unknown as CompatibleModifyResult<LockDocument>).value?.lockId);
 
-            // After a late reply the lock may have expired and belong to another caller, so only a reply in time counts.
             let sentAt = start;
-            for (let n = 0; isAcquired && canExpire && Date.now() - sentAt > expireIn / 5; n++) {
+            for (let n = 0; isAcquired && Date.now() - sentAt >= maxReplyMs; n++) {
                 if (n === maxLateRenewals) {
                     await releaseLock().catch(onError);
                     isAcquired = false;
