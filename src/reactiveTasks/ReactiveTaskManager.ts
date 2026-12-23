@@ -42,6 +42,7 @@ export class ReactiveTaskManager {
             ...groups.map(({ collection, mongoQuery }) => collection.repository.countTasks(mongoQuery)),
         ]);
 
+        // The order stays the one of the queue, where these tasks come first. Sorting by the real time could not use an index.
         const now = new Date();
         for (const item of items) {
             if (item.yieldedSince && item.nextRunAt) item.nextRunAt = toRealTime(item.nextRunAt, now);
