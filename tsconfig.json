@@ -7,8 +7,8 @@
             "es2020"
         ],
         "strict": true,
-        // The sources are not in the package, so maps in dist would point nowhere.
-        "sourceMap": false,
+        // For Jest: coverage and stack traces. The build turns it off, because the package has no sources.
+        "sourceMap": true,
         "declaration": true,
         "allowSyntheticDefaultImports": true,
         // TS 6.0 flipped esModuleInterop's default; keep the legacy value so the
