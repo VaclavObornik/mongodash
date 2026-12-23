@@ -187,10 +187,17 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    and the marks go in one update: older versions scan only without the marks.
    A saved position is dropped only when the server itself refuses it: codes
    280 and 286, or a failure that comes twice in a row and that plain
-   commands without any filter pin on the position (`isPositionLost`). Never
+   commands without any filter pin on the position (`isPositionRefused`). Never
    trust the driver's text alone: up to 4.7 it reports every failed resume as
    "ChangeStream is closed". A wrong filter, a missing privilege or a
    temporary error must never cost the position.
+   A refused token is not a lost position yet: the server also refuses it when
+   a narrower filter or a removed task no longer selects its event, and on an
+   idle database only when the next change comes. Then the stream goes on from
+   the time in the token (`getTokenTime`). Do not use
+   `streamState.lastClusterTime` for that: for an idle stream it is the clock
+   of the instance and can be later than the token. Only a refused time means
+   that the history is lost.
 
 15. **`stop()` waits without a limit only for running tasks**: the handler
    and the write of its outcome, because a task without a stored outcome runs

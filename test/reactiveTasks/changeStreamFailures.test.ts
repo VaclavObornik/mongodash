@@ -345,6 +345,13 @@ describe('Reactive Tasks - failures of the change stream', () => {
             const forgotten = { _data: _data.replace(COLLECTION_ID_IN_TOKEN, (_, prefix, byte) => prefix + (byte === 'FF' ? '00' : 'FF')) };
             expect(forgotten._data).not.toBe(_data);
             await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { 'streamState.resumeToken': forgotten } });
+
+            // A server whose oplog has never been full accepts every time.
+            const { command } = dbPrototype();
+            sandbox.stub(dbPrototype(), 'command').callsFake(function (this: unknown, ...args: any[]) {
+                const isAskedForTime = args[0].pipeline?.[0].$changeStream?.startAtOperationTime;
+                return isAskedForTime ? Promise.reject(Object.assign(new Error('too old'), { code: 286 })) : command.apply(this, args);
+            });
         }
 
         it.each([280, 286])('scans everything and goes on after error %i', async (code) => {
