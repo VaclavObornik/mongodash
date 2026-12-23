@@ -50,7 +50,8 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             const stream = watch.apply(this, args);
             const next = stream.next.bind(stream);
             stream.next = (...callback: unknown[]) => (callback.length ? next(...callback) : readChange(next));
-            streams.push(stream);
+            const isProbe = !args[1].fullDocument;
+            if (!isProbe) streams.push(stream);
             return stream;
         });
         const globals = instance.mongodash.getCollection('_mongodash_globals') as Collection<any>;
@@ -159,5 +160,131 @@ describe('Reactive Tasks - the position of the first change stream', () => {
         await waitUntil(async () => (await readStreamState()).resumeToken, { message: 'a token was saved' });
         expect(streams).toHaveLength(3);
         expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('Oplog history lost')]);
+    });
+
+    describe('when the server refuses the saved position', () => {
+        type Context = Awaited<ReturnType<typeof createInstance>>;
+
+        async function readToken({ source, db }: Context): Promise<{ _data: string }> {
+            const { operationTime } = await db.command({ hello: 1 });
+            await source.insertOne({});
+            const stream = source.watch([], { startAtOperationTime: operationTime });
+            const { _id } = await stream.next();
+            await stream.close();
+            return _id as { _data: string };
+        }
+
+        async function readInvalidateToken({ db }: Context): Promise<unknown> {
+            const dropped = db.collection('startPositionDropped');
+            await dropped.insertOne({});
+            const { operationTime } = await db.command({ hello: 1 });
+            await dropped.drop();
+            const stream = dropped.watch([], { startAtOperationTime: operationTime });
+            for (;;) {
+                const event = await stream.next();
+                if (event.operationType === 'invalidate') {
+                    await stream.close();
+                    return event._id;
+                }
+            }
+        }
+
+        it.each<[number, string, (context: Context) => Promise<unknown>]>([
+            [260, 'of an invalidated stream', readInvalidateToken],
+            [9, 'that is not hexadecimal', async () => ({ _data: 'not a token' })],
+            [15, 'that was cut short', async (context) => ({ _data: (await readToken(context))._data.slice(0, 20) })],
+            [14, 'of a wrong type', async () => ({ _data: 5 })],
+            [40647, 'that is empty', async () => ({})],
+        ])('starts again and scans everything after error %i, for a token %s', async (_code, _name, createToken) => {
+            const instance = await createInstance();
+            await finishScanAndLeave(instance, async () => ({ resumeToken: await createToken(instance) }));
+            await instance.source.insertOne({ _id: 'missed' });
+
+            await instance.start();
+
+            await waitUntilHandled('missed');
+            await instance.source.insertOne({ _id: 'after' });
+            await waitUntilHandled('after');
+            expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('cannot continue from the saved position')]);
+        });
+
+        it('starts again when the server keeps ending the stream, as after a drop of the database', async () => {
+            const instance = await createInstance();
+            await finishScanAndLeave(instance, async () => ({ startOperationTime: (await instance.db.command({ hello: 1 })).operationTime }));
+            await instance.source.insertOne({ _id: 'missed' });
+            const { length } = instance.streams;
+            readChange = (next) => (instance.streams.length <= length + 2 ? Promise.reject(new Error('ChangeStream is closed')) : next());
+
+            await instance.start();
+
+            await waitUntilHandled('missed');
+            expect(instance.streams).toHaveLength(length + 3);
+            expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('cannot continue from the saved position')]);
+        });
+    });
+
+    describe('when another reason stops the stream', () => {
+        const failures = [1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009];
+        const refuse = () => Promise.reject(Object.assign(new Error('refused'), { code: 13 }));
+
+        it('keeps the position after one failure', async () => {
+            const instance = await createInstance();
+            await finishScanAndLeave(instance, async () => ({ startOperationTime: (await instance.db.command({ hello: 1 })).operationTime }));
+            const { length } = instance.streams;
+            const plan = sandbox.spy(require('../../src/reactiveTasks/ReactiveTaskOps').ReactiveTaskOps.prototype, 'executePlanningPipeline');
+            await instance.source.insertOne({ _id: 'missed' });
+            readChange = (next) => (instance.streams.length === length + 1 ? refuse() : next());
+
+            await instance.start();
+
+            await waitUntilHandled('missed');
+            expect(plan.callCount).toBe(1);
+            expect(errors).toEqual([]);
+        });
+
+        it.each([
+            ['different errors follow each other', () => failures.shift() ?? 'none'],
+            ['the server is in a temporary state', () => 91],
+        ])('keeps the position when %s', async (_name, nextCode) => {
+            const instance = await createInstance();
+            await finishScanAndLeave(instance, async () => ({ startOperationTime: (await instance.db.command({ hello: 1 })).operationTime }));
+            const { startOperationTime } = (await instance.readStreamState())!;
+            const { length } = instance.streams;
+            const probe = instance.db.watch([], {});
+            await probe.close();
+            let code: unknown;
+            const failWithCode = () => Promise.reject(Object.assign(new Error('temporary'), { code }));
+            readChange = () => {
+                code = nextCode();
+                return failWithCode();
+            };
+            // Only a stream with a position fails, as for a refused one.
+            sandbox.stub(Object.getPrototypeOf(probe), 'tryNext').callsFake(function (this: any) {
+                return this.options.startAtOperationTime ? failWithCode() : Promise.resolve(null);
+            });
+
+            await instance.start();
+            await waitUntil(() => instance.streams.length >= length + 4, { timeoutMs: 15000, message: 'the stream failed repeatedly' });
+
+            expect(errors.map(({ message }) => message).filter((message) => message.includes('saved position'))).toEqual([]);
+            expect((await instance.readStreamState())!.startOperationTime).toEqual(startOperationTime);
+        });
+
+        it('keeps the position when no stream can be opened at all', async () => {
+            const instance = await createInstance();
+            await finishScanAndLeave(instance, async () => ({ startOperationTime: (await instance.db.command({ hello: 1 })).operationTime }));
+            const { startOperationTime } = (await instance.readStreamState())!;
+            const { length } = instance.streams;
+            const stream = instance.db.watch([], {});
+            await stream.close();
+            sandbox.stub(Object.getPrototypeOf(stream), 'tryNext').callsFake(refuse);
+            readChange = refuse;
+
+            await instance.start();
+            await waitUntil(() => instance.streams.length >= length + 6, { timeoutMs: 15000, message: 'the stream failed repeatedly' });
+
+            expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('keeps failing')]);
+            expect((await instance.readStreamState())!.startOperationTime).toEqual(startOperationTime);
+        });
     });
 });
