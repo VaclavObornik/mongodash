@@ -24,9 +24,18 @@ const list = useList<GetCronTasksResponse>({
 })
 const { items, page, maxPage, paginationInfo, loading, loadError, isStale, goToPage, applyFilters, applyFiltersSoon, selected, select, linkTo } = list
 
-const { detail, detailLoading, detailError, reloadDetail, openFromRow } = useDetail<CronTaskRecord>(list, async (id) =>
-  (await api.cron.list({ filter: id, limit: 500 })).items.find(task => task._id === id)
-)
+const DETAIL_PAGE_SIZE = 500
+
+// The API has no lookup by id: its filter finds every id that contains the text.
+async function findTask(id: string) {
+  for (let skip = 0; ; skip += DETAIL_PAGE_SIZE) {
+    const { items, total } = await api.cron.list({ filter: id, limit: DETAIL_PAGE_SIZE, skip })
+    const task = items.find(item => item._id === id)
+    if (task || items.length === 0 || skip + items.length >= total) return task
+  }
+}
+
+const { detail, detailLoading, detailError, reloadDetail, openFromRow } = useDetail<CronTaskRecord>(list, findTask)
 
 async function triggerTask(id: string) {
   try {
