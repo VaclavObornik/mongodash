@@ -1,3 +1,51 @@
+## [2.11.2](https://github.com/VaclavObornik/mongodash/compare/v2.11.1...v2.11.2) (2026-12-23)
+
+Locks and cron tasks ([#538](https://github.com/VaclavObornik/mongodash/pull/538)).
+
+- **One wrong clock can no longer let a second caller take a held lock.** This
+  holds for `withLock`, cron tasks, reactive tasks and the leader of reactive
+  tasks. A lock is free only when both the MongoDB server and the instance that
+  asks see it as expired. The protection is complete once all instances are
+  upgraded; until then a lock shared with an older instance behaves as before.
+  See ["Clocks"](https://vaclavobornik.github.io/mongodash/with-lock#clocks).
+- After a database outage that is longer than the lock time, a request that
+  waited during the outage no longer takes the lock of a live holder. A caller
+  that asks for the lock for the first time during the outage, or that tries
+  again before the holder renews its lock, can still get it.
+- `withLock` starts the callback only when its lock lasts until the first
+  renewal. Before, the lock could expire before a late reply came, and two
+  callbacks ran at once. If MongoDB answers slower than 80 % of `expireIn`,
+  the call asks again and then fails with `LockAlreadyAcquiredError`, although
+  nobody else holds the lock.
+- A cron run or a `withLock` call that lost its lock no longer releases or
+  renews the lock of the next holder. A cron run reports the loss through
+  `onInfo` with the new code `CODE_CRON_TASK_LOCK_LOST`.
+- A stopped run of reactive tasks cannot take the leader lock from a newer run.
+  If two running processes share one `instanceId`, only the newest is the
+  leader. An `instanceId` that starts with `$` can be the leader.
+- `runCronTask` called by a running cron task is reported through `onError`,
+  once per calling task. If the task waits for the call and no other worker is
+  free, no cron task runs any more. Use `scheduleCronTaskImmediately`; 3.0
+  rejects such calls.
+- `cronTask` reports an id that is not a string, or a task that is not a
+  function, through `onError`. Such a task never worked; 3.0 refuses it.
+- A cron handler that rejects without an error now counts as failed:
+  `runCronTask()` rejects and `onError` gets an error. Before, it counted as a
+  success.
+- `runCronTask()` rejects when `cronTaskCaller` fails before it starts the
+  task. Before, it never settled.
+- `isLockAlreadyAcquiredError(err, key)` with the key `0` or `''` is true only
+  for that key. Before, it was true for any lock error.
+- A very long `expireIn` (about 124 days or more) no longer renews the lock in
+  a tight loop.
+- `processInBatches` never passes an empty batch to the callback.
+- A lost reply to a lock renewal no longer makes a reactive task run again.
+- Lock documents have new internal fields (`expiresAtByServer`,
+  `lockedTillByServer`, `nextRunAtByServer`, `lock.runId`), and the document
+  of the planner has `leaderRunCounter`. The old fields keep their meaning, so
+  a downgrade is safe. `withLock` and cron tasks now use update pipelines with
+  `$$NOW`; every supported MongoDB server has them.
+
 ## [2.11.1](https://github.com/VaclavObornik/mongodash/compare/v2.11.0...v2.11.1) (2026-12-23)
 
 Reactive tasks: start, stop and metrics fixes ([#537](https://github.com/VaclavObornik/mongodash/pull/537)).
