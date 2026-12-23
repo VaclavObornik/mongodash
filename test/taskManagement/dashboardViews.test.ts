@@ -973,6 +973,50 @@ interface SentRequest {
         });
     });
 
+    describe.each([
+        ['reactive', '/reactive', 'Attempts'],
+        ['cron', '/cron', 'Last start'],
+    ])('the detail of a %s task that cannot be loaded', (_name, url, field) => {
+        const row = { _id: 'a', task: 'ship', sourceDocId: 'doc-a', attempts: 2, status: 'failed', nextRunAt: '2100-01-01T00:00:00.000Z', lastRun: null };
+        const working = ({ path }: SentRequest) => (path === '/info' ? emptyInfo : { items: [row], total: 1, stats: { statuses: [], errorCount: 0 } });
+        const failing = (request: SentRequest) => {
+            const isDetail = request.query._id || request.query.limit === '500';
+            return isDetail ? Promise.reject(new Error(JSON.stringify({ error: 'Internal server error' }))) : working(request);
+        };
+        const alerts = () => all('[role=alert]', dialog()).map(textOf);
+
+        beforeEach(() => (answer = failing));
+
+        it('says so when it is opened from a link, and can be loaded again', async () => {
+            await open(`${url}?detail=a`);
+            expect(alerts()).toEqual([expect.stringMatching(/^Failed to load the details\. Internal server error/)]);
+            expect(textOf(dialog())).not.toMatch(/does not exist/);
+            await click('Try again');
+            expect(alerts()).toHaveLength(1);
+            answer = working;
+            await click('Try again');
+            expect(alerts()).toEqual([]);
+            expect(textOf(dialog())).toContain(field);
+        });
+
+        it('keeps the data of the row and says that it can be old', async () => {
+            await open(url);
+            await act(() => all('.detail-link')[0].click());
+            expect(alerts()).toEqual([expect.stringMatching(/^This data can be old\..* Internal server error/)]);
+            expect(textOf(dialog())).toContain(field);
+        });
+
+        it('does not show the error of the previous task', async () => {
+            await open(`${url}?detail=a`);
+            await act(() => dialog().close());
+            answer = () => new Promise(() => undefined);
+            (url === '/cron' ? cron() : reactive()).select('b');
+            await waitUntil(() => dialog(), { pollIntervalMs: 5 });
+            expect(alerts()).toEqual([]);
+            expect(textOf(dialog())).toContain('Loading…');
+        });
+    });
+
     it('shows and hides the sidebar by a button, and remembers it in the browser tab', async () => {
         await open('/reactive');
         const isOpen = () => [all('.sidebar')[0].classList.contains('open'), all('.sidebar-toggle')[0].getAttribute('aria-expanded')];
