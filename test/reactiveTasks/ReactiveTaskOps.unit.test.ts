@@ -4,6 +4,8 @@ import { calculateObjectSize } from '../../src/mongoCompatibility';
 import { isDuplicateKeyError, ReactiveTaskOps } from '../../src/reactiveTasks/ReactiveTaskOps';
 import { toStoredConfig } from '../../src/reactiveTasks/triggerSignature';
 
+jest.mock('../../src/reactiveTasks/operationTime', () => ({ getOperationTime: async () => undefined }));
+
 // The shapes below mirror what MongoDB actually returns for a $merge collision
 // on the planning index (verified against a live server): code 11000 plus
 // keyPattern/keyValue, and an errmsg naming the index.

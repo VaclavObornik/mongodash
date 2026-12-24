@@ -1,5 +1,5 @@
 import * as _debug from 'debug';
-import { Document } from 'mongodb';
+import { Document, UpdateOptions } from 'mongodb';
 import { inspect } from 'util';
 import { GlobalsCollection } from '../globalsCollection';
 import { EJSON } from '../mongoCompatibility';
@@ -25,6 +25,7 @@ import {
 import { readMetaDocument } from './readMetaDocument';
 import { RepeatedFailures } from './RepeatedFailures';
 import { getServerReason, isRefusedByServer } from './serverErrors';
+import { surviveFailover } from './surviveFailover';
 
 const debug = _debug('mongodash:reactiveTasks:reconciler');
 
@@ -61,7 +62,7 @@ export class ReactiveTaskReconciler {
         private ops: ReactiveTaskOps,
         private onInfo: OnInfo,
         private internalOptions: { batchSize: number; batchIntervalMs: number; minBatchIntervalMs: number; getNextCleanupDate: (date?: Date) => Date },
-        private updateState: (update: Document) => Promise<void>,
+        private updateState: (update: Document, options?: UpdateOptions) => Promise<void>,
         private onError: OnError = defaultOnError,
     ) {}
 
@@ -190,7 +191,8 @@ export class ReactiveTaskReconciler {
         const planBatch = async (ids: unknown[]): Promise<void> => {
             if (isOver()) return;
             const allowedTaskNames = new Set(remaining.keys());
-            const result = await this.ops.executePlanningPipeline(sourceCollection.collectionName, ids, { allowedTaskNames, isPatient, shouldStop });
+            const options = { allowedTaskNames, isScan: true, isPatient, shouldStop };
+            const result = await this.ops.executePlanningPipeline(sourceCollection.collectionName, ids, options);
             if (shouldStop()) return;
             await this.noteRefusedDocuments(result.refusedDocuments);
             result.refusedDocuments.forEach(({ task }) => tasksWithRefusedDocuments.add(task));
@@ -276,7 +278,8 @@ export class ReactiveTaskReconciler {
     /** After this, the change stream may go on: a scan plans the documents of these tasks, also with another leader. */
     public async requireScan(failures: TaskFailure[]): Promise<void> {
         if (failures.length === 0) return;
-        await this.markAsUnreconciled(failures.map(({ task }) => task));
+        const taskNames = failures.map(({ task }) => task);
+        await this.markAsUnreconciled(taskNames, surviveFailover(this.globalsCollection));
         this.noteUnfinishedTasks(failures);
     }
 
@@ -293,11 +296,11 @@ export class ReactiveTaskReconciler {
     public async noteRefusedDocuments(refused: RefusedDocument[]): Promise<void> {
         if (refused.length === 0) return;
         const $set = Object.fromEntries(refused.map(({ task }) => [`tasks.${toMetaKey(task)}.hasRefusedDocuments`, true]));
-        await this.updateState({ $set });
+        await this.updateState({ $set }, surviveFailover(this.globalsCollection));
         this.reportTaskFailures(refused, 'refuses some documents', `Such a document waits until it changes.`);
     }
 
-    public async markAsUnreconciled(taskNames: string[]): Promise<void> {
+    public async markAsUnreconciled(taskNames: string[], options?: UpdateOptions): Promise<void> {
         if (taskNames.length === 0) return;
         const $unset: Document = {};
         for (const task of taskNames) {
@@ -307,7 +310,7 @@ export class ReactiveTaskReconciler {
         }
         // A running scan must not write its progress after this.
         await this.savingProgress;
-        await this.updateState({ $unset });
+        await this.updateState({ $unset }, options);
     }
 
     /** Each cause once per task, and again every hour until a scan of the task meets no such document. */

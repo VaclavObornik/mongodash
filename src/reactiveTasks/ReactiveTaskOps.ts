@@ -1,12 +1,14 @@
 import * as _debug from 'debug';
-import { Document } from 'mongodb';
+import { AggregateOptions, Document, Timestamp } from 'mongodb';
 import { calculateObjectSize } from '../mongoCompatibility';
 import { compileWatchProjection } from './compileWatchProjection';
 import { findRefusedIds, MAX_REFUSED_DOCUMENTS, splitIds } from './idBatches';
+import { getOperationTime, readAfter } from './operationTime';
 import { FILTER_COLLATION, selectByIds } from './queryFilter';
 import { ReactiveTaskRegistry, TaskMapEntry } from './ReactiveTaskRegistry';
 import { ReactiveTaskInternal } from './ReactiveTaskTypes';
 import { getErrorCode, isRefusedByServer } from './serverErrors';
+import { surviveFailover } from './surviveFailover';
 
 const debug = _debug('mongodash:reactiveTasks:ops');
 
@@ -14,6 +16,8 @@ const debug = _debug('mongodash:reactiveTasks:ops');
 const MAX_FILTERS_PER_PIPELINE = 10;
 const MAX_PARALLEL_PIPELINES = 4;
 const MAX_FILTERS_BYTES = 4 * 1024 * 1024;
+/** No planning waits for so long. A record from further ahead was copied from a cluster with a wrong clock. */
+const MAX_PLANNING_LEAD_S = 24 * 60 * 60;
 
 type PlannedTask = ReactiveTaskInternal<Document>;
 
@@ -35,10 +39,25 @@ export interface PlanningResult {
 
 export interface PlanningOptions {
     allowedTaskNames?: Set<string>;
+    /** The cluster time of the newest planned event. */
+    eventTime?: Timestamp;
+    /** Plans documents without an event. It does not write a record that has not changed. */
+    isScan?: boolean;
     /** Takes any time to plan every document that can be planned. */
     isPatient?: boolean;
     /** Asked after every reply of the server. The result means nothing after a stop. */
     shouldStop?: () => boolean;
+}
+
+interface PlanningOrder {
+    /** The planning sees every write up to this time. The server sets `$$CLUSTER_TIME` after it has read, which is too late. */
+    time?: Timestamp;
+    /** An event comes only when its write and all earlier ones are visible. The time of the server comes sooner. */
+    isTimeOfEvent: boolean;
+    isScan: boolean;
+    isAnotherUnderWay: boolean;
+    /** Plannings that nobody waits for any more can have a time up to this one. */
+    olderUntil?: Timestamp;
 }
 
 /** Keys of the unique index that the planning `$merge` legitimately races on. */
@@ -85,6 +104,15 @@ export class ReactiveTaskOps {
         private onTaskPlanned: (tasksCollectionName: string, debounceMs: number) => void,
     ) {}
 
+    /** By the name of the source collection. */
+    private planningsUnderWay = new Map<string, number>();
+    private olderPlanningsUntil?: Promise<Timestamp | undefined>;
+
+    /** The server goes on with a planning also when its client has given up or its leader is gone. */
+    public expectOlderPlannings(): void {
+        this.olderPlanningsUntil = undefined;
+    }
+
     private _forceDebounceMs?: number;
 
     public setForceDebounce(debounceMs: number | undefined) {
@@ -100,10 +128,29 @@ export class ReactiveTaskOps {
      *
      * @throws When the documents could not be planned for a temporary reason.
      */
-    public async executePlanningPipeline(
+    public async executePlanningPipeline(collectionName: string, sourceDocIds: unknown[], options: PlanningOptions = {}): Promise<PlanningResult> {
+        const { eventTime, isScan = false } = options;
+        const countUnderWay = () => this.planningsUnderWay.get(collectionName) ?? 0;
+        this.planningsUnderWay.set(collectionName, countUnderWay() + 1);
+        try {
+            this.olderPlanningsUntil ??= getOperationTime();
+            const olderUntil = await this.olderPlanningsUntil;
+            const time = eventTime ?? (await getOperationTime());
+            const order = { time, isTimeOfEvent: !!eventTime, isScan, isAnotherUnderWay: countUnderWay() > 1, olderUntil };
+            return await this.planDocuments(collectionName, sourceDocIds, options, order);
+        } catch (error) {
+            this.expectOlderPlannings();
+            throw error;
+        } finally {
+            this.planningsUnderWay.set(collectionName, countUnderWay() - 1);
+        }
+    }
+
+    private async planDocuments(
         collectionName: string,
         sourceDocIds: unknown[],
-        { allowedTaskNames, isPatient = false, shouldStop = () => false }: PlanningOptions = {},
+        { allowedTaskNames, isPatient = false, shouldStop = () => false }: PlanningOptions,
+        order: PlanningOrder,
     ): Promise<PlanningResult> {
         debug(`executePlanningPipeline called for ${collectionName} with ${sourceDocIds.length} ids`);
         const result: PlanningResult = { refusedDocuments: [], unfinishedTasks: [] };
@@ -119,7 +166,7 @@ export class ReactiveTaskOps {
         debug(`Executing ${runs.length} pipelines for ${collectionName} handling ${sourceDocIds.length} docs`);
 
         const plan = async (groups: PlannedTask[][], ids: unknown[]): Promise<void> => {
-            await this.executePipeline(entry, this.generatePlanningPipeline(entry, groups, ids), shouldStop);
+            await this.executePipeline(entry, this.generatePlanningPipeline(entry, groups, ids, order), order, shouldStop);
             this.notifyPlanned(groups.flat());
         };
         const planAcceptedDocuments = async (task: PlannedTask, ids: unknown[], error: Error): Promise<void> => {
@@ -166,13 +213,20 @@ export class ReactiveTaskOps {
         return this.forceDebounceMs ?? task.debounceMs;
     }
 
-    private async executePipeline({ sourceCollection, repository }: TaskMapEntry, pipeline: Document[], shouldStop: () => boolean): Promise<void> {
+    private async executePipeline(
+        { sourceCollection, repository }: TaskMapEntry,
+        pipeline: Document[],
+        { time, isTimeOfEvent }: PlanningOrder,
+        shouldStop: () => boolean,
+    ): Promise<void> {
+        const execute = (options?: AggregateOptions) =>
+            sourceCollection.aggregate(pipeline, { collation: FILTER_COLLATION, ...surviveFailover(sourceCollection), ...options }).toArray();
         // $merge looks for a record and inserts it in two steps. When the change stream and a scan plan the same
         // new document at once, one of them fails with a duplicate key. The next attempt finds the record.
         const maxAttempts = 3;
         for (let attempt = 1; ; attempt++) {
             try {
-                await sourceCollection.aggregate(pipeline, { collation: FILTER_COLLATION }).toArray();
+                await (isTimeOfEvent || !time ? execute() : readAfter(time, execute));
                 debug(`Pipeline executed successfully for ${sourceCollection.collectionName}`);
                 return;
             } catch (error) {
@@ -200,9 +254,26 @@ export class ReactiveTaskOps {
         }
     }
 
-    private generatePlanningPipeline(entry: TaskMapEntry, groups: PlannedTask[][], ids: unknown[]): Document[] {
+    private generatePlanningPipeline(
+        entry: TaskMapEntry,
+        groups: PlannedTask[][],
+        ids: unknown[],
+        { time, isScan, isAnotherUnderWay, olderUntil }: PlanningOrder,
+    ): Document[] {
         const isUnfinished: Document = { $not: [{ $in: ['$status', ['completed', 'failed']] }] };
-        const isPlannedAnew: Document = { $or: ['$hasChanged', { $ne: ['$triggerSignature', '$$new.triggerSignature'] }] };
+        // `$merge` reads the documents first and can wait long before it writes. The last change of a document is planned
+        // with its time or a later one, so only a planning with an earlier time can have read an older version.
+        const isLatest: Document = {
+            $or: [
+                { $lte: ['$planning', '$$new.planning'] },
+                { $gt: [{ $tsSecond: '$planning' }, { $add: [{ $tsSecond: '$$CLUSTER_TIME' }, MAX_PLANNING_LEAD_S] }] },
+            ],
+        };
+        const hasOtherValues: Document = { $ne: ['$lastObservedValues', '$$new.lastObservedValues'] };
+        const hasOtherConfig: Document = { $ne: ['$triggerSignature', '$$new.triggerSignature'] };
+        const isRewritten: Document = { $or: ['$hasChanged', { $and: ['$isPlannedAnew', isUnfinished] }] };
+        // Keeps an older planning from writing over the unchanged values. A write for every event would cost too much.
+        const isConfirmed = !isScan && (isAnotherUnderWay || !olderUntil || { $lte: ['$planning', olderUntil] });
         // A record keeps `attempts` after a success. The outcome of a run in progress is not known yet.
         const hasNoFailureToCount: Document = {
             $and: [{ $not: [{ $in: ['$status', ['processing', 'processing_dirty']] }] }, { $eq: [{ $ifNull: ['$firstErrorAt', null] }, null] }],
@@ -238,6 +309,7 @@ export class ReactiveTaskOps {
                     attempts: { $literal: 0 },
                     createdAt: '$$NOW',
                     updatedAt: '$$NOW',
+                    planning: time ?? '$$CLUSTER_TIME',
                     nextRunAt: { $add: ['$$NOW', '$tasks.debounceMs'] },
                     dueAt: { $add: ['$$NOW', '$tasks.debounceMs'] },
                     // For the update below. A new record keeps it, but nobody reads it there.
@@ -252,19 +324,23 @@ export class ReactiveTaskOps {
                     whenNotMatched: 'insert',
                     // Parsed for every record, so its size must not depend on the number of tasks.
                     whenMatched: [
+                        { $set: { isLatest } },
                         {
                             $set: {
-                                hasChanged: { $ne: ['$lastObservedValues', '$$new.lastObservedValues'] },
+                                hasChanged: { $and: ['$isLatest', hasOtherValues] },
+                                isPlannedAnew: { $and: ['$isLatest', { $or: [hasOtherValues, hasOtherConfig] }] },
                             },
                         },
                         {
                             $set: {
                                 sourceDocId: '$$new.sourceDocId',
                                 task: '$$new.task',
-                                lastObservedValues: '$$new.lastObservedValues',
+                                lastObservedValues: { $cond: ['$hasChanged', '$$new.lastObservedValues', '$lastObservedValues'] },
+                                planning: { $cond: [{ $or: [isRewritten, { $and: ['$isLatest', isConfirmed] }] }, '$$new.planning', '$planning'] },
+                                skippedValues: { $cond: ['$isLatest', '$$REMOVE', '$skippedValues'] },
                                 // A finished record is not rewritten only because the config changed.
-                                triggerSignature: { $cond: [{ $or: ['$hasChanged', isUnfinished] }, '$$new.triggerSignature', '$triggerSignature'] },
-                                yieldedSince: { $cond: [isPlannedAnew, '$$REMOVE', '$yieldedSince'] },
+                                triggerSignature: { $cond: [isRewritten, '$$new.triggerSignature', '$triggerSignature'] },
+                                yieldedSince: { $cond: ['$isPlannedAnew', '$$REMOVE', '$yieldedSince'] },
                                 updatedAt: {
                                     $cond: { if: '$hasChanged', then: '$$new.updatedAt', else: '$updatedAt' },
                                 },
@@ -347,7 +423,7 @@ export class ReactiveTaskOps {
                                             },
                                             // A task planned with another config waits in line again, not among the yielded ones.
                                             {
-                                                case: { $and: [isPlannedAnew, { $eq: ['$status', 'pending'] }, { $gt: ['$yieldedSince', null] }] },
+                                                case: { $and: ['$isPlannedAnew', { $eq: ['$status', 'pending'] }, { $gt: ['$yieldedSince', null] }] },
                                                 then: '$dueAt',
                                             },
                                         ],
@@ -363,7 +439,7 @@ export class ReactiveTaskOps {
                                 },
                             },
                         },
-                        { $unset: ['hasChanged', 'skippedValues'] },
+                        { $unset: ['isLatest', 'hasChanged', 'isPlannedAnew'] },
                     ],
                 },
             },

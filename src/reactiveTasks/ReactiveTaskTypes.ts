@@ -101,6 +101,7 @@ export interface ReactiveTaskRecord<T = Document> {
     lastError?: string | null; // Last error that occurred
     lastFinalizedAt?: Date | null; // When the task was last finalized (completed or failed)
     lastObservedValues?: Record<string, unknown> | null; // The watched values that the task was planned with; null after a run that found no matching document
+    planning?: Timestamp; // The cluster time at which the planning began that the values come from. An older one must not replace them
     triggerSignature?: string; // Identifies the filter and watchProjection the task was planned with
     skippedValues?: Record<string, unknown> | null; // The values of a task that was finished without a run, while it can still be taken back
     yieldedSince?: Date; // Since when instances with another filter or watchProjection have been leaving the task to others

@@ -1,6 +1,7 @@
 import Ajv2020 from 'ajv/dist/2020';
 import * as fs from 'fs';
 import { noop } from 'lodash';
+import { Timestamp } from 'mongodb';
 import * as path from 'path';
 import { apiRoutes, Route, RouteName } from '../../src/task-management/apiDefinition';
 import { createOpenApiDocument } from '../../tools/generate-openapi';
@@ -170,6 +171,7 @@ describe('OpenAPI document of the dashboard API', () => {
                 lastObservedValues: { email: 'secret@example.com' },
                 resetRetriesOnDataChange: true,
                 nextRunAtByServer: { value: new Date(), serverTime: new Date() },
+                planning: new Timestamp({ t: 1, i: 1 }),
                 triggerSignature: 'signature',
                 yieldedSince: new Date(),
                 scheduledAt: new Date(),

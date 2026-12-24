@@ -1,7 +1,7 @@
 import { Collection } from 'mongodb';
 import { ReactiveTaskOps } from '../../src/reactiveTasks/ReactiveTaskOps';
 
-const generatePipeline = (ops: any, entry: any) => ops.generatePlanningPipeline(entry, [Array.from(entry.tasks.values())], ['doc']);
+const generatePipeline = (ops: any, entry: any) => ops.generatePlanningPipeline(entry, [Array.from(entry.tasks.values())], ['doc'], {});
 
 describe('ReactiveTaskOps', () => {
     describe('generatePlanningPipeline', () => {
@@ -57,6 +57,7 @@ describe('ReactiveTaskOps', () => {
                 'attempts',
                 'createdAt',
                 'updatedAt',
+                'planning',
                 'nextRunAt',
                 'dueAt',
                 'resetRetriesOnDataChange',

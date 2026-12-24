@@ -11,6 +11,7 @@ import {
     MongoError,
     ResumeToken,
     Timestamp,
+    UpdateOptions,
 } from 'mongodb';
 import { inspect } from 'util';
 import { getMongoClient } from '../getMongoClient';
@@ -24,6 +25,7 @@ import { getTokenTime } from './getTokenTime';
 import { getConfigOf2x, loadSharedConfigs, shareSignatures } from './leaderState';
 import { buildUnescapedStateMigration, toMetaKey } from './metaDocumentKeys';
 import { BARRIER, dependsOnTime, FILTER_COLLATION, isEmptyFilter, selectAll, toChangeStreamFilter } from './queryFilter';
+import { getOperationTime } from './operationTime';
 import { PlanningResult, ReactiveTaskOps } from './ReactiveTaskOps';
 import { ReactiveTaskReconciler } from './ReactiveTaskReconciler';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
@@ -44,6 +46,7 @@ import { readMetaDocument } from './readMetaDocument';
 import { getCause, RepeatedFailures } from './RepeatedFailures';
 import { ReplyWatch } from './ReplyWatch';
 import { getErrorCode, getRefusalCode, isRefusedByServer } from './serverErrors';
+import { surviveFailover } from './surviveFailover';
 import { readStoredFilter, StoredTriggerConfig } from './triggerSignature';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
@@ -93,6 +96,8 @@ type PlannerRun = { stopped: boolean; leader: PlannerLeader };
 interface StreamProgress {
     /** Token of the last event that was put in a batch. */
     lastToken: ResumeToken | null;
+    /** Of the same event. */
+    lastTime?: Timestamp;
     /** Some events were not planned. Only a new stream replays them, so the saved token must not move past them. */
     flushFailed: boolean;
     /** An event was read and is not in a batch yet, or can never be. The token of the stream is already past it. */
@@ -167,7 +172,7 @@ export class ReactiveTaskPlanner {
     ) {
         this.currentRun = { stopped: true, leader: { instanceId, runId: null } };
         this.ops = new ReactiveTaskOps(registry, callbacks.onTaskPlanned);
-        const updateState = (update: Document) => this.updateState(update);
+        const updateState = (update: Document, options?: UpdateOptions) => this.updateState(update, options);
         this.reconciler = new ReactiveTaskReconciler(instanceId, globalsCollection, registry, this.ops, onInfo, internalOptions, updateState, onError);
     }
 
@@ -188,6 +193,7 @@ export class ReactiveTaskPlanner {
     public start(runId: number | null = null): void {
         const run: PlannerRun = { stopped: false, leader: { instanceId: this.instanceId, runId } };
         this.currentRun = run;
+        this.ops.expectOlderPlannings();
         this.streamProgress = createStreamProgress(null);
         this.onInfo({
             message: `Reactive task planner started.`,
@@ -569,7 +575,7 @@ export class ReactiveTaskPlanner {
         if (startOperationTime) return { options: { startAtOperationTime: startOperationTime }, isSaved: true };
         if (resumeToken) return { options: { resumeAfter: resumeToken }, isSaved: true };
 
-        const { operationTime } = await getMongoClient().db().command({ hello: 1 });
+        const operationTime = await getOperationTime();
         if (this.isStopped(run)) return null;
         if (!operationTime) {
             this.onInfo({
@@ -603,6 +609,7 @@ export class ReactiveTaskPlanner {
         const docId = `${collectionName}\u0000${EJSON.stringify(change.documentKey._id, { relaxed: false })}`;
         this.taskBatch.set(docId, change);
         this.streamProgress.lastToken = change._id;
+        this.streamProgress.lastTime = change.clusterTime;
 
         const now = Date.now();
 
@@ -660,7 +667,7 @@ export class ReactiveTaskPlanner {
         this.taskBatch.clear();
 
         const progress = this.streamProgress;
-        const { lastToken } = progress;
+        const { lastToken, lastTime } = progress;
         const lastClusterTime = this.lastClusterTime ? new Date(this.lastClusterTime * 1000) : undefined; // Capture time associated with this batch (approx)
         this.isFlushing = true;
         this.flushReplies.noteReply();
@@ -670,7 +677,7 @@ export class ReactiveTaskPlanner {
 
             await this.processDeletions(deletedIdsByTask);
             if (this.isAbandoned) return;
-            const results = await this.executeUpsertOperations(idsByCollection);
+            const results = await this.executeUpsertOperations(idsByCollection, lastTime);
             if (this.isAbandoned) return;
             // Before the token moves past the batch: from now on, only a scan can plan what is not planned yet.
             await this.reconciler.noteRefusedDocuments(results.flatMap(({ refusedDocuments }) => refusedDocuments));
@@ -767,13 +774,12 @@ export class ReactiveTaskPlanner {
         this.getValues(results, 'processDeletions', labels);
     }
 
-    private async executeUpsertOperations(idsByCollection: Map<string, Set<unknown>>): Promise<PlanningResult[]> {
+    private async executeUpsertOperations(idsByCollection: Map<string, Set<unknown>>, eventTime?: Timestamp): Promise<PlanningResult[]> {
         const entries = Array.from(idsByCollection.entries()).filter(([, ids]) => ids.size > 0);
         const labels = entries.map(([collectionName]) => `collection=${collectionName}`);
 
-        const results = await Promise.allSettled(
-            entries.map(([collectionName, ids]) => this.ops.executePlanningPipeline(collectionName, Array.from(ids), { shouldStop: this.shouldAbandonFlush })),
-        );
+        const options = { eventTime, shouldStop: this.shouldAbandonFlush };
+        const results = await Promise.allSettled(entries.map(([name, ids]) => this.ops.executePlanningPipeline(name, Array.from(ids), options)));
 
         return this.getValues(results, 'executeUpsertOperations', labels);
     }
@@ -891,9 +897,8 @@ export class ReactiveTaskPlanner {
 
     private async forgetLostPosition(isHistoryLost: boolean): Promise<void> {
         // In one update: when an older version takes over right after it, only the missing marks make it scan.
-        await this.updateState({
-            $unset: { 'streamState.resumeToken': '', 'streamState.startOperationTime': '', reconciliation: '', reconciliationState: '' },
-        });
+        const $unset = { 'streamState.resumeToken': '', 'streamState.startOperationTime': '', reconciliation: '', reconciliationState: '' };
+        await this.updateState({ $unset }, surviveFailover(this.globalsCollection));
         this.onInfo({
             message: `${isHistoryLost ? 'Oplog' : 'Position in the change stream'} lost, triggering reconciliation...`,
             code: CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED,
@@ -949,10 +954,10 @@ export class ReactiveTaskPlanner {
     }
 
     /** For every write of the state. One that reaches the server late must not change what the next leader has stored. */
-    private async updateState(update: Document): Promise<void> {
+    private async updateState(update: Document, options: UpdateOptions = {}): Promise<void> {
         const run = this.currentRun;
         const claim = { 'leader.instanceId': run.leader.instanceId, 'leader.runId': run.leader.runId };
-        const { matchedCount } = await this.globalsCollection.updateOne({ _id: PLANNER_STATE_DOC_ID, ...claim }, update);
+        const { matchedCount } = await this.globalsCollection.updateOne({ _id: PLANNER_STATE_DOC_ID, ...claim }, update, options);
         // An app can pass its own globalsCollection, and one with promoteValues: false gives the count as an object.
         if (Number(matchedCount) === 0 && !run.stopped) this.callbacks.onRequestRestart?.();
     }

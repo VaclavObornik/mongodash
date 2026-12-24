@@ -206,7 +206,7 @@ describe('ReactiveTaskReconciler (unit)', () => {
             const { reconciler, updateState } = buildReconciler({});
             await reconciler.markAsUnreconciled(['a', 'b']);
             const $unset = { 'reconciliation.a': '', 'reconciliation.b': '', 'reconciliationState.a': '', 'reconciliationState.b': '' };
-            expect(updateState).toHaveBeenCalledWith({ $unset });
+            expect(updateState).toHaveBeenCalledWith({ $unset }, undefined);
         });
     });
 

@@ -2,7 +2,6 @@ import { range } from 'lodash';
 import { Binary, BSONRegExp, Collection, Document, MongoClient, MongoClientOptions } from 'mongodb';
 import * as Mongodash from '../../src';
 import { CODE_REACTIVE_TASK_YIELDED, PLANNER_STATE_DOC_ID, REACTIVE_TASK_META_DOC_ID, ReactiveTask } from '../../src/reactiveTasks';
-import { ReactiveTaskOps } from '../../src/reactiveTasks/ReactiveTaskOps';
 import { createTriggerSignature } from '../../src/reactiveTasks/triggerSignature';
 import { getEndOfYieldedTimes, toYieldedTime } from '../../src/reactiveTasks/yieldedTime';
 import { getNewInstance, wait, waitUntil } from '../testHelpers';
@@ -306,7 +305,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
         /** What a new leader does: it stores its config and scans the documents. */
         async function scanAsLeader(config: Config, { mongodash }: { mongodash: typeof Mongodash }) {
             await setConfigOfLeader(config);
-            await new ReactiveTaskOps(mongodash._scheduler.getRegistry(), () => {}).executePlanningPipeline('items', [1]);
+            await (mongodash._scheduler.taskPlannerInstance as any).ops.executePlanningPipeline('items', [1]);
         }
 
         it.each<[string, Config]>([
@@ -519,7 +518,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
                 .find({ sourceDocId: { $lt: 2 } })
                 .sort({ sourceDocId: 1 })
                 .toArray(),
-        ).toEqual([{ ...others, triggerSignature: signatureOf(WIDE), nextRunAt: unfinished.dueAt }, finished]);
+        ).toEqual([{ ...others, planning: expect.anything(), triggerSignature: signatureOf(WIDE), nextRunAt: unfinished.dueAt }, finished]);
     });
 
     it.each<[string, () => unknown]>([
