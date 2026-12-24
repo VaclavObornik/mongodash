@@ -72,7 +72,8 @@ function toParameter(name: string, field: Field, route: Route): Json {
         const { minimum, maximum, default: defaultValue } = field;
         return { ...parameter, schema: { type: 'integer', minimum, ...(maximum && { maximum }), default: defaultValue } };
     }
-    const item = { type: 'string', ...(field.values && { enum: Object.keys(field.values) }) };
+    const isClosed = field.values && route.unknownValues !== 'ignored';
+    const item = { type: 'string', ...(isClosed && { enum: Object.keys(field.values!) }) };
     if (!field.list) return { ...parameter, schema: item, example: field.example };
     return { ...parameter, style: 'form', explode: !field.commaSeparated, schema: { type: 'array', items: item }, example: [field.example] };
 }
