@@ -1,5 +1,6 @@
 import { blankToUndefined, refuseBlankFields } from '../blankFilter';
 import { clientError } from '../clientError';
+import { refuseUnknownValues } from '../unknownValues';
 import type { Field, Fields, FlagField, Route, Rule, TextField } from './apiDefinition';
 
 type ValueOf<F extends Field> = F extends { readonly commaSeparated: true }
@@ -32,13 +33,7 @@ function splitByComma(text: string | string[]): string[] {
 function readText(name: string, field: TextField, value: unknown, unknownValues: Rule): string | string[] {
     const input = field.list && Array.isArray(value) ? value.map((item) => requireString(name, item)) : requireString(name, value);
     const text = field.commaSeparated ? splitByComma(input) : input;
-    const known = field.values && Object.keys(field.values);
-    if (known && unknownValues === 'refused') {
-        const unknown = [text].flat().filter((item) => !known.includes(item));
-        if (unknown.length > 0) {
-            throw clientError(400, `Unknown ${name}: ${unknown.map((item) => JSON.stringify(item)).join(', ')}. Use only: ${known.join(', ')}`);
-        }
-    }
+    if (field.values && unknownValues === 'refused') refuseUnknownValues(name, [text].flat(), Object.keys(field.values));
     return text;
 }
 

@@ -10,7 +10,7 @@ import { createIntervalFunction } from '../parseInterval';
 import { LeaderElector } from './LeaderElector';
 import { loadLeaderState, noteYieldedRun } from './leaderState';
 import { MetricsCollector } from './MetricsCollector';
-import { ReactiveTaskManager } from './ReactiveTaskManager';
+import { ReactiveTaskManager, refuseUnknownStatus } from './ReactiveTaskManager';
 import { ReactiveTaskPlanner } from './ReactiveTaskPlanner';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import {
@@ -611,6 +611,7 @@ export async function getPrometheusMetrics<TRegistry extends PrometheusRegistry 
  * List tasks matching the criteria.
  */
 export async function getReactiveTasks(query: ReactiveTaskQuery, pagination: PaginationOptions = {}): Promise<PagedResult<ReactiveTaskRecord>> {
+    if (query.status) refuseUnknownStatus(query.status);
     return scheduler.getTaskManager().getTasks(query, pagination);
 }
 
@@ -618,6 +619,7 @@ export async function getReactiveTasks(query: ReactiveTaskQuery, pagination: Pag
  * Count tasks matching criteria.
  */
 export async function countReactiveTasks(query: ReactiveTaskQuery): Promise<number> {
+    if (query.status) refuseUnknownStatus(query.status);
     return scheduler.getTaskManager().countTasks(query);
 }
 

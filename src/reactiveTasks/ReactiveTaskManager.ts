@@ -2,8 +2,17 @@ import { Document, Filter, ObjectId } from 'mongodb';
 import { blankToUndefined, refuseBlankFields } from '../blankFilter';
 import { clientError } from '../clientError';
 import { processInBatches } from '../processInBatches';
+import { refuseUnknownValues } from '../unknownValues';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
-import { PagedResult, PaginationOptions, ReactiveTaskQuery, ReactiveTaskRecord, ReactiveTaskStatsResult, ReactiveTaskStatus } from './ReactiveTaskTypes';
+import {
+    PagedResult,
+    PaginationOptions,
+    ReactiveTaskQuery,
+    ReactiveTaskRecord,
+    ReactiveTaskStatsResult,
+    ReactiveTaskStatus,
+    reactiveTaskStatuses,
+} from './ReactiveTaskTypes';
 import { toRealTime } from './yieldedTime';
 
 const BLANK_MARK = '__mongodashBlank';
@@ -24,6 +33,10 @@ function toDirection(direction: unknown): 1 | -1 {
 
 /** Many records share one value, such as `nextRunAt: null`. MongoDB may order those differently for each page. */
 const withTieBreaker = (field: string, direction: 1 | -1): Record<string, 1 | -1> => (field === '_id' ? { _id: direction } : { [field]: direction, _id: 1 });
+
+export function refuseUnknownStatus(status: ReactiveTaskQuery<Document>['status']): void {
+    refuseUnknownValues('status', [status].flat(), reactiveTaskStatuses);
+}
 
 export class ReactiveTaskManager {
     constructor(private registry: ReactiveTaskRegistry) {}
@@ -202,7 +215,8 @@ export class ReactiveTaskManager {
 
     private validateRetryQuery(query: ReactiveTaskQuery<Document>): void {
         refuseBlankFields(query);
-        const { sourceDocFilter } = query;
+        const { status, sourceDocFilter } = query;
+        if (status !== undefined) refuseUnknownStatus(status);
         if (sourceDocFilter === undefined) return;
         if (typeof sourceDocFilter !== 'object' || Array.isArray(sourceDocFilter)) {
             throw clientError(400, 'sourceDocFilter must be an object');

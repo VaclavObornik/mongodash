@@ -32,12 +32,15 @@ export type DocumentFilter<T> =
 /**
  * Represents the status of a task in the database.
  */
-export type ReactiveTaskStatus =
-    | 'pending' // Waiting for processing
-    | 'processing' // Currently being processed by a worker
-    | 'processing_dirty' // Being processed, but new data arrived in the meantime
-    | 'completed' // Successfully completed
-    | 'failed'; // Failed after all attempts (Dead Letter Queue)
+export type ReactiveTaskStatus = (typeof reactiveTaskStatuses)[number];
+
+export const reactiveTaskStatuses = [
+    'pending', // Waiting for processing
+    'processing', // Currently being processed by a worker
+    'processing_dirty', // Being processed, but new data arrived in the meantime
+    'completed', // Successfully completed
+    'failed', // Failed after all attempts (Dead Letter Queue)
+] as const;
 
 /**
  * Defines when orphaned task records should be deleted.
