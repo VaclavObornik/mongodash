@@ -1,5 +1,5 @@
 import type { CronExpressionOptions } from 'cron-parser';
-import type { Collection } from 'mongodb';
+import type { Collection, MongoClient } from 'mongodb';
 import { inspect } from 'util';
 import type { InitOptions } from '.';
 import { createCronFunction, createIntervalFunction, isTooLongForDate } from './parseInterval';
@@ -52,9 +52,9 @@ const MONITORING_OPTIONS: Rules<keyof MonitoringOptions> = {
 };
 
 const INIT_OPTIONS: Rules<KeyOfUnion<InitOptions>> = {
-    uri: ANYTHING,
-    mongoClient: ANYTHING,
-    clientOptions: ANYTHING,
+    uri: valueIf('a connection string', (value) => typeof value === 'string'),
+    mongoClient: valueIf('a MongoClient of the driver', (value: Partial<MongoClient>) => typeof value.db === 'function'),
+    clientOptions: valueIf('an object', (value) => typeof value === 'object'),
     onError: FUNCTION,
     onInfo: FUNCTION,
     taskCaller: FUNCTION,
@@ -80,10 +80,12 @@ const INIT_OPTIONS: Rules<KeyOfUnion<InitOptions>> = {
 /** Runs before init() has any effect, so that init() can be called again after a mistake. */
 export function readInitOptions(options: InitOptions): InitOptions {
     if (typeof options !== 'object' || options === null) {
-        throw new Error(`init(): the options must be an object such as { uri: 'mongodb://localhost:27017/app' }, got ${inspect(options)}.`);
+        throw new Error(`init(): the options must be an object such as { uri: 'mongodb://localhost:27017/app' }.`);
     }
     return readOptions(options, INIT_OPTIONS) as InitOptions;
 }
+
+const OPTIONS_WITH_PASSWORDS = ['uri', 'mongoClient', 'clientOptions'];
 
 function readOptions(options: object, rules: Record<string, Rule>, prefix = ''): object {
     const unknownOptions = findUnknownOptions(options, rules, prefix);
@@ -97,7 +99,8 @@ function readOptions(options: object, rules: Record<string, Rule>, prefix = ''):
         if (value === undefined || value === null) continue;
         given[name] = read(value as never);
         if (given[name] === undefined) {
-            throw new Error(`init(): '${prefix}${name}' must be ${mustBe}, got ${inspect(value, { depth: 0 })}.`);
+            const shown = OPTIONS_WITH_PASSWORDS.includes(name) ? `a value of the type ${typeof value}` : inspect(value, { depth: 0 });
+            throw new Error(`init(): '${prefix}${name}' must be ${mustBe}, got ${shown}.`);
         }
     }
     return given;

@@ -58,6 +58,14 @@ export function setCronTimeZone(timeZone: string | undefined): void {
     cronTimeZone = timeZone;
 }
 
+/** `cron-parser` fills in the missing fields: an empty expression would mean every minute. */
+function refuseMissingFields(expression: unknown): void {
+    const text = `${expression ?? ''}`.trim();
+    if (!text.startsWith('@') && text.split(/\s+/).length < 5) {
+        throw new Error(`a cron expression needs 5 or 6 fields, for example '0 3 * * *'`);
+    }
+}
+
 type CronOptions = { cronOptions?: CronExpressionOptions; hashSeed?: string };
 
 export function createCronFunction(expression: string, options: CronOptions = {}): (referenceDate?: Date) => Date {
@@ -66,6 +74,7 @@ export function createCronFunction(expression: string, options: CronOptions = {}
     const cronOptions = { tz: cronTimeZone, ...options.cronOptions, hashSeed };
 
     // Validate immediately
+    refuseMissingFields(expression);
     CronParser.CronExpressionParser.parse(expression, cronOptions);
 
     // We use parse to handle the options correctly, specifically currentDate

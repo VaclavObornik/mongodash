@@ -347,7 +347,7 @@ describe('reactiveTasks - watchedFields', () => {
                 watchProjection: { field: 0 },
                 handler,
             }),
-        ).rejects.toThrow('Exclusion style projection (0) is not supported');
+        ).rejects.toThrow('it cannot leave fields out');
     });
 
     it('should trigger task based on COMPLEX nested and array projections ($filter, $reduce)', async () => {

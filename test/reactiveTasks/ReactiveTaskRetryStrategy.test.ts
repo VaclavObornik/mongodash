@@ -81,6 +81,11 @@ describe('ReactiveTaskRetryStrategy', () => {
             }).toThrow(/Invalid cron expression 'invalid-cron'/);
         });
 
+        it.each([undefined, '', '0 3 * *'])('should throw error for the incomplete cron expression %j', (expression) => {
+            const policy = { type: 'cron', expression } as RetryPolicy;
+            expect(() => new ReactiveTaskRetryStrategy(policy)).toThrow(`Invalid cron expression '${expression}': a cron expression needs 5 or 6 fields`);
+        });
+
         it('should throw error for unknown policy type', () => {
             expect(() => {
                 new ReactiveTaskRetryStrategy({

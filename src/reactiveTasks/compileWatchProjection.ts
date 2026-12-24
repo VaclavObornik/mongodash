@@ -40,7 +40,7 @@ export function compileWatchProjection(projection?: Document): Document | string
         if (value === 1 || value === true) {
             targetValue = `$${key}`;
         } else if (value === 0 || value === false) {
-            throw new Error('Exclusion style projection (0) is not supported in watchProjection yet. Use explicit inclusion or computed fields.');
+            throw new Error(`'${key}' in the watchProjection is ${value}, but it cannot leave fields out. List the fields to watch, such as { status: 1 }.`);
         } else {
             targetValue = value;
         }

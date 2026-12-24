@@ -611,13 +611,13 @@ export async function getPrometheusMetrics<TRegistry extends PrometheusRegistry 
 }
 
 /** Lists the records of the tasks that are registered in this process, 50 at a time by default. */
-export async function getReactiveTasks(query: ReactiveTaskQuery, pagination: PaginationOptions = {}): Promise<PagedResult<ReactiveTaskRecord>> {
+export async function getReactiveTasks(query: ReactiveTaskQuery = {}, pagination: PaginationOptions = {}): Promise<PagedResult<ReactiveTaskRecord>> {
     if (query.status) refuseUnknownStatus(query.status);
     return scheduler.getTaskManager().getTasks(query, pagination);
 }
 
 /** Counts the records of the tasks that are registered in this process. */
-export async function countReactiveTasks(query: ReactiveTaskQuery): Promise<number> {
+export async function countReactiveTasks(query: ReactiveTaskQuery = {}): Promise<number> {
     if (query.status) refuseUnknownStatus(query.status);
     return scheduler.getTaskManager().countTasks(query);
 }

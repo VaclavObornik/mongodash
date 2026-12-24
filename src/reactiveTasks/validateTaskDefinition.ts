@@ -2,7 +2,7 @@ import { Document } from 'mongodb';
 import { inspect } from 'util';
 import { findUnknownOptions, isMistakenOption, isPlainObject } from '../unknownValues';
 import { isContainer } from './queryFilter';
-import { CleanupDeleteWhen, CleanupPolicy, ReactiveTask, RetryPolicy } from './ReactiveTaskTypes';
+import { CleanupDeleteWhen, CleanupPolicy, EvolutionConfig, ReactiveTask, RetryPolicy } from './ReactiveTaskTypes';
 
 type KeyOfUnion<T> = T extends unknown ? keyof T : never;
 
@@ -32,6 +32,8 @@ const RETRY_POLICY_OPTIONS: Record<KeyOfUnion<RetryPolicy>, true> = {
     expression: true,
 };
 const CLEANUP_POLICY_OPTIONS: Record<keyof CleanupPolicy, true> = { deleteWhen: true, keepFor: true };
+const EVOLUTION_OPTIONS: Record<keyof EvolutionConfig, true> = { handlerVersion: true, onHandlerVersionChange: true, reconcileOnTriggerChange: true };
+const VERSION_CHANGE: Record<NonNullable<EvolutionConfig['onHandlerVersionChange']>, true> = { none: true, reprocess_failed: true, reprocess_all: true };
 const DELETE_WHEN: Record<CleanupDeleteWhen, true> = { sourceDocumentDeleted: true, sourceDocumentDeletedOrNoLongerMatching: true, never: true };
 
 const DEFAULT_HISTORY_LIMIT = 5;
@@ -39,7 +41,7 @@ const DEFAULT_HISTORY_LIMIT = 5;
 /** The negative limit is an argument of `$slice`. With anything else than a 32-bit integer, the result of a run cannot be stored. */
 export function toHistoryLimit(limit: number | undefined | null): number {
     const integer = Math.trunc(Number(limit ?? DEFAULT_HISTORY_LIMIT));
-    return Number.isNaN(integer) ? DEFAULT_HISTORY_LIMIT : Math.max(1 - 2 ** 31, Math.min(integer, 2 ** 31));
+    return Number.isNaN(integer) ? DEFAULT_HISTORY_LIMIT : Math.max(0, Math.min(integer, 2 ** 31));
 }
 
 /** Keeps the values themselves: a copy of an ObjectId or of an object with its own `toBSON()` would mean something else. */
@@ -60,9 +62,11 @@ export function readTaskDefinition(definition: ReactiveTask<Document>): Reactive
     return options;
 }
 
+const isGiven = (value: unknown): boolean => value !== undefined && value !== null;
+
 /** Refuses values that can never work. The values come from untyped code too. */
 export function validateTaskDefinition(taskDef: ReactiveTask<Document>): void {
-    const { task, collection, handler, debounce, executionHistoryLimit, cleanupPolicy, evolution, watchProjection } = taskDef;
+    const { task, collection, handler, debounce, executionHistoryLimit, cleanupPolicy, retryPolicy, evolution, watchProjection } = taskDef;
 
     if (typeof task !== 'string' || task.includes('\0')) {
         throw new Error(`Reactive task: invalid 'task' name: ${inspect(task)}. It must be a string without null characters.`);
@@ -81,33 +85,43 @@ export function validateTaskDefinition(taskDef: ReactiveTask<Document>): void {
         refuse(`'watchProjection' must be an object such as { status: 1 }, got ${inspect(watchProjection)}.`);
     }
     if (debounce !== undefined && typeof debounce !== 'string' && !(Number.isFinite(debounce) && debounce >= 0)) {
-        refuse(`'debounce' must be a non-negative number or a duration such as '5s'.`);
+        refuse(`'debounce' must be a non-negative number or a duration such as '5s', got ${inspect(debounce)}.`);
     }
-    if (executionHistoryLimit !== undefined && executionHistoryLimit !== null && toHistoryLimit(executionHistoryLimit) !== Number(executionHistoryLimit)) {
-        refuse(`'executionHistoryLimit' must be an integer, got ${inspect(executionHistoryLimit)}.`);
+    if (isGiven(executionHistoryLimit) && toHistoryLimit(executionHistoryLimit) !== Number(executionHistoryLimit)) {
+        refuse(`'executionHistoryLimit' must be an integer from 0 up, got ${inspect(executionHistoryLimit)}.`);
     }
-    if (cleanupPolicy !== undefined && cleanupPolicy !== null) {
-        const { deleteWhen, keepFor } = cleanupPolicy;
-        if (typeof cleanupPolicy !== 'object' || Array.isArray(cleanupPolicy)) {
-            refuse(`'cleanupPolicy' must be an object, got ${inspect(cleanupPolicy)}.`);
-        }
-        if (deleteWhen !== undefined && deleteWhen !== null && !Object.keys(DELETE_WHEN).includes(deleteWhen)) {
-            refuse(`'cleanupPolicy.deleteWhen' must be one of ${Object.keys(DELETE_WHEN).join(', ')}, got ${inspect(deleteWhen)}.`);
-        }
-        if (typeof keepFor === 'number' && !(keepFor >= 0)) {
-            refuse(`'cleanupPolicy.keepFor' must be a non-negative number or a duration such as '24h', got ${keepFor}.`);
-        }
+    for (const [name, group] of Object.entries({ cleanupPolicy, retryPolicy, evolution })) {
+        if (isGiven(group) && (typeof group !== 'object' || Array.isArray(group))) refuse(`'${name}' must be an object, got ${inspect(group)}.`);
+    }
+    const { deleteWhen, keepFor } = cleanupPolicy ?? {};
+    if (isGiven(deleteWhen) && !Object.keys(DELETE_WHEN).includes(deleteWhen!)) {
+        refuse(`'cleanupPolicy.deleteWhen' must be one of ${Object.keys(DELETE_WHEN).join(', ')}, got ${inspect(deleteWhen)}.`);
+    }
+    if (typeof keepFor === 'number' && !(keepFor >= 0)) {
+        refuse(`'cleanupPolicy.keepFor' must be a non-negative number or a duration such as '24h', got ${keepFor}.`);
+    }
+    const { resetRetriesOnDataChange } = retryPolicy ?? {};
+    if (isGiven(resetRetriesOnDataChange) && typeof resetRetriesOnDataChange !== 'boolean') {
+        refuse(`'retryPolicy.resetRetriesOnDataChange' must be true or false, got ${inspect(resetRetriesOnDataChange)}.`);
+    }
+    const { handlerVersion, onHandlerVersionChange, reconcileOnTriggerChange } = evolution ?? {};
+    if (handlerVersion !== undefined && !(typeof handlerVersion === 'number' && handlerVersion >= 0)) {
+        refuse(`'evolution.handlerVersion' must be a non-negative integer, got ${inspect(handlerVersion)}.`);
+    }
+    if (isGiven(onHandlerVersionChange) && !Object.keys(VERSION_CHANGE).includes(onHandlerVersionChange!)) {
+        refuse(`'evolution.onHandlerVersionChange' must be one of ${Object.keys(VERSION_CHANGE).join(', ')}, got ${inspect(onHandlerVersionChange)}.`);
+    }
+    if (reconcileOnTriggerChange !== undefined && typeof reconcileOnTriggerChange !== 'boolean') {
+        refuse(`'evolution.reconcileOnTriggerChange' must be true or false, got ${inspect(reconcileOnTriggerChange)}.`);
     }
     // Ignored, a mistyped filter would run the task for every document, and a mistyped policy would delete records.
     const unknownOptions = [
         ...findUnknownOptions(taskDef, TASK_OPTIONS),
-        ...findUnknownOptions(taskDef.retryPolicy, RETRY_POLICY_OPTIONS, 'retryPolicy.'),
+        ...findUnknownOptions(retryPolicy, RETRY_POLICY_OPTIONS, 'retryPolicy.'),
         ...findUnknownOptions(cleanupPolicy, CLEANUP_POLICY_OPTIONS, 'cleanupPolicy.'),
+        ...findUnknownOptions(evolution, EVOLUTION_OPTIONS, 'evolution.'),
     ];
     if (unknownOptions.length > 0) {
         refuse(`unknown options: ${unknownOptions.join(', ')}.`);
-    }
-    if (Number.isNaN(evolution?.handlerVersion)) {
-        refuse(`'evolution.handlerVersion' must be a non-negative integer, got NaN.`);
     }
 }

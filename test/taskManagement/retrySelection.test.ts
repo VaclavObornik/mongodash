@@ -164,6 +164,18 @@ describe('tasks selected by retryReactiveTasks, getReactiveTasks and countReacti
         await expectRefused({ hasError }, error.message);
     });
 
+    it('lists and counts everything without a query', async () => {
+        expect(await mongodash.countReactiveTasks()).toBe(everything.length);
+        expect(await mongodash.getReactiveTasks()).toMatchObject({ total: everything.length });
+    });
+
+    it.each([5, {}])('refuses errorMessage = %j', async (errorMessage) => {
+        const error = { statusCode: 400, message: 'errorMessage must be a text or a RegExp' };
+        await expect(mongodash.getReactiveTasks({ errorMessage } as any)).rejects.toMatchObject(error);
+        await expect(mongodash.countReactiveTasks({ errorMessage } as any)).rejects.toMatchObject(error);
+        await expectRefused({ errorMessage }, error.message);
+    });
+
     describe.each(['task', 'status', 'errorMessage', 'hasError', '_id', 'sourceDocFilter'])('with a blank %s', (field) => {
         it.each(['', null, undefined])('lists and counts everything but refuses the retry (%j)', async (value) => {
             await expectListed({ [field]: value }, everything);
