@@ -147,7 +147,7 @@ describe('Signature of a trigger config', () => {
     ])('of a leader of %s is read from the primary, because a secondary could still know the previous one', async (_, triggerConfig, signature) => {
         const findOne = jest.fn().mockResolvedValue({ tasks: { task: { triggerConfig } } });
 
-        expect(await loadLeaderState({ findOne } as any, 'task')).toEqual({ signature });
+        expect(await loadLeaderState({ findOne } as any, 'task')).toEqual({ signature, handlerVersion: 1 });
         expect(findOne).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ readPreference: 'primary', ...CONFIG_READ_OPTIONS }));
     });
 });

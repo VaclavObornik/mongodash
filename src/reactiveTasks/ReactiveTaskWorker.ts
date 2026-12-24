@@ -11,7 +11,7 @@ import { repeatWrite } from '../repeatWrite';
 import { toFailure } from '../toFailure';
 import { compileWatchProjection, orderFields } from './compileWatchProjection';
 import { getErrorText } from './getErrorText';
-import { LeaderState } from './leaderState';
+import { getHandlerVersion, LeaderState } from './leaderState';
 import { runOutsideOfReactiveHandler, runReactiveHandler } from './nestedReactiveCalls';
 import { BARRIER, selectByIds } from './queryFilter';
 import { DOCUMENT_VERSION } from './ReactiveTaskOps';
@@ -298,6 +298,7 @@ export class ReactiveTaskWorker {
     /**
      * In a rolling deploy, instances have different filters, and the filter of the leader decides. A task whose document
      * does not match here is left to an instance with that filter. It is finished without a run only when this instance has it.
+     * A task that was reset for a newer handler is left to such an instance until the leader has an old handler too, as after a rollback.
      */
     private async runOrYield(
         taskRecord: ReactiveTaskRecord<Document>,
@@ -306,14 +307,18 @@ export class ReactiveTaskWorker {
         wasRunLost: boolean,
     ): Promise<void> {
         const hasOwnSignature = taskRecord.triggerSignature === taskDef.triggerSignature;
-        const leader = hasOwnSignature ? undefined : await this.askForLeader(taskRecord.task);
-        const hasRightConfig = hasOwnSignature || this.hasConfigOfLeader(taskDef, leader);
+        const handlerVersion = getHandlerVersion(taskDef);
+        const neededVersion = Number(taskRecord.handlerUpgrade?.version ?? 0);
+        const isOrdinary = hasOwnSignature && neededVersion <= handlerVersion;
+        const leader = isOrdinary ? undefined : await this.askForLeader(taskRecord.task);
+        const needsNewerHandler = neededVersion > handlerVersion && (!leader || leader.handlerVersion > handlerVersion);
+        const hasRightConfig = !needsNewerHandler && (hasOwnSignature || this.hasConfigOfLeader(taskDef, leader));
 
-        if (hasRightConfig || this.isRefusingTasks || !(await this.matchesOnlyElsewhere(taskRecord, taskDef))) {
+        if (hasRightConfig || this.isRefusingTasks || !(needsNewerHandler || (await this.matchesOnlyElsewhere(taskRecord, taskDef)))) {
             if (hasRightConfig && taskRecord.yieldedSince) await this.noteYieldedRun(taskRecord.task);
             if (hasRightConfig && !hasOwnSignature && !this.isRefusingTasks && (await this.planWithOwnConfig(taskRecord, taskDef))) return;
             // Straight after the claim, a task runs also with a slow database and a short visibility timeout.
-            const hasWaited = wasRunLost || !hasOwnSignature || !!taskRecord.yieldedSince;
+            const hasWaited = wasRunLost || !isOrdinary || !!taskRecord.yieldedSince;
             await this.runTask(taskRecord, taskDef, hasWaited ? getClaimAgeMs : () => 0, () => this.processTask(createRun(taskRecord, taskDef)));
             return;
         }
@@ -321,7 +326,7 @@ export class ReactiveTaskWorker {
         const now = Date.now();
         const waitingSince = Math.max(taskRecord.yieldedSince?.getTime() ?? now, leader?.yieldedRunAt?.getTime() ?? 0);
         if (leader && now - waitingSince >= MAX_YIELD_MS) {
-            this.reportAbandonedConfig(taskRecord.task);
+            this.reportAbandonedConfig(taskRecord.task, needsNewerHandler ? neededVersion : undefined);
             await this.runTask(taskRecord, taskDef, getClaimAgeMs, () => this.processTask({ ...createRun(taskRecord, taskDef), isLeftToNobody: true }));
             return;
         }
@@ -348,7 +353,7 @@ export class ReactiveTaskWorker {
         if (getRealTime() >= this.skipsYieldedUntil) this.skipsYieldedUntil = getRealTime() + SKIP_YIELDED_MS;
         if (!(await taskDef.repository.yieldTask(taskRecord, options))) return false;
         onInfo({
-            message: `Reactive task '${taskRecord.task}' left to an instance with the filter and watchProjection of the leader.`,
+            message: `Reactive task '${taskRecord.task}' left to an instance with the filter, watchProjection and handlerVersion of the leader.`,
             ...identify(taskRecord),
             code: CODE_REACTIVE_TASK_YIELDED,
         });
@@ -486,14 +491,17 @@ export class ReactiveTaskWorker {
         ];
     }
 
-    private reportAbandonedConfig(taskName: string): void {
+    private reportAbandonedConfig(taskName: string, neededVersion?: number): void {
         if (this.tasksWithAbandonedConfig.has(taskName)) return;
         this.tasksWithAbandonedConfig.add(taskName);
         onError(
             new Error(
-                `Reactive task '${taskName}' is planned with another filter or watchProjection than this instance has, ` +
-                    `and no instance with the config of the leader has started such a task for an hour. It runs here now, although the document does not match. ` +
-                    `Use the same filter and watchProjection in every instance.`,
+                neededVersion
+                    ? `Reactive task '${taskName}' needs handlerVersion ${neededVersion}, and no instance with it has started such a task for an hour. ` +
+                          `It runs here now with an older handler. To run such tasks with the new one after all, start workers that have it and raise handlerVersion again.`
+                    : `Reactive task '${taskName}' is planned with another filter or watchProjection than this instance has, ` +
+                          `and no instance with the config of the leader has started such a task for an hour. It runs here now, although the document does not match. ` +
+                          `Use the same filter and watchProjection in every instance.`,
             ),
         );
     }
@@ -734,7 +742,8 @@ export class ReactiveTaskWorker {
     private finalizeTask(run: TaskRun, durationMs: number, error?: Error, session?: ClientSession): Promise<ReactiveTaskStatus | undefined> {
         const { repository, retryStrategy, executionHistoryLimit } = run.taskDef;
         const wasSkipped = run.wasSkipped && !error;
-        return repository.finalizeTask(run.taskRecord, retryStrategy, error, { durationMs }, executionHistoryLimit, { session, wasSkipped });
+        const options = { session, wasSkipped, handlerVersion: getHandlerVersion(run.taskDef) };
+        return repository.finalizeTask(run.taskRecord, retryStrategy, error, { durationMs }, executionHistoryLimit, options);
     }
 
     /** Undefined when another worker has taken the task. */
