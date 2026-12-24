@@ -54,6 +54,8 @@ All the filters of your tasks together must stay below about 12 MB, because Mong
 
 To match a text that starts with `$`, use a regular expression: `{ currency: /^\$usd$/ }`.
 
+Mongodash cannot check the code of a `$function`. It must always give the same result for the same document. With random numbers or the current time in it, the task can end without its work, and `onError` reports it.
+
 ### Expressions that fail on a document
 
 `{ $expr: { $in: ['admin', '$roles'] } }` is an error for a document without the array `roles`. The query `{ roles: 'admin' }` never fails, so use a query when you can.
@@ -188,6 +190,8 @@ To prevent it, use one of these:
 -   A `watchProjection` with only the fields that matter, for example `watchProjection: { status: 1 }`. Leave out the fields that the handler writes.
 -   A `filter` that the document leaves when the work is done, for example `filter: { invoicedAt: null }` for a handler that stores `invoicedAt`.
 
+Call `getDocument()` before you write to the document. When the handler has changed a watched field, `getDocument()` throws.
+
 ### Unusual documents
 
 Some values that MongoDB can store cause problems in your app. They are rare, for example after an import of a file in another encoding. All the other documents go on.
@@ -220,7 +224,7 @@ A task can wait before it runs, and its document can change meanwhile. So `await
 
 Let this error leave your handler. The run then ends as **skipped**: the task is `completed`, it is not a failure, and there is no retry. For example, a task "back in stock" with the filter `{ inventory: { $gt: 0 } }` sends no message when the last piece was sold while the task was waiting.
 
-A skipped task does not count as a run. When the document matches your `filter` again later, the task runs, also when the watched fields have the same values as before. The same is true when your handler catches the error and returns. The last call of `getDocument()` decides: when it found no document, the task was skipped.
+A skipped task does not count as a run. When the document matches your `filter` again, the task runs, also when the watched fields have the same values as before. Mongodash checks this once more before the skipped run ends. The same is true when your handler catches the error and returns. The last call of `getDocument()` decides: when it found no document, the task was skipped.
 
 #### Options and transactions
 
