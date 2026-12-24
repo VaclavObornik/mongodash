@@ -187,7 +187,7 @@ export class ReactiveTaskPlanner {
         this.runInBackground(
             run,
             async () => {
-                await adoptStateOf2x(this.globalsCollection);
+                await adoptStateOf2x(this.globalsCollection, () => this.isStopped(run));
                 if (this.isStopped(run)) return;
                 await this.claimState(run);
                 if (this.isStopped(run)) return;
@@ -934,7 +934,7 @@ export class ReactiveTaskPlanner {
             if (this.isStopped(run)) return null;
             await this.updateState(migration);
         }
-        return migrations.length > 0 ? load() : metaDoc;
+        return migrations.length > 0 && !this.isStopped(run) ? load() : metaDoc;
     }
 
     /** Before the first read, so that everything that the previous leader has written until now is seen, and nothing can follow. */
@@ -953,6 +953,7 @@ export class ReactiveTaskPlanner {
     private async checkEvolutionStrategies(run: PlannerRun): Promise<void> {
         if (this.isStopped(run)) return;
         const metaDoc = await this.loadMetaDocumentWithEscapedKeys(run);
+        if (this.isStopped(run)) return;
         const storedTasks = metaDoc?.tasks || {};
         const update: Document = {};
         const tasksToReconcile: string[] = [];

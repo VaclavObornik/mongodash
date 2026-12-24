@@ -10,6 +10,8 @@ export type { StoredTriggerConfig };
 export interface TriggerConfig {
     filter?: Document;
     watchProjection?: Document;
+    /** The option of the client: a condition with `undefined` is left out. Otherwise it means `null`. */
+    ignoreUndefined?: boolean;
 }
 
 /** Without these options, the settings of the client could change a config that is read back. */
@@ -83,9 +85,9 @@ function toObjectText(value: Document, order: KeyOrder): string {
     return `{${(order === 'kept' ? fields : fields.sort()).join()}}`;
 }
 
-export function toStoredConfig({ filter, watchProjection }: TriggerConfig): StoredTriggerConfig {
+export function toStoredConfig({ filter, watchProjection, ignoreUndefined = false }: TriggerConfig): StoredTriggerConfig {
     return {
-        filter: isEmptyFilter(filter) ? '' : Buffer.from(serialize(filter!, { ignoreUndefined: false, serializeFunctions: true })).toString('base64'),
+        filter: isEmptyFilter(filter) ? '' : Buffer.from(serialize(filter!, { ignoreUndefined, serializeFunctions: true })).toString('base64'),
         watchProjection: toText(watchProjection || {}, 'free outside of expressions'),
     };
 }

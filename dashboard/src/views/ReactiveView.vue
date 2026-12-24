@@ -179,8 +179,8 @@ function getStatusCount(status: string) {
       <table class="list-table">
         <thead>
           <tr>
-            <th v-if="!filters.task" style="width: 15%;">Task Name</th>
-            <th style="width: 18%;">
+            <th v-if="!filters.task" style="width: 20%;">Task Name</th>
+            <th style="width: 17%;">
               Source Doc ID
               <div style="margin-top: 4px" class="filter-input-wrapper">
                  <input type="text" v-model="filters.sourceDocId" @input="applyFiltersSoon" placeholder="Search ID..." class="filter-input">
@@ -227,7 +227,7 @@ function getStatusCount(status: string) {
             <td :colspan="filters.task ? 5 : 6" style="text-align: center; color: var(--text-secondary);">{{ loading ? 'Loading…' : loadError ? 'No data' : 'No tasks found' }}</td>
           </tr>
           <tr v-for="item in items" :key="String(item._id)" class="clickable" @click="openFromRow($event, String(item._id))">
-            <td v-if="!filters.task" style="overflow-wrap: break-word;">
+            <td v-if="!filters.task">
               <strong>{{ item.task }}</strong><br>
               <small class="text-secondary" style="white-space: nowrap;">#{{ String(item._id).substring(0,8) }}...</small>
             </td>

@@ -365,6 +365,7 @@ export class ReactiveTaskReconciler {
     }
 
     private async loadDueCleanup(shouldStop: () => boolean): Promise<{ progress?: MetaDocument['cleanupProgress'] } | null> {
+        if (shouldStop()) return null;
         const metaDoc = await readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
         if (shouldStop()) return null;
         if (metaDoc?.cleanupProgress) {

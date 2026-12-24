@@ -11,7 +11,7 @@ import { ReactiveTaskRepository } from './ReactiveTaskRepository';
 import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 import { CODE_REACTIVE_TASK_INITIALIZED, EvolutionConfig, ReactiveTask, ReactiveTaskInternal, ReactiveTaskRecord, RetryPolicy } from './ReactiveTaskTypes';
 import { isRefusedByServer } from './serverErrors';
-import { createTriggerSignature, StoredTriggerConfig, toStoredConfig } from './triggerSignature';
+import { createTriggerSignature, StoredTriggerConfig, toStoredConfig, TriggerConfig } from './triggerSignature';
 import { parseKeepFor, toHistoryLimit, validateTaskDefinition } from './validateTaskDefinition';
 const debug = _debug('mongodash:ReactiveTaskRegistry');
 
@@ -107,13 +107,6 @@ export class ReactiveTaskRegistry {
             throw new Error(`Task '${taskDef.task}': ${(e as Error).message}`);
         }
 
-        let storedConfig: StoredTriggerConfig;
-        try {
-            storedConfig = toStoredConfig(taskDef);
-        } catch (e: unknown) {
-            throw new Error(`Task '${taskDef.task}': MongoDB cannot store the filter or the watchProjection: ${(e as Error).message}`);
-        }
-
         // Parse debounce (Fail Fast)
         let debounceMs = 1000;
         if (taskDef.debounce !== undefined) {
@@ -180,6 +173,14 @@ export class ReactiveTaskRegistry {
             );
         }
 
+        const triggerConfig: TriggerConfig = { ...taskDef, ignoreUndefined: sourceCollection.bsonOptions?.ignoreUndefined };
+        let storedConfig: StoredTriggerConfig;
+        try {
+            storedConfig = toStoredConfig(triggerConfig);
+        } catch (e: unknown) {
+            throw new Error(`Task '${taskDef.task}': MongoDB cannot store the filter or the watchProjection: ${(e as Error).message}`);
+        }
+
         if (!this.map.has(sourceCollectionName)) {
             const tasksCollection = getPrimaryCollection<ReactiveTaskRecord<Document>>(tasksCollectionName);
             const repository = new ReactiveTaskRepository(tasksCollection, this.onInfo, this.onError);
@@ -202,7 +203,7 @@ export class ReactiveTaskRegistry {
             executionHistoryLimit: toHistoryLimit(taskDef.executionHistoryLimit),
             retryStrategy,
             storedConfig,
-            triggerSignature: createTriggerSignature(taskDef),
+            triggerSignature: createTriggerSignature(triggerConfig),
             sourceCollection: collectionsMapEntry.sourceCollection,
             tasksCollection: collectionsMapEntry.tasksCollection,
             initPromise: collectionsMapEntry.repository.initPromise,

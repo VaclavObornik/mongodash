@@ -1,7 +1,7 @@
 import { Collection } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { toMetaKey } from '../../src/reactiveTasks/metaDocumentKeys';
-import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
+import { PLANNER_STATE_DOC_ID, REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { toStoredConfig } from '../../src/reactiveTasks/triggerSignature';
 import { getNewInstance } from '../testHelpers';
 
@@ -101,11 +101,11 @@ describe('Reactive Tasks - a stop during the start of the planner', () => {
             target: require('../../src/reactiveTasks/ReactiveTaskOps').ReactiveTaskOps.prototype,
             method: 'executePlanningPipeline',
         }),
+        'the save of the stream position': () => ({ target: globals, method: 'updateOne', matches: isMetaUpdate('streamState.resumeToken') }),
         'the plan of the first cleanup': () => ({ target: globals, method: 'updateOne', matches: isMetaUpdate('cleanupPlannedAt') }),
     };
 
-    it.each(Object.keys(steps))('does nothing more in the database after %s', async (name) => {
-        const { target, method, matches } = steps[name]();
+    async function expectNothingAfter({ target, method, matches }: ReturnType<(typeof steps)[string]>): Promise<void> {
         const step = holdAfter(target, method, matches);
         sandbox.stub(target, method).callsFake(step.fake as any);
 
@@ -119,7 +119,29 @@ describe('Reactive Tasks - a stop during the start of the planner', () => {
 
         expect(commands).toEqual([]);
         expect(errors).toEqual([]);
+    }
+
+    it.each(Object.keys(steps))('does nothing more in the database after %s', (name) => expectNothingAfter(steps[name]()));
+
+    it.each([1, 2, 3, 4, 5, 6, 7])('does nothing more in the database after the read number %i of the state', async (number) => {
+        let reads = 0;
+        const target = require('../../src/reactiveTasks/readMetaDocument');
+
+        await expectNothingAfter({ target, method: 'readMetaDocument', matches: () => ++reads === number });
     });
+
+    it.each([PLANNER_STATE_DOC_ID, REACTIVE_TASK_META_DOC_ID])(
+        'does nothing more in the database after the first read of %s at an upgrade from 2.x',
+        async (id) => {
+            await globals.deleteMany({});
+            await globals.insertOne({ _id: REACTIVE_TASK_META_DOC_ID, tasks: { [`${SOURCES[0]}.task`]: { handlerVersion: 1 } } });
+            const readMetaDocument = require('../../src/reactiveTasks/readMetaDocument');
+
+            await expectNothingAfter({ target: readMetaDocument, method: 'readMetaDocument', matches: (_globals, readId) => readId === id });
+
+            expect(await globals.countDocuments({ _id: PLANNER_STATE_DOC_ID })).toBe(0);
+        },
+    );
 
     it('does not count an interrupted cleanup as done', async () => {
         scheduler.updateInternalOptions({ ...FAST, getNextCleanupDate: () => new Date(0) });
