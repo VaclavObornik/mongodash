@@ -1,5 +1,44 @@
 import { times } from 'lodash';
-import { createIntervalFunction } from '../src/parseInterval';
+import { createIntervalFunction, parseDuration } from '../src/parseInterval';
+
+const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
+
+describe('parseDuration', () => {
+    it.each([
+        ['500ms', 500],
+        ['5e-1ms', 0.5],
+        [' 5 m ', 5 * MINUTE],
+        ['1.5h', 1.5 * HOUR],
+        ['.5 hours', HOUR / 2],
+        ['1h30m', 1.5 * HOUR],
+        ['1h, 30m', 1.5 * HOUR],
+        ['1 Hour and 30 MINUTES', 1.5 * HOUR],
+        ['an hour', HOUR],
+        ['+5m', 5 * MINUTE],
+        ['-1h 30m', -1.5 * HOUR],
+        ['2 weeks 3 Days', 17 * 24 * HOUR],
+        ['3mo', 3 * 730 * HOUR],
+        ['3Mo', 3 * 730 * HOUR],
+        ['0s', 0],
+    ])('reads %j', (text, ms) => {
+        expect(parseDuration(text)).toBe(ms);
+    });
+
+    it.each(['1M', '30M', ' 5 M ', '1h 30M', 'a M'])('refuses %j, which can mean minutes or months', (text) => {
+        expect(() => parseDuration(text)).toThrow(`'${text}' can mean minutes or months. Write 'm' for minutes or 'mo' for months.`);
+    });
+
+    it.each([
+        ...['1,5h', '1,000ms', '1 000ms', '1.5.2h', '1h30', '5000', '', 'h', 'soon'],
+        ...['1h 10 sek', '3 foo 1h', '1hx', 'half an hour', 'every 5 minutes', '1h-30m', '--1h'],
+        ...['PT5M', 'PT1H', 'P1M', 'P3D'],
+    ])('refuses %j', (text) => {
+        expect(() => parseDuration(text)).toThrow(
+            `'${text}' is not a duration. Use numbers with units, for example '500ms', '1.5h', '1h 30m' or '3mo' (months).`,
+        );
+    });
+});
 
 describe('createIntervalFunction', () => {
     describe('number input', () => {
@@ -14,6 +53,10 @@ describe('createIntervalFunction', () => {
         it('should throw for non-finite numbers', () => {
             expect(() => createIntervalFunction(Infinity)).toThrow(/finite/);
             expect(() => createIntervalFunction(NaN)).toThrow(/finite/);
+        });
+
+        it.each([Number.MAX_SAFE_INTEGER, '300000 years'])('refuses %j, which is too far for a date', (interval) => {
+            expect(() => createIntervalFunction(interval)).toThrow('is too far for a date.');
         });
 
         it('should throw for zero or negative numbers (would busy-loop)', () => {
@@ -45,7 +88,7 @@ describe('createIntervalFunction', () => {
         });
 
         it('should throw for invalid duration string', () => {
-            expect(() => createIntervalFunction('invalid')).toThrow(/Invalid interval/);
+            expect(() => createIntervalFunction('1M')).toThrow("Error: Invalid interval. '1M' can mean minutes or months.");
         });
 
         it('should throw for zero or negative durations (would busy-loop)', () => {

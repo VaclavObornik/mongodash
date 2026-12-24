@@ -37,6 +37,7 @@ export interface InitOptions {
      * twice in parallel.
      */
     cronTaskConcurrency: number;
+    /** `tz` also counts for `reactiveTaskCleanupInterval` and for the retry policy of the type `cron`. */
     cronExpressionParserOptions: CronExpressionOptions;
     cronTaskCaller: CronTaskCaller;
     cronTaskFilter: CronTaskFilter;

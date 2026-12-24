@@ -5,6 +5,7 @@ import { getMongoClient } from '../getMongoClient';
 import { assertClientOfSameDriver, replyWithin } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
+import { toMs } from '../parseInterval';
 import { compileWatchProjection } from './compileWatchProjection';
 import { findMetaKeyCollision } from './metaDocumentKeys';
 import { assertQueryFilter, findFilterRefusal, findWatchProjectionRefusal, isEmptyFilter, ServerCheckUnavailableError } from './queryFilter';
@@ -13,16 +14,25 @@ import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 import { CODE_REACTIVE_TASK_INITIALIZED, EvolutionConfig, ReactiveTask, ReactiveTaskInternal, ReactiveTaskRecord, RetryPolicy } from './ReactiveTaskTypes';
 import { isRefusedByServer } from './serverErrors';
 import { createTriggerSignature, StoredTriggerConfig, toStoredConfig, TriggerConfig } from './triggerSignature';
-import { parseKeepFor, readTaskDefinition, toHistoryLimit, validateTaskDefinition } from './validateTaskDefinition';
+import { readTaskDefinition, toHistoryLimit, validateTaskDefinition } from './validateTaskDefinition';
 const debug = _debug('mongodash:ReactiveTaskRegistry');
-
-const { Duration } = require('@sapphire/duration');
 
 export interface TaskMapEntry {
     sourceCollection: Collection<Document>;
     tasks: Map<string, ReactiveTaskInternal<Document>>;
     tasksCollection: Collection<ReactiveTaskRecord<Document>>;
     repository: ReactiveTaskRepository<Document>;
+}
+
+function readDuration(task: string, option: string, duration: number | string): number {
+    let reason = `'${duration}' is negative.`;
+    try {
+        const ms = toMs(duration);
+        if (ms >= 0) return ms;
+    } catch (error) {
+        reason = (error as Error).message;
+    }
+    throw new Error(`Task '${task}': Invalid duration format for '${option}': ${reason}`);
 }
 
 /**
@@ -110,21 +120,7 @@ export class ReactiveTaskRegistry {
             throw new Error(`Task '${taskDef.task}': ${(e as Error).message}`);
         }
 
-        // Parse debounce (Fail Fast)
-        let debounceMs = 1000;
-        if (taskDef.debounce !== undefined) {
-            if (typeof taskDef.debounce === 'number') {
-                debounceMs = taskDef.debounce;
-            } else {
-                const parsed = new Duration(taskDef.debounce).offset;
-                if (parsed === null || parsed === undefined || parsed < 0 || Number.isNaN(parsed)) {
-                    throw new Error(
-                        `Task '${taskDef.task}': Invalid duration format for 'debounce': '${taskDef.debounce}'. Use formats like '100ms', '1s', '5m'.`,
-                    );
-                }
-                debounceMs = parsed;
-            }
-        }
+        const debounceMs = readDuration(taskDef.task, 'debounce', taskDef.debounce ?? 1000);
 
         if (taskDef.evolution) {
             this.validateEvolutionConfig(taskDef.task, taskDef.evolution);
@@ -132,31 +128,16 @@ export class ReactiveTaskRegistry {
 
         const retryPolicy: RetryPolicy = { ...(taskDef.retryPolicy || { type: 'exponential', min: '10s', max: '1d' }) };
 
-        if (retryPolicy.resetRetriesOnDataChange === undefined) {
-            retryPolicy.resetRetriesOnDataChange = true;
-        }
-
-        if (retryPolicy.maxAttempts === undefined && !retryPolicy.maxDuration) {
-            retryPolicy.maxAttempts = 5;
+        retryPolicy.resetRetriesOnDataChange ??= true;
+        if (!retryPolicy.maxDuration) {
+            retryPolicy.maxAttempts ??= 5;
         }
 
         // Parse cleanupPolicy
         const policy = taskDef.cleanupPolicy;
         const keepForInput = policy?.keepFor ?? '24h';
         const deleteWhen = keepForInput === Infinity ? 'never' : (policy?.deleteWhen ?? 'sourceDocumentDeleted');
-        let keepForMs: number;
-
-        if (typeof keepForInput === 'number') {
-            keepForMs = keepForInput;
-        } else {
-            keepForMs = parseKeepFor(keepForInput);
-            if (Number.isNaN(keepForMs)) {
-                throw new Error(
-                    `Task '${taskDef.task}': Invalid duration format for 'cleanupPolicy.keepFor': '${keepForInput}'. ` +
-                        `Use formats like '30m' (minutes), '24h', '7d' or '3mo' (months).`,
-                );
-            }
-        }
+        const keepForMs = readDuration(taskDef.task, 'cleanupPolicy.keepFor', keepForInput);
 
         const retryStrategy = new ReactiveTaskRetryStrategy(retryPolicy);
 

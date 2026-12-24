@@ -151,12 +151,62 @@ describe('ReactiveTaskRetryStrategy', () => {
             }).toThrow(/Duration 'interval' must be non-negative/);
         });
 
+        it.each<[string, RetryPolicy]>([
+            ['fixed', { type: 'fixed', interval: `${Number.MAX_SAFE_INTEGER}ms` }],
+            ['linear', { type: 'linear', interval: `${Number.MAX_SAFE_INTEGER}ms` }],
+            ['exponential', { type: 'exponential', min: 1000, max: Number.MAX_SAFE_INTEGER }],
+            ['series', { type: 'series', intervals: [`${Number.MAX_SAFE_INTEGER}ms`] }],
+        ])('waits until the last possible date when a %s delay is too long for a date', (_type, policy) => {
+            expect(new ReactiveTaskRetryStrategy(policy).calculateNextRetry(2000)).toEqual(new Date(8.64e15));
+        });
+
+        it('retries at once with a min of 0, also after so many attempts that the factor grows to Infinity', () => {
+            const strategy = new ReactiveTaskRetryStrategy({ type: 'exponential', min: 0, max: '1h' });
+
+            expect(strategy.calculateNextRetry(2000)).toEqual(new Date());
+        });
+
         it('should throw when the policy type is corrupted after construction', () => {
             const strategy = new ReactiveTaskRetryStrategy({ type: 'fixed', interval: '1s' });
             // The constructor validates the type, so this guard is reachable
             // only through runtime mutation of the (structurally shared) policy.
             (strategy.policy as unknown as { type: string }).type = 'bogus';
             expect(() => strategy.calculateNextRetry(1)).toThrow(/Unknown retry policy type: bogus/);
+        });
+    });
+
+    describe('numbers of the policy', () => {
+        const createStrategy = (numbers: object) => new ReactiveTaskRetryStrategy({ type: 'exponential', min: '1s', max: '1d', ...numbers });
+
+        it.each([
+            ['factor', [NaN, 0, -2, Infinity, '', 'two', true]],
+            ['maxAttempts', [NaN, -2, 2.5, -Infinity, '', 'five', true]],
+            ['maxDuration', [NaN, Infinity]],
+        ])('refuses a %s that is no such number', (name, values) => {
+            for (const value of values) {
+                expect(() => createStrategy({ [name]: value })).toThrow(`'${name}'`);
+            }
+        });
+
+        it.each<[string, unknown, number]>([
+            ['no limit', -1, Infinity],
+            ['no limit', '-1', Infinity],
+            ['no limit', Infinity, Infinity],
+            ['no limit', null, Infinity],
+            ['one run', 0, 1],
+            ['three runs', 3, 3],
+            ['three runs', '3', 3],
+        ])('reads %s from the maxAttempts %j', (_name, maxAttempts, runs) => {
+            const strategy = createStrategy({ maxAttempts });
+
+            expect([1, 2, 3, 1000].map((attempts) => strategy.shouldFail(attempts))).toEqual([1, 2, 3, 1000].map((attempts) => attempts >= runs));
+        });
+
+        it('reads a factor from a text', () => {
+            const getDelay = (factor: unknown) => createStrategy({ factor }).calculateNextRetry(3).getTime() - Date.now();
+
+            expect(getDelay('3')).toBeGreaterThan(8000);
+            expect(getDelay(null)).toBeLessThan(5000);
         });
     });
 

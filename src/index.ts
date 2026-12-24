@@ -6,7 +6,7 @@ import { GlobalsCollection } from './globalsCollection';
 import { rejectInitPromise, resolveInitPromise } from './initPromise';
 import { defaultOnError, OnError, setGlobalOnError } from './OnError';
 import { defaultOnInfo, OnInfo, setGlobalOnInfo } from './OnInfo';
-import { createIntervalFunction } from './parseInterval';
+import { createIntervalFunction, setCronTimeZone } from './parseInterval';
 import { init as initReactiveTasks, InitOptions as ReactiveTasksInitOptions } from './reactiveTasks';
 import { reset as withLockReset } from './withLock';
 export {
@@ -159,6 +159,7 @@ function validatePureOptions(options: InitOptions): void {
 }
 
 async function initInternal(options: InitOptions): Promise<void> {
+    setCronTimeZone(options.cronExpressionParserOptions?.tz);
     validatePureOptions(options);
 
     setGlobalOnError(options.onError || defaultOnError);

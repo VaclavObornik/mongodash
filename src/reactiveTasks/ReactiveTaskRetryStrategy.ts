@@ -1,14 +1,9 @@
-import * as cronParserPkg from 'cron-parser';
+import { inspect } from 'util';
+import { createCronFunction, isTooLongForDate, parseDuration, toMs } from '../parseInterval';
+import { readNumber } from '../readNumber';
 import { RetryPolicy } from './ReactiveTaskTypes';
 
-const { Duration } = require('@sapphire/duration');
-
-// Handle CommonJS/ESM interop
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const CronExpressionParser = (cronParserPkg as any).default || (cronParserPkg as any).CronExpressionParser;
-
-/** A number is in milliseconds, as everywhere else in the task options. */
-const toMs = (value: number | string): number => (typeof value === 'number' ? value : new Duration(value).offset);
+const LAST_DATE = new Date(8.64e15);
 
 export class ReactiveTaskRetryStrategy {
     constructor(public readonly policy: RetryPolicy) {
@@ -33,6 +28,10 @@ export class ReactiveTaskRetryStrategy {
             if (policy.max !== undefined && policy.max !== null) {
                 this.validateDuration('max', policy.max);
             }
+            const factor = readNumber(policy.factor ?? 2);
+            if (!(factor > 0 && factor < Infinity)) {
+                throw new Error(`Retry policy: 'factor' must be a positive number, got ${inspect(policy.factor)}.`);
+            }
         }
 
         if (policy.type === 'series') {
@@ -46,25 +45,32 @@ export class ReactiveTaskRetryStrategy {
 
         if (policy.type === 'cron') {
             try {
-                CronExpressionParser.parse(policy.expression, { currentDate: new Date() });
+                createCronFunction(policy.expression);
             } catch (err) {
                 throw new Error(`Invalid cron expression '${policy.expression}': ${(err as Error).message}`);
             }
         }
 
+        const maxAttempts = readNumber(policy.maxAttempts ?? -1);
+        if (!(maxAttempts === -1 || maxAttempts === Infinity || (Number.isInteger(maxAttempts) && maxAttempts >= 0))) {
+            throw new Error(`Retry policy: 'maxAttempts' must be an integer, or -1 for no limit, got ${inspect(policy.maxAttempts)}.`);
+        }
+
         // Validate optional maxDuration if provided
-        if (policy.maxDuration) {
+        if (policy.maxDuration || Number.isNaN(policy.maxDuration)) {
             this.validateDuration('maxDuration', policy.maxDuration);
         }
     }
 
     private validateDuration(fieldName: string, value: string | number | undefined): void {
-        if (!value && value !== 0) {
+        if (value === undefined || value === null || value === '') {
             throw new Error(`Retry policy requires '${fieldName}' to be specified.`);
         }
-        const parsed = toMs(value);
-        if (!Number.isFinite(parsed)) {
-            throw new Error(`Invalid duration format for '${fieldName}': '${value}'. Use formats like '100ms', '1s', '5m', '1h'.`);
+        let parsed: number;
+        try {
+            parsed = Number.isFinite(value) ? (value as number) : parseDuration(value as string);
+        } catch (error) {
+            throw new Error(`Invalid duration format for '${fieldName}': ${(error as Error).message}`);
         }
         if (parsed < 0) {
             throw new Error(`Duration '${fieldName}' must be non-negative, got '${value}'.`);
@@ -76,35 +82,30 @@ export class ReactiveTaskRetryStrategy {
      * @param attempts Number of attempts consumed so far (including the one that just failed)
      */
     public calculateNextRetry(attempts: number): Date {
-        const now = new Date();
+        if (this.policy.type === 'cron') {
+            return createCronFunction(this.policy.expression)();
+        }
+        const delay = this.getDelay(this.policy, attempts);
+        return isTooLongForDate(delay) ? LAST_DATE : new Date(Date.now() + delay);
+    }
 
-        if (this.policy.type === 'fixed') {
-            const delay = toMs(this.policy.interval) || 0;
-            return new Date(now.getTime() + delay);
-        } else if (this.policy.type === 'linear') {
-            const interval = toMs(this.policy.interval) || 0;
-            return new Date(now.getTime() + interval * attempts);
-        } else if (this.policy.type === 'exponential') {
-            const min = toMs(this.policy.min) || 0;
-            const max = toMs(this.policy.max ?? Infinity) || Infinity;
-            const factor = this.policy.factor ?? 2;
-            const delay = Math.min(max, min * Math.pow(factor, attempts - 1));
-            return new Date(now.getTime() + delay);
-        } else if (this.policy.type === 'series') {
-            const intervals = this.policy.intervals;
-            // Failure number n waits for interval number n. After the last interval, the last one repeats.
-            const index = Math.min(Math.max(0, attempts - 1), intervals.length - 1);
-            const delay = toMs(intervals[index]) || 0;
-            return new Date(now.getTime() + delay);
-        } else if (this.policy.type === 'cron') {
-            // Cron expression was validated in constructor, so this should not fail
-            const interval = CronExpressionParser.parse(this.policy.expression, {
-                currentDate: now,
-            });
-            return interval.next().toDate();
-        } else {
-            // This should never happen since we validate in constructor
-            throw new Error(`Unknown retry policy type: ${(this.policy as unknown as { type: string }).type}`);
+    private getDelay(policy: Exclude<RetryPolicy, { type: 'cron' }>, attempts: number): number {
+        switch (policy.type) {
+            case 'fixed':
+                return toMs(policy.interval);
+            case 'linear':
+                return toMs(policy.interval) * attempts;
+            case 'exponential': {
+                // Without the limit, a `min` of 0 gives NaN after many attempts, because 0 * Infinity is no number.
+                const growth = Math.min(Number(policy.factor ?? 2) ** (attempts - 1), Number.MAX_VALUE);
+                return Math.min(toMs(policy.max ?? Infinity) || Infinity, toMs(policy.min) * growth);
+            }
+            case 'series':
+                // Failure number n waits for interval number n. After the last interval, the last one repeats.
+                return toMs(policy.intervals[Math.min(Math.max(0, attempts - 1), policy.intervals.length - 1)]);
+            default:
+                // This should never happen since we validate in constructor
+                throw new Error(`Unknown retry policy type: ${(policy as { type: string }).type}`);
         }
     }
 
@@ -115,7 +116,8 @@ export class ReactiveTaskRetryStrategy {
      */
     public shouldFail(attempts: number, firstErrorAt?: Date | null): boolean {
         // Check Max Attempts
-        if (this.policy.maxAttempts !== undefined && this.policy.maxAttempts !== -1 && attempts >= this.policy.maxAttempts) {
+        const maxAttempts = Number(this.policy.maxAttempts ?? -1);
+        if (maxAttempts !== -1 && attempts >= maxAttempts) {
             return true;
         }
 

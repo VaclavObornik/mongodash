@@ -57,6 +57,13 @@ describe('Reactive Task Retry Policy Defaults', () => {
         expect(registered?.retryStrategy.policy.maxAttempts).toBe(5);
     });
 
+    it('reads null as an option that is not given', async () => {
+        const retryPolicy: any = { type: 'fixed', interval: '1s', maxAttempts: null, resetRetriesOnDataChange: null, maxDuration: null };
+        await registry.addTask({ task: 'nulls', collection: 'test', handler: async () => {}, retryPolicy });
+
+        expect(registry.getTask('nulls')?.retryStrategy.policy).toMatchObject({ maxAttempts: 5, resetRetriesOnDataChange: true });
+    });
+
     it('should NOT set maxAttempts if maxDuration IS provided', async () => {
         const taskDef: any = {
             task: 'duration-only',
