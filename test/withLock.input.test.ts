@@ -34,14 +34,32 @@ describe('withLock - arguments', () => {
         [BigInt(5), '5'],
         [true, 'true'],
         [['a', 1], 'a,1'],
-        [undefined, 'undefined'],
-        [null, 'null'],
-        [{ a: 1 }, '[object Object]'],
+        [{ toString: () => 'custom' }, 'custom'],
     ])('locks the key %p as %p', async (key, lockName) => {
         expect(await withLock(key as string, readLockName)).toBe(lockName);
     });
 
-    it.each([[undefined], [null], [1500.5], [DAY_MS], [200 * DAY_MS], [0], [-1], [NaN], [Infinity], ['1000']])(
+    it.each([
+        ['undefined', undefined],
+        ['null', null],
+        ['an object', { id: 1 }],
+        ['an object without a prototype', Object.create(null)],
+        ['a symbol', Symbol('key')],
+    ])('refuses %s as the key', async (_name, key) => {
+        const callback = jest.fn();
+
+        await expect(withLock(key as string, callback)).rejects.toThrow('The lock key must be a string, a number or an ObjectId');
+        expect(callback).not.toHaveBeenCalled();
+    });
+
+    it.each([[0], [-1], [NaN], [Infinity], [8.64e15], ['1000'], [true], [{}]])('refuses expireIn %p', async (expireIn) => {
+        const callback = jest.fn();
+
+        await expect(withLock('key', callback, { expireIn: expireIn as number })).rejects.toThrow('expireIn must be a positive, finite number of milliseconds');
+        expect(callback).not.toHaveBeenCalled();
+    });
+
+    it.each([[undefined], [null], [1500.5], [DAY_MS], [200 * DAY_MS]])(
         'runs the callback with expireIn %p and starts no timer that would fire at once',
         async (expireIn) => {
             const setTimeoutSpy = sandbox.spy(globalThis, 'setTimeout');

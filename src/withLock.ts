@@ -73,14 +73,31 @@ export function isLockAlreadyAcquiredError(err: unknown, key?: LockKey): boolean
     return key === undefined || key === null || `${err.key}` === `${key}`;
 }
 
+function getLockName(key: unknown): string {
+    // Every object without its own toString() would share one lock, "[object Object]".
+    const toText = typeof key === 'symbol' ? undefined : (key as object | null | undefined)?.toString;
+    if (!toText || toText === Object.prototype.toString) {
+        throw new TypeError('The lock key must be a string, a number or an ObjectId.');
+    }
+    return `${key}`;
+}
+
+function checkExpireIn(expireIn: unknown): void {
+    const isDuration = typeof expireIn === 'number' && expireIn > 0;
+    if (!isDuration || Number.isNaN(new Date(Date.now() + expireIn).getTime())) {
+        throw new TypeError('expireIn must be a positive, finite number of milliseconds.');
+    }
+}
+
 export async function withLock<T>(key: LockKey, callback: LockCallback<T>, options?: WithLockOptions): Promise<T> {
     const _options = options ?? {};
     const maxWaitForLock = _options.maxWaitForLock ?? 3 * 1000;
     const startingDelay = _options.startingDelay ?? 50;
     const expireIn = _options.expireIn ?? 15 * 1000;
+    checkExpireIn(expireIn);
 
     const lockId = new ObjectId();
-    const stringKey = `${key}`;
+    const stringKey = getLockName(key);
     const maxDate = new Date(Date.now() + maxWaitForLock);
     // maxDate is lowered for a queryDurationEstimate because we will try to acquire the lock after last wait
 
@@ -91,9 +108,8 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
     };
 
     const getExpirationFields = () => lockExpirationFields(expirationKey, expireIn, { ttlIndexed: true });
-    const canExpire = Number.isFinite(expireIn) && expireIn > 0; // with other values the lock protects nothing
     // A renewal reaches the server one reply time and one renewal delay after the previous write, so both must fit in expireIn.
-    const maxReplyMs = canExpire ? expireIn - getRenewalDelay(expireIn) : Infinity;
+    const maxReplyMs = expireIn - getRenewalDelay(expireIn);
 
     let lastAcquireDuration = 0;
     const acquireLock = async () => {

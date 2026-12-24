@@ -133,8 +133,6 @@ describe('withLock - a late reply of the server', () => {
         [500, 400, 1],
         [15_000, 11_999, 0],
         [15_000, 12_000, 1],
-        [-5, 1000, 0],
-        [Infinity, 1000, 0],
     ])('with expireIn %p, a reply after %i ms causes %i extra writes', async (expireIn, replyMs, extraWrites) => {
         const clocks = takeClocks();
         delayNextReply(() => clocks.pass(replyMs));
