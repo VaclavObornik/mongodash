@@ -21,6 +21,7 @@ export {
     CronTaskFilter,
     CronTaskQuery,
     CronTaskRecord,
+    CronTaskRun,
     CronTaskStatus,
     getCronTasksList,
     getRegisteredCronTaskIds,

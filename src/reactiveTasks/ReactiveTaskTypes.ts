@@ -558,7 +558,7 @@ export interface ReactiveTaskQuery<T = unknown> {
      *
      * Examples:
      * - `{ _id: 'user-123' }` -> Find tasks for specific doc.
-     * - `{ region: 'EU', active: true }` -> Find tasks for all active EU docs.
+     * - `{ region: 'EU', active: true }` -> Find tasks for all active EU docs. Only `retryReactiveTasks()` accepts other fields than `_id`.
      */
     sourceDocFilter?: DocumentFilter<T>;
 

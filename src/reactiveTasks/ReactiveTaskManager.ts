@@ -70,7 +70,7 @@ export class ReactiveTaskManager {
         const sortField = pagination.sort?.field ?? 'nextRunAt';
         const sort = withTieBreaker(sortField, toDirection(pagination.sort?.direction ?? 1));
 
-        const groups = await this.resolveCollectionsAndQueries(query, 'getTasks');
+        const groups = await this.resolveCollectionsAndQueries(query, 'getReactiveTasks()');
         const [items, ...totals] = await Promise.all([
             this.findPage(groups, { limit, skip: offset, sortField, sort, omittedFields: pagination.omittedFields ?? [] }),
             ...groups.map(({ collection, mongoQuery }) => collection.repository.countTasks(mongoQuery)),
@@ -119,7 +119,7 @@ export class ReactiveTaskManager {
     }
 
     public async countTasks(query: ReactiveTaskQuery<Document>): Promise<number> {
-        const groups = await this.resolveCollectionsAndQueries(query, 'countTasks');
+        const groups = await this.resolveCollectionsAndQueries(query, 'countReactiveTasks()');
         const counts = await Promise.all(groups.map((g) => g.collection.repository.countTasks(g.mongoQuery)));
         return counts.reduce((sum, c) => sum + c, 0);
     }
@@ -283,9 +283,8 @@ export class ReactiveTaskManager {
         };
         refuseUnclearHasError(query.hasError);
 
-        // Listing/Counting does NOT support complex sourceDocFilter currently
         if (this.isComplexSourceFilter(query.sourceDocFilter)) {
-            throw new Error(`Operation '${operation}' does not support complex 'sourceDocFilter'. Use simple ID filter or 'retryTasks'.`);
+            throw new Error(`${operation} can filter the source documents only by '_id'. Other fields of sourceDocFilter work only in retryReactiveTasks().`);
         }
 
         const taskNames = this.resolveTaskNames(query.task);

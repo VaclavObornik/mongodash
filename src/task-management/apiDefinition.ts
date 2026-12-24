@@ -1,4 +1,4 @@
-import type { CronTaskStatus } from '../cronTasks';
+import type { CronTaskRun, CronTaskStatus } from '../cronTasks';
 import type { ReactiveTaskStatus } from '../reactiveTasks/ReactiveTaskTypes';
 import type {
     GetCronTasksRequest,
@@ -210,6 +210,13 @@ export const reactiveTaskSchema = {
     },
 } as const satisfies SchemaOf<GetReactiveTasksResponse['items'][number]>;
 
+const cronRunProperties = {
+    startedAt: { type: 'date', description: 'When it started.' },
+    finishedAt: { type: 'date', nullable: true, description: 'When it ended. null while the task runs, or when the process ended before the run did.' },
+    error: { type: 'string', nullable: true, description: 'The error. null when there was none. A very long text is cut.' },
+    durationMs: { type: 'integer', optional: true, description: 'How long it took, in milliseconds. Missing while "finishedAt" is null.' },
+} as const satisfies SchemaOf<CronTaskRun>['properties'];
+
 export const cronTaskSchema = {
     type: 'object',
     description: 'One cron task.',
@@ -223,12 +230,12 @@ export const cronTaskSchema = {
             type: 'object',
             nullable: true,
             description: 'The last run. null when the task has not run yet.',
-            properties: {
-                startedAt: { type: 'date', description: 'When it started.' },
-                finishedAt: { type: 'date', nullable: true, description: 'When it ended. null while the task runs.' },
-                error: { type: 'string', nullable: true, description: 'The error. null when there was none. A very long text is cut.' },
-                durationMs: { type: 'integer', optional: true, description: 'How long it took, in milliseconds. Missing while the task runs.' },
-            },
+            properties: cronRunProperties,
+        },
+        lastRuns: {
+            type: 'array',
+            description: 'The last runs, at most 5, the newest one first.',
+            items: { type: 'object', properties: cronRunProperties },
         },
         isRegistered: { type: 'boolean', description: 'true when the process that answers has this task registered.' },
     },

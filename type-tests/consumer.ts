@@ -10,6 +10,7 @@ import mongodash, {
     CronPagedResult,
     cronTask,
     CronTaskRecord,
+    CronTaskRun,
     getCollection,
     getCronTasksList,
     getMongoClient,
@@ -162,6 +163,9 @@ export async function cron(): Promise<void> {
     expectType<string[], ReturnType<typeof getRegisteredCronTaskIds>>();
     const list = await getCronTasksList({ filter: 'interval', limit: 10, skip: 0, sort: { field: 'nextRunAt', direction: 1 } });
     expectType<CronPagedResult<CronTaskRecord>, typeof list>();
+    expectType<CronTaskRun[], CronTaskRecord['lastRuns']>();
+    // @ts-expect-error a field that the database does not know
+    await getCronTasksList({ sort: { field: 'status', direction: 1 } });
 }
 
 export async function reactive(): Promise<void> {
