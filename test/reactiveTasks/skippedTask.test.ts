@@ -116,6 +116,22 @@ describe('Reactive tasks - a document that does not match when its task runs', (
         expect(calls).toEqual(['read']);
     });
 
+    it('counts as a failed run when the handler then throws another error', async () => {
+        await startInstance(1, {
+            retryPolicy: { type: 'fixed', interval: '1ms', maxAttempts: 1 },
+            handler: async ({ getDocument }) => {
+                await setActive(false);
+                await getDocument().catch(() => Promise.reject(new Error('order is gone')));
+            },
+        });
+        instances[0].setOnError(({ message }) => calls.push(message));
+        await source.insertOne({ _id: 1, active: true, version: 1 });
+
+        await waitForRecord({ status: 'failed', lastObservedValues: { version: 1 } });
+
+        expect(calls).toEqual(['order is gone']);
+    });
+
     it('keeps the new version when the document changed during the run', async () => {
         await startInstance(1, {
             handler: async ({ getDocument, docId }) => {

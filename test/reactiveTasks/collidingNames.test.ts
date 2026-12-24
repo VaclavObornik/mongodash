@@ -1,5 +1,4 @@
 import { noop } from 'lodash';
-import { ObjectId } from 'mongodb';
 import { getNewInstance, waitUntil } from '../testHelpers';
 import { createPlanningProbe } from '../testHelpersReactive';
 
@@ -104,7 +103,7 @@ describe('Reactive tasks - a task that watches the records of another task', () 
         const records = mongodash.getCollection('orders_tasks');
         // An older version has planned the alert for the orders.
         const oldRecord = {
-            _id: new ObjectId(),
+            _id: 'old' as any,
             task: 'alert',
             sourceDocId: 'old',
             status: 'pending',

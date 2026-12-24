@@ -195,6 +195,31 @@ describe('cronTasks - lock ownership', () => {
         });
     });
 
+    it('a run does not start when another instance took the task over before the claim was answered', async () => {
+        const handler = sandbox.spy(async () => undefined);
+        const secondRun = createGate();
+        await first.mongodash.cronTask(TASK_ID, distantFuture, handler);
+        await second.mongodash.cronTask(TASK_ID, distantFuture, secondRun.pass);
+        let secondResult: Promise<void> | undefined;
+        const findOneAndUpdate = collection.findOneAndUpdate.bind(collection);
+        const claim = sandbox.stub(collection, 'findOneAndUpdate').callsFake(async (...args: Parameters<typeof findOneAndUpdate>) => {
+            claim.restore();
+            const answer = await findOneAndUpdate(...args);
+            await expireLock();
+            secondResult = second.mongodash.runCronTask(TASK_ID);
+            await secondRun.reached;
+            shiftClientClock(sandbox, LOCK_TIME_MS);
+            return answer;
+        });
+
+        await assert.rejects(first.mongodash.runCronTask(TASK_ID), /is locked right now/);
+
+        assert(handler.notCalled);
+        assert.notStrictEqual((await getDocument()).lockedTill, null);
+        secondRun.open();
+        await secondResult;
+    });
+
     it('a run that lost its lock does not renew the lock of the instance that took over', async () => {
         const originalSetTimeout = globalThis.setTimeout;
         const fasterRenewals = (callback: () => void, ms?: number) => originalSetTimeout(callback, ms === LOCK_RENEWAL_MS ? 10 : ms);

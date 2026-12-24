@@ -16,6 +16,8 @@ export class FaultyProxy {
     private waiting: (() => void)[] = [];
     private shouldSilence: Matcher | null = null;
     private silenced: (() => void)[] | null = null;
+    private isDelayed: Matcher = () => false;
+    private delayMs = 0;
 
     constructor() {
         this.server = createServer((client) => {
@@ -29,11 +31,13 @@ export class FaultyProxy {
                 socket.on('error', close).on('close', close);
             }
             let isSilent = false;
+            let replyDelayMs = 0;
             const forward = (send: () => void) => {
                 if (isSilent && this.silenced) this.silenced.push(send);
                 else this.pass(send);
             };
             client.on('data', (data) => {
+                replyDelayMs = this.isDelayed(data as Buffer) ? this.delayMs : 0;
                 if (this.shouldSilence?.(data as Buffer)) {
                     this.shouldSilence = null;
                     this.silenced = [];
@@ -47,7 +51,11 @@ export class FaultyProxy {
                 }
                 forward(() => upstream.write(data));
             });
-            upstream.on('data', (data) => forward(() => client.write(data)));
+            upstream.on('data', (data) => {
+                const reply = () => forward(() => client.write(data));
+                if (replyDelayMs > 0) setTimeout(reply, replyDelayMs);
+                else reply();
+            });
         });
     }
 
@@ -89,6 +97,12 @@ export class FaultyProxy {
     public async silenceNext(command: string | Matcher): Promise<void> {
         this.shouldSilence = toMatcher(command);
         await waitUntil(() => this.shouldSilence === null, { timeoutMs: 20_000, intervalMs: 5, message: `a connection was silenced by ${command}` });
+    }
+
+    /** The server carries out these commands at once, but its replies come late. */
+    public delayReplies(command: string | Matcher, delayMs: number): void {
+        this.isDelayed = toMatcher(command);
+        this.delayMs = delayMs;
     }
 
     public wake(): void {

@@ -199,7 +199,7 @@ describe('Reactive Tasks - the position of the first change stream', () => {
     describe('when the database comes from another cluster', () => {
         const HOUR_S = 60 * 60;
         const createTimeInAnHour = () => new Timestamp({ t: Math.floor(Date.now() / 1000) + HOUR_S, i: 1 });
-        const REPORT = expect.stringContaining('comes from another oplog');
+        const REPORT = expect.stringContaining('does not seem to belong to this oplog');
 
         it.each<[string, (context: Context) => Promise<object>]>([
             ['a token', async (context) => ({ resumeToken: { _data: moveByAnHour((await readToken(context))._data) } })],
@@ -225,18 +225,30 @@ describe('Reactive Tasks - the position of the first change stream', () => {
 
         const moveByAnHour = (data: string) => `82${(parseInt(data.slice(2, 10), 16) + HOUR_S).toString(16).toUpperCase()}${data.slice(10)}`;
 
-        /** The oplog of a new replica set begins with its creation. The one of a test server is older or has lost its beginning. */
-        function stubBeginningOfOplog({ db }: Context, getBeginning: (askedFor: Timestamp) => Promise<Timestamp>) {
+        /**
+         * The oplog of a new replica set begins with its creation. The one of a test server is older or has lost its beginning.
+         * @param getBeginning Gets the time from which the planner wants to read, and gives the one from which it can.
+         */
+        function stubOplog({ db }: Context, getBeginning: (from: Timestamp) => Promise<Timestamp>) {
             const { command } = Object.getPrototypeOf(db);
+            const questions: { from: Timestamp; maxTimeMS: number }[] = [];
+            let openCursors = 0;
             sandbox.stub(Object.getPrototypeOf(db), 'command').callsFake(async function (this: unknown, ...args: any[]) {
-                const [question] = args;
-                if (question.aggregate === '_mongodash_globals' && question.pipeline[0].$changeStream) {
-                    const { startAtOperationTime } = question.pipeline[0].$changeStream;
-                    question.pipeline[0] = { $changeStream: { startAtOperationTime: await getBeginning(startAtOperationTime) } };
-                }
-                return command.apply(this, args);
+                const [{ aggregate, pipeline, maxTimeMS, killCursors }] = args;
+                if (killCursors === '_mongodash_globals') openCursors--;
+                if (aggregate !== '_mongodash_globals' || !pipeline[0].$changeStream) return command.apply(this, args);
+
+                const from = pipeline[0].$changeStream.startAtOperationTime;
+                questions.push({ from, maxTimeMS });
+                pipeline[0] = { $changeStream: { startAtOperationTime: await getBeginning(from) } };
+                const answer = await command.apply(this, args);
+                openCursors++;
+                return answer;
             });
+            return { questions, getOpenCursors: () => openCursors };
         }
+        const isWholeOplog = (from: Timestamp) => getTimestampSeconds(from) === 1;
+        const failWith = (error: object) => Promise.reject(Object.assign(new Error('no answer'), error));
 
         it.each<[string, (context: Context) => Promise<object>]>([
             ['a token', async (context) => ({ resumeToken: await readToken(context) })],
@@ -246,7 +258,7 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             await finishScanAndLeave(instance, () => createStreamState(instance));
             await instance.source.insertOne({ _id: 'missed' });
             const beginning = await readTime(instance);
-            stubBeginningOfOplog(instance, async () => beginning);
+            stubOplog(instance, async () => beginning);
 
             await instance.start();
 
@@ -257,7 +269,7 @@ describe('Reactive Tasks - the position of the first change stream', () => {
         it('notices it also when the server refuses the token of a running stream', async () => {
             const instance = await createInstance();
             let beginning = await readTime(instance);
-            stubBeginningOfOplog(instance, async () => beginning);
+            stubOplog(instance, async () => beginning);
             await finishScanAndLeave(instance, async () => ({ resumeToken: await readToken(instance) }));
             const { length } = instance.streams;
             readChange = async (next) => {
@@ -274,17 +286,19 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('Oplog history lost')]);
         });
 
-        it.each<[string, (askedFor: Timestamp, times: { beginning: Timestamp; now: Timestamp }) => Promise<Timestamp> | Timestamp]>([
-            ['its own history', (askedFor) => askedFor],
-            ['a time without a leader', (askedFor, { beginning, now }) => (isBeginning(askedFor) ? beginning : now)],
-            ['an oplog that it may not read', () => refuseWith(13)],
-            ['a busy oplog that has lost its beginning', (askedFor) => refuseWith(isBeginning(askedFor) ? 286 : 50)],
-        ])('goes on from the saved position after a look at %s', async (_, answer) => {
+        it.each<[string, (from: Timestamp, beginning: Timestamp, context: Context) => Promise<Timestamp>]>([
+            ['its own history', async (_, beginning) => beginning],
+            [
+                'its own history, where nobody had written shortly before',
+                async (from, beginning, context) => (isWholeOplog(from) ? beginning : readTime(context)),
+            ],
+            ['an oplog that has lost its beginning', async (from, _, context) => (isWholeOplog(from) ? failWith({ code: 286 }) : readTime(context))],
+            ['an oplog that it may not read', () => failWith({ code: 13 })],
+        ])('goes on from the saved position after a look at %s', async (_, getBeginning) => {
             const instance = await createInstance();
             const beginning = await readTime(instance);
+            stubOplog(instance, (from) => getBeginning(from, beginning, instance));
             await finishScanAndLeave(instance, async () => ({ resumeToken: await readToken(instance) }));
-            const now = await readTime(instance);
-            stubBeginningOfOplog(instance, async (askedFor) => answer(askedFor, { beginning, now }));
             await instance.source.insertOne({ _id: 'missed' });
 
             await instance.start();
@@ -293,11 +307,16 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             expect(errors).toEqual([]);
         });
 
-        it('plans everything again when the oplog has its beginning and takes too long to read', async () => {
+        it.each<[string, () => Promise<Timestamp>]>([
+            ['shows no write', async () => createTimeInAnHour()],
+            ['takes too long to read', () => failWith({ code: 50 })],
+            ['takes too long to read for a client with timeoutMS', () => failWith({ name: 'MongoOperationTimeoutError' })],
+            ['takes too long to read for a client with socketTimeoutMS', () => failWith({ name: 'MongoNetworkTimeoutError' })],
+        ])('plans everything again when the oplog %s', async (_, getBeginning) => {
             const instance = await createInstance();
             await finishScanAndLeave(instance, async () => ({ resumeToken: await readToken(instance) }));
             await instance.source.insertOne({ _id: 'missed' });
-            stubBeginningOfOplog(instance, () => refuseWith(50));
+            stubOplog(instance, getBeginning);
 
             await instance.start();
 
@@ -305,21 +324,30 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             expect(errors.map(({ message }) => message)).toEqual([REPORT]);
         });
 
-        const isBeginning = (time: Timestamp) => getTimestampSeconds(time) === 1;
-        const refuseWith = (code: number) => Promise.reject(Object.assign(new Error('refused'), { code }));
-
-        it('looks again after a temporary error', async () => {
+        it('reads only the last minute of its own history before the position, for a limited time', async () => {
             const instance = await createInstance();
+            const startOperationTime = await readTime(instance);
+            await finishScanAndLeave(instance, async () => ({ startOperationTime }));
+            const { questions, getOpenCursors } = stubOplog(instance, async (from) => from);
+
+            await instance.start();
+
+            expect(questions).toEqual([{ from: new Timestamp({ t: getTimestampSeconds(startOperationTime) - 60, i: 1 }), maxTimeMS: 2000 }]);
+            expect(getOpenCursors()).toBe(0);
+        });
+
+        it('looks again after a temporary error, which says nothing about the position', async () => {
+            const instance = await createInstance();
+            const beginning = await readTime(instance);
             await finishScanAndLeave(instance, async () => ({ resumeToken: await readToken(instance) }));
             await instance.source.insertOne({ _id: 'missed' });
-            const beginning = await readTime(instance);
-            const answers = [() => refuseWith(91)];
-            stubBeginningOfOplog(instance, async () => (await answers.pop()?.(), beginning));
+            const { questions } = stubOplog(instance, async () => (questions.length <= 2 ? failWith({ code: 91 }) : beginning));
 
             await instance.start();
 
             await waitUntilHandled('missed');
-            expect(errors.map(({ message }) => message)).toEqual([REPORT]);
+            expect(questions).toHaveLength(3);
+            expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('keeps failing')]);
         });
     });
 

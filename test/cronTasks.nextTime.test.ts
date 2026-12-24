@@ -15,13 +15,15 @@ describe('cronTasks - the interval function gives no usable time after a run', (
     const setTimeout = globalThis.setTimeout;
     let instances: Instance[];
     let clock: SinonFakeTimers;
-    let errors: string[];
+    let errors: Error[];
     let scheduled: Date[];
     let runs: number;
     let asked: number;
     let getInterval: () => unknown;
+    let tz: string | undefined;
 
     beforeEach(() => {
+        tz = undefined;
         [instances, errors, scheduled, runs, asked] = [[], [], [], 0, 0];
         clock = shiftClientClock(sandbox, 0);
         getInterval = () => new Date();
@@ -36,7 +38,8 @@ describe('cronTasks - the interval function gives no usable time after a run', (
         const instance = getNewInstance();
         instances.push(instance);
         const onInfo = ({ code, nextRunDate }: any) => void (code === CODE_CRON_TASK_SCHEDULED && scheduled.push(nextRunDate));
-        await instance.initInstance({ onError: ({ message }) => errors.push(message), onInfo }, instances.length > 1);
+        const options = { onError: (error: Error) => errors.push(error), onInfo, cronExpressionParserOptions: { tz } };
+        await instance.initInstance(options, instances.length > 1);
         const interval = () => {
             asked++;
             return getInterval() as StaticInterval;
@@ -47,6 +50,7 @@ describe('cronTasks - the interval function gives no usable time after a run', (
         });
         return instance.mongodash;
     };
+    const getMessages = () => errors.map(({ message }) => message);
     const getTasks = () => instances[0].mongodash.getCollection<any>('cronTasks');
     const readTask = async () => (await getTasks().findOne({ _id: 'task' }))!;
     const fail = () => {
@@ -96,10 +100,19 @@ describe('cronTasks - the interval function gives no usable time after a run', (
         expect(runSince.getTime()).toBe(runLog[0].finishedAt.getTime() + HOUR);
         expect(intervalRetry).toBeUndefined();
         await expectScheduled(runSince);
-        expect(errors).toEqual([expect.stringMatching(message)]);
+        expect(getMessages()).toEqual([expect.stringMatching(message)]);
     });
 
-    it('asks less and less often, at most every 5 minutes', async () => {
+    it('names the task in the report and keeps the error of the function as its cause', async () => {
+        const reason = Object.assign(new Error('config service is down'), { code: 'ECONNREFUSED' });
+
+        await startAndRunOnce(() => Promise.reject(reason));
+
+        expect(getMessages()).toEqual(["The cron task 'task' does not run, because its interval gives no next time: config service is down"]);
+        expect((errors[0] as Error & { cause: unknown }).cause).toBe(reason);
+    });
+
+    it('asks again after longer and longer pauses of up to 5 minutes', async () => {
         const mongodash = await startAndRunOnce();
         expectSoon((await readTask()).runSince, 5 * SECOND);
 
@@ -134,6 +147,18 @@ describe('cronTasks - the interval function gives no usable time after a run', (
         await waitUntil(() => runs === 2, { intervalMs: 10, message: 'the task runs' });
     });
 
+    it('runs the task at a time that a later run has planned, also when the function was to be asked again just then', async () => {
+        const mongodash = await startAndRunOnce();
+        const { at } = (await readTask()).intervalRetry;
+        getInterval = () => (Date.now() < at ? at : '1h');
+        await mongodash.runCronTask('task');
+        expect((await readTask()).runSince).toEqual(at);
+
+        await passTime(mongodash, 5 * SECOND);
+
+        expect(runs).toBe(3);
+    });
+
     it('runs the task when an older version has planned it meanwhile', async () => {
         const mongodash = await startAndRunOnce();
         expect((await readTask()).intervalRetry.at).toEqual((await readTask()).runSince);
@@ -154,6 +179,23 @@ describe('cronTasks - the interval function gives no usable time after a run', (
         const { runSince } = await readTask();
         expect(runSince.getTime()).toBeGreaterThan(Date.now());
         expect(runSince.getTime()).toBeLessThanOrEqual(Date.now() + HOUR);
+    });
+
+    it.each([
+        ['throws', 'Australia/Lord_Howe', 'CRON 0 0 3 * * *', '2027-04-02T15:59:59Z', '2027-04-03T14:30:01Z', '2027-04-03T16:30:00Z'],
+        ['gives an earlier time', 'Pacific/Chatham', 'CRON 0 */15 * * * *', '2027-04-03T12:59:59Z', '2027-04-03T13:15:01Z', '2027-04-03T13:30:00Z'],
+    ])('goes on after a change of the clocks for which cron-parser %s', async (_name, timeZone, expression, beforeRun, afterChange, next) => {
+        tz = timeZone;
+        getInterval = () => expression;
+        clock.setSystemTime(new Date(beforeRun));
+        const mongodash = await start();
+        await waitForRuns(1);
+
+        await passTime(mongodash, Date.parse(afterChange) - Date.now());
+
+        expect((await readTask()).runSince).toEqual(new Date(next));
+        expect(runs).toBe(1);
+        expect(errors).toHaveLength(1);
     });
 
     describe('because it does not answer', () => {
@@ -204,7 +246,7 @@ describe('cronTasks - the interval function gives no usable time after a run', (
         mongodash.startCronTasks();
         await waitForRuns(2);
 
-        expect(errors).toEqual(['config service is down', 'config service is down']);
+        expect(getMessages()).toEqual([expect.stringMatching(/config service is down/), expect.stringMatching(/config service is down/)]);
     });
 
     describe('because the date is in the past', () => {
@@ -215,33 +257,57 @@ describe('cronTasks - the interval function gives no usable time after a run', (
             return mongodash;
         };
 
+        const expectGrowingPauses = async (mongodash: Instance['mongodash']) => {
+            expectSoon((await readTask()).runSince, 5 * SECOND);
+            for (const [passed, nextPause] of [
+                [5, 5],
+                [5, 10],
+                [10, 20],
+            ]) {
+                await passTime(mongodash, passed * SECOND);
+                expectSoon((await readTask()).runSince, nextPause * SECOND);
+            }
+        };
+
         it.each<[string, number]>([
             ['a fixed date', 300],
             ['a date that was over at the registration', -HOUR],
-        ])('runs the task once for %s', async (_name, ms) => {
+        ])('runs the task again after longer and longer pauses for %s, and reports it every hour', async (_name, ms) => {
             const mongodash = await startWithDate(undefined, new Date(Date.now() + ms));
-            for (const pause of [5 * SECOND, 5 * SECOND, 5 * MINUTE]) await passTime(mongodash, pause);
-            await mongodash.stopCronTasks();
-            const restarted = await start();
-            await passTime(restarted, 5 * MINUTE);
 
-            expect(runs).toBe(1);
-            expect(errors).toEqual([expect.stringMatching(/'task' gave the same date again/), expect.stringMatching(/'task' gave the same date again/)]);
+            await expectGrowingPauses(mongodash);
+            expect(runs).toBe(4);
+            expect(getMessages()).toEqual([expect.stringMatching(/'task' gave the same past date again/)]);
 
-            const later = new Date(Date.now() + HOUR);
-            getInterval = () => later;
-            await passTime(restarted, 5 * MINUTE);
-            await expectScheduled(later);
+            await passTime(mongodash, HOUR);
+            expectSoon((await readTask()).runSince, 5 * MINUTE);
+            expect(runs).toBe(5);
+            expect(errors).toHaveLength(2);
         });
 
-        it('does not run the task again for the same date after a manual run', async () => {
+        it('runs the task for every item of a queue in which several items have the same time', async () => {
+            const [time, nextTime] = [300, 301].map((ms) => new Date(Date.now() + ms));
+            const items = [time, time, nextTime, nextTime, new Date(Date.now() + HOUR)];
+            getInterval = () => items[0];
+            const mongodash = await start(async () => void items.shift());
+            await waitForRuns(1);
+
+            await passTime(mongodash, 5 * SECOND);
+            await waitForRuns(3);
+            await passTime(mongodash, 5 * SECOND);
+
+            expect(runs).toBe(4);
+            expect((await readTask()).runSince).toEqual(items[0]);
+            expect(errors).toHaveLength(1);
+        });
+
+        it('waits also when the same date comes after a manual run', async () => {
             const mongodash = await startWithDate();
             clock.setSystemTime(Date.now() + SECOND);
-            await mongodash.runCronTask('task');
-            await passTime(mongodash, 5 * MINUTE);
-            await passTime(mongodash, 5 * MINUTE);
 
-            expect(runs).toBe(2);
+            await mongodash.runCronTask('task');
+
+            expectSoon((await readTask()).runSince, 5 * SECOND);
         });
 
         it('runs a task that failed again and again until it succeeds, also on other instances', async () => {
@@ -251,27 +317,15 @@ describe('cronTasks - the interval function gives no usable time after a run', (
                 getInterval = () => later;
             };
             await startWithDate(handler);
-            expectSoon((await readTask()).runSince, 5 * SECOND);
-
             await instances[0].mongodash.stopCronTasks();
             const other = await start(handler);
-            for (const [passed, nextPause] of [
-                [5, 5],
-                [5, 10],
-                [10, 20],
-            ]) {
-                await passTime(other, passed * SECOND);
-                expectSoon((await readTask()).runSince, nextPause * SECOND);
-            }
+
+            await expectGrowingPauses(other);
             await passTime(other, 20 * SECOND);
-            await waitForRuns(5);
 
+            expect(runs).toBe(5);
             expect((await readTask()).runSince).toEqual(later);
-            expect(new Set(errors)).toEqual(new Set(['mail server is down']));
-
-            await passTime(other, 24 * HOUR);
-            await passTime(other, 5 * MINUTE);
-            expect(runs).toBe(6);
+            expect(new Set(getMessages())).toEqual(new Set(['mail server is down']));
         });
 
         it('keeps running a task whose function always gives the present time', async () => {

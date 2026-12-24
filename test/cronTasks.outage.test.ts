@@ -126,6 +126,40 @@ describe('cronTasks - when a request to the database fails', () => {
         expect(runs).toBe(0);
     });
 
+    it('gives a task back when the claim was answered so late that the lock could expire before its first renewal', async () => {
+        await registerTask();
+        const before = await readTask();
+        const { findOneAndUpdate } = tasks;
+        tasks.findOneAndUpdate = (async (...args: Parameters<typeof findOneAndUpdate>) => {
+            const result = await findOneAndUpdate.apply(tasks, args);
+            if ((result as any).value !== null) shiftClientClock(sandbox, 0.8 * LOCK_TIME_MS);
+            return result;
+        }) as any;
+
+        await expect(instance.mongodash.runCronTask('task')).rejects.toThrow('locked right now');
+
+        expect(await readTask()).toEqual(before);
+        expect(runs).toBe(0);
+    });
+
+    it('waits longer and longer while the server refuses the claim of a due task', async () => {
+        await registerTask();
+        const claimedAt: number[] = [];
+        const { findOneAndUpdate } = tasks;
+        tasks.findOneAndUpdate = async () => {
+            claimedAt.push(Date.now());
+            throw new Error('user writes are blocked');
+        };
+        await instance.mongodash.scheduleCronTaskImmediately('task');
+
+        await waitUntil(() => claimedAt.length >= 5, { timeoutMs: 10_000, intervalMs: 1, message: 'the claim is repeated' });
+        tasks.findOneAndUpdate = findOneAndUpdate;
+
+        expect(claimedAt[4] - claimedAt[0]).toBeGreaterThan(1000);
+        await waitUntil(() => runs === 1, { timeoutMs: 10_000, message: 'the task runs' });
+        await expectFinishedRun();
+    });
+
     describe('and the claim was stored although it ended with an error', () => {
         const loseNextReplyToClaim = () => {
             const { findOneAndUpdate } = tasks;

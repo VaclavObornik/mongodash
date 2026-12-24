@@ -191,6 +191,37 @@ describe('Planner state', () => {
         });
     });
 
+    describe('after a leader without the task in between', () => {
+        const WITHOUT_SCAN: Options = { evolution: { reconcileOnTriggerChange: false } };
+
+        it.each<[string, () => Promise<unknown>]>([
+            [
+                '3.x',
+                async () => {
+                    await deploy(WITHOUT_SCAN);
+                    await deploy({ task: 'other' });
+                    await source.insertOne({ _id: 1 });
+                    await waitUntil(() => tasks.findOne({ task: 'other' }), { message: 'the leader has seen the change' });
+                },
+            ],
+            [
+                '2.x',
+                async () => {
+                    await source.insertOne({ _id: 1 });
+                    await writeStateOf2x({});
+                    await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $unset: { [`tasks.${TASK}.triggerConfig`]: '' } });
+                },
+            ],
+        ])('of %s, plans the changes of that time also with reconcileOnTriggerChange: false', async (_, leadWithoutTask) => {
+            await leadWithoutTask();
+
+            expect(await deploy(WITHOUT_SCAN)).toBe(1);
+            expect(await tasks.distinct('sourceDocId', { task: TASK })).toEqual([1]);
+            expect(await deploy(WITHOUT_SCAN)).toBe(0);
+            expect(await deploy({ filter: { _id: 1 } })).toBe(0);
+        });
+    });
+
     describe('scans after a change of the filter', () => {
         const DOCUMENTS = [
             { _id: 1, status: 'paid', tags: 'a', n: 1 },

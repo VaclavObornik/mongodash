@@ -1,4 +1,4 @@
-import { Document, ObjectId } from 'mongodb';
+import { Document, MongoNetworkError, ObjectId } from 'mongodb';
 import * as sinon from 'sinon';
 import { RetryPolicy } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
@@ -145,7 +145,7 @@ describe('Reactive tasks - runs that never finished', () => {
             const result = await findOneAndUpdate(...args);
             if (!result?.value || isLost) return result;
             isLost = true;
-            throw new Error('the reply is lost');
+            throw new MongoNetworkError('the reply is lost');
         }) as any);
         await start({ maxAttempts: 1 }, { status: 'pending', attempts: 0 });
 

@@ -1,4 +1,3 @@
-import { ObjectId } from 'mongodb';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 describe('Reactive tasks - a task that has moved to another collection', () => {
@@ -21,7 +20,7 @@ describe('Reactive tasks - a task that has moved to another collection', () => {
         await mongodash.reactiveTask({ task: 'other', collection: 'orders', debounce: 0, handler: async () => undefined });
         const records = mongodash.getCollection('orders_tasks');
         const oldRecord = {
-            _id: new ObjectId(),
+            _id: 'old' as any,
             task: 'moved',
             sourceDocId: 'order',
             status: 'pending',

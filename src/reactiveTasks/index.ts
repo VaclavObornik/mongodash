@@ -22,7 +22,6 @@ import {
     PagedResult,
     PaginationOptions,
     PrometheusRegistry,
-    REACTIVE_TASK_META_DOC_ID,
     ReactiveTask,
     ReactiveTaskQuery,
     ReactiveTaskRecord,
@@ -324,15 +323,54 @@ export class ReactiveTaskScheduler {
             });
         }
 
-        // Initialize components
+        this.unplannedTasks.reset();
+        this.taskPlanner = this.createPlanner();
+        this.leaderElector = this.createLeaderElector(run, this.taskPlanner);
+        this.metricsCollector = new MetricsCollector(this.instanceId, this.registry, globalsCollection, this.leaderElector, this.options.monitoring, onError);
 
+        this.worker = new ReactiveTaskWorker(
+            this.instanceId,
+            this.registry,
+            {
+                onTaskFound: (collectionName) => {
+                    this.concurrentRunner!.speedUp(collectionName);
+                },
+                loadLeaderState: (taskName) => loadLeaderState(globalsCollection, taskName),
+                noteYieldedRun: (taskName) => noteYieldedRun(globalsCollection, taskName),
+            },
+            {
+                visibilityTimeoutMs: this.internalOptions.visibilityTimeoutMs,
+            },
+            this.options.reactiveTaskCaller,
+            this.taskFilter && (({ task }) => this.taskFilter!.allows(task)),
+            this.metricsCollector,
+        );
+
+        // Start Leader Election
+        await this.leaderElector.start();
+        if (run.stopped) return;
+
+        // Before the first scan, which can take long: other instances report only what the leader has saved.
+        this.metricsCollector.start();
+
+        // The first reconciliation is part of the start.
+        await this.taskPlanner.waitForBackgroundWork();
+        if (run.stopped) return;
+
+        // Start Workers
+        concurrentRunner.start((collectionName) => this.worker!.tryRunATask(collectionName));
+
+        this.scheduleSkippedChecks(run);
+
+        debug(`[Scheduler ${this.instanceId}] Started with ${this.options.reactiveTaskConcurrency} workers.`);
+    }
+
+    private createLeaderElector(run: SchedulerRun, firstPlanner: ReactiveTaskPlanner): LeaderElector {
         // An election round can outlive stop(), so its callbacks must not touch the planner of a later run.
-        let taskPlanner = this.createPlanner();
-        this.taskPlanner = taskPlanner;
+        let taskPlanner = firstPlanner;
         let { hangLimitMs } = this.internalOptions;
         let leadsSince = 0;
         const getTaskNames = () => this.registry.getAllTasks().map(({ task }) => task);
-        this.unplannedTasks.reset();
 
         const leaderElector = new LeaderElector(
             globalsCollection,
@@ -340,7 +378,6 @@ export class ReactiveTaskScheduler {
             {
                 lockTtlMs: this.internalOptions.lockTtlMs,
                 lockHeartbeatMs: this.internalOptions.lockHeartbeatMs,
-                metaDocId: REACTIVE_TASK_META_DOC_ID,
                 getTaskNames,
             },
             {
@@ -372,52 +409,14 @@ export class ReactiveTaskScheduler {
                     const hasLedLong = getRealTime() - leadsSince > LONG_LEAD * hangLimitMs;
                     hangLimitMs = 2 * (hasLedLong ? this.internalOptions.hangLimitMs : hangLimitMs);
                     taskPlanner.abandon();
-                    leaderElector.resign().catch((error) => onError(error as Error));
+                    void leaderElector.resign();
                 },
                 onFollow: (plannedTasks) => this.unplannedTasks.check(getTaskNames(), plannedTasks, this.internalOptions.unplannedLimitMs),
             },
             onInfo,
             onError,
         );
-        this.leaderElector = leaderElector;
-
-        this.metricsCollector = new MetricsCollector(this.instanceId, this.registry, globalsCollection, this.leaderElector, this.options.monitoring, onError);
-
-        this.worker = new ReactiveTaskWorker(
-            this.instanceId,
-            this.registry,
-            {
-                onTaskFound: (collectionName) => {
-                    this.concurrentRunner!.speedUp(collectionName);
-                },
-                loadLeaderState: (taskName) => loadLeaderState(globalsCollection, taskName),
-                noteYieldedRun: (taskName) => noteYieldedRun(globalsCollection, taskName),
-            },
-            {
-                visibilityTimeoutMs: this.internalOptions.visibilityTimeoutMs,
-            },
-            this.options.reactiveTaskCaller,
-            this.taskFilter && (({ task }) => this.taskFilter!.allows(task)),
-            this.metricsCollector,
-        );
-
-        // Start Leader Election
-        await leaderElector.start();
-        if (run.stopped) return;
-
-        // Before the first scan, which can take long: other instances report only what the leader has saved.
-        this.metricsCollector.start();
-
-        // The first reconciliation is part of the start.
-        await taskPlanner.waitForBackgroundWork();
-        if (run.stopped) return;
-
-        // Start Workers
-        concurrentRunner.start((collectionName) => this.worker!.tryRunATask(collectionName));
-
-        this.scheduleSkippedChecks(run);
-
-        debug(`[Scheduler ${this.instanceId}] Started with ${this.options.reactiveTaskConcurrency} workers.`);
+        return leaderElector;
     }
 
     private createPlanner(): ReactiveTaskPlanner {
@@ -441,7 +440,7 @@ export class ReactiveTaskScheduler {
                     this.leaderElector?.forceLoseLeader();
                 },
                 onCannotPlan: () => {
-                    this.leaderElector?.resign().catch((error) => onError(error as Error));
+                    void this.leaderElector?.resign();
                 },
             },
             {

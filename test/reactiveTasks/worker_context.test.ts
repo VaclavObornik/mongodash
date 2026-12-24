@@ -1,5 +1,5 @@
 import { noop } from 'lodash';
-import { Document } from 'mongodb';
+import { BSONRegExp, Document } from 'mongodb';
 import * as sinon from 'sinon';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
@@ -39,6 +39,28 @@ describe('Reactive Task Worker Context', () => {
         await waitUntil(() => documents.length > 0, { message: 'the task ran' });
 
         expect(documents).toEqual([{ ...document, note: 'written in the transaction' }]);
+    });
+
+    it('runs the task of a document with a regular expression that JavaScript does not know, and the tasks after it', async () => {
+        const { mongodash } = instance;
+        const watched = new Map<unknown, unknown>();
+        await mongodash.reactiveTask({
+            task: 'rule',
+            collection: 'rules',
+            debounce: 0,
+            handler: async ({ docId, watchedValues, getDocument }) => {
+                await getDocument({ bsonRegExp: true });
+                watched.set(docId, watchedValues);
+            },
+        });
+        await mongodash.startReactiveTasks();
+        const known = { _id: 'known', pattern: /^acme/ };
+
+        await mongodash.getCollection<any>('rules').insertMany([{ _id: 'unknown', pattern: new BSONRegExp('(?i)^acme') }, known]);
+
+        await waitUntil(() => watched.size === 2);
+        expect(watched.get('unknown')).toEqual({ _id: 'unknown', pattern: expect.objectContaining({ pattern: '(?i)^acme' }) });
+        expect(watched.get('known')).toEqual(known);
     });
 
     it('gives the handler the watched values of a dotted path as nested objects', async () => {

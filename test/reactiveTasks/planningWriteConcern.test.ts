@@ -61,6 +61,22 @@ describe('Write concern of the planner', () => {
         expect(others).toEqual(others.map(() => ({ w: 1 })));
     });
 
+    it('is the majority also for the scan of a source collection that was replaced', async () => {
+        await init({ w: 1 });
+        const { getCollection, reactiveTask, startReactiveTasks } = instance.mongodash;
+        await reactiveTask({ task: 'task', collection: 'items', handler: async () => {} });
+        await startReactiveTasks();
+        writes = [];
+
+        await getCollection<Item>('newItems').insertOne({ _id: 'good' });
+        await getCollection('newItems')
+            .aggregate([{ $out: 'items' }])
+            .toArray();
+
+        await waitUntil(() => getWriteConcerns(PLANNER_STATE_DOC_ID, REQUIRE_SCAN).length > 0);
+        expect(getWriteConcerns(PLANNER_STATE_DOC_ID, REQUIRE_SCAN)).toEqual([{ w: 'majority' }]);
+    });
+
     it('keeps the limit of the app', async () => {
         await init({ w: 'majority', wtimeoutMS: 5000 });
         const { getCollection, reactiveTask, startReactiveTasks } = instance.mongodash;

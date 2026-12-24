@@ -8,13 +8,19 @@ describe('reactiveTasks - completion inside a transaction', () => {
     let instance: ReturnType<typeof getNewInstance>;
     let errors: string[];
     let infoCodes: (string | undefined)[];
+    let taskCaller: (task: () => Promise<void>) => Promise<void>;
 
     beforeEach(async () => {
         errors = [];
         infoCodes = [];
+        taskCaller = (task) => task();
         instance = getNewInstance();
         instance.setOnError(({ message }) => errors.push(message));
-        await instance.initInstance({ visibilityTimeoutMs: 1000, onInfo: ({ code }) => infoCodes.push(code) });
+        await instance.initInstance({
+            visibilityTimeoutMs: 1000,
+            onInfo: ({ code }) => infoCodes.push(code),
+            taskCaller: ((task: () => Promise<void>) => taskCaller(task)) as any,
+        });
         require('../../src/testing').configureForTesting();
         // A transaction cannot always create collections.
         await instance.mongodash.getCollection<any>('orders').insertOne({ _id: 'seed', ignored: true });
@@ -31,13 +37,14 @@ describe('reactiveTasks - completion inside a transaction', () => {
     const startTask = async (
         inTransaction: (session: ClientSession, complete: () => Promise<void>) => Promise<void>,
         beforeTransaction: () => Promise<unknown> = async () => {},
+        interval = '10ms',
     ) => {
         let runs = 0;
         await instance.mongodash.reactiveTask({
             task: 'invoice',
             collection: 'orders',
             filter: { ignored: { $exists: false } },
-            retryPolicy: { type: 'fixed', interval: '10ms' },
+            retryPolicy: { type: 'fixed', interval },
             handler: async ({ docId, markCompleted }) => {
                 runs += 1;
                 await instance.mongodash.withTransaction(async (session) => {
@@ -153,6 +160,25 @@ describe('reactiveTasks - completion inside a transaction', () => {
         await waitUntil(async () => (await record())?.status === 'completed', { message: 'the next run completed the task' });
 
         expect(await invoices()).toHaveLength(1);
+    });
+
+    it('does not commit the transaction of a run that its caller has given up', async () => {
+        let giveUp!: (error: Error) => void;
+        taskCaller = (task) => Promise.race([task(), new Promise<never>((_, reject) => (giveUp = reject))]);
+        const isFailureStored = async () => (await record()).lastError === 'time limit';
+        const completeTooLate = async (_session: ClientSession, complete: () => Promise<void>) => {
+            if (!(await isFailureStored())) {
+                giveUp(new Error('time limit'));
+                await waitUntil(isFailureStored);
+            }
+            await complete();
+        };
+        await startTask(completeTooLate, undefined, '500ms');
+
+        await waitUntil(async () => (await record())?.status === 'completed', { message: 'the next run completed the task' });
+
+        expect(await invoices()).toEqual([expect.objectContaining({ run: 2 })]);
+        expect(errors).toContainEqual(expect.stringContaining('the run was already over when markCompleted() was called'));
     });
 
     describe('that is rolled back', () => {

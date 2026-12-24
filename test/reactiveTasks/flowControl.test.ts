@@ -251,6 +251,15 @@ describe('Reactive tasks - deferCurrent() and throttleAll()', () => {
         expect(runs).toEqual([2, 2]);
     });
 
+    it('deferCurrent() does not count when the handler then throws', async () => {
+        const [record] = await runWith([0], ({ deferCurrent }) => {
+            deferCurrent(0);
+            throw new Error('card declined');
+        });
+
+        expect(record).toMatchObject({ status: 'failed', attempts: 2, lastError: 'card declined' });
+    });
+
     it.each([
         ['throws', () => Promise.reject(new Error('429'))],
         ['goes on', () => createGate().pass()],

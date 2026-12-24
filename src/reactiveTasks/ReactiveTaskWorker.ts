@@ -71,6 +71,8 @@ interface TaskRun {
     /** An outcome changes `nextRunAt`, and the next renewal would take that for a lost lock. So this comes before every outcome. */
     stopLock: () => Promise<void>;
     isLockLost: boolean;
+    /** The handler or its caller has ended, so the outcome is decided. A handler that was given up can still work. */
+    isOver: boolean;
     /** The last getDocument() has found no document. */
     wasSkipped: boolean;
     isFailureReported: boolean;
@@ -90,6 +92,7 @@ const createRun = (taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTa
     getDurationMs: measureDuration(),
     stopLock: async () => {},
     isLockLost: false,
+    isOver: false,
     wasSkipped: false,
     isFailureReported: false,
 });
@@ -443,6 +446,7 @@ export class ReactiveTaskWorker {
         } catch (rejection) {
             error = toFailure(rejection);
         }
+        run.isOver = true;
         const durationMs = run.getDurationMs();
         // The caller failed itself. One that wraps the error of the handler does not count.
         if (error && !run.isFailureReported) this.reportFailedRun(taskRecord, error, durationMs);
@@ -473,9 +477,17 @@ export class ReactiveTaskWorker {
     }
 
     private async markCompleted(run: TaskRun, session?: ClientSession): Promise<void> {
+        if (run.completion && !run.completion.isUncertain) return;
         // The driver repeats a transaction after a temporary error. The first completion is
         // rolled back then, and another worker may have taken the task meanwhile.
-        if (run.completion && (!run.completion.isUncertain || (await this.isOutcomeStored(run, session)))) return;
+        const isStored = !!run.completion && (await this.isOutcomeStored(run, session));
+        if (run.isOver && session) {
+            // The stored outcome can be a failure, and the task runs again after it.
+            throw new Error(
+                `Reactive task '${run.taskRecord.task}': the run was already over when markCompleted() was called. The transaction has to be aborted.`,
+            );
+        }
+        if (isStored) return;
 
         const completion = { durationMs: run.getDurationMs(), isInTransaction: !!session, isUncertain: !!session };
         run.completion = completion;
@@ -634,7 +646,7 @@ export class ReactiveTaskWorker {
     private repeatWhileLocked<T>(request: () => Promise<T>): Promise<T> {
         const getElapsedMs = startStopwatch();
         const { visibilityTimeoutMs } = this.internalOptions;
-        return repeatWrite(request, () => getElapsedMs() < (this.isRefusingTasks ? Math.min(STOP_WAIT_MS, visibilityTimeoutMs) : visibilityTimeoutMs));
+        return repeatWrite(request, () => getElapsedMs() < (this.isRefusingTasks ? STOP_WAIT_MS : visibilityTimeoutMs));
     }
 
     private async isOutcomeStored(run: TaskRun, session?: ClientSession): Promise<boolean> {

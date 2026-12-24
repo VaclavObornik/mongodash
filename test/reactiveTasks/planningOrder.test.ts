@@ -147,11 +147,27 @@ describe('Plannings of the same document', () => {
         expect(ofEvents).toEqual(ofEvents.map(() => undefined));
     });
 
+    it('have the time of the newest change when one flush plans several', async () => {
+        const { _scheduler, getMongoClient, startReactiveTasks } = instance.mongodash;
+        _scheduler.updateInternalOptions({ minBatchIntervalMs: 1000, batchIntervalMs: 10_000 });
+        await startReactiveTasks();
+
+        let lastChangeAt: Timestamp | undefined;
+        await getMongoClient().withSession(async (session) => {
+            await orders.insertOne({ _id: 'X', status: 'new' }, { session });
+            await orders.insertOne({ _id: 'Y', status: 'new' }, { session });
+            lastChangeAt = session.operationTime;
+        });
+        await waitUntil(async () => (await tasks.countDocuments()) === 2);
+
+        expect([await getRecord('X'), await getRecord('Y')]).toEqual([{}, {}].map(() => expect.objectContaining({ planning: lastChangeAt })));
+    });
+
     describe('by the time up to which they have seen every write', () => {
         const HOUR_S = 60 * 60;
         const NOW_S = Math.floor(Date.now() / 1000);
         const at = (seconds: number) => new Timestamp({ t: seconds, i: 1 });
-        const planAt = (seconds: number) => plan(createPlanner(), ['X'], { eventTime: at(seconds) });
+        const planAt = (seconds: number, options = EVENTS) => plan(createPlanner(), ['X'], { ...options, eventTime: at(seconds) });
 
         it.each([
             ['earlier than the record', NOW_S, NOW_S - 1, 'keeps'],
@@ -184,6 +200,20 @@ describe('Plannings of the same document', () => {
             await planAt(NOW_S + 1);
 
             expect((await getRecord('X'))!.planning).toEqual(at(NOW_S + 1));
+        });
+
+        it('an earlier planning with another config leaves a waiting record alone, and a later scan gives it that config', async () => {
+            await orders.insertOne({ _id: 'X', status: 'new' });
+            await planAt(NOW_S);
+            await tasks.updateMany({}, { $set: { skippedValues: { status: 'new' } } });
+            const planned = await getRecord('X');
+            instance.mongodash._scheduler.getRegistry().getTask('mail')!.triggerSignature = 'other config';
+
+            await planAt(NOW_S - 1);
+            expect(await getRecord('X')).toEqual(planned);
+
+            await planAt(NOW_S + 1, SCAN);
+            expect(await getRecord('X')).toEqual({ ...planned, triggerSignature: 'other config', planning: at(NOW_S + 1), skippedValues: undefined });
         });
 
         it('a record of a version without the field is planned', async () => {
@@ -245,7 +275,8 @@ describe('Plannings of the same document', () => {
             tasks = instance.mongodash.getCollection('orders_tasks');
 
             expect(await getRecord('only the scan plans it')).not.toBeNull();
-            expect(await getRecord('X')).toEqual(finished);
+            // The ids come from two copies of bson.
+            expect(JSON.stringify(await getRecord('X'))).toBe(JSON.stringify(finished));
         });
     });
 });

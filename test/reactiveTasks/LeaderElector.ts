@@ -43,7 +43,6 @@ describe('LeaderElector', () => {
         const defaultOptions = {
             lockTtlMs: 1000,
             lockHeartbeatMs: 200,
-            metaDocId: REACTIVE_TASK_META_DOC_ID,
             getTaskNames,
         };
 
@@ -331,14 +330,7 @@ describe('LeaderElector', () => {
             onHeartbeat: sandbox.stub().resolves(),
         };
         const onError = sandbox.stub();
-        const elector = new LeaderElector(
-            globalsCollection,
-            'inst1',
-            { lockTtlMs: 1000, lockHeartbeatMs: 100, metaDocId: REACTIVE_TASK_META_DOC_ID, getTaskNames },
-            callbacks,
-            noop,
-            onError,
-        );
+        const elector = new LeaderElector(globalsCollection, 'inst1', { lockTtlMs: 1000, lockHeartbeatMs: 100, getTaskNames }, callbacks, noop, onError);
 
         await elector.start();
         await waitUntil(() => elector.isLeader, { timeoutMs: 5000 });
@@ -360,7 +352,7 @@ describe('LeaderElector', () => {
         const elector = new LeaderElector(
             globalsCollection,
             'inst1',
-            { lockTtlMs: 30000, lockHeartbeatMs: 10000, metaDocId: REACTIVE_TASK_META_DOC_ID, getTaskNames },
+            { lockTtlMs: 30000, lockHeartbeatMs: 10000, getTaskNames },
             {
                 onBecomeLeader: sandbox.stub().resolves(),
                 onLoseLeader: sandbox.stub().resolves(),
@@ -507,14 +499,7 @@ describe('LeaderElector', () => {
             onHeartbeat: sandbox.stub().rejects(new Error('Heartbeat error')),
         };
         const onError = sandbox.stub();
-        const elector = new LeaderElector(
-            globalsCollection,
-            'inst1',
-            { lockTtlMs: 1000, lockHeartbeatMs: 100, metaDocId: REACTIVE_TASK_META_DOC_ID, getTaskNames },
-            callbacks,
-            noop,
-            onError,
-        );
+        const elector = new LeaderElector(globalsCollection, 'inst1', { lockTtlMs: 1000, lockHeartbeatMs: 100, getTaskNames }, callbacks, noop, onError);
 
         await elector.start();
 
@@ -656,6 +641,24 @@ describe('LeaderElector', () => {
 
             expect(events[1]).toBe('releasing');
             expect(events.filter((event) => event === 'leading')).toHaveLength(2);
+            await elector.stop();
+        });
+
+        it('gives up the lead also when a round that waited for the same stop has just won it again', async () => {
+            const loss = createGate();
+            const elector = createElector('inst1', { onLoseLeader: loss.pass }, { lockHeartbeatMs: 60_000 });
+            await elector.start();
+            const loseLeadership = sandbox.spy(elector as any, 'loseLeadership');
+
+            void elector.restart();
+            await waitUntil(() => (elector as any).currentLoopPromise !== null);
+            const resigning = elector.resign();
+            await waitUntil(() => loseLeadership.calledTwice);
+            loss.open();
+            await resigning;
+
+            expect(elector.isLeader).toBe(false);
+            expect(await readLock()).toBeUndefined();
             await elector.stop();
         });
     });

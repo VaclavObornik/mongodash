@@ -1,6 +1,6 @@
 import { Collection, Document } from 'mongodb';
 import { restore, stub } from 'sinon';
-import { CODE_REACTIVE_TASK_LOCK_LOST } from '../../src';
+import { CODE_REACTIVE_TASK_LOCK_LOST, CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION } from '../../src';
 import { ReactiveTaskHandler } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
 
@@ -89,6 +89,18 @@ describe('Reactive tasks - an outcome that the database does not confirm', () =>
             expect(await getSampleCounts()).toEqual({ [sample]: 1 });
             expect(infoCodes).not.toContain(CODE_REACTIVE_TASK_LOCK_LOST);
         });
+    });
+
+    it('is a failed run when the server refuses the write of markCompleted()', async () => {
+        await start(({ markCompleted }) => markCompleted(), { maxAttempts: 2 });
+        const refusal = Object.assign(new Error('not authorized'), { code: 13 });
+        stub(records, 'updateOne').callThrough().onFirstCall().rejects(refusal);
+        await insertOrder();
+
+        const executionHistory = [{ status: 'failed', error: 'not authorized' }, { status: 'completed' }];
+        expect(await waitForEnd()).toMatchObject({ status: 'completed', attempts: 2, executionHistory });
+
+        expect(infoCodes).not.toContain(CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION);
     });
 
     it('repeats the write that ends an abandoned task', async () => {

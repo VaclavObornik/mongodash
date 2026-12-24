@@ -87,7 +87,7 @@ export interface ReactiveTaskRecord<T = Document> {
     nextRunAt: Date | null;
 
     /** Internal bookkeeping of the lock, only while the task is processed. */
-    nextRunAtByServer?: { value: Date; serverTime: Date };
+    nextRunAtByServer?: { value: Date; serverTime: Date; claim?: { id: string; status: ReactiveTaskStatus } };
 
     /** When the task is due for the latest change of its document or the latest retry by hand. Automatic retries and deferrals do not move it. The lag metric counts from it. */
     dueAt: Date;
@@ -102,7 +102,7 @@ export interface ReactiveTaskRecord<T = Document> {
     lastFinalizedAt?: Date | null; // When the task was last finalized (completed or failed)
     /** Internal: the watched values that the task was planned with; null after a run that found no matching document. */
     lastObservedValues?: Record<string, unknown> | null;
-    /** Internal: the cluster time at which the planning began that the values come from. An older one must not replace them. */
+    /** Internal: a planning that saw every write up to this cluster time has confirmed the values. One with an earlier time must not replace them. */
     planning?: Timestamp;
     /** Internal: identifies the filter and watchProjection the task was planned with. */
     triggerSignature?: string;
@@ -241,6 +241,7 @@ export interface ReactiveTaskContext<T = Document> {
     /**
      * The snapshot of fields that were observed when the task was triggered.
      * Useful for debugging or decision logic without fetching the full document.
+     * When one of them is a regular expression that JavaScript does not know, such as `(?i)a`, all regular expressions here are `BSONRegExp` objects.
      */
     watchedValues: Record<string, unknown> | null;
 
@@ -288,6 +289,7 @@ export interface ReactiveTaskContext<T = Document> {
      * If you call this method, the library will NOT perform the automatic finalization step.
      *
      * @param options.session The MongoDB ClientSession where the transaction is active.
+     * @throws with a session, when the run does not own the task any more, for example because its caller gave it up. The transaction must not commit then.
      */
     markCompleted(options?: { session?: import('mongodb').ClientSession }): Promise<void>;
 }
@@ -346,6 +348,7 @@ export interface EvolutionConfig {
     onHandlerVersionChange?: 'none' | 'reprocess_failed' | 'reprocess_all';
     /**
      * Whether to trigger reconciliation when the trigger configuration (filter/watchProjection) changes.
+     * Changes that were missed, for example while an instance without this task was the leader, always trigger it.
      * Default: true
      */
     reconcileOnTriggerChange?: boolean;
