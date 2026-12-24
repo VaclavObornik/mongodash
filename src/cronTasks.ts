@@ -1,13 +1,14 @@
 import { CronExpressionOptions } from 'cron-parser';
-import { Collection, Document, Filter, UpdateFilter } from 'mongodb';
+import { Collection, Document, Filter, IndexDescription, UpdateFilter } from 'mongodb';
 import { callTask } from './callTask';
 import { clientError } from './clientError';
 import { ConcurrentRunner, PollContext } from './ConcurrentRunner';
+import { createClaim } from './createClaim';
 import { createContinuousLock } from './createContinuousLock';
 import { getOwnCollection } from './getCollection';
 import { initPromise } from './initPromise';
-import { isLockExpired, isWrittenByOldVersion, lockExpirationFields, serverFieldOf } from './lockExpiration';
-import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult } from './mongoCompatibility';
+import { isLockExpired, isWrittenByOldVersion, serverFieldOf } from './lockExpiration';
+import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult, replyWithin } from './mongoCompatibility';
 import { isCalledByCronHandler, runCronHandler, runOutsideOfCronHandler } from './nestedCronCalls';
 import { onError } from './OnError';
 import { onInfo } from './OnInfo';
@@ -79,6 +80,10 @@ const debug = (..._args: unknown[]) => {};
 export type TaskFunction = () => Promise<unknown> | void;
 export type ScalarInterval = number | string;
 export type StaticInterval = ScalarInterval | Date;
+/**
+ * Called at the registration and after every run. When it fails, or gives the same past date again after a successful run, the task does
+ * not run: `onError` gets the reason, and the function is called again after 5 seconds, then less often, at most every 5 minutes.
+ */
 export type IntervalFunction = () => StaticInterval | Promise<StaticInterval>;
 export type Interval = ScalarInterval | IntervalFunction;
 export type TaskId = string;
@@ -208,6 +213,10 @@ const state = {
 
 const CRON_SOURCE_NAME = '_cron_tasks';
 
+/**
+ * Must call the task and return its promise. To leave tasks out, use `cronTaskFilter`. When it rejects while the task still runs, for
+ * example because of a time limit, the run is given up, and the task can start again within 5 minutes.
+ */
 export interface CronTaskCaller {
     <T>(task: () => Promise<T>): Promise<T> | T;
 }
@@ -297,13 +306,15 @@ export async function runCronTask(taskId: TaskId): Promise<void> {
 
 function ensureIndex() {
     if (!state.ensureIndexPromise) {
-        state.ensureIndexPromise = Promise.all([
-            state.collection.createIndex({ runSince: 1, _id: 1, lockedTill: 1 }, { name: 'runSinceIndex' }),
-            state.collection.createIndex(
-                { runImmediately: 1, _id: 1, lockedTill: 1 },
-                { name: 'runImmediatelyIndex', partialFilterExpression: { runImmediately: { $eq: true } } },
-            ),
-        ]).catch((err) => {
+        const indexes: IndexDescription[] = [
+            { key: { runSince: 1, _id: 1, lockedTill: 1 }, name: 'runSinceIndex' },
+            {
+                key: { runImmediately: 1, _id: 1, lockedTill: 1 },
+                name: 'runImmediatelyIndex',
+                partialFilterExpression: { runImmediately: { $eq: true } },
+            },
+        ];
+        state.ensureIndexPromise = state.collection.createIndexes(indexes, replyWithin()).catch((err) => {
             // Do not cache the rejection: a transient failure (e.g. a primary
             // election during a rolling deploy) would otherwise permanently
             // reject and stop the scheduler from ever starting. Clearing the
@@ -316,6 +327,8 @@ function ensureIndex() {
 }
 
 const lockTime = 5 * 60 * 1000;
+
+const MAX_LOGGED_RUNS = 5;
 
 function getUnlockedFilter() {
     return { $expr: isLockExpired('lockedTill') };
@@ -335,6 +348,31 @@ function getTasksToProcessFilter() {
     };
 }
 
+/** Later, another run may have started. */
+function untilLockExpires(): () => boolean {
+    const end = Date.now() + lockTime;
+    return () => Date.now() < end;
+}
+
+/** Leaves a claimed task as if nobody had claimed it. */
+async function giveBack(claimFilter: Document): Promise<void> {
+    const replaced = `$${serverFieldOf('lockedTill')}.claim`;
+    const update = [
+        {
+            $set: {
+                lockedTill: null,
+                // A new order can have come meanwhile.
+                runImmediately: { $or: ['$runImmediately', `${replaced}.runImmediately`] },
+                runSince: `${replaced}.runSince`,
+                runLog: { $slice: ['$runLog', 1, MAX_LOGGED_RUNS] },
+            },
+        },
+        { $unset: serverFieldOf('lockedTill') },
+    ];
+    const filter = { _id: { $in: Array.from(state.tasks.keys()) }, ...claimFilter };
+    await repeatWrite(() => state.collection.updateOne(filter, update, replyWithin()), untilLockExpires());
+}
+
 async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Polling): Promise<LockedRun | null> {
     let filter: Filter<TaskDocument>;
 
@@ -349,17 +387,18 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Pollin
     debug('finding a task', JSON.stringify(filter, null, 2));
 
     const startedAt = new Date();
-    const result = await state.collection.findOneAndUpdate(
+    const claim = createClaim('lockedTill', lockTime, { runImmediately: '$runImmediately', runSince: '$runSince' });
+    const claiming = state.collection.findOneAndUpdate(
         filter,
         [
             {
                 $set: {
-                    ...lockExpirationFields('lockedTill', lockTime),
+                    ...claim.lockFields,
                     runImmediately: false,
                     // An ordered run stays due until its end is stored, or it would get lost with its process.
                     runSince: { $cond: ['$runImmediately', startedAt, '$runSince'] },
                     runLog: {
-                        $slice: [{ $concatArrays: [[{ startedAt, finishedAt: null, error: null }], { $ifNull: ['$runLog', []] }] }, 5],
+                        $slice: [{ $concatArrays: [[{ startedAt, finishedAt: null, error: null }], { $ifNull: ['$runLog', []] }] }, MAX_LOGGED_RUNS],
                     },
                 },
             },
@@ -372,8 +411,15 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Pollin
             },
             projection: { _id: true, runImmediately: true, runSince: true, intervalRetry: true, pastDate: true },
             includeResultMetadata: true,
+            ...claim.options,
         } as CompatibleFindOneAndUpdateOptions,
     );
+    const result = await claiming.catch(async (error) => {
+        enforcedTask?.reject(error);
+        // The claim may have been stored all the same. When this fails too, it has the same reason.
+        await giveBack(claim.filter).catch(() => undefined);
+        throw error;
+    });
 
     // Handle v4/v5+ compatibility
     const document = (result as unknown as CompatibleModifyResult).value;
@@ -397,17 +443,7 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Pollin
     };
 
     if (polling.isGivenUp || (!enforcedTask && !state.runCronTasks)) {
-        // the stopCronTasks has been called during finding a task, rollback the lock
-        // we restore the order only if there was one: a new one can have come meanwhile
-        const giveBack: UpdateFilter<TaskDocument> = {
-            $set: {
-                lockedTill: null,
-                ...(runImmediately && { runImmediately, runSince }),
-            },
-            $unset: { [serverFieldOf('lockedTill')]: '' },
-            $pop: { runLog: -1 }, // remove last runLog entry (0 index)
-        };
-        await repeatWrite(() => state.collection.updateOne(getOwnRunFilter(run), giveBack), untilLockExpires());
+        await giveBack(claim.filter);
         enforcedTask?.reject(new Error(`The cron tasks were stopped before the task '${run.task.taskId}' could start.`));
         return null;
     }
@@ -424,17 +460,11 @@ function reportNextRun(taskId: TaskId, nextRunDate: Date): void {
     });
 }
 
-/** Later, another run may have started. */
-function untilLockExpires(): () => boolean {
-    const end = Date.now() + lockTime;
-    return () => Date.now() < end;
-}
-
 /** Stores the outcome of a run. A stop does not wait until the database is back. */
 function finish(run: LockedRun, filter: Filter<TaskDocument>, update: UpdateFilter<TaskDocument>) {
     const isLockLeft = untilLockExpires();
     return repeatWrite(
-        () => state.collection.updateOne(filter, update),
+        () => state.collection.updateOne(filter, update, replyWithin()),
         () => isLockLeft() && !run.polling.isStopping,
     );
 }
@@ -549,6 +579,7 @@ async function getWaitTimeByNextTask(): Promise<number> {
         const nextTask = await state.collection.findOne(getTasksToProcessFilter(), {
             projection: { runSince: 1 },
             sort: { runSince: 1 },
+            ...replyWithin(),
         });
 
         if (!nextTask) {
@@ -594,7 +625,7 @@ async function runATask(poll: PollContext, polling: Polling): Promise<void> {
         debug(`Catch error ${error}`);
         if (enforcedTask) {
             enforcedTask.reject(error as Error);
-        } else if (!(polling.isGivenUp && isClientClosedError(error))) {
+        } else if (!((polling.isStopping || polling.isGivenUp) && isClientClosedError(error))) {
             onError(error as Error);
         }
     } finally {
@@ -695,7 +726,7 @@ export async function scheduleCronTaskImmediately(taskId: TaskId): Promise<void>
     if (typeof taskId !== 'string' && typeof taskId !== 'number') {
         throw clientError(400, 'taskId must be a string');
     }
-    const { matchedCount } = await state.collection.updateOne({ _id: taskId }, { $set: { runImmediately: true } });
+    const { matchedCount } = await state.collection.updateOne({ _id: taskId }, { $set: { runImmediately: true } }, replyWithin());
     if (!matchedCount) {
         throw clientError(404, `No task with id "${taskId}" is registered.`);
     }
@@ -726,7 +757,7 @@ export async function cronTask(taskId: TaskId, interval: Interval, task: TaskFun
     };
     const firstRun = await planFirstRun(registeredTask);
     const { _id, ...documentWithoutId } = new TaskDocument(taskId, firstRun.runSince);
-    await state.collection.updateOne({ _id }, { $setOnInsert: { ...documentWithoutId, ...firstRun } }, { upsert: true });
+    await state.collection.updateOne({ _id }, { $setOnInsert: { ...documentWithoutId, ...firstRun } }, { upsert: true, ...replyWithin() });
 
     state.tasks.set(taskId, registeredTask);
     debug(`task ${taskId} has been registered`);
@@ -770,8 +801,8 @@ export async function getCronTasksList(query: CronTaskQuery = {}): Promise<CronP
     };
 
     const [docs, total] = await Promise.all([
-        state.collection.find(filter).sort(sort).skip(skip).limit(limit).toArray(),
-        state.collection.countDocuments(filter),
+        state.collection.find(filter, replyWithin()).sort(sort).skip(skip).limit(limit).toArray(),
+        state.collection.countDocuments(filter, replyWithin()),
     ]);
 
     const items: CronTaskRecord[] = docs.map((doc) => {
