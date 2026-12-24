@@ -20,7 +20,9 @@ export function refuseBlankFields(filter: object): void {
 function listValues(filter: unknown, path = ''): [path: string, value: unknown][] {
     const parts = types.isMap(filter) ? Object.fromEntries(filter) : filter;
     if (!Array.isArray(parts) && !hasSentKeys(parts)) return [[path, parts]];
-    return Object.entries(parts).flatMap(([key, part]) => listValues(part, path ? `${path}.${key}` : key));
+    // Array.from() also gives the holes of a list, which the driver sends as `null`.
+    const entries = Array.isArray(parts) ? Object.entries(Array.from(parts)) : Object.entries(parts);
+    return entries.flatMap(([key, part]) => listValues(part, path ? `${path}.${key}` : key));
 }
 
 /** The driver reads an undefined value as `null`, or drops the condition when the client has `ignoreUndefined`. */
@@ -37,6 +39,7 @@ const isMistaken = (value: unknown): boolean => types.isPromise(value) || (types
 export function refuseUnsentParts(filter: object): void {
     for (const [path, value] of listValues(filter)) {
         if (!isDropped(value) && !isMistaken(value)) continue;
-        throw clientError(400, `'${path}' is ${inspect(value)}, which cannot be sent to MongoDB. Write the value itself.`);
+        const shown = types.isPromise(value) ? 'a Promise' : inspect(value);
+        throw clientError(400, `'${path}' is ${shown}, which cannot be sent to MongoDB. Write the value itself.`);
     }
 }

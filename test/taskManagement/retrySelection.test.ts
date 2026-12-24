@@ -133,6 +133,7 @@ describe('tasks selected by retryReactiveTasks, getReactiveTasks and countReacti
         [{ status: ['completed', undefined] }, 'Empty field: status.1.'],
         [{ sourceDocFilter: { customerId: undefined, region: 'EU' } }, 'Empty field: sourceDocFilter.customerId.'],
         [{ sourceDocFilter: { $or: [{ region: 'US' }, { customerId: { $eq: undefined } }] } }, 'Empty field: sourceDocFilter.$or.1.customerId.$eq.'],
+        [{ sourceDocFilter: { customerId: { $in: new Array(1) } } }, 'Empty field: sourceDocFilter.customerId.$in.0.'],
     ])('refuses to retry by %j', async (query, message) => {
         await expectRefused(query, message);
     });

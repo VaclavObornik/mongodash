@@ -117,7 +117,7 @@ function withoutStacks(value: unknown, depth: number, state: CopyState): unknown
         return copy;
     }
     // A Date, an ObjectId or an object with its own format is printed as it is, unless that shows a stack.
-    return /\n\s+at /.test(inspect(value, ONE_LINE)) ? printedAs(`[${value.constructor?.name || 'Object'}]`) : value;
+    return /\n +at /.test(inspect(value, ONE_LINE)) ? printedAs(`[${value.constructor?.name || 'Object'}]`) : value;
 }
 
 /** False for a Date, an ObjectId and other objects that a copy of the properties would break. */

@@ -39,7 +39,7 @@ describe('withTransaction - post-commit hook contract', () => {
             registerPostCommitHook(session, sendMail() as any);
         });
 
-        await expect(saving).rejects.toThrow('registerPostCommitHook(): the hook must be a function, got Promise { undefined }.');
+        await expect(saving).rejects.toThrow('registerPostCommitHook(): the hook must be a function, got a Promise.');
         expect(await collection.countDocuments()).toBe(0);
         expect(errors).toEqual([]);
     });
