@@ -46,6 +46,8 @@ export class LeaderElector {
     private currentLoopPromise: Promise<void> | null = null;
     /** The last onLoseLeader(); never rejects. */
     private losing: Promise<void> | null = null;
+    /** The last release of the lock; never rejects. */
+    private releasing: Promise<void> | null = null;
 
     constructor(
         private globalsCollection: GlobalsCollection,
@@ -97,7 +99,8 @@ export class LeaderElector {
         // isRunning after its write and releases the lock itself.
         await waitForInFlight(this.currentLoopPromise, limit);
 
-        await waitForInFlight(this.releaseLock(), limit);
+        // The app can close the client after the stop, and a release that is still on its way would get lost.
+        await waitForInFlight(Promise.all([this.releasing, this.releaseLock()]), limit);
         this._isLeader = false;
     }
 
@@ -263,7 +266,11 @@ export class LeaderElector {
     private async releaseLock(runId = this.runId): Promise<void> {
         if (!this.holdsLock) return;
         this.holdsLock = false;
+        this.releasing = this.removeLock(runId);
+        await this.releasing;
+    }
 
+    private async removeLock(runId: number | null): Promise<void> {
         try {
             await this.globalsCollection.updateOne(
                 {
