@@ -33,12 +33,7 @@ describe('waitUntilReactiveTasksIdle', () => {
         // We passed collectionFactory hook in getNewInstance.
 
         // Let's Init FIRST.
-        await instance.initInstance({
-            globalsCollection: 'globals',
-            reactiveTaskConcurrency: 2,
-            minBatchIntervalMs: 10,
-            minPollMs: 10,
-        } as any);
+        await instance.initInstance({ globalsCollection: 'globals', reactiveTaskConcurrency: 2 });
 
         const mongodash = instance.mongodash;
 

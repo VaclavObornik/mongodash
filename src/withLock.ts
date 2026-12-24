@@ -7,6 +7,7 @@ import { startStopwatch } from './getRealTime';
 import { isLockExpired, lockExpirationFields } from './lockExpiration';
 import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult, replyWithin } from './mongoCompatibility';
 import { onError } from './OnError';
+import { isTooLongForDate } from './parseInterval';
 
 export type LockKey = string | number | ObjectId;
 
@@ -78,8 +79,7 @@ function getLockName(key: unknown): string {
 }
 
 function checkExpireIn(expireIn: unknown): void {
-    const isDuration = typeof expireIn === 'number' && expireIn > 0;
-    if (!isDuration || Number.isNaN(new Date(Date.now() + expireIn).getTime())) {
+    if (typeof expireIn !== 'number' || !(expireIn > 0) || isTooLongForDate(expireIn)) {
         throw new TypeError('expireIn must be a positive, finite number of milliseconds.');
     }
 }
