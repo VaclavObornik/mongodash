@@ -13,7 +13,7 @@ import {
 } from 'mongodb';
 import { getMongoClient } from '../getMongoClient';
 import { GlobalsCollection } from '../globalsCollection';
-import { EJSON, getTimestampSeconds } from '../mongoCompatibility';
+import { EJSON, EXACT_IDS, getTimestampSeconds } from '../mongoCompatibility';
 import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
@@ -349,7 +349,7 @@ export class ReactiveTaskPlanner {
             // stop() does not wait for a slow start, and by now the client may be closed.
             if (this.isStopped(run)) return;
 
-            const stream = dbToWatch.watch(pipeline, { ...position.options, fullDocument: 'updateLookup' });
+            const stream = dbToWatch.watch(pipeline, { ...position.options, fullDocument: 'updateLookup', ...EXACT_IDS });
             this.changeStream = stream;
             this.streamProgress = createStreamProgress(position.isSaved ? position.options : null);
             this.readChangeStream(stream).catch((error) => this.onError(error as Error));

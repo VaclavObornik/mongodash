@@ -3,6 +3,7 @@ import { Document, Filter, FindOptions } from 'mongodb';
 import { inspect } from 'util';
 import { createContinuousLock, getRenewalDelay } from '../createContinuousLock';
 import { startStopwatch } from '../getRealTime';
+import { toClientValue } from '../mongoCompatibility';
 import { onError } from '../OnError';
 import { onInfo } from '../OnInfo';
 import { compileWatchProjection, orderFields } from './compileWatchProjection';
@@ -44,6 +45,7 @@ const SKIP_YIELDED_MS = 10 * 1000;
 /** Longer than a usual rolling deploy. */
 const MAX_YIELD_MS = 60 * 60 * 1000;
 const NOTE_YIELDED_RUN_MS = 60 * 1000;
+/** Only within a pipeline, so it must not hide a field of the document. */
 const LOST_RUN_ERROR = 'The run did not finish. Its process probably stopped.';
 
 /** A rejection without an error must still count as a failure: an empty value means "no error" further on. */
@@ -284,13 +286,14 @@ export class ReactiveTaskWorker {
                 lastObservedValues: null,
                 triggerSignature: { $nin: [taskDef.triggerSignature, null] },
             } as Filter<ReactiveTaskRecord<Document>>,
-            { $set: { status: 'pending', attempts: 0, nextRunAt: new Date(), lastObservedValues: taskRecord.lastObservedValues } },
+            [{ $set: { status: 'pending', attempts: 0, nextRunAt: new Date(), lastObservedValues: '$skippedValues' } }, { $unset: 'skippedValues' }],
         );
     }
 
     private async matchesOnlyElsewhere(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<boolean> {
         try {
-            const isFound = async (stages: Document[]) => (await readDocument(taskDef.sourceCollection, stages, { projection: { _id: 1 } })) !== undefined;
+            const isFound = async (stages: Document[]) =>
+                (await readDocument(taskDef.sourceCollection, taskRecord.sourceDocId, stages, { projection: { _id: 1 } })) !== undefined;
             return !(await isFound(this.createDocumentStages(taskRecord, taskDef))) && (await isFound(selectByIds([taskRecord.sourceDocId], undefined)));
         } catch {
             // The run of the handler meets the same error and counts it as a failure.
@@ -324,44 +327,38 @@ export class ReactiveTaskWorker {
         const stages = selectByIds([taskRecord.sourceDocId], taskDef.filter as Document | undefined);
 
         if (taskRecord.lastObservedValues && Object.keys(taskRecord.lastObservedValues).length > 0) {
-            // Optimistic Locking: Ensure watched values match what triggered the task
-            // We use the same projection logic as the planner to compare current DB state vs snapshot
-            const projectionExpr = compileWatchProjection(taskDef.watchProjection);
-            const observedValues = { $literal: orderFields(taskRecord.lastObservedValues, projectionExpr) };
             // The projection can rely on the filter, like in the planning.
-            stages.push(BARRIER, { $match: { $expr: { $eq: [projectionExpr, observedValues] } } });
+            stages.push(BARRIER, ...this.createObservedValuesStages(taskRecord, taskDef));
         }
 
         return stages;
     }
 
     /**
-     * Lets the server compare the watched values with the stored ones. JavaScript cannot send back everything as it was
-     * stored: of the keys '105' and '23', it always puts the smaller number first.
+     * Lets only the version of the document through that the task was planned for. The values never leave the server: JavaScript
+     * cannot send back everything as it was stored, of the keys '105' and '23' it always puts the smaller number first.
      */
-    private async hasObservedValuesOnServer(
-        { _id, startedAt, sourceDocId, lastObservedValues }: ReactiveTaskRecord<Document>,
-        { tasksCollection, sourceCollection, watchProjection }: ReactiveTaskInternal<Document>,
-        session?: import('mongodb').ClientSession,
-    ): Promise<boolean> {
-        if (!lastObservedValues) return false;
-
-        const hasSameValues = { $eq: [compileWatchProjection(watchProjection), '$$observedValues'] };
-        const pipeline = [
-            // In a dirty record, the values already belong to the next run.
-            { $match: { _id, startedAt, status: 'processing' } },
+    private createObservedValuesStages(
+        { _id, updatedAt }: ReactiveTaskRecord<Document>,
+        { tasksCollection, watchProjection }: ReactiveTaskInternal<Document>,
+    ): Document[] {
+        const projection = compileWatchProjection(watchProjection);
+        const hasSameValues = { $eq: [orderFields('$lastObservedValues', projection), '$$currentValues'] };
+        // Every new version changes `updatedAt`, but two of them can come in the same millisecond.
+        const isSameVersion = { _id, updatedAt, status: { $ne: 'processing_dirty' } };
+        return [
+            { $replaceWith: { document: '$$ROOT', currentValues: projection } },
             {
                 $lookup: {
-                    from: sourceCollection.collectionName,
-                    let: { observedValues: '$lastObservedValues' },
-                    pipeline: [{ $match: { _id: sourceDocId, $expr: hasSameValues } }, { $project: { _id: 1 } }],
-                    as: 'sourceDocs',
+                    from: tasksCollection.collectionName,
+                    let: { currentValues: '$currentValues' },
+                    pipeline: [{ $match: { ...isSameVersion, $expr: hasSameValues } }, { $project: { _id: 1 } }],
+                    as: 'tasks',
                 },
             },
-            { $match: { 'sourceDocs.0': { $exists: true } } },
-            { $project: { _id: 1 } },
+            { $match: { tasks: { $size: 1 } } },
+            { $replaceWith: '$document' },
         ];
-        return (await tasksCollection.aggregate(pipeline, { session }).toArray()).length > 0;
     }
 
     private reportAbandonedConfig(taskName: string): void {
@@ -436,7 +433,7 @@ export class ReactiveTaskWorker {
                 taskDef.debounceMs,
                 { durationMs: duration },
                 taskDef.executionHistoryLimit,
-                { session, wasSkipped: run.wasSkipped },
+                { session, skippedWith: run.wasSkipped ? taskDef.triggerSignature : undefined },
             );
 
             if (!finalized && !lockLost) {
@@ -455,17 +452,10 @@ export class ReactiveTaskWorker {
         };
 
         const context: ReactiveTaskContext<Document> = {
-            docId: taskRecord.sourceDocId,
-            watchedValues: taskRecord.lastObservedValues || null,
+            docId: toClientValue(taskRecord.sourceDocId, tasksCollection),
+            watchedValues: toClientValue(taskRecord.lastObservedValues || null, tasksCollection),
             getDocument: async (options?: FindOptions) => {
-                const read = (stages: Document[], readOptions = options) => readDocument(taskDef.sourceCollection, stages, readOptions);
-                let sourceDoc = await read(this.createDocumentStages(taskRecord, taskDef));
-                if (!sourceDoc) {
-                    // Checked after the read and on the same view of the data, so that no other version gets through.
-                    const sameView: FindOptions = { readPreference: 'primary', readConcern: undefined };
-                    const candidate = await read(selectByIds([taskRecord.sourceDocId], taskDef.filter as Document | undefined), { ...options, ...sameView });
-                    if (candidate && (await this.hasObservedValuesOnServer(taskRecord, taskDef, options?.session))) sourceDoc = candidate;
-                }
+                const sourceDoc = await readDocument(taskDef.sourceCollection, taskRecord.sourceDocId, this.createDocumentStages(taskRecord, taskDef), options);
 
                 run.wasSkipped = !sourceDoc;
                 if (!sourceDoc) {

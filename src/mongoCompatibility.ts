@@ -1,5 +1,5 @@
 import * as mongodb from 'mongodb';
-import { BulkWriteOptions, ClientSession, Document, FindOneAndUpdateOptions, MongoError } from 'mongodb';
+import { BSONSerializeOptions, BulkWriteOptions, ClientSession, Collection, Document, FindOneAndUpdateOptions, MongoError } from 'mongodb';
 
 /**
  * Compatible options for findOneAndUpdate across MongoDB drivers v4, v5, v6, v7.
@@ -72,11 +72,22 @@ export function isDocumentRefused(error: unknown): boolean {
     return REFUSED_DOCUMENT_CODES.includes((error as MongoError).code);
 }
 
+/** For every id that is sent back to the server. A client with `promoteBuffers` reads a UUID as plain bytes, which is another id. */
+export const EXACT_IDS = { promoteBuffers: false };
+
+/** Values as they are stored, whatever the options of the client are. The driver refuses `useBigInt64` together with raw values. */
+export const EXACT_VALUES = { ...EXACT_IDS, promoteValues: false, useBigInt64: false };
+
+/** An exact value in the form in which the client reads it. */
+export function toClientValue<T>(value: T, { bsonOptions }: Pick<Collection, 'bsonOptions'>): T {
+    return bsonOptions?.promoteBuffers ? (deserialize(serialize({ value } as Document), bsonOptions).value as T) : value;
+}
+
 interface CompatibleBSON {
     EJSON: { stringify(value: unknown, options?: { relaxed?: boolean }): string };
     calculateObjectSize(value: Document): number;
     serialize(value: Document, options?: { ignoreUndefined?: boolean; serializeFunctions?: boolean }): Uint8Array;
-    deserialize(bytes: Uint8Array, options?: { bsonRegExp?: boolean; promoteValues?: boolean }): Document;
+    deserialize(bytes: Uint8Array, options?: BSONSerializeOptions): Document;
 }
 
 /**

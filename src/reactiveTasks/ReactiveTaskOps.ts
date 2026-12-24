@@ -383,7 +383,7 @@ export class ReactiveTaskOps {
                                 },
                             },
                         },
-                        { $unset: 'hasChanged' },
+                        { $unset: ['hasChanged', 'skippedValues'] },
                     ],
                 },
             },

@@ -104,6 +104,7 @@ export interface ReactiveTaskRecord<T = Document> {
     lastFinalizedAt?: Date | null; // When the task was last finalized (completed or failed)
     lastObservedValues?: Record<string, unknown> | null; // Values of watched fields from the last run; null when no run has seen them
     triggerSignature?: string; // Identifies the filter and watchProjection the task was planned with
+    skippedValues?: Record<string, unknown> | null; // The values of a task that was finished without a run, while it can still be taken back
     yieldedSince?: Date; // Since when instances with another filter or watchProjection have been leaving the task to others
     lastSuccess?: {
         at: Date;

@@ -1,7 +1,7 @@
 import { Document, Filter, ObjectId } from 'mongodb';
 import { blankToUndefined, refuseBlankFields } from '../blankFilter';
 import { clientError } from '../clientError';
-import { processInBatches } from '../processInBatches';
+import { processIdsInBatches } from '../processInBatches';
 import { refuseUnknownValues } from '../unknownValues';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import {
@@ -187,10 +187,10 @@ export class ReactiveTaskManager {
             // If complex filter, use batching
             if (this.isComplexSourceFilter(query.sourceDocFilter)) {
                 const sourceCollection = entry.sourceCollection;
-                await processInBatches(
+                await processIdsInBatches(
                     sourceCollection,
-                    [{ $match: query.sourceDocFilter }, { $project: { _id: 1 } }],
-                    (doc) => doc._id,
+                    [{ $match: query.sourceDocFilter }],
+                    '_id',
                     async (batchIds) => {
                         const batchQuery = this.buildDirectQuery({ ...taskQuery, sourceDocFilter: undefined });
                         batchQuery.sourceDocId = { $in: batchIds };

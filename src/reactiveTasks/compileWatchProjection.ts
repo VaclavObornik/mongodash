@@ -74,11 +74,13 @@ function hasFields(projection: unknown): projection is Document {
     return keys.length > 0 && !keys.some((key) => key.startsWith('$'));
 }
 
-/** Brings stored watched values into the order of the fields in the projection. */
-export function orderFields<T>(values: T, projection: unknown): T {
-    if (!isPlainObject(values) || !hasFields(projection)) return values;
+/** An expression that brings the watched values stored at the path into the order of the fields in the projection. */
+export function orderFields(path: string, projection: unknown): Document | string {
+    if (!hasFields(projection)) return path;
 
-    const known = Object.keys(projection).filter((key) => Object.prototype.hasOwnProperty.call(values, key));
-    const others = Object.keys(values).filter((key) => !known.includes(key));
-    return Object.fromEntries([...known, ...others].map((key) => [key, known.includes(key) ? orderFields(values[key], projection[key]) : values[key]])) as T;
+    const forEachField = (getValue: (key: string) => unknown) => Object.fromEntries(Object.keys(projection).map((key) => [key, getValue(key)]));
+    const inOrder = forEachField((key) => `${path}.${key}`);
+    const withOrderedParts = forEachField((key) => orderFields(`${path}.${key}`, projection[key]));
+    // The first object gives the order, the last one the values. Another config can store something else than an object.
+    return { $cond: [{ $eq: [{ $type: path }, 'object'] }, { $mergeObjects: [inOrder, path, withOrderedParts] }, path] };
 }

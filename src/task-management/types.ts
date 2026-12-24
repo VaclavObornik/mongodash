@@ -5,7 +5,7 @@ import { ReactiveTaskRecord as BackendReactiveTaskRecord } from '../reactiveTask
 
 export type ReactiveTaskStatus = BackendReactiveTaskRecord['status'];
 
-type InternalFields = 'lastObservedValues' | 'nextRunAtByServer' | 'triggerSignature' | 'yieldedSince';
+type InternalFields = 'lastObservedValues' | 'nextRunAtByServer' | 'triggerSignature' | 'skippedValues' | 'yieldedSince';
 
 /**
  * Frontend-optimized ReactiveTaskRecord.

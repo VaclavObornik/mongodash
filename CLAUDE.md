@@ -238,17 +238,25 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    next planning that selects the document sees a change (an event, a scan, or
    a leader with another config; older versions too). This is the safety net
    for every task that is finished in the wrong place.
+   The values of a document never go from the worker back to the server, neither
+   in a query nor in an update: JavaScript changes the order of keys such as
+   '105' and '23', so the document would not match any more. `getDocument`
+   compares the document with the record in one pipeline
+   (`createObservedValuesStages`), and a skipped task keeps its values in the
+   record (`skippedValues`) as long as `takeBackSkip` can need them.
+   Ids do go back, so read them with `EXACT_IDS`: with the client option
+   `promoteBuffers`, a UUID comes back as plain bytes and finds nothing.
 
 17. **The trigger config is stored only as text** (`triggerSignature.ts`): the
     filter as BSON in base64, the `watchProjection` in a canonical form. The
     driver cannot read back every regular expression that it can send, and one
     of them in the state would stop all the tasks. The order of the fields has
     a meaning in a filter and in an expression. Only the fields that a
-    `watchProjection` lists have none, so the worker compares the watched values
-    in the order of its own projection (`orderFields`). The planner compares
-    them as they are: `$merge` parses `whenMatched` for every record, so nothing
-    in it may grow with the number of tasks or fields. For a task without a
-    filter, the signature must stay the one of 2.12.
+    `watchProjection` lists have none, so the worker lets the server compare the
+    watched values in the order of its own projection (`orderFields`). The
+    planner compares them as they are: `$merge` parses `whenMatched` for every
+    record, so nothing in it may grow with the number of tasks or fields. For a
+    task without a filter, the signature must stay the one of 2.12.
 
 18. **The config of the leader decides who may finish a task without a run.**
     A worker with another config than the record (`triggerSignature`) and the

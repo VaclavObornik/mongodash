@@ -40,7 +40,7 @@ describe('getDocument', () => {
         await instance.cleanUpInstance();
     });
 
-    const read = (options?: FindOptions, id = 'good') => readDocument(source as unknown as Collection<Document>, selectByIds([id], FILTER), options);
+    const read = (options?: FindOptions, id = 'good') => readDocument(source as unknown as Collection<Document>, id, selectByIds([id], FILTER), options);
 
     it.each<[string, FindOptions]>([
         ['no option', {}],
@@ -78,20 +78,53 @@ describe('getDocument', () => {
         }
     });
 
-    it('never gives a document that was changed after the check', async () => {
-        const { findOne } = source;
-        const changes = [{ n: 5 }, { a: 2 }];
-        sandbox.stub(source, 'findOne').callsFake((async (...args: Parameters<typeof findOne>) => {
-            const $set = changes.shift();
-            if ($set) await source.updateOne({ _id: 'good' }, { $set });
-            return findOne.apply(source, args);
+    it('reads the version that a snapshot session sees', async () => {
+        const session = instance.mongodash.getMongoClient().startSession({ snapshot: true });
+        try {
+            await source.findOne({}, { session });
+            await source.updateOne({ _id: 'good' }, { $set: { n: 2 } });
+            expect(await read({ session, projection: { n: 1 } })).toEqual({ _id: 'good', n: 1 });
+            expect(await read({ session, projection: { n: 1, list: { $slice: 1 } } })).toEqual({ _id: 'good', n: 1, list: [{ k: 1 }] });
+        } finally {
+            await session.endSession();
+        }
+    });
+
+    it('gives no document that is changed just after the read', async () => {
+        const { find } = source;
+        const change = sandbox.stub(source, 'find').callsFake(((...args: Parameters<typeof find>) => {
+            const cursor = find.apply(source, args);
+            const toArray = cursor.toArray.bind(cursor);
+            cursor.toArray = async () => {
+                const documents = await toArray();
+                await source.updateOne({ _id: 'good' }, { $set: { a: 2 } });
+                return documents;
+            };
+            return cursor;
         }) as any);
 
         expect(await read({ projection: { list: { $slice: 1 } } })).toBeUndefined();
-        expect(changes).toEqual([]);
+        expect(change.callCount).toBe(1);
     });
 
-    it('gives up when the options never find the document', async () => {
+    it('reads the document first and then checks the same view of the data, whatever the handler asks for', async () => {
+        const find = sandbox.spy(source, 'find');
+        const aggregate = sandbox.spy(source, 'aggregate');
+
+        await read({ readPreference: 'secondaryPreferred', readConcern: 'majority', projection: { list: { $slice: 1 } } });
+
+        const readOptions = [find, aggregate].map(({ args }) => args.map(([, options]) => [options?.readPreference, options?.readConcern]));
+        expect(readOptions).toEqual([[['primary', { level: 'local' }]], [['primary', { level: 'local' }]]]);
+        expect(find.calledBefore(aggregate)).toBe(true);
+    });
+
+    it('refuses a collation under which another document has the same _id', async () => {
+        await source.insertOne({ ...DOCUMENT, _id: 'GOOD' });
+
+        await expect(read({ collation: { locale: 'en', strength: 2 } })).rejects.toThrow('They select 2 documents instead of one.');
+    });
+
+    it('says so when the options do not find the document', async () => {
         await expect(read({ min: { a: 5 }, hint: { a: 1 } })).rejects.toThrow('cannot be read with these options of getDocument()');
     });
 

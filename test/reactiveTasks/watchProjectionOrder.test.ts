@@ -1,4 +1,5 @@
 import { Collection, Document } from 'mongodb';
+import { compileWatchProjection, orderFields } from '../../src/reactiveTasks/compileWatchProjection';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 describe('Reactive tasks - order of the fields in a watchProjection', () => {
@@ -48,5 +49,20 @@ describe('Reactive tasks - order of the fields in a watchProjection', () => {
         await mongodash.startReactiveTasks();
         await waitForRecords(3, { status: 'completed' });
         expect(runs.sort()).toEqual([1, 2]);
+    });
+
+    it.each<[string, Document, Document, Document]>([
+        ['fields', { b: 1, a: 1 }, { a: 1, b: { y: 1, x: 2 } }, { b: { y: 1, x: 2 }, a: 1 }],
+        ['nested fields', { 'a.c': 1, 'a.b.y': 1, 'a.b.x': 1 }, { a: { b: { x: 1, y: 2 }, c: 3 } }, { a: { c: 3, b: { y: 2, x: 1 } } }],
+        ['a computed value', { b: { $literal: 1 }, a: 1 }, { a: 1, b: { y: 1, x: 2 } }, { b: { y: 1, x: 2 }, a: 1 }],
+        ['missing fields and fields of another config', { b: 1, 'c.d': 1, a: 1 }, { x: 0, a: null }, { a: null, x: 0 }],
+        ['a value in the place of nested fields', { 'a.b': 1, c: 1 }, { c: 1, a: [{ b: 1 }] }, { a: [{ b: 1 }], c: 1 }],
+    ])('brings stored values with %s into the order of the projection', async (_, projection, stored, expected) => {
+        await registerTask({ a: 1 });
+        await source.insertOne({ _id: 1, stored });
+
+        const [{ ordered }] = await source.aggregate([{ $project: { ordered: orderFields('$stored', compileWatchProjection(projection)) } }]).toArray();
+
+        expect(JSON.stringify(ordered)).toBe(JSON.stringify(expected));
     });
 });

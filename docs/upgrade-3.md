@@ -104,6 +104,8 @@ In 2.x, an expression that failed on one document stopped all the tasks. In 3.0 
 
 **Who is affected:** handlers that pass `sort`, `skip`, `limit` or `collation` to `getDocument()`. It reads one document by its `_id`, so the first three had hardly any effect. The `collation` now applies only to the `projection`, not to the `filter`. The task fails when another document has the same `_id` under this collation, such as `a` and `A`.
 
+It also ignores `readPreference` and `readConcern`, and always reads the newest version from the primary. Otherwise a secondary that is behind could make the task end without a run. In a transaction, the read concern of the transaction applies.
+
 **How to check:** search your handlers for `getDocument(` with one of these options.
 
 **What to change:** remove them.

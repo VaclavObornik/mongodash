@@ -1,7 +1,5 @@
-import { Collection, Document, FindOptions } from 'mongodb';
-import { BARRIER, FILTER_COLLATION, isContainer } from './queryFilter';
-
-const MAX_ATTEMPTS = 10;
+import { ClientSession, Collection, Document, FindOptions } from 'mongodb';
+import { FILTER_COLLATION, isContainer } from './queryFilter';
 
 /** They mean the same in `aggregate()`. Every other option needs a `find()`. */
 const COMMON_OPTIONS = [
@@ -10,16 +8,6 @@ const COMMON_OPTIONS = [
 ];
 /** They make no sense for one document. */
 const IGNORED_OPTIONS = ['sort', 'skip', 'limit'];
-/** The document must stay the same when it is sent back to the server. */
-const LOSSLESS_OPTIONS = {
-    raw: false,
-    promoteValues: false,
-    promoteLongs: false,
-    promoteBuffers: false,
-    useBigInt64: false,
-    bsonRegExp: true,
-    fieldsAsRaw: {},
-};
 
 const pick = (options: FindOptions, isPicked: (name: string) => boolean): FindOptions =>
     Object.fromEntries(Object.entries(options).filter(([name, value]) => value !== undefined && isPicked(name)));
@@ -32,23 +20,46 @@ function isOnlyForFind(projection: unknown): boolean {
     );
 }
 
-/** Reads the document that comes out of the stages. */
-export async function readDocument(collection: Collection<Document>, stages: Document[], findOptions: FindOptions = {}): Promise<Document | undefined> {
-    const { projection = {}, ...options } = pick(findOptions, (name) => !IGNORED_OPTIONS.includes(name));
+/**
+ * For the document and the record of its task. With the read preference of the handler or the read concern of the client,
+ * the server could still see the state before the task was planned, and the task would be skipped.
+ */
+const NEWEST_VIEW = { readPreference: 'primary', readConcern: { level: 'local' } } as const;
+/** The transaction has its own read concern, and older drivers send another one along. */
+const VIEW_OF_TRANSACTION = { readPreference: 'primary', readConcern: undefined } as const;
+/** The server refuses the time of the snapshot with every other read concern. */
+const VIEW_OF_SNAPSHOT = { readPreference: 'primary', readConcern: { level: 'snapshot' } } as const;
+
+function getView(session: ClientSession | undefined): FindOptions {
+    if (session?.snapshotEnabled) return VIEW_OF_SNAPSHOT;
+    return session?.inTransaction() ? VIEW_OF_TRANSACTION : NEWEST_VIEW;
+}
+
+/** Reads the document when it comes out of the stages. */
+export async function readDocument(
+    collection: Collection<Document>,
+    id: unknown,
+    stages: Document[],
+    findOptions: FindOptions = {},
+): Promise<Document | undefined> {
+    const { projection = {}, ...callOptions } = pick(findOptions, (name) => !IGNORED_OPTIONS.includes(name));
+    const options = { ...callOptions, ...getView(callOptions.session) };
     const commonOptions = { ...pick(options, (name) => COMMON_OPTIONS.includes(name)), collation: FILTER_COLLATION };
+    const read = async (project: Document): Promise<Document | undefined> => {
+        const projectStages = Object.keys(project).length > 0 ? [{ $project: project }] : [];
+        return (await collection.aggregate([...stages, ...projectStages], commonOptions).toArray())[0];
+    };
 
     if (!isOnlyForFind(projection) && Object.keys(options).every((name) => COMMON_OPTIONS.includes(name))) {
-        const project = Object.keys(projection).length > 0 ? [{ $project: projection }] : [];
-        return (await collection.aggregate([...stages, ...project], commonOptions).toArray())[0];
+        return read(projection as Document);
     }
 
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-        const [checked] = await collection.aggregate([...stages, BARRIER], { ...commonOptions, ...LOSSLESS_OPTIONS }).toArray();
-        if (!checked) return undefined;
-
-        const isSameVersion = { $expr: { $eq: ['$$ROOT', { $literal: checked }] } };
-        const found = await collection.findOne({ _id: checked._id, ...isSameVersion }, { projection, ...options });
-        if (found) return found;
+    const found = await collection.find({ _id: id } as Document, { projection, ...options, limit: 2 }).toArray();
+    // Checked after the read. Another version gets through only when the document changes and changes back in the meantime.
+    if (!(await read({ _id: 1 }))) return undefined;
+    if (found.length !== 1) {
+        const names = Object.keys(findOptions).join(', ');
+        throw new Error(`The document cannot be read with these options of getDocument(): ${names}. They select ${found.length} documents instead of one.`);
     }
-    throw new Error(`The document cannot be read with these options of getDocument(), or it changes all the time: ${Object.keys(findOptions).join(', ')}.`);
+    return found[0];
 }

@@ -51,6 +51,8 @@ describe('Reactive tasks - documents that JavaScript cannot send back as they ar
         ['with a filter that matches', { filter: { active: true } }, { votes: VOTES, active: true }, undefined],
         ['with a pattern that JavaScript does not have', {}, { pattern: new BSONRegExp('a b', 'x') }, undefined],
         ['with own options of the read', {}, { votes: VOTES, active: true }, { projection: { active: 1 } }],
+        ['with fields that have the names used while it is read', {}, { document: 1, tasks: [], currentValues: 2, _mongodashTask: 3 }, undefined],
+        ['with options that only find() knows', {}, { votes: VOTES, list: [1, 2] }, { projection: { list: { $slice: 1 } } }],
     ])('gives the handler a document %s', async (_, options, fields, readOptions) => {
         await start(options, undefined, readOptions);
 
@@ -74,10 +76,10 @@ describe('Reactive tasks - documents that JavaScript cannot send back as they ar
 
     it('reads and checks such a document on the same view of the data, whatever the handler asks for', async () => {
         const views: unknown[] = [];
-        const findOne = source.findOne.bind(source) as any;
-        source.findOne = (async (filter: Document, options?: Document) => {
-            views.push([options?.readPreference, options?.readConcern]);
-            return findOne(filter, options);
+        const aggregate = source.aggregate.bind(source) as any;
+        source.aggregate = ((pipeline: Document[], options?: Document) => {
+            if (JSON.stringify(pipeline).includes('$lookup')) views.push([options?.readPreference, options?.readConcern]);
+            return aggregate(pipeline, options);
         }) as any;
         await start({}, undefined, { readPreference: 'secondaryPreferred', readConcern: 'majority' });
 
@@ -85,24 +87,34 @@ describe('Reactive tasks - documents that JavaScript cannot send back as they ar
         await waitUntilCompleted();
 
         expect(read).toHaveLength(1);
-        expect(views).toEqual([
-            ['secondaryPreferred', 'majority'],
-            ['primary', undefined],
-        ]);
+        expect(views).toEqual([['primary', { level: 'local' }]]);
     });
 
     it('gives the handler no version that is newer than the task', async () => {
-        await start({ watchProjection: { votes: 1, version: 1 } });
-        const findOne = source.findOne.bind(source) as any;
-        let reads = 0;
-        source.findOne = (async (...args: unknown[]) => {
-            const doc = await findOne(...args);
-            if (++reads === 2) await source.updateOne({ _id: 1 }, { $set: { version: 2 } });
-            return doc;
-        }) as any;
+        const beforeRead = async () => {
+            if (calls > 1) return;
+            await source.updateOne({ _id: 1 }, { $set: { version: 2 } });
+            await waitUntil(() => tasks.findOne({ status: 'processing_dirty' }), { timeoutMs: 20_000, message: 'the change was planned' });
+        };
+        await start({ watchProjection: { votes: 1, version: 1 } }, beforeRead);
 
         await source.insertOne({ _id: 1, votes: VOTES, version: 1 });
         await waitUntil(() => read.length > 0, { timeoutMs: 20_000, message: 'the document was read' });
+
+        expect(read.map(({ version }) => version)).toEqual([2]);
+        expect(calls).toBe(2);
+    });
+
+    it('gives the handler no newer version, also when it was planned in the same millisecond', async () => {
+        const beforeRead = async () => {
+            if (calls > 1) return;
+            await tasks.updateOne({}, { $set: { status: 'processing_dirty', lastObservedValues: { version: 2 } } });
+            await source.updateOne({ _id: 1 }, { $set: { version: 2 } });
+        };
+        await start({ watchProjection: { version: 1 } }, beforeRead);
+
+        await source.insertOne({ _id: 1, version: 1 });
+        await waitUntilCompleted();
 
         expect(read.map(({ version }) => version)).toEqual([2]);
         expect(calls).toBe(2);
