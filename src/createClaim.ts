@@ -3,6 +3,9 @@ import { getRenewalDelay } from './createContinuousLock';
 import { lockExpirationFields, serverFieldOf } from './lockExpiration';
 import { replyWithin } from './mongoCompatibility';
 
+/** Both attempts of the driver end before the lock does, also when it was renewed a moment before the next renewal. */
+export const replyBeforeLockEnds = (lockTimeMs: number) => replyWithin(2 * getRenewalDelay(lockTimeMs)) as { socketTimeoutMS: number };
+
 /**
  * A claim that ends with an error may still be stored, because its reply can get lost or wait for the replication. So every
  * claim keeps an own id and the values that it replaces next to the server time of its lock. The end of the lock removes them.
@@ -12,8 +15,7 @@ export function createClaim(lockField: string, lockTimeMs: number, replacedValue
     const id = new ObjectId().toHexString();
     const serverField = serverFieldOf(lockField);
     const { [lockField]: expiration, [serverField]: serverTime } = lockExpirationFields(lockField, lockTimeMs);
-    // Both attempts of the driver end before the lock does.
-    const { socketTimeoutMS } = replyWithin(2 * getRenewalDelay(lockTimeMs)) as { socketTimeoutMS: number };
+    const { socketTimeoutMS } = replyBeforeLockEnds(lockTimeMs);
 
     return {
         lockFields: { [lockField]: expiration, [serverField]: { ...serverTime, claim: { ...replacedValues, id } } },

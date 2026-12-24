@@ -1,5 +1,5 @@
 import { Collection, Document, Filter, MongoError, Timestamp, UpdateFilter, UpdateOptions } from 'mongodb';
-import { createClaim } from '../createClaim';
+import { createClaim, replyBeforeLockEnds } from '../createClaim';
 import { getRealTime, startStopwatch } from '../getRealTime';
 import { isLockExpired, serverFieldOf } from '../lockExpiration';
 import {
@@ -66,6 +66,10 @@ const RESET = {
 const UPGRADE_PAGE_SIZE = 1000;
 
 const LOST_RUNS_PAUSE_MS = 30 * 1000;
+
+/** For the writes that end a run. After the lock, another worker would run the task again. */
+const replyBeforeOwnLockEnds = ({ startedAt, nextRunAt }: Pick<ReactiveTaskRecord, 'startedAt' | 'nextRunAt'>): object =>
+    startedAt && nextRunAt ? replyBeforeLockEnds(nextRunAt.getTime() - startedAt.getTime()) : replyWithin();
 
 /**
  * The reply has come, but JavaScript has no form for one of its values, such as the regular expression `(?i)a`.
@@ -403,7 +407,7 @@ export class ReactiveTaskRepository<T extends Document> {
 
         const unlock = { $unset: serverFieldOf('nextRunAt') };
         const store = async (update: Document[]): Promise<ReactiveTaskStatus | undefined> => {
-            const options = { session, ...replyWithin() };
+            const options = { session, ...replyBeforeOwnLockEnds(taskRecord) };
             if (!isError) return (await this.tasksCollection.updateOne(finalizeFilter, update, options)).matchedCount > 0 ? 'completed' : undefined;
             // Only the server knows whether the document has changed during the run, so that the task runs again.
             const result = await this.tasksCollection.findOneAndUpdate(finalizeFilter, update, {
@@ -465,7 +469,7 @@ export class ReactiveTaskRepository<T extends Document> {
             },
             { $unset: [serverFieldOf('nextRunAt'), 'yieldedSince'] },
         ];
-        const result = await this.tasksCollection.updateOne(deferFilter, update, replyWithin());
+        const result = await this.tasksCollection.updateOne(deferFilter, update, replyBeforeOwnLockEnds(taskRecord));
 
         return result.matchedCount > 0;
     }
@@ -548,7 +552,7 @@ export class ReactiveTaskRepository<T extends Document> {
         const lockLeftMs = lockedTill!.getTime() - Date.now();
         const getElapsedMs = startStopwatch();
         const isLocked = () => getElapsedMs() < lockLeftMs;
-        const result = await repeatWrite(() => this.tasksCollection.updateOne(ownRun, update, replyWithin()), canRepeat ?? isLocked);
+        const result = await repeatWrite(() => this.tasksCollection.updateOne(ownRun, update, replyBeforeOwnLockEnds(taskRecord)), canRepeat ?? isLocked);
         return result.matchedCount > 0;
     }
 

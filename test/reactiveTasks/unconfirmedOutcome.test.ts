@@ -115,6 +115,29 @@ describe('Reactive tasks - an outcome that the database does not confirm', () =>
         expect(runs).toBe(1);
     });
 
+    it.each<[string, Handler]>([
+        ['a success', async () => undefined],
+        ['a failure', () => Promise.reject(new Error('card declined'))],
+        ['a deferral', async ({ deferCurrent }) => deferCurrent(60_000)],
+    ])('gives both attempts of the driver to store %s less time than the lock has left', async (_name, handler) => {
+        const visibilityTimeoutMs = 10_000;
+        await start(handler, { visibilityTimeoutMs });
+        const limits: number[] = [];
+        for (const method of ['updateOne', 'findOneAndUpdate'] as const) {
+            const original = records[method].bind(records) as (...args: any[]) => Promise<any>;
+            stub(records, method).callsFake((...args: any[]) => {
+                limits.push(args[2].socketTimeoutMS);
+                return original(...args);
+            });
+        }
+        await insertOrder();
+
+        await waitUntil(() => records.findOne({ status: { $ne: 'processing' }, startedAt: { $exists: true } }), { intervalMs: 10 });
+
+        // The lock is renewed after a fifth of its time.
+        expect(2 * Math.max(...limits)).toBeLessThanOrEqual(0.8 * visibilityTimeoutMs);
+    });
+
     it('repeats the write that ends an abandoned task', async () => {
         await start(async () => undefined);
         failWritesWhile(() => writes === 1);
