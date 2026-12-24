@@ -42,7 +42,7 @@ Both kinds of tasks use `ConcurrentRunner` as their pool of workers:
     `@internal`, but the dashboard and the testing helpers use it. Keep it.
 - **The globals collection** has three documents: `_mongodash_planner_meta`
   (the leader lock and what 2.x and 3.x share), `_mongodash_planner_state`
-  (invariant 9) and `reactive_tasks_metrics_registry` (invariant 37).
+  (invariant 9) and `reactive_tasks_metrics_registry` (invariant 38).
 
 One place for each thing. Use these instead of new code:
 
@@ -185,12 +185,14 @@ One place for each thing. Use these instead of new code:
 9. **2.x and 3.x do not share the state of the planner.** They select other
    documents with the same filter, so with one resume token each would skip what
    only the other one leaves out. `adoptStateOf2x` copies the state once. They
-   share only the leader lock and what a worker has to know about the leader
-   (invariant 28). The same path, such as `tasks.<key>.triggerConfig`, means
-   something else in each document. A write of the state cannot require the
-   lock, which is in the other one. So each run of the planner claims the state
-   before it reads anything that it decides with (`claimState`), and every later
-   write goes through `updateState`, which requires that claim.
+   share only the leader lock, what a worker has to know about the leader
+   (invariant 28), and `tasks.<key>.handlerVersion`, the highest version whose
+   reset is done. That one is about the task records, which both use. The same
+   path, such as `tasks.<key>.triggerConfig`, means something else in each
+   document. A write of the state cannot require the lock, which is in the
+   other one. So each run of the planner claims the state before it reads
+   anything that it decides with (`claimState`), and every later write goes
+   through `updateState`, which requires that claim.
 
 ### The change stream
 
@@ -255,7 +257,7 @@ One place for each thing. Use these instead of new code:
     the future, and no planning could change them. So a start without a position
     removes these stamps before the scan (`forgetPlanningsAfter`), and a stamp
     more than a day ahead counts as none.
-    2.12.2 writes the same field, so it must stay a plain `Timestamp`.
+    Keep it a plain `Timestamp`, so that a later 2.12 can write the same field.
 
 15. **The answer to an event must be as durable as the event.** The stream
     delivers only what a majority has, and nobody reads an event twice. So the
@@ -408,10 +410,20 @@ One place for each thing. Use these instead of new code:
     a killed process can hold such a record for more than a minute, and every
     worker would wait for it.
 
-27. **A task finished without a run is not done.** When `getDocument` finds no
-    matching document, the completion stores `lastObservedValues: null`, so the
-    next planning that selects the document sees a change. This is the safety
-    net for every task that is finished in the wrong place.
+27. **A task finished without a run is not done.** When `getDocument` has found
+    no matching document, `settleSkip()` first moves `lastObservedValues` to
+    `skippedValues`, so every planning from now on sees a change. Then it plans
+    the document once more (`planAgain`): it can have come back during the run,
+    and its event was compared with the old values. Only after that, the outcome
+    is stored. This is the safety net for every task that is finished in the
+    wrong place.
+    - `planAgain` replaces only the planning that the worker has seen
+      (`updatedAt`, `triggerSignature`). Newer ones stay, also those of 2.x,
+      which have no stamp.
+    - `plannedAgain` keeps the version of the document. A second skip of the
+      same version ends the task with a report, or random numbers in a
+      `$function` would repeat it without end.
+
     The values of a document never go from the worker back to the server:
     JavaScript changes the order of keys such as `'105'` and `'23'`, and the
     document would not match any more. `getDocument` compares it with the record
@@ -423,12 +435,18 @@ One place for each thing. Use these instead of new code:
     that the wrong instance has finished.
     - A worker with another config than the record (`triggerSignature`) and the
       leader leaves a task whose document it does not select (`yieldTask`), as
-      if it had never claimed it. After every skip it looks at the leader again
-      (`takeBackSkip`).
+      if it had never claimed it. After a skip it asks again, before the outcome
+      is stored (`settleSkip`). When a question fails, it leaves the task to
+      others too. The task of a deleted document must end, or it would come back
+      without end.
     - Such a record gets a `nextRunAt` 50 years in the past (`yieldedTime.ts`),
       so it has its own range in the polling index. An instance that has yielded
       claims behind that range for 10 s. All others take these records first.
       The wait ends when nobody has started such a task for an hour.
+    - A worker with the config of the leader plans a record of another config
+      again before the handler starts (`planWithOwnConfig`). Otherwise the
+      values of the old `watchProjection` never equal its own, and the task is
+      skipped.
     - A poll claims only the tasks of its own entry (`entry.tasks`), never all
       registered ones. A task that has moved still has records in the old
       collection, and their documents are not in the new one.
@@ -437,7 +455,28 @@ One place for each thing. Use these instead of new code:
       3.x sees that 2.x was at work, and counts the filter of 2.x as one more
       previous one (invariant 19).
 
-29. **Mongodash chooses the read options of its own work, never the client.** A
+29. **A record says itself which handler it needs, and whether that one has
+    run** (`handlerUpgrade: { version, resetAt, ranAt }`). So a reset for a new
+    `handlerVersion` stores no place (`resetTasksForUpgrade`). An interrupted
+    one begins again and leaves out what the new handler has done. A stored
+    place would lose the tasks before it that an old handler has run after a
+    rollback.
+    - `ranAt` counts only while it equals `lastFinalizedAt`, which 2.x writes
+      too. A skipped run does not set it.
+    - A waiting task only gets the mark, so it keeps the time of its retry. The
+      mark is never removed.
+    - A worker with an older handler leaves such a task to others, but only
+      while the leader has a newer one (`runOrYield`). Never put the version
+      into the filter of the claim: after a rollback nobody could take the task.
+      2.12 does not know the mark, so the upgrade guide forbids a higher
+      `handlerVersion` in the deploy to 3.0.
+    - The order is `neededVersions` in the shared document, the reset, the own
+      `handlerVersion` and `resetVersion`, then the shared version
+      (`shareTasks`). A shared version that comes earlier would hide an
+      interrupted reset. When 2.x or an older handler has led in between, the
+      marked tasks without `ranAt` are reset again (`isRepair`).
+
+30. **Mongodash chooses the read options of its own work, never the client.** A
     secondary may not have the change yet, and a majority read does not see a
     write with `w: 1` at once. Then a task is not planned, or its document does
     not match. `getOwnCollection` opens the collections of Mongodash: primary,
@@ -458,13 +497,13 @@ One place for each thing. Use these instead of new code:
 
 ### Cron tasks
 
-30. **A cron run owns its task only while its entry is the first one in
+31. **A cron run owns its task only while its entry is the first one in
     `runLog`.** Every claim puts its entry first, so the renewal and the outcome
     use `getOwnRunFilter`. Old versions sort the entries by time, so after a
     wrong clock theirs can come second; the filter knows them by the server
     time, which they never write.
 
-31. **A cron record says why it is due.** The claim of an ordered run sets
+32. **A cron record says why it is due.** The claim of an ordered run sets
     `runSince` to its start, so the order stays due until its end is stored.
     While `intervalRetry.at` equals `runSince`, only the interval function is
     due, not the task. `pastDate` says that the last date of the function was a
@@ -475,7 +514,7 @@ One place for each thing. Use these instead of new code:
     time. Never ask it only with the stored times (`getNextCronTime`): they stay
     the same, so the task would stand still for ever.
 
-32. **`stopCronTasks()` stops at once and returns the promise of the end.** Many
+33. **`stopCronTasks()` stops at once and returns the promise of the end.** Many
     callers do not await it, so `runCronTasks` and `polling.isStopping` must
     change before it returns, and the promise must never reject. A new start
     waits for the same promise (`runnerStopPromise`), and a later stop cancels
@@ -489,20 +528,20 @@ One place for each thing. Use these instead of new code:
 
 ### Start, stop and callers
 
-33. **A reactive `stop()` can arrive at any point of `start()`.** So a new await
+34. **A reactive `stop()` can arrive at any point of `start()`.** So a new await
     in `launch()` needs the question `run.stopped` after it. What can go on
     later must ask for itself, and must not touch the parts of a newer run. A
     failed `start()` stops itself, so that the next one begins again. A stopped
     `start()` resolves, also when its abandoned work fails.
 
-34. **A stop waits without a limit only for running tasks**: the handler and the
+35. **A stop waits without a limit only for running tasks**: the handler and the
     write of its outcome, because a task without an outcome runs again. Even
     that write is not repeated until the database is back. Everything else has 2
     seconds together (`StopLimit`). They start again when the last reactive task
     ends, because the last push of the metrics follows. A claim that is answered
     after the stop is given back (`refuseNewTasks`).
 
-35. **The result of a run is the result of the handler** (`callTask.ts`). A
+36. **The result of a run is the result of the handler** (`callTask.ts`). A
     caller (`cronTaskCaller`, `reactiveTaskCaller`) that rejects ends the run at
     once, because nobody may wait for a handler that hangs. One that resolves
     ends it with the last call of the task, and one that never calls it fails.
@@ -513,7 +552,7 @@ One place for each thing. Use these instead of new code:
     Ask the task filters only through `TaskFilter`: it never throws in a poll,
     and a filter that fails leaves out only its own task.
 
-36. **A handler must not wait for something that waits for handlers.**
+37. **A handler must not wait for something that waits for handlers.**
     `nestedCalls.ts` finds such calls until the handler ends. A stop, or a start
     of the reactive tasks, then only begins and resolves at once. In a cron
     task, `runCronTask()` is rejected. Cron and reactive tasks have separate
@@ -521,7 +560,7 @@ One place for each thing. Use these instead of new code:
 
 ### Metrics, HTTP API and transactions
 
-37. **In the `cluster` mode, a scrape shows only the saved totals, and totals
+38. **In the `cluster` mode, a scrape shows only the saved totals, and totals
     only grow** (`clusterTotals.ts`). An instance adds its new counts with
     `$inc` and then answers from the registry document. Never add a live counter
     to the answer, and never answer with a part: Prometheus takes a lower value
@@ -535,14 +574,14 @@ One place for each thing. Use these instead of new code:
     - `instances` belongs to 2.x. Do not add it to the totals, because its
       entries disappear later.
 
-38. **A retry must never drop a part of its query**, or it runs more tasks than
+39. **A retry must never drop a part of its query**, or it runs more tasks than
     the caller wrote down. So unknown fields, and `undefined` at any depth, are
     refused. The lists stay tolerant: a blank value means "no filter" there.
     Never send only `Number(text)` as an id: it rounds an int64 to the id of
     another document (`createSmartIdFilter`). Answers of the HTTP API go through
     `toJson()`, because `JSON.stringify` cannot write an int64.
 
-39. **A post-commit hook belongs to the current attempt of its session.** The
+40. **A post-commit hook belongs to the current attempt of its session.** The
     driver repeats the callback after a conflict, and then only the hooks of the
     last attempt run. Do not find the attempt by the async context: a queue such
     as p-limit runs a job in the context of an older one, and a lost hook is
