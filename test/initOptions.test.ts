@@ -19,6 +19,9 @@ describe('init - values of the options', () => {
         ['reactiveTaskConcurrency', [-1, NaN, Infinity, '', 'two', true, {}], 'a number from 0 up'],
         ['visibilityTimeoutMs', [0, -1, NaN, Infinity, Number.MAX_SAFE_INTEGER, '', '1m', true], 'a positive, finite number of milliseconds'],
         ['instanceId', [new ObjectId(), new Date(), {}, [], true, NaN], 'a text'],
+        ['uri', [5, {}, new URL('mongodb://localhost')], 'a connection string'],
+        ['mongoClient', [{}, 'mongodb://localhost', Promise.resolve()], 'a MongoClient of the driver'],
+        ['clientOptions', [5, 'maxPoolSize=5'], 'an object'],
         ['globalsCollection', [5, true, {}], 'a collection name or a Collection'],
         ['monitoring', [true, false, 'cluster', 5], 'an object such as { enabled: true }'],
         ['cronExpressionParserOptions', ['Asia/Tokyo', true], 'an object'],
@@ -48,6 +51,13 @@ describe('init - values of the options', () => {
 
     it.each([undefined, null, 'mongodb://localhost'])('refuses %j in the place of the options', (options) => {
         expect(() => read(options as any)).toThrow('init(): the options must be an object such as { uri: ');
+    });
+
+    it('never writes a password into an error', () => {
+        const uri = 'mongodb://user:secret@localhost';
+        for (const options of [uri, { mongoClient: uri }, { uri: new URL(uri) }, { clientOptions: uri }]) {
+            expect(() => read(options as any)).toThrow(/^init\(\): (?!.*secret)/);
+        }
     });
 
     it.each([0, NaN, '1M', '5000', '', 'CRON 61 * * * *', true])('refuses the cleanup interval %j', (reactiveTaskCleanupInterval) => {

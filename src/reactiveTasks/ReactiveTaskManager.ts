@@ -342,6 +342,7 @@ export class ReactiveTaskManager {
             if (query.errorMessage instanceof RegExp) {
                 lastErrorFilters.push({ lastError: query.errorMessage });
             } else {
+                if (typeof query.errorMessage !== 'string') throw clientError(400, 'errorMessage must be a text or a RegExp');
                 lastErrorFilters.push({ lastError: { $regex: query.errorMessage, $options: 'i' } });
             }
         }

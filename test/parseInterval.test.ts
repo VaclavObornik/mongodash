@@ -157,6 +157,10 @@ describe('createIntervalFunction', () => {
             });
         });
 
+        it.each(['CRON @daily', 'CRON  0  3 * * *', 'CRON 0 0 3 * * *'])('should accept %j', (interval) => {
+            expect(() => createIntervalFunction(interval)).not.toThrow();
+        });
+
         it('should be case insensitive for CRON prefix', () => {
             const getNext1 = createIntervalFunction('CRON * * * * *');
             const getNext2 = createIntervalFunction('cron * * * * *');
@@ -178,6 +182,8 @@ describe('createIntervalFunction', () => {
             [{}, `${KINDS}, got {}.`],
             ['-1h', "Duration '-1h' must be positive."],
             ['CRON 61 * * * *', "'CRON 61 * * * *': Constraint error, got value 61 expected range 0-59."],
+            ['CRON ', "'CRON ': a cron expression needs 5 or 6 fields, for example '0 3 * * *'."],
+            ['CRON 0 3 * *', "'CRON 0 3 * *': a cron expression needs 5 or 6 fields, for example '0 3 * * *'."],
             [' 0 3 * * *', "Cron expressions must start with 'CRON ': write 'CRON 0 3 * * *'."],
         ])('explains what is wrong with %p', (interval, reason) => {
             expect(() => createIntervalFunction(interval as string)).toThrow(new Error(`Invalid interval. ${reason}`));

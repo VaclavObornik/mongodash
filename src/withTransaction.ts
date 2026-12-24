@@ -1,6 +1,7 @@
 'use strict';
 
 import { ClientSession } from 'mongodb';
+import { inspect } from 'util';
 import { getMongoClient } from './getMongoClient';
 import { getCurrentTransaction, isTransactionAborted, watchForAbort } from './mongoCompatibility';
 import { onError } from './OnError';
@@ -14,6 +15,10 @@ const postCommitHooks = new WeakMap<ClientSession, RegisteredHook[]>();
 
 /** Runs the hook after the commit. Works only in the callback of `withTransaction()` of mongodash. An error of the hook goes to `onError`. */
 export function registerPostCommitHook(session: ClientSession, hook: PostCommitHook): void {
+    // After the commit, it would be too late to notice it.
+    if (typeof hook !== 'function') {
+        throw new TypeError(`registerPostCommitHook(): the hook must be a function, got ${inspect(hook)}.`);
+    }
     if (!session.inTransaction()) {
         throw new Error('It is not possible to register a post commit hook without active transaction.');
     }

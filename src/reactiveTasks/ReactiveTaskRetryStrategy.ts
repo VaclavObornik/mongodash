@@ -38,7 +38,7 @@ export class ReactiveTaskRetryStrategy {
         }
 
         if (policy.type === 'series') {
-            if (!policy.intervals || policy.intervals.length === 0) {
+            if (!Array.isArray(policy.intervals) || policy.intervals.length === 0) {
                 throw new Error("Series retry policy requires non-empty 'intervals' array.");
             }
             policy.intervals.forEach((interval, index) => {

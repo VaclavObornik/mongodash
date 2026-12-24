@@ -1,4 +1,3 @@
-import * as _debug from 'debug';
 import { Collection, Document } from 'mongodb';
 import { refuseUnsentParts } from '../blankFilter';
 import { getOwnCollection, getPrimaryCollection } from '../getCollection';
@@ -13,11 +12,10 @@ import { findMetaKeyCollision } from './metaDocumentKeys';
 import { assertQueryFilter, findFilterRefusal, findWatchProjectionRefusal, isEmptyFilter, ServerCheckUnavailableError } from './queryFilter';
 import { ReactiveTaskRepository } from './ReactiveTaskRepository';
 import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
-import { CODE_REACTIVE_TASK_INITIALIZED, EvolutionConfig, ReactiveTask, ReactiveTaskInternal, ReactiveTaskRecord, RetryPolicy } from './ReactiveTaskTypes';
+import { CODE_REACTIVE_TASK_INITIALIZED, ReactiveTask, ReactiveTaskInternal, ReactiveTaskRecord, RetryPolicy } from './ReactiveTaskTypes';
 import { isRefusedByServer } from './serverErrors';
 import { createTriggerSignature, StoredTriggerConfig, toStoredConfig, TriggerConfig } from './triggerSignature';
 import { readTaskDefinition, toHistoryLimit, validateTaskDefinition } from './validateTaskDefinition';
-const debug = _debug('mongodash:ReactiveTaskRegistry');
 
 export interface TaskMapEntry {
     sourceCollection: Collection<Document>;
@@ -114,10 +112,6 @@ export class ReactiveTaskRegistry {
         const debounceMs = withTaskName(taskDef.task, () => readDuration('debounce', taskDef.debounce ?? 1000));
         if (isTooLongForDate(debounceMs)) {
             throw new Error(`Task '${taskDef.task}': 'debounce' is too long: ${debounceMs} milliseconds from now is too far for a date.`);
-        }
-
-        if (taskDef.evolution) {
-            this.validateEvolutionConfig(taskDef.task, taskDef.evolution);
         }
 
         const retryPolicy: RetryPolicy = { ...(taskDef.retryPolicy || { type: 'exponential', min: '10s', max: '1d' }) };
@@ -297,34 +291,6 @@ export class ReactiveTaskRegistry {
         this.tasksByIdentifiers.delete(taskName);
         if (entry.tasks.size === 0) {
             this.entries.delete(entry.sourceCollection.collectionName);
-        }
-    }
-
-    private validateEvolutionConfig(taskName: string, config: EvolutionConfig) {
-        debug(`[DEBUG] Validating config for ${taskName}:`, config);
-        if (typeof config.handlerVersion !== 'undefined') {
-            if (typeof config.handlerVersion !== 'number' || config.handlerVersion < 0) {
-                debug(`[DEBUG] Validation failed for handlerVersion: ${config.handlerVersion}`);
-                throw new Error(`ReactiveTask [${taskName}]: evolution.handlerVersion must be a non-negative integer.`);
-            }
-        }
-
-        if (config.onHandlerVersionChange) {
-            if (!['none', 'reprocess_failed', 'reprocess_all'].includes(config.onHandlerVersionChange)) {
-                throw new Error(`ReactiveTask [${taskName}]: evolution.onHandlerVersionChange must be one of ['none', 'reprocess_failed', 'reprocess_all'].`);
-            }
-        }
-
-        if (typeof config.reconcileOnTriggerChange !== 'undefined') {
-            if (typeof config.reconcileOnTriggerChange !== 'boolean') {
-                throw new Error(`ReactiveTask [${taskName}]: evolution.reconcileOnTriggerChange must be a boolean.`);
-            }
-        }
-
-        const knownKeys = ['handlerVersion', 'onHandlerVersionChange', 'reconcileOnTriggerChange'];
-        const unknownKeys = Object.keys(config).filter((k) => !knownKeys.includes(k));
-        if (unknownKeys.length > 0) {
-            throw new Error(`ReactiveTask [${taskName}]: Unknown keys in evolution config: ${unknownKeys.join(', ')}`);
         }
     }
 }

@@ -30,6 +30,20 @@ describe('withTransaction - post-commit hook contract', () => {
     });
     afterEach(() => instance.cleanUpInstance());
 
+    it('changes nothing when a hook is not a function', async () => {
+        const { withTransaction, registerPostCommitHook } = mongodash;
+        const sendMail = async () => undefined;
+
+        const saving = withTransaction(async (session) => {
+            await collection.insertOne({}, { session });
+            registerPostCommitHook(session, sendMail() as any);
+        });
+
+        await expect(saving).rejects.toThrow('registerPostCommitHook(): the hook must be a function, got Promise { undefined }.');
+        expect(await collection.countDocuments()).toBe(0);
+        expect(errors).toEqual([]);
+    });
+
     it('returns the value, runs the other hooks and reports the error when a hook throws synchronously', async () => {
         const { withTransaction, registerPostCommitHook } = mongodash;
         const syncError = new Error('sync hook failed');

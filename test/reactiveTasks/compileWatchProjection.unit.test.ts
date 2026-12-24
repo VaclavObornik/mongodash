@@ -107,8 +107,8 @@ describe('compileWatchProjection', () => {
     });
 
     it('throws on exclusion style projection (0 and false)', () => {
-        expect(() => compileWatchProjection({ a: 0 })).toThrow(/Exclusion style projection/);
-        expect(() => compileWatchProjection({ a: false })).toThrow(/Exclusion style projection/);
+        expect(() => compileWatchProjection({ a: 0 })).toThrow(/it cannot leave fields out/);
+        expect(() => compileWatchProjection({ a: false })).toThrow(/it cannot leave fields out/);
     });
 
     it('rejects prototype-polluting keys without touching Object.prototype', () => {
