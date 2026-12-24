@@ -506,6 +506,30 @@ describe('LeaderElector', () => {
     });
 
     describe('resign', () => {
+        it('lets a stop wait for the release, because the client can be closed after it', async () => {
+            const elector = createElector('instance1');
+            await elector.start();
+            await waitUntil(() => elector.isLeader);
+            const release = createGate();
+            const updateOne = globalsCollection.updateOne.bind(globalsCollection);
+            sandbox.stub(globalsCollection, 'updateOne').callsFake(async (...args: Parameters<typeof updateOne>) => {
+                await release.pass();
+                return updateOne(...args);
+            });
+            const resigning = elector.resign();
+            await release.reached;
+
+            let hasStopped = false;
+            const stopping = elector.stop().then(() => (hasStopped = true));
+            await globalsCollection.findOne({});
+            expect(hasStopped).toBe(false);
+            release.open();
+            await stopping;
+
+            expect(await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID })).not.toHaveProperty('lock');
+            await resigning;
+        });
+
         const readLock = async () => (await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))?.lock;
 
         it('ignores a late answer to a renewal that was sent before', async () => {
