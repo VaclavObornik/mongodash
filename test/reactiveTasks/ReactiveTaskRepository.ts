@@ -1,5 +1,5 @@
 import { noop } from 'lodash';
-import { Collection, Document, MongoNetworkError, ObjectId } from 'mongodb';
+import { ClientSession, Collection, Document, MongoError, MongoNetworkError, ObjectId, Timestamp } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { calculateObjectSize } from '../../src/mongoCompatibility';
 import { ReactiveTaskRepository } from '../../src/reactiveTasks/ReactiveTaskRepository';
@@ -90,6 +90,36 @@ describe('ReactiveTaskRepository', () => {
         expect(await tasksCollection.countDocuments()).toBe(1);
     });
 
+    describe('forgetPlanningsAfter', () => {
+        const time = new Timestamp({ t: 1000, i: 1 });
+        const later = new Timestamp({ t: 1000, i: 2 });
+
+        beforeEach(async () => {
+            const plannings = [later, ...Array(4999).fill(time), later];
+            await tasksCollection.insertMany(plannings.map((planning, sourceDocId) => ({ task: 'test-task', sourceDocId, planning }) as any));
+        });
+
+        const getIdsWithoutPlanning = async () =>
+            (await tasksCollection.find({ planning: { $exists: false } }).toArray()).map(({ sourceDocId }) => sourceDocId);
+
+        it('changes a large collection with commands that do not grow with it', async () => {
+            const find = sandbox.spy(tasksCollection, 'find');
+            const updateMany = sandbox.spy(tasksCollection, 'updateMany');
+
+            await repository.forgetPlanningsAfter(time, () => false);
+
+            expect(find.args.map(([, options]) => options!.limit)).toEqual([5000, 5000]);
+            expect(updateMany.args.map(([filter]) => filter)).toEqual([{}, {}].map(() => ({ _id: { $in: [expect.anything()] } })));
+            expect(await getIdsWithoutPlanning()).toEqual([0, 5000]);
+        });
+
+        it('ends after the current step when the planner is stopped', async () => {
+            await repository.forgetPlanningsAfter(time, () => true);
+
+            expect(await getIdsWithoutPlanning()).toEqual([0]);
+        });
+    });
+
     describe('findAndLockNextTask', () => {
         it('should lock tasks exclusively among concurrent workers', async () => {
             const taskDef = createTaskDef();
@@ -145,30 +175,40 @@ describe('ReactiveTaskRepository', () => {
         expect(await tasksCollection.countDocuments()).toBe(0);
     });
 
-    it('lets only one claim wait for a lost run whose record is held by a transaction', async () => {
-        const past = new Date('2020-01-01');
-        await tasksCollection.insertMany([
-            { sourceDocId: 'held', task: 'test-task', status: 'processing', attempts: 1, nextRunAt: past },
-            { sourceDocId: 'waiting', task: 'test-task', status: 'pending', attempts: 0, nextRunAt: new Date() },
-        ] as any[]);
-        const claim = () => repository.findAndLockNextTask([createTaskDef()], { visibilityTimeoutMs: 60_000 });
-        const session = instance.mongodash.getMongoClient().startSession();
-        session.startTransaction();
-        let claimOfLostRun: ReturnType<typeof claim>;
-        try {
-            await tasksCollection.updateOne({ sourceDocId: 'held' }, { $set: { status: 'completed' } }, { session });
+    describe('a lost run whose record is held by a transaction', () => {
+        const PAST = new Date('2020-01-01');
+        const claim = (visibilityTimeoutMs = 60_000) => repository.findAndLockNextTask([createTaskDef()], { visibilityTimeoutMs });
+        let session: ClientSession;
 
-            claimOfLostRun = claim();
+        beforeEach(async () => {
+            await tasksCollection.insertMany([
+                { sourceDocId: 'held', task: 'test-task', status: 'processing', attempts: 1, nextRunAt: PAST },
+                { sourceDocId: 'waiting', task: 'test-task', status: 'pending', attempts: 0, nextRunAt: new Date() },
+            ] as any[]);
+            session = instance.mongodash.getMongoClient().startSession();
+            session.startTransaction();
+            await tasksCollection.updateOne({ sourceDocId: 'held' }, { $set: { status: 'completed' } }, { session });
+        });
+        afterEach(() => session.endSession());
+
+        it('lets only one claim wait', async () => {
+            const claimOfLostRun = claim();
             expect(await claim()).toMatchObject({ sourceDocId: 'waiting' });
             expect(await claim()).toBeNull();
-        } finally {
             await session.abortTransaction();
-            await session.endSession();
-        }
 
-        expect(await claimOfLostRun).toMatchObject({ sourceDocId: 'held', attempts: 2 });
-        await tasksCollection.updateOne({ sourceDocId: 'held' }, { $set: { nextRunAt: past } });
-        expect(await claim()).toMatchObject({ sourceDocId: 'held', attempts: 3 });
+            expect(await claimOfLostRun).toMatchObject({ sourceDocId: 'held', attempts: 2 });
+            await tasksCollection.updateOne({ sourceDocId: 'held' }, { $set: { nextRunAt: PAST } });
+            expect(await claim()).toMatchObject({ sourceDocId: 'held', attempts: 3 });
+        });
+
+        it('is left out for a while when a claim has waited for it in vain', async () => {
+            expect(await claim(1000)).toBeNull();
+            expect(await claim()).toMatchObject({ sourceDocId: 'waiting' });
+            await session.abortTransaction();
+
+            expect(await waitUntil(claim)).toMatchObject({ sourceDocId: 'held', attempts: 2 });
+        });
     });
 
     describe('a record that is almost too large', () => {
@@ -191,6 +231,20 @@ describe('ReactiveTaskRepository', () => {
             expect(await tasksCollection.findOne({ sourceDocId: 'large' })).toMatchObject({ status: 'processing', startedAt: claimed!.startedAt });
             expect(await claim()).toMatchObject({ sourceDocId: 'small' });
             expect(errors).toEqual([]);
+        });
+
+        it('does not cost the next record its values when somebody else has claimed the large one', async () => {
+            const small = { sourceDocId: 'small', task: 'test-task', status: 'pending', attempts: 0, nextRunAt: new Date(1), lastObservedValues: { n: 1 } };
+            await tasksCollection.insertOne({ ...small } as any);
+            sandbox
+                .stub(tasksCollection, 'findOneAndUpdate')
+                .callThrough()
+                .onFirstCall()
+                .rejects(Object.assign(new MongoError('too large'), { code: 10334 }));
+
+            expect(await repository.findAndLockNextTask([createTaskDef()], { visibilityTimeoutMs: 60_000 })).toBeNull();
+
+            expect(await tasksCollection.findOne()).toMatchObject(small);
         });
 
         it('is not the reason when the validator of the collection refuses a claim', async () => {
@@ -221,13 +275,14 @@ describe('ReactiveTaskRepository', () => {
         const PENDING = { sourceDocId: 'doc', task: 'test-task', status: 'pending' as const, attempts: 2, nextRunAt: PAST, dueAt: PAST };
         const LOST_RUN = { ...PENDING, status: 'processing' as const, startedAt: new Date('2019-12-31') };
         const readRecord = () => tasksCollection.findOne({}, { projection: { _id: 0 } });
-        const claim = (isStopped = () => false) => repository.findAndLockNextTask([createTaskDef()], { visibilityTimeoutMs: 60_000, isStopped });
-        const loseReply = (afterClaim: () => Promise<unknown> = async () => undefined) => {
+        const claim = (isStopped = false, visibilityTimeoutMs = 60_000) =>
+            repository.findAndLockNextTask([createTaskDef()], { visibilityTimeoutMs, isStopped: () => isStopped });
+        const loseReply = (afterClaim: () => Promise<unknown> = async () => undefined, error: Error = new MongoNetworkError('the reply is lost')) => {
             const findOneAndUpdate = tasksCollection.findOneAndUpdate.bind(tasksCollection) as any;
-            sandbox.stub(tasksCollection, 'findOneAndUpdate').callsFake((async (...args: any[]) => {
+            return sandbox.stub(tasksCollection, 'findOneAndUpdate').callsFake((async (...args: any[]) => {
                 await findOneAndUpdate(...args);
                 await afterClaim();
-                throw new MongoNetworkError('the reply is lost');
+                throw error;
             }) as any);
         };
 
@@ -268,19 +323,41 @@ describe('ReactiveTaskRepository', () => {
             expect(await readRecord()).toMatchObject({ ...otherClaim, status: 'processing' });
         });
 
-        it('tries again when the first attempt to give the task back fails, but not after a stop', async () => {
+        it.each([
+            ['', false],
+            [', also after a stop', true],
+        ])('tries again when the first attempt to give the task back fails%s', async (_, isStopped) => {
             await tasksCollection.insertOne({ ...PENDING } as any);
             loseReply();
-            const updateOne = sandbox.stub(tasksCollection, 'updateOne').callThrough();
-            updateOne.onFirstCall().rejects(new MongoNetworkError('no connection'));
+            sandbox.stub(tasksCollection, 'updateOne').callThrough().onFirstCall().rejects(new MongoNetworkError('no connection'));
 
-            await claim();
+            await claim(isStopped);
+
             expect(await readRecord()).toEqual(PENDING);
+        });
 
-            updateOne.reset();
-            updateOne.rejects(new MongoNetworkError('no connection'));
-            await claim(() => true);
-            expect(updateOne.callCount).toBe(1);
+        it('is given up after a stop when the lock is over', async () => {
+            loseReply();
+            const updateOne = sandbox.stub(tasksCollection, 'updateOne').rejects(new MongoNetworkError('no connection'));
+
+            expect(await claim(true, 300)).toBeNull();
+
+            expect(updateOne.callCount).toBeGreaterThan(1);
+        });
+
+        it('stays when its record cannot be read at all, so that the other tasks run', async () => {
+            const errors: Error[] = [];
+            repository = new ReactiveTaskRepository(tasksCollection, noop, (error) => errors.push(error));
+            await tasksCollection.insertMany([{ ...PENDING }, { ...PENDING, sourceDocId: 'next', nextRunAt: new Date() }] as any[]);
+            const unreadable = new TypeError('no form for this value');
+            const firstClaim = loseReply(undefined, unreadable);
+            sandbox.stub(tasksCollection, 'findOne').rejects(unreadable);
+
+            expect(await claim()).toBeNull();
+            firstClaim.restore();
+
+            expect(await claim()).toMatchObject({ sourceDocId: 'next' });
+            expect(errors).toEqual([unreadable]);
         });
 
         it('is found through the polling index', async () => {

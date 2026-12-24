@@ -46,7 +46,7 @@ import {
 import { readMetaDocument } from './readMetaDocument';
 import { getCause, RepeatedFailures } from './RepeatedFailures';
 import { ReplyWatch } from './ReplyWatch';
-import { getErrorCode, getRefusalCode, isRefusedByServer } from './serverErrors';
+import { getErrorCode, getRefusalCode, isRefusedByServer, isTimeout } from './serverErrors';
 import { surviveFailover } from './surviveFailover';
 import { readStoredFilter, StoredTriggerConfig } from './triggerSignature';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
@@ -79,7 +79,10 @@ const POSITION_LOST = 'position lost';
 const STREAM_OPTIONS = { ...EXACT_IDS, fullDocument: 'updateLookup', readConcern: { level: 'majority' } } as const;
 const STREAM_ENDED = 'ended by the server';
 const BEGINNING_OF_TIME = new Timestamp({ t: 1, i: 1 });
-const TIME_LIMIT_EXCEEDED = 50;
+/** The leader renews its lock several times in this time, which is a write to the globals. */
+const LEADER_WRITES_WITHIN_S = 60;
+/** The change stream opens only after the answer. */
+const MAX_LOOK_AT_OPLOG_MS = 2000;
 
 /**
  * The driver resumes an interrupted stream at once and without a limit. After this many `close`
@@ -586,7 +589,7 @@ export class ReactiveTaskPlanner {
         if (this.isStopped(run)) return null;
         if (isForeign) {
             this.reportLostPosition(
-                'The saved position of the change stream comes from another oplog, as after a restore or a copy of the database. ' +
+                'The saved position of the change stream does not seem to belong to this oplog, as after a restore or a copy of the database. ' +
                     'All documents are scanned now, so no change is missed.',
             );
             await this.forgetLostPosition(false);
@@ -613,7 +616,7 @@ export class ReactiveTaskPlanner {
             operationTime,
         });
         for (const { repository } of this.registry.getAllEntries()) {
-            await repository.forgetPlanningsAfter(operationTime);
+            await repository.forgetPlanningsAfter(operationTime, () => this.isStopped(run));
             if (this.isStopped(run)) return null;
         }
         // Stored before the scan, so that a crash cannot lose the changes that follow it. An earlier
@@ -632,33 +635,30 @@ export class ReactiveTaskPlanner {
         if (!operationTime) return false;
         if (position.compare(operationTime) > 0) return true;
 
-        // A leader writes every few seconds, so the whole oplog is read only for a position from a time without a leader.
-        const minuteBefore = new Timestamp({ t: Math.max(getTimestampSeconds(position) - 60, 1), i: 1 });
-        for (const start of [minuteBefore, BEGINNING_OF_TIME]) {
-            const firstWrite = await this.readFirstWriteToGlobals(start, operationTime);
-            if (firstWrite === 'refused' || (firstWrite !== 'too late' && firstWrite.compare(position) <= 0)) return false;
-        }
-        return true;
+        // Only a leader that worked off a long backlog has saved a position without a write shortly before it.
+        const shortlyBefore = new Timestamp({ t: Math.max(getTimestampSeconds(position) - LEADER_WRITES_WITHIN_S, 1), i: 1 });
+        return !(await this.wereGlobalsWritten(shortlyBefore, position)) && !(await this.wereGlobalsWritten(BEGINNING_OF_TIME, position));
     }
 
-    private async readFirstWriteToGlobals(start: Timestamp, afterClusterTime: Timestamp): Promise<Timestamp | 'refused' | 'too late'> {
+    /** Between the two times, as far as this oplog knows. Without an answer in time, a scan is the safe side. */
+    private async wereGlobalsWritten(from: Timestamp, until: Timestamp): Promise<boolean> {
         const { dbName, collectionName } = this.globalsCollection;
         const db = getMongoClient().db(dbName);
         try {
             const { cursor } = await db.command({
                 aggregate: collectionName,
-                pipeline: [{ $changeStream: { startAtOperationTime: start } }, { $project: { clusterTime: 1 } }],
+                pipeline: [{ $changeStream: { startAtOperationTime: from } }, { $project: { clusterTime: 1 } }],
                 cursor: { batchSize: 1 },
-                // The leader has just written to the globals, so there is an event.
-                readConcern: { level: 'majority', afterClusterTime },
-                maxTimeMS: MAX_PROBE_MS,
+                readConcern: { level: 'majority' },
+                maxTimeMS: MAX_LOOK_AT_OPLOG_MS,
             });
             await db.command({ killCursors: collectionName, cursors: [cursor.id] }).catch(() => undefined);
-            return cursor.firstBatch[0]?.clusterTime ?? 'refused';
+            const [firstWrite] = cursor.firstBatch;
+            return !!firstWrite && firstWrite.clusterTime.compare(until) <= 0;
         } catch (error) {
             // An oplog without its beginning refuses the question, and also every position from before its first entry.
-            if (isRefusedByServer(error)) return 'refused';
-            if (getErrorCode(error) === TIME_LIMIT_EXCEEDED) return 'too late';
+            if (isRefusedByServer(error)) return true;
+            if (isTimeout(error)) return false;
             throw error;
         }
     }
@@ -1049,7 +1049,6 @@ export class ReactiveTaskPlanner {
         const storedTasks = metaDoc?.tasks || {};
         const update: Document = {};
         const tasksToReconcile: string[] = [];
-        let needsUpdate = false;
         const sharedConfigs = await loadSharedConfigs(this.globalsCollection);
 
         const allTasks = this.registry.getAllTasks();
@@ -1069,20 +1068,17 @@ export class ReactiveTaskPlanner {
             const storedState = storedTasks[toMetaKey(taskName)];
 
             const configOf2x = getConfigOf2x(sharedConfigs.get(toMetaKey(taskName)));
-            const triggerChanged = await this.checkTriggerEvolution(taskName, taskDef, evolution, storedState, configOf2x, update, tasksToReconcile);
-            if (triggerChanged) needsUpdate = true;
+            await this.checkTriggerEvolution(taskName, taskDef, evolution, storedState, configOf2x, update, tasksToReconcile);
             if (this.isStopped(run)) return;
 
-            const logicChanged = await this.checkLogicEvolution(taskName, taskDef, evolution, storedState, update);
-            if (logicChanged) needsUpdate = true;
+            await this.checkLogicEvolution(taskName, taskDef, evolution, storedState, update);
         }
 
-        // This leader does not plan the tasks it does not have. The next leader that has them sees a new config and scans their documents.
+        // This leader does not plan the tasks it does not have. The next leader that has them misses the config and scans their documents.
         const plannedKeys = new Set(allTasks.map(({ task }) => toMetaKey(task)));
         for (const [key, state] of Object.entries(storedTasks)) {
             if (plannedKeys.has(key) || !state?.triggerConfig) continue;
             update.$unset = { ...update.$unset, [`tasks.${key}.triggerConfig`]: '' };
-            needsUpdate = true;
         }
 
         if (this.isStopped(run)) return;
@@ -1092,7 +1088,7 @@ export class ReactiveTaskPlanner {
         }
 
         if (this.isStopped(run)) return;
-        if (needsUpdate) {
+        if (Object.keys(update).length > 0) {
             debug(`[DEBUG] Updating meta doc with: %O`, update);
             await this.updateState(update);
         } else {
@@ -1112,7 +1108,7 @@ export class ReactiveTaskPlanner {
         configOf2x: StoredTriggerConfig | null | undefined,
         update: Document,
         tasksToReconcile: string[],
-    ): Promise<boolean> {
+    ): Promise<void> {
         const key = toMetaKey(taskName);
         const path = `tasks.${key}`;
         const { collectionName } = taskDef.sourceCollection;
@@ -1136,10 +1132,12 @@ export class ReactiveTaskPlanner {
         const hasChanged = !isSame(storedConfig);
         // Workers of 2.x finish the tasks that only this version selects, and its cleanup removes them, while a leader of 2.x is at work.
         const hasLed2x = configOf2x !== undefined && !isSame(configOf2x);
-        if (!hasChanged && !hasLed2x) return isOtherCollection;
+        if (!hasChanged && !hasLed2x) return;
 
-        const shouldReconcile =
-            evolution.reconcileOnTriggerChange !== false && ((hasChanged && (await needsScan(storedConfig))) || (hasLed2x && (await needsScan(configOf2x))));
+        // Only a leader without the task removes its config. It has also moved the position past the changes of its time.
+        const hasMissedChanges = storedState !== undefined && storedState.triggerConfig === undefined;
+        const mayScan = evolution.reconcileOnTriggerChange !== false || hasMissedChanges;
+        const shouldReconcile = mayScan && ((hasChanged && (await needsScan(storedConfig))) || (hasLed2x && (await needsScan(configOf2x))));
         const msg = !storedConfig ? `Initial trigger config captured for [${taskName}].` : `Trigger config changed for [${taskName}].`;
 
         if (shouldReconcile) {
@@ -1148,16 +1146,15 @@ export class ReactiveTaskPlanner {
         } else {
             debug(`[mongodash] ${msg} No reconciliation.`);
         }
-        if (!hasChanged) return isOtherCollection;
+        if (!hasChanged) return;
 
         update.$set = { ...update.$set, [`${path}.triggerConfig`]: currentConfig };
         update.$unset = { ...update.$unset, [`${path}.hasRefusedDocuments`]: '' };
-        if (evolution.reconcileOnTriggerChange === false) {
-            update.$set[`${path}.hasSkippedScan`] = true;
-        } else {
+        if (mayScan) {
             update.$unset[`${path}.hasSkippedScan`] = '';
+        } else {
+            update.$set[`${path}.hasSkippedScan`] = true;
         }
-        return true;
     }
 
     /** What the previous filter selects too was planned at its last change, unless it has started to match without a change. */
@@ -1186,7 +1183,7 @@ export class ReactiveTaskPlanner {
         evolution: EvolutionConfig,
         storedState: { handlerVersion?: number } | undefined,
         update: Document,
-    ): Promise<boolean> {
+    ): Promise<void> {
         const currentVersion = evolution.handlerVersion ?? 1;
         const storedVersion = storedState?.handlerVersion ?? (storedState ? 0 : 1);
 
@@ -1205,7 +1202,6 @@ export class ReactiveTaskPlanner {
 
             if (!update.$set) update.$set = {};
             update.$set[`tasks.${toMetaKey(taskName)}.handlerVersion`] = currentVersion;
-            return true;
         } else if (currentVersion < storedVersion) {
             debug(
                 `[mongodash] ReactiveTask[${taskName}]: Current handlerVersion(${currentVersion}) is LOWER than stored version(${storedVersion}).Rollback detected ? `,
@@ -1214,8 +1210,6 @@ export class ReactiveTaskPlanner {
             // Safe Adoption
             if (!update.$set) update.$set = {};
             update.$set[`tasks.${toMetaKey(taskName)}.handlerVersion`] = currentVersion;
-            return true;
         }
-        return false;
     }
 }

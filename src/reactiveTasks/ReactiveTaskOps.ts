@@ -51,13 +51,12 @@ export interface PlanningOptions {
 
 interface PlanningOrder {
     /** The planning sees every write up to this time. The server sets `$$CLUSTER_TIME` after it has read, which is too late. */
-    time?: Timestamp;
+    time: Timestamp;
     /** An event comes only when its write and all earlier ones are visible. The time of the server comes sooner. */
     isTimeOfEvent: boolean;
     isScan: boolean;
-    isAnotherUnderWay: boolean;
-    /** Plannings that nobody waits for any more can have a time up to this one. */
-    olderUntil?: Timestamp;
+    /** Plannings with a time up to this one can still be under way, also those that nobody waits for any more. */
+    olderUntil: Timestamp;
 }
 
 /** Keys of the unique index that the planning `$merge` legitimately races on. */
@@ -134,9 +133,9 @@ export class ReactiveTaskOps {
         this.planningsUnderWay.set(collectionName, countUnderWay() + 1);
         try {
             this.olderPlanningsUntil ??= getOperationTime();
-            const olderUntil = await this.olderPlanningsUntil;
-            const time = eventTime ?? (await getOperationTime());
-            const order = { time, isTimeOfEvent: !!eventTime, isScan, isAnotherUnderWay: countUnderWay() > 1, olderUntil };
+            const olderUntil = (await this.olderPlanningsUntil)!;
+            const time = eventTime ?? (await getOperationTime())!;
+            const order = { time, isTimeOfEvent: !!eventTime, isScan, olderUntil: countUnderWay() > 1 ? time : olderUntil };
             return await this.planDocuments(collectionName, sourceDocIds, options, order);
         } catch (error) {
             this.expectOlderPlannings();
@@ -226,7 +225,7 @@ export class ReactiveTaskOps {
         const maxAttempts = 3;
         for (let attempt = 1; ; attempt++) {
             try {
-                await (isTimeOfEvent || !time ? execute() : readAfter(time, execute));
+                await (isTimeOfEvent ? execute() : readAfter(time, execute));
                 debug(`Pipeline executed successfully for ${sourceCollection.collectionName}`);
                 return;
             } catch (error) {
@@ -254,12 +253,7 @@ export class ReactiveTaskOps {
         }
     }
 
-    private generatePlanningPipeline(
-        entry: TaskMapEntry,
-        groups: PlannedTask[][],
-        ids: unknown[],
-        { time, isScan, isAnotherUnderWay, olderUntil }: PlanningOrder,
-    ): Document[] {
+    private generatePlanningPipeline(entry: TaskMapEntry, groups: PlannedTask[][], ids: unknown[], { time, isScan, olderUntil }: PlanningOrder): Document[] {
         const isUnfinished: Document = { $not: [{ $in: ['$status', ['completed', 'failed']] }] };
         // `$merge` reads the documents first and can wait long before it writes. The last change of a document is planned
         // with its time or a later one, so only a planning with an earlier time can have read an older version.
@@ -273,7 +267,7 @@ export class ReactiveTaskOps {
         const hasOtherConfig: Document = { $ne: ['$triggerSignature', '$$new.triggerSignature'] };
         const isRewritten: Document = { $or: ['$hasChanged', { $and: ['$isPlannedAnew', isUnfinished] }] };
         // Keeps an older planning from writing over the unchanged values. A write for every event would cost too much.
-        const isConfirmed = !isScan && (isAnotherUnderWay || !olderUntil || { $lte: ['$planning', olderUntil] });
+        const isConfirmed = !isScan && { $lte: ['$planning', olderUntil] };
         // A record keeps `attempts` after a success. The outcome of a run in progress is not known yet.
         const hasNoFailureToCount: Document = {
             $and: [{ $not: [{ $in: ['$status', ['processing', 'processing_dirty']] }] }, { $eq: [{ $ifNull: ['$firstErrorAt', null] }, null] }],
@@ -309,7 +303,7 @@ export class ReactiveTaskOps {
                     attempts: { $literal: 0 },
                     createdAt: '$$NOW',
                     updatedAt: '$$NOW',
-                    planning: time ?? '$$CLUSTER_TIME',
+                    planning: time,
                     nextRunAt: { $add: ['$$NOW', '$tasks.debounceMs'] },
                     dueAt: { $add: ['$$NOW', '$tasks.debounceMs'] },
                     // For the update below. A new record keeps it, but nobody reads it there.

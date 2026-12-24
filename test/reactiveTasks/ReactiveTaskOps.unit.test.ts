@@ -4,7 +4,10 @@ import { calculateObjectSize } from '../../src/mongoCompatibility';
 import { isDuplicateKeyError, ReactiveTaskOps } from '../../src/reactiveTasks/ReactiveTaskOps';
 import { toStoredConfig } from '../../src/reactiveTasks/triggerSignature';
 
-jest.mock('../../src/reactiveTasks/operationTime', () => ({ getOperationTime: async () => undefined }));
+jest.mock('../../src/reactiveTasks/operationTime', () => ({
+    getOperationTime: async () => new (jest.requireActual('mongodb').Timestamp)({ t: 1, i: 1 }),
+    readAfter: (_time: unknown, operation: (options: object) => Promise<unknown>) => operation({}),
+}));
 
 // The shapes below mirror what MongoDB actually returns for a $merge collision
 // on the planning index (verified against a live server): code 11000 plus

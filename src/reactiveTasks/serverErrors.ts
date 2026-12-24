@@ -37,6 +37,11 @@ export function isRefusedByServer(error: unknown): boolean {
     return getRefusalCode(error) !== null;
 }
 
+/** No answer in time: the limit can come from the command, or from the client for its operations or its sockets. */
+export function isTimeout(error: unknown): boolean {
+    return getErrorCode(error) === 50 || ['MongoOperationTimeoutError', 'MongoNetworkTimeoutError'].includes((error as Error).name);
+}
+
 /** The message without the names of the steps that passed the error on. */
 export function getServerReason(error: Error): string {
     return error.message.split(' :: caused by :: ').pop()!;

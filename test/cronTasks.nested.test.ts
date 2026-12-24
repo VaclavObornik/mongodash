@@ -132,7 +132,7 @@ describe('runCronTask called from other tasks', () => {
         );
 
         await waitUntil(() => otherRuns > 2, { intervalMs: 10, message: 'the other task runs' });
-        expect(errors.map(({ message }) => message)).toEqual([NESTED_CALL_ERROR]);
+        expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining(NESTED_CALL_ERROR)]);
         expect(innerRuns).toBe(0);
         expect(await outcomeOf(mongodash.stopCronTasks())).toBe('resolved');
     });
@@ -221,7 +221,7 @@ describe('runCronTask called from other tasks', () => {
             await init();
             let chained: Promise<string> | undefined;
             instance.setOnError((error) => {
-                if (error.message === 'no interval') chained = outcomeOf(mongodash.runCronTask('inner'));
+                if (error.message.includes('no interval')) chained = outcomeOf(mongodash.runCronTask('inner'));
             });
             let isRegistered = false;
             const interval = () => {

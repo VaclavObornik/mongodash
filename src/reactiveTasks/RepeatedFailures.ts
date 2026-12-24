@@ -20,6 +20,7 @@ export class RepeatedFailures {
         return this._failuresInARow;
     }
 
+    /** Every failure must come here: the call also counts it. */
     public shouldReport(error: Failure): boolean {
         const now = Date.now();
         // Another instance may have led meanwhile, so nobody told this one that the failure was over.

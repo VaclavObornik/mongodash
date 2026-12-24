@@ -7,6 +7,7 @@ jest.setTimeout(60_000);
 const COLLECTION = 'electionReplies';
 const RUN_NUMBER = 'leaderRunCounter';
 const LOCK = '$lock.expiresAt';
+const ONE_MEMBER = '\x10w\0\x01'; // { w: 1 } in BSON
 
 describe('Reactive Tasks - replies to the election that never come', () => {
     const sandbox = createSandbox();
@@ -80,6 +81,16 @@ describe('Reactive Tasks - replies to the election that never come', () => {
         await waitUntil(() => handled.includes('doc'), { timeoutMs: 15_000, message: 'the document was handled' });
         expect(leaderElector.isLeader).toBe(true);
         expect(errors).toHaveLength(times - 1);
+    });
+
+    it('leads while the majority of the replica set is far behind', async () => {
+        const waitsForMajority = (data: Buffer) => data.includes('findAndModify') && !data.includes(ONE_MEMBER);
+        proxy.delayReplies(waitsForMajority, 1500);
+        await instance.mongodash.startReactiveTasks();
+
+        await insert('doc');
+        await waitUntil(() => handled.includes('doc'), { timeoutMs: 15_000, message: 'the document was handled' });
+        expect(errors).toEqual([]);
     });
 
     it('goes on after a lost reply to a release within a round', async () => {

@@ -85,16 +85,28 @@ describe('Reactive tasks - the task caller', () => {
     });
 
     it('can repeat a failed task, and the last call decides', async () => {
-        const handler: ReactiveTaskHandler<Document> = async ({ deferCurrent }) => {
+        const handler: ReactiveTaskHandler<Document> = async ({ deferCurrent, getDocument }) => {
             if (runs > 1) return;
             deferCurrent(60_000);
+            await instance.mongodash.getCollection('orders').deleteMany({});
+            await getDocument().catch(noop);
             await fail();
         };
 
-        expect(await runTask((task) => task().catch(task), handler)).toMatchObject({ status: 'completed', attempts: 1 });
+        const expected = { status: 'completed', attempts: 1, lastObservedValues: { _id: 'order' } };
+        expect(await runTask((task) => task().catch(task), handler)).toMatchObject(expected);
 
         expect(runs).toBe(2);
         expect(errors).toEqual(['card declined']);
+    });
+
+    it('that fails after a repeated task is reported as well', async () => {
+        await runTask(
+            (task) => task().catch(task).then(failTracing),
+            () => (runs === 1 ? fail() : succeed()),
+        );
+
+        expect(errors).toEqual(['card declined', 'tracing failed']);
     });
 
     it('can give a run up while its handler still works', async () => {

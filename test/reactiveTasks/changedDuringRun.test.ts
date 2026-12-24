@@ -78,8 +78,8 @@ describe('Reactive tasks - a document that changes, or a retry, during a run', (
         await waitForRuns(4);
 
         const pauses = runs.slice(1).map(({ at }, index) => at - runs[index].at);
-        const clockDifference = 100;
-        expect(Math.min(...pauses)).toBeGreaterThanOrEqual(debounce - clockDifference);
+        // Half of it, because the server measures the debounce, and its clock can be behind the one of this process.
+        expect(Math.min(...pauses)).toBeGreaterThan(debounce / 2);
     });
 
     it('does not wait for a production debounce after configureForTesting()', async () => {

@@ -34,10 +34,6 @@ describe('Reactive tasks - a source collection that is replaced at once', () => 
         db = mongodash.getMongoClient().db();
         prices = db.collection('prices');
         staging = db.collection('staging');
-        const handler =
-            (task: string) =>
-            async ({ docId }: { docId: unknown }) =>
-                void runs.push(`${task} ${docId}`);
         await mongodash.reactiveTask({ task: 'all', collection: 'prices', debounce: 0, watchProjection: { price: 1 }, handler: handler('all') });
         await mongodash.reactiveTask<Price>({ task: 'high', collection: 'prices', debounce: 0, filter: { price: { $gte: 20 } }, handler: handler('high') });
         mongodash._scheduler.updateInternalOptions({ lockHeartbeatMs });
@@ -46,6 +42,10 @@ describe('Reactive tasks - a source collection that is replaced at once', () => 
         await mongodash.startReactiveTasks();
     }
 
+    const handler =
+        (task: string) =>
+        async ({ docId }: { docId: unknown }) =>
+            void runs.push(`${task} ${docId}`);
     const replaceWithOut = () => staging.aggregate([{ $out: 'prices' }]).toArray();
     const replaceWithRename = () => staging.rename('prices', { dropTarget: true });
     const CHANGED = ['all 2', 'all 4', 'high 2', 'high 4'];
@@ -60,6 +60,24 @@ describe('Reactive tasks - a source collection that is replaced at once', () => 
         await waitUntilHandled();
         await waitUntilSettled();
         expect(runs.sort()).toEqual(CHANGED);
+    });
+
+    it('is noticed for each of two collections that are replaced one right after the other', async () => {
+        await instance.cleanUpInstance();
+        await startApp({
+            setUp: async () => {
+                const { _scheduler, reactiveTask } = instance.mongodash;
+                await reactiveTask({ task: 'discount', collection: 'discounts', debounce: 0, handler: handler('discount') });
+                _scheduler.updateInternalOptions({ minBatchIntervalMs: 1000, batchIntervalMs: 10_000 });
+            },
+        });
+
+        await replaceWithOut();
+        await staging.aggregate([{ $out: 'discounts' }]).toArray();
+
+        const expected = [...CHANGED, 'discount 1', 'discount 2', 'discount 4'].sort();
+        await waitUntil(() => runs.length >= expected.length, { timeoutMs: 15000, message: 'the documents of both collections were handled' });
+        expect(runs.sort()).toEqual(expected);
     });
 
     it('is noticed when it happened while no instance was running', async () => {
