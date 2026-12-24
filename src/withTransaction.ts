@@ -43,7 +43,7 @@ function dropHooksOnAbort(session: ClientSession): void {
             );
         }
         return abortTransaction.apply(session, args);
-    };
+    } as typeof abortTransaction;
 }
 
 export async function withTransaction<T>(callback: (session: ClientSession) => Promise<T>): Promise<T> {

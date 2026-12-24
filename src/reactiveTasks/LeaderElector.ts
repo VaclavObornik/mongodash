@@ -2,6 +2,7 @@ import * as _debug from 'debug';
 import { ModifyResult } from 'mongodb';
 import { GlobalsCollection } from '../globalsCollection';
 import { isLockExpired, lockExpirationFields } from '../lockExpiration';
+import { CompatibleFindOneAndUpdateOptions } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { CODE_REACTIVE_TASK_LEADER_LOCK_LOST, isClientClosedError, MetaDocument, REACTIVE_TASK_META_DOC_ID } from './ReactiveTaskTypes';
@@ -77,7 +78,7 @@ export class LeaderElector {
             upsert: true,
             returnDocument: 'after',
             includeResultMetadata: true,
-        })) as unknown as ModifyResult<MetaDocument>;
+        } as CompatibleFindOneAndUpdateOptions)) as unknown as ModifyResult<MetaDocument>;
         return Number(result.value!.leaderRunCounter);
     }
 
@@ -204,7 +205,7 @@ export class LeaderElector {
                 upsert: true,
                 returnDocument: 'after',
                 includeResultMetadata: true,
-            })) as unknown as ModifyResult<MetaDocument>;
+            } as CompatibleFindOneAndUpdateOptions)) as unknown as ModifyResult<MetaDocument>;
 
             const lock = result.value?.lock;
             // A client with promoteValues: false returns numbers as objects.

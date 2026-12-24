@@ -37,7 +37,7 @@ describe('init - options passed as undefined', () => {
     });
 
     it('uses the default push interval, scrape mode and read preference of monitoring', async () => {
-        const scheduler = await startWith({ monitoring: { pushIntervalMs: undefined, scrapeMode: undefined, readPreference: undefined } });
+        const scheduler = await startWith({ monitoring: { enabled: true, pushIntervalMs: undefined, scrapeMode: undefined, readPreference: undefined } });
 
         expect(scheduler.metricsCollector.options).toEqual({
             enabled: true,
@@ -49,30 +49,27 @@ describe('init - options passed as undefined', () => {
     });
 
     it('keeps the monitoring options that were passed', async () => {
-        const scheduler = await startWith({ monitoring: { pushIntervalMs: 1234, scrapeMode: undefined, readPreference: 'primary' } });
+        const scheduler = await startWith({ monitoring: { enabled: true, pushIntervalMs: 1234, scrapeMode: undefined, readPreference: 'primary' } });
 
         expect(scheduler.metricsCollector.options).toMatchObject({ pushIntervalMs: 1234, scrapeMode: 'cluster', readPreference: 'primary' });
     });
 
     it.each([
-        ['alone', { enabled: undefined }],
-        ['next to other options', { enabled: undefined, pushIntervalMs: 10, scrapeMode: 'cluster' }],
-    ])('leaves monitoring off when enabled is undefined (%s)', async (_name, monitoring) => {
-        await startWith({ monitoring });
+        ['no monitoring options', {}],
+        ['undefined monitoring options', { monitoring: undefined }],
+    ])('leaves monitoring off with %s', async (_name, options) => {
+        await startWith(options);
 
         expect(await instance.mongodash.getPrometheusMetrics()).toBeNull();
         expect(await hasPushedMetrics()).toBe(false);
     });
 
     it.each([
-        ['no monitoring options', {}],
-        ['undefined monitoring options', { monitoring: undefined }],
-        ['empty monitoring options', { monitoring: {} }],
-    ])('leaves monitoring on with %s', async (_name, options) => {
-        await startWith(options);
-
-        expect(await instance.mongodash.getPrometheusMetrics()).not.toBeNull();
-        expect(await hasPushedMetrics()).toBe(true);
+        ['empty options', {}],
+        ['other options only', { scrapeMode: 'local' }],
+        ['undefined enabled', { enabled: undefined, pushIntervalMs: 10 }],
+    ])('refuses monitoring with %s, which 2.x turned on', async (_name, monitoring) => {
+        await expect(startWith({ monitoring })).rejects.toThrow("The option 'monitoring' needs 'enabled: true' or 'enabled: false'.");
     });
 
     it('connects with the uri when mongoClient is undefined', async () => {

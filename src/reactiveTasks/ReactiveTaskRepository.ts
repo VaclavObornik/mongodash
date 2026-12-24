@@ -452,13 +452,7 @@ export class ReactiveTaskRepository<T extends Document> {
     }
 
     public async resetTasksForUpgrade(taskName: string, mode: 'failed' | 'all'): Promise<{ modifiedCount: number }> {
-        const filter: Filter<ReactiveTaskRecord<T>> = { task: taskName };
-
-        if (mode === 'failed') {
-            filter.status = 'failed';
-        } else if (mode === 'all') {
-            filter.status = { $in: ['failed', 'completed'] };
-        }
+        const filter = { task: taskName, status: mode === 'failed' ? 'failed' : { $in: ['failed', 'completed'] } } as Filter<ReactiveTaskRecord<T>>;
 
         // Use safe reset logic
         const result = await this.resetTasks(filter);

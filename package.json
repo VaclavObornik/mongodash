@@ -37,6 +37,7 @@
         "test:ts": "run-p test:ts:*",
         "test:ts:src": "tsc -p tsconfig.dev.json",
         "test:ts:test": "cd test && tsc --noEmit",
+        "test:types": "tsc && node scripts/check-consumer-types.js",
         "test:lint": "eslint ./src/**/*.ts ./test/**/*.ts",
         "test:simple": "node --experimental-vm-modules node_modules/jest/bin/jest.js --forceExit",
         "test:coverage": "node --experimental-vm-modules node_modules/jest/bin/jest.js --coverage --forceExit",

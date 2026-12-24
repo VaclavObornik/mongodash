@@ -1,4 +1,5 @@
-import { BSON, BulkWriteOptions, ClientSession, Document, FindOneAndUpdateOptions, MongoError } from 'mongodb';
+import * as mongodb from 'mongodb';
+import { BulkWriteOptions, ClientSession, Document, FindOneAndUpdateOptions, MongoError } from 'mongodb';
 
 /**
  * Compatible options for findOneAndUpdate across MongoDB drivers v4, v5, v6, v7.
@@ -78,5 +79,8 @@ interface CompatibleBSON {
     deserialize(bytes: Uint8Array, options?: { bsonRegExp?: boolean; promoteValues?: boolean }): Document;
 }
 
-/** From the driver's own bson copy: bson rejects values created by another major version. */
-export const { EJSON, calculateObjectSize, serialize, deserialize }: CompatibleBSON = BSON;
+/**
+ * From the driver's own bson copy: bson rejects values created by another major version.
+ * The typings of driver 4.x do not declare the `BSON` export.
+ */
+export const { EJSON, calculateObjectSize, serialize, deserialize } = (mongodb as unknown as { BSON: CompatibleBSON }).BSON;

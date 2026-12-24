@@ -2,38 +2,23 @@
 
 Mongodash provides built-in Prometheus metrics to monitor your reactive tasks.
 
-> [!NOTE]
-> **Dependency Required**: You must install a Prometheus client yourself to use this feature. Either package works. Both are optional peer dependencies.
-> ```bash
-> npm install prom-client            # deprecated on npm, works on Node.js 20 too
-> npm install @prometheus-io/client  # needs Node.js 22, 24, or 26 and newer
-> ```
+Monitoring is off by default. To turn it on:
+
+1. Install a Prometheus client. Either package works. Both are optional peer dependencies.
+   ```bash
+   npm install prom-client            # deprecated on npm, works on Node.js 20 too
+   npm install @prometheus-io/client  # needs Node.js 22, 24, or 26 and newer
+   ```
+2. Set `monitoring: { enabled: true }` in the [`init` options](#configuration).
 
 ## Choosing a Prometheus Client
 
-`@prometheus-io/client` is the new name of `prom-client`. The metrics are the same with both. The new package needs Mongodash 2.10.0 or newer.
+`@prometheus-io/client` is the new name of `prom-client`. The metrics are the same with both.
 
-- **`prom-client`**: Monitoring is on by default. You do not need to set anything.
-- **`@prometheus-io/client`**: You must turn monitoring on yourself with `monitoring: { enabled: true }`. Mongodash does not use this package on its own, so an upgrade never starts monitoring in an app that only happens to have it installed.
 - **Both installed**: Mongodash uses `prom-client`. To switch, remove `prom-client` from your app. Another dependency can still bring it in; check with `npm ls prom-client`.
-- **No usable client**: Mongodash reports one error at start through `onError` and turns monitoring off. Set `monitoring: { enabled: false }` to keep it off without the error.
+- **None installed**: With monitoring on, Mongodash reports one error at start through `onError` and turns monitoring off. Your tasks keep running.
 - **Switching a running cluster**: You can use a rolling deploy. Instances with different packages can share one cluster.
-- **Merging with your own registry**: `Registry.merge([myRegistry, registry])` works with both packages, even if the two registries come from different ones. Merge again on every scrape. In TypeScript, mixed registries also need the declaration file below.
 - **webpack**: The build warns that it cannot find the package you did not install. You can ignore this warning.
-
-### TypeScript with `@prometheus-io/client` only
-
-The Mongodash types import `prom-client`. Without it, the registry from `getPrometheusMetrics()` has the type `any`. With `skipLibCheck: false` the build also fails with `Cannot find module 'prom-client'`.
-
-To fix this, add a declaration file to your project, for example `types/prom-client.d.ts`:
-
-```typescript
-declare module 'prom-client' {
-    export * from '@prometheus-io/client';
-}
-```
-
-Do not install `prom-client` only for its types. Mongodash would then use it at runtime.
 
 ## Configuration
 
@@ -43,7 +28,7 @@ Monitoring is configured in the initialization options under the `monitoring` ke
 await init({
     // ...
     monitoring: {
-        enabled: true,           // Default: true. Must be set to use @prometheus-io/client
+        enabled: true,           // Default: false
         scrapeMode: 'cluster',   // 'cluster' (default) or 'local'
         pushIntervalMs: 60000,   // How often instances synchronize metrics (default: 1m). Relevant only if scrapeMode is 'cluster'.
         readPreference: 'secondaryPreferred' // 'primary', 'secondaryPreferred' etc.
@@ -82,6 +67,20 @@ app.get('/metrics', async (req, res) => {
     res.status(503).send('Monitoring disabled');
 });
 ```
+
+### Using the Full Registry
+
+`getPrometheusMetrics()` returns a real `Registry` of the client you installed. In TypeScript, its type has only `contentType` and `metrics()`, because Mongodash does not know which client you use. To call other methods, or to merge the metrics with your own registry, pass the `Registry` type of your client:
+
+```typescript
+import { getPrometheusMetrics } from 'mongodash';
+import { Registry } from '@prometheus-io/client'; // or 'prom-client'
+
+const taskRegistry = await getPrometheusMetrics<Registry>();
+const registry = taskRegistry ? Registry.merge([myRegistry, taskRegistry]) : myRegistry;
+```
+
+Merge again on every scrape. `Registry.merge` works with both packages, even if the two registries come from different ones. TypeScript cannot check that the type you pass matches the package that Mongodash loaded.
 
 ## Available Metrics
 

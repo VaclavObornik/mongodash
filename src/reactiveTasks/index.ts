@@ -1,6 +1,5 @@
 import * as _debug from 'debug';
 import { Document } from 'mongodb';
-import type { Registry } from 'prom-client';
 import { ConcurrentRunner } from '../ConcurrentRunner';
 import { getMongoClient } from '../getMongoClient';
 import { getRealTime } from '../getRealTime';
@@ -19,6 +18,7 @@ import {
     CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
     PagedResult,
     PaginationOptions,
+    PrometheusRegistry,
     REACTIVE_TASK_META_DOC_ID,
     ReactiveTask,
     ReactiveTaskQuery,
@@ -60,6 +60,8 @@ export {
     PagedResult,
     PaginationOptions,
     PLANNER_STATE_DOC_ID,
+    PrometheusClient,
+    PrometheusRegistry,
     REACTIVE_TASK_META_DOC_ID,
     ReactiveTask,
     ReactiveTaskCaller,
@@ -543,7 +545,7 @@ export class ReactiveTaskScheduler {
         await waitForInFlight(workersEnd, limit);
     }
 
-    public async getPrometheusMetrics(): Promise<Registry | null> {
+    public async getPrometheusMetrics(): Promise<PrometheusRegistry | null> {
         return (await this.metricsCollector?.getPrometheusMetrics()) ?? null;
     }
 
@@ -594,11 +596,14 @@ export async function startReactiveTasks(): Promise<void> {
 }
 
 /**
- * Returns the Prometheus metrics for the Reactive Tasks system.
+ * Returns the Prometheus metrics for the Reactive Tasks system, or `null` when monitoring is off.
  * Respects the 'scrapeMode' configuration.
+ *
+ * Pass the `Registry` type of the installed client to use the rest of its API:
+ * `getPrometheusMetrics<Registry>()`. The type is not checked against the package that is loaded at runtime.
  */
-export async function getPrometheusMetrics(): Promise<Registry | null> {
-    return scheduler.getPrometheusMetrics();
+export async function getPrometheusMetrics<TRegistry extends PrometheusRegistry = PrometheusRegistry>(): Promise<TRegistry | null> {
+    return scheduler.getPrometheusMetrics() as Promise<TRegistry | null>;
 }
 
 /**

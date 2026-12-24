@@ -21,7 +21,8 @@ Tests fail with `TransactionError` or stream errors without a replica set.
 Plain `npx jest` hangs with driver >= 7.6: the driver's dynamic `import('os')`
 needs `--experimental-vm-modules`, which the npm scripts pass.
 `npm test` runs lint + coverage + publint/attw and is slow; use `test:simple`
-during iteration.
+during iteration. `npm run test:types` checks the emitted typings from an app's
+point of view; run it after any change of a public type.
 
 ## Architecture at a glance
 
@@ -351,7 +352,8 @@ Root `mongodash`:
   `getReactiveTasks`, `countReactiveTasks`, `retryReactiveTasks`,
   `getPrometheusMetrics`, plus types: `ReactiveTask`, `ReactiveTaskHandler`,
   `ReactiveTaskRecord`, `ReactiveTaskStatus`, `ReactiveTaskQuery`,
-  `PagedResult`, `PaginationOptions`, `TaskConditionFailedError`,
+  `PrometheusRegistry`, `PagedResult`, `PaginationOptions`,
+  `TaskConditionFailedError`,
   `ReactiveTaskContext`, `ReactiveTaskCaller`, `ReactiveTaskFilter`,
   `ReactiveTaskSchedulerOptions`, `RetryPolicy`, `EvolutionConfig`,
   `CleanupPolicy`, `CleanupDeleteWhen`, `DocumentFilter`,
@@ -387,10 +389,16 @@ Package resolution tricks:
 - `exports` map has both `.` and `./testing` with `types`/`import`/`default`.
 - `typesVersions` mirrors `./testing` for node10 compat (attw would fail
   otherwise).
-- Metrics client: two optional peers, `prom-client` (tried first, monitoring
-  on by default) and its successor `@prometheus-io/client` (Node >= 22, used
-  only with an explicit `monitoring.enabled: true`). `loadPromClient` in
-  `MetricsCollector.ts` picks one; the public types still import `prom-client`.
+- Metrics client: two optional peers, `prom-client` (tried first) and its
+  successor `@prometheus-io/client` (Node >= 22). Neither is loaded unless the
+  app sets `monitoring.enabled: true`. `loadPromClient` in
+  `MetricsCollector.ts` picks one.
+- The emitted typings must not import a metrics client: apps may have either
+  one or none. Public signatures use `PrometheusRegistry`; type-only imports of
+  `prom-client` are fine where they do not reach `dist/types`.
+- `type-tests/` is an example app that `npm run test:types` compiles against
+  the packed library, for every driver line and metrics client, with
+  `skipLibCheck` off. Add new public exports to `type-tests/consumer.ts`.
 
 ## Build / ESM pitfalls
 
@@ -420,13 +428,18 @@ otherwise.
 
 ## Driver compatibility
 
-- Supported drivers are 4.1 to 8.x; see "CI matrix" below for what is tested.
+- Supported drivers are 4.9 to 8.x; see "CI matrix" below for what is tested.
 - Version differences live in `src/mongoCompatibility.ts`. Do not import
-  `bson` directly and do not call `Long` methods on a `Timestamp`: bson 8
-  rejects objects of another bson major and its `Timestamp` is not a `Long`.
+  `bson` directly, use the driver's `BSON` export (4.9 and newer have it). Do
+  not call `Long` methods on a `Timestamp`: bson 8 rejects objects of another
+  bson major and its `Timestamp` is not a `Long`.
 - Jest runs with `diagnostics: false`, so tests are not type-checked;
-  `npm run test:ts` is. The source does not type-check against driver 4.1
-  (runtime only is covered there).
+  `npm run test:ts` is. `npm run test:types` checks the emitted typings against
+  the older drivers.
+- The source must compile against the typings of every supported driver:
+  `dashboardBuild.test.ts` type-checks part of it with the installed driver in
+  each matrix job. Driver 4.x typings are the strictest about `$set` and lack
+  the `BSON` export.
 
 ### CI matrix (`test-matrix.json`)
 
@@ -440,7 +453,7 @@ So each version must meet the partners that can break it, not every partner:
   oldest and the newest server.
 - **Drivers without new releases (5.x and the oldest supported one)** run once,
   with the newest Node and server. Only something newer can break them. 5.x
-  also stands in for 4.9 to 4.17 at run time: they take the same paths in
+  also stands in for 4.10 to 4.17 at run time: they take the same paths in
   `mongoCompatibility.ts`.
 - **Node 22** runs once, with driver 8: it is the oldest Node line that driver
   supports.
@@ -456,7 +469,7 @@ When versions change:
   rule when its releases stop.
 - New server or Node major: put it in the jobs that use the newest one now,
   then check that the version it replaced still has at least two jobs.
-- New oldest driver: change the one `4.1` entry and run that job locally
+- New oldest driver: change the one `4.9` entry and run that job locally
   first. `dashboardBuild.test.ts` type-checks part of `src/` against the
   driver's types, so a driver can fail there although it works at run time.
 
@@ -520,6 +533,7 @@ and needs analysis.
 - **commitlint rules** enforce:
   - Lowercase type (`feat`, `fix`, `refactor`, `test`, `docs`, `chore`,
     `ci`, `perf`, `revert`, `style`, `build`, `breaking`).
+  - Breaking changes use the `breaking` type; the `feat!:` form is rejected.
   - Lowercase scope.
   - No sentence-case/pascal-case/uppercase subject.
   - No trailing period in subject.

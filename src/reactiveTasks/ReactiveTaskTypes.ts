@@ -400,10 +400,14 @@ export interface ReactiveTaskSchedulerOptions {
      */
     monitoring?: {
         /**
-         * Enable/disable metrics collection.
-         * Default: true. `@prometheus-io/client` is used only when this is set to `true` explicitly.
+         * Enable/disable metrics collection. Needs `@prometheus-io/client` or `prom-client`, see `client`.
          */
-        enabled?: boolean;
+        enabled: boolean;
+        /**
+         * The Prometheus client module to use, e.g. `require('@prometheus-io/client')`.
+         * Default: the installed one; `@prometheus-io/client` wins over `prom-client`.
+         */
+        client?: PrometheusClient;
         /**
          * How often workers push local metrics to the global registry (ms).
          * Default: 60000 (1m)
@@ -433,6 +437,31 @@ export interface ReactiveTaskSchedulerOptions {
      */
     visibilityTimeoutMs?: number;
 }
+
+/**
+ * What `getPrometheusMetrics()` returns: the part of the client's `Registry` that every supported client has.
+ * The object is a full `Registry` of the installed client.
+ */
+export interface PrometheusRegistry {
+    /** The `Content-Type` header value for a scrape response. */
+    readonly contentType: string;
+    /** All metrics in the Prometheus text format. */
+    metrics(): Promise<string>;
+}
+
+interface PrometheusAggregator {
+    aggregate(metrics: never): PrometheusRegistry | Promise<PrometheusRegistry>;
+}
+
+/**
+ * The parts of a Prometheus client module that Mongodash uses. Both `prom-client` and `@prometheus-io/client` fit.
+ */
+export type PrometheusClient = {
+    Registry: { new (): PrometheusRegistry; merge(registries: never): PrometheusRegistry };
+    Counter: new (configuration: never) => object;
+    Gauge: new (configuration: never) => object;
+    Histogram: new (configuration: never) => object;
+} & ({ ClusterRegistry: PrometheusAggregator } | { AggregatorRegistry: PrometheusAggregator });
 
 /**
  * Filter function to restrict which tasks are processed by the worker.

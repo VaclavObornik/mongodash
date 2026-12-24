@@ -345,11 +345,7 @@ export class ReactiveTaskManager {
             }
         }
 
-        if (lastErrorFilters.length > 0) {
-            mongoQuery.$and = lastErrorFilters;
-        }
-
-        return mongoQuery;
+        return lastErrorFilters.length > 0 ? ({ ...mongoQuery, $and: lastErrorFilters } as Filter<ReactiveTaskRecord>) : mongoQuery;
     }
 
     private isComplexSourceFilter(filter?: Filter<Document>): boolean {
