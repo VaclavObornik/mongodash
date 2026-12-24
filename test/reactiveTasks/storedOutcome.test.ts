@@ -42,6 +42,19 @@ describe('getErrorText', () => {
         expect(getErrorText(reason)).toBe('Unknown error');
     });
 
+    class PaymentDeclined extends Error {}
+
+    it.each([
+        ['a refused connection', Object.assign(new Error(), { name: 'AggregateError', code: 'ECONNREFUSED' }), 'AggregateError (ECONNREFUSED)'],
+        ['an own class', new PaymentDeclined(), 'PaymentDeclined'],
+        ['an own name', Object.assign(new Error(), { name: 'Timeout' }), 'Timeout'],
+        ['a code alone', Object.assign(new Error(), { code: 11000 }), 'Error (11000)'],
+        ['a code that is not a text', Object.assign(new Error(), { code: {} }), 'Unknown error'],
+        ['nothing at all', new Error(), 'Unknown error'],
+    ])('names what an error without a message has: %s', (_, reason, text) => {
+        expect(getErrorText(reason)).toBe(text);
+    });
+
     it('does not call the getters of an object', () => {
         expect(getErrorText(throwing('detail'))).toBe('{ detail: [Getter] }');
     });

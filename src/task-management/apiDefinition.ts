@@ -216,7 +216,7 @@ export const cronTaskSchema = {
     properties: {
         _id: { type: 'string', description: 'The id of the cron task.' },
         status: { type: 'string', values: cronTaskStatuses },
-        nextRunAt: { type: 'date', description: 'When the task runs next.' },
+        nextRunAt: { type: 'date', description: 'When the task runs next. After an interval function that gave no time, when that function is asked again.' },
         runImmediately: { type: 'boolean', description: 'true when someone triggered the task and it has not started yet.' },
         lockedTill: { type: 'date', nullable: true, description: 'While the task runs, no other process can start it before this time.' },
         lastRun: {
@@ -226,7 +226,7 @@ export const cronTaskSchema = {
             properties: {
                 startedAt: { type: 'date', description: 'When it started.' },
                 finishedAt: { type: 'date', nullable: true, description: 'When it ended. null while the task runs.' },
-                error: { type: 'string', nullable: true, description: 'The error. null when there was none.' },
+                error: { type: 'string', nullable: true, description: 'The error. null when there was none. A very long text is cut.' },
                 durationMs: { type: 'integer', optional: true, description: 'How long it took, in milliseconds. Missing while the task runs.' },
             },
         },
