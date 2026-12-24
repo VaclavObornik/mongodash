@@ -12,6 +12,9 @@ reports
 dashboard/node_modules
 dashboard/dist
 
+# npm pack
+*.tgz
+
 # VitePress build cache - regenerated per docs:dev / docs:build
 docs/.vitepress/cache
 

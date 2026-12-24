@@ -7,7 +7,6 @@ import { defaultOnError, OnError } from './OnError';
 // task-management/types.ts -> cronTasks.ts -> ConcurrentRunner.ts), and
 // vue-tsc runs in stricter ESM mode where the namespace-style import is
 // not callable. require() sidesteps that while keeping runtime identical.
-// eslint-disable-next-line @typescript-eslint/no-require-imports
 const debug = require('debug')('mongodash:ConcurrentRunner') as (...args: unknown[]) => void;
 
 export interface ConcurrentRunnerOptions {

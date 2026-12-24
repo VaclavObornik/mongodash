@@ -104,8 +104,16 @@ jobs:
         name: release
         path: release
 
+    # "Re-run failed jobs" after a failed GitHub release starts here again, and npm refuses a version that it has.
     - name: Publish to NPM
-      run: npm publish ./release/*.tgz
+      run: |
+        if [ "$(npm view "mongodash@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+          echo "::notice::mongodash@$VERSION is already on npm"
+        else
+          npm publish ./release/*.tgz
+        fi
+      env:
+        VERSION: ${{ needs.build.outputs.version }}
 
     - name: Tag the commit and create the GitHub release
       run: gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file release/notes.md
