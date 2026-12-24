@@ -20,6 +20,7 @@ import {
     ReactiveTaskContext,
     ReactiveTaskFilter,
     ReactiveTaskQuery,
+    ReactiveTaskScheduler,
     ReactiveTaskSchedulerOptions,
     RetryPolicy,
     retryReactiveTasks,
@@ -48,6 +49,7 @@ export type ImportableTypes = [
     ReactiveTaskCaller,
     ReactiveTaskContext<Order>,
     ReactiveTaskFilter,
+    ReactiveTaskScheduler,
     ReactiveTaskSchedulerOptions,
     RetryPolicy,
     ScalarInterval,
@@ -56,7 +58,12 @@ export type ImportableTypes = [
     UntypedDocumentFilter,
 ];
 /** The same for a consumer that uses only `mongodash/testing`. */
-export type ImportableTestingTypes = [testing.AnyIdDocumentFilter<Order>, testing.DocumentFilter<Order>, testing.UntypedDocumentFilter];
+export type ImportableTestingTypes = [
+    testing.AnyIdDocumentFilter<Order>,
+    testing.DocumentFilter<Order>,
+    testing.ReactiveTaskScheduler,
+    testing.UntypedDocumentFilter,
+];
 
 interface Order {
     _id: string;

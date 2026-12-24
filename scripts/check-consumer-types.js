@@ -54,7 +54,17 @@ async function checkCombination(workDir, tarball, { driver, client }) {
         ...IMPORT_SCRIPTS.map((script) => check(script, [script])),
         ...Object.entries(RESOLUTIONS).map(([resolution, options]) => {
             const config = `tsconfig.${resolution}.json`;
-            const compilerOptions = { ...options, target: 'es2022', lib: ['es2022'], types: ['node'], strict: true, skipLibCheck: false, noEmit: true };
+            // "declaration" also reports a type in a public signature that an app cannot name.
+            const compilerOptions = {
+                ...options,
+                target: 'es2022',
+                lib: ['es2022'],
+                types: ['node'],
+                strict: true,
+                skipLibCheck: false,
+                declaration: true,
+                noEmit: true,
+            };
             fs.writeFileSync(path.join(appDir, config), JSON.stringify({ compilerOptions, files }));
             return check(resolution, [TSC, '-p', config]);
         }),

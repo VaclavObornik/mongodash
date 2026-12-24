@@ -90,6 +90,8 @@ export {
     TaskConditionFailedError,
     UntypedDocumentFilter,
 } from './reactiveTasks';
+/** @internal Only for declaration files, which must be able to name the type of the `scheduler` options. */
+export type { ReactiveTaskScheduler } from './reactiveTasks';
 export { OperationalTaskController, serveDashboard, ServeDashboardOptions } from './task-management';
 export { isLockAlreadyAcquiredError, LockAlreadyAcquiredError, LockCallback, LockKey, withLock, WithLockOptions } from './withLock';
 export { PostCommitHook, registerPostCommitHook, withTransaction } from './withTransaction';

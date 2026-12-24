@@ -1,10 +1,20 @@
-import * as _debug from 'debug';
 import { Filter } from 'mongodb';
-import { ReactiveTaskRecord, _scheduler } from '../reactiveTasks';
-import { resolveWhitelistFilter, WhitelistRule } from './resolveWhitelistFilter';
+import { omitUndefined } from '../omitUndefined';
+import { _scheduler, ReactiveTaskRecord } from '../reactiveTasks';
+import { narrowToWhitelist } from './narrowToWhitelist';
+import { WhitelistRule } from './resolveWhitelistFilter';
 import { waitUntil, WaitUntilOptions } from './waitUntil';
 
-const debug = _debug('mongodash:testing');
+/** Keeps the look-ahead a valid date with `timeoutMs: Infinity`. */
+const MAX_LOOK_AHEAD_MS = 1e13;
+
+export interface WaitUntilReactiveTasksIdleOptions extends Partial<WaitUntilOptions> {
+    /**
+     * If provided, the function will only wait for tasks related to these specific entities.
+     * The workers may be busy with tasks of other tests, but the planner must have planned all its changes.
+     */
+    whitelist?: WhitelistRule[];
+}
 
 /**
  * Waits until the reactive task system is idle.
@@ -19,88 +29,50 @@ const debug = _debug('mongodash:testing');
  * Pending tasks scheduled far in the future (beyond `timeoutMs + stabilityDurationMs + 100ms`)
  * are treated as "future work" and ignored. This prevents long-running retries (e.g. exponential backoff
  * pushing `nextRunAt` hours ahead) from blocking the idle check forever.
+ *
+ * A task is due by the clock of the app or of the database. When a test sets `Date` to the past, planned tasks
+ * do not run, and the wait ends with a timeout.
  */
-export interface WaitUntilReactiveTasksIdleOptions extends Partial<WaitUntilOptions> {
-    /**
-     * If provided, the function will only wait for tasks related to these specific entities.
-     * Global checks (Planner buffer, Active workers) are SKIPPED in this mode to ensure isolation
-     * from other running tests.
-     */
-    whitelist?: WhitelistRule[];
-}
-
 export async function waitUntilReactiveTasksIdle(customOptions: WaitUntilReactiveTasksIdleOptions = {}): Promise<void> {
-    const options: WaitUntilOptions = {
+    const { whitelist, ...waitOptions } = customOptions;
+    const options = {
         timeoutMs: 10000,
         pollIntervalMs: 50,
         stabilityDurationMs: 200, // Wait for silence to catch "in-flight" events
-        ...customOptions,
+        ...omitUndefined(waitOptions),
     };
-
-    const hasWhitelist = customOptions.whitelist && customOptions.whitelist.length > 0;
+    const lookAheadMs = Math.min(options.timeoutMs + options.stabilityDurationMs + 100, MAX_LOOK_AHEAD_MS);
 
     await waitUntil(async () => {
-        // Access scheduler internals
-        const planner = _scheduler.taskPlannerInstance;
-        const runner = _scheduler.concurrentRunnerInstance;
-        const registry = _scheduler.getRegistry();
-
-        // --- 1. Global Checks ---
-        // The planner buffer check is kept in whitelist mode too: change-stream
-        // events for *our* collections land there before task records exist,
-        // and skipping the check altogether would let us return idle before
-        // the events have been turned into rows the DB check below can see.
-        // The worker check is only applied globally - in whitelist mode
-        // other tests' workers must not block us.
-        if (planner && !planner.isEmpty) {
-            debug('Planner not empty');
-            return false;
-        }
-        if (!hasWhitelist) {
-            if (runner && runner.activeWorkers > 0) {
-                debug(`Active workers: ${runner.activeWorkers}`);
-                return false;
-            }
-        }
-
-        // --- 2. Check Database ---
-        const entries = registry.getAllEntries();
-
-        // Optimized check: If any collection has pending work, we are not idle.
-        for (const entry of entries) {
-            // If whitelisting is active, we only check tasks that match the whitelist
-            let whitelistFilter: Filter<ReactiveTaskRecord> | null = null;
-
-            if (hasWhitelist) {
-                const resolution = await resolveWhitelistFilter(customOptions.whitelist!, entry.sourceCollection);
-                if (resolution === 'skip') continue;
-                if (resolution !== 'matchAll') {
-                    whitelistFilter = resolution;
-                }
-            }
-
-            const stableThresholdMs = (options.timeoutMs || 0) + (options.stabilityDurationMs || 0) + 100;
-
-            const baseQuery: Filter<ReactiveTaskRecord> = {
-                $or: [
-                    { status: { $in: ['processing', 'processing_dirty'] } },
-                    {
-                        status: 'pending',
-                        $or: [{ nextRunAt: { $lte: new Date(Date.now() + stableThresholdMs) } }, { nextRunAt: null }],
-                    },
-                ],
-            };
-
-            const query: Filter<ReactiveTaskRecord> = whitelistFilter ? { $and: [baseQuery, whitelistFilter] } : baseQuery;
-
-            const count = await entry.tasksCollection.countDocuments(query);
-
-            if (count > 0) {
-                debug(`Collection ${entry.tasksCollection.collectionName} has ${count} active tasks`);
-                return false;
-            }
-        }
-
+        await assertIdle(lookAheadMs, whitelist);
         return true;
     }, options);
+}
+
+/** Its error tells the user what the wait was still waiting for. */
+async function assertIdle(lookAheadMs: number, whitelist?: WhitelistRule[]): Promise<void> {
+    if (_scheduler.taskPlannerInstance?.isEmpty === false) {
+        throw new Error('The planner has changes that are not planned yet.');
+    }
+    // Read at the same moment as the planner, because a run that ends later can still cause a change.
+    // With a whitelist, the workers of other tests must not block the wait.
+    const busyWorkers = whitelist?.length ? 0 : (_scheduler.concurrentRunnerInstance?.activeWorkers ?? 0);
+
+    const unfinished: Filter<ReactiveTaskRecord> = {
+        $or: [
+            { status: { $in: ['processing', 'processing_dirty'] } },
+            { status: 'pending', nextRunAt: { $lte: new Date(Date.now() + lookAheadMs) } },
+            // The planner uses the clock of the server, which is ahead when a test sets the date back. Also matches a missing nextRunAt.
+            { status: 'pending', $expr: { $lte: ['$nextRunAt', { $add: ['$$NOW', lookAheadMs] }] } },
+        ],
+    };
+    for (const entry of _scheduler.getRegistry().getAllEntries()) {
+        const query = await narrowToWhitelist(unfinished, whitelist, entry);
+        const count = query ? await entry.tasksCollection.countDocuments(query) : 0;
+        if (count > 0) throw new Error(`Unfinished tasks in '${entry.tasksCollection.collectionName}': ${count}.`);
+    }
+
+    if (busyWorkers > 0) {
+        throw new Error('A worker runs a task or looks for one.');
+    }
 }

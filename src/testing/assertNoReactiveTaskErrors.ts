@@ -1,6 +1,8 @@
 import { Filter } from 'mongodb';
+import { inspect } from 'util';
 import { ReactiveTaskRecord, ReactiveTaskScheduler, _scheduler } from '../reactiveTasks';
-import { resolveWhitelistFilter, WhitelistRule } from './resolveWhitelistFilter';
+import { narrowToWhitelist } from './narrowToWhitelist';
+import { WhitelistRule } from './resolveWhitelistFilter';
 
 export interface AssertNoReactiveTaskErrorsOptions {
     /**
@@ -18,7 +20,7 @@ export interface AssertNoReactiveTaskErrorsOptions {
     /**
      * Optional: Whitelist specific errors.
      * If a string is provided, exact match is required.
-     * If a RegExp is provided, it must test true against the error message.
+     * If a RegExp is provided, it must match a part of the error message.
      */
     excludeErrors?: (string | RegExp)[];
 
@@ -30,94 +32,52 @@ export interface AssertNoReactiveTaskErrorsOptions {
 }
 
 /**
- * Asserts that no reactive tasks have failed during the test run.
- * Checks the 'executionHistory' and 'lastError' of tasks in all registered collections.
+ * Asserts that no run of a reactive task has failed since the given time.
+ *
+ * It reads the `executionHistory` of the task records, which contains the last `executionHistoryLimit` runs, and
+ * the `lastError` when the history shows no failure. It cannot see an error that a handler throws after `markCompleted()`.
  */
 export async function assertNoReactiveTaskErrors(options: AssertNoReactiveTaskErrorsOptions): Promise<void> {
-    let registry;
+    const { whitelist, excludeErrors = [], scheduler = _scheduler } = options;
+    const since = toValidDate(options.since);
 
-    // Fallback or override logic
-    const schedulerToUse = options.scheduler || _scheduler;
-    registry = schedulerToUse.getRegistry();
+    // search() ignores the position that a pattern with the flag "g" keeps between two calls of test().
+    const isExcluded = (error: string) => excludeErrors.some((item) => (item instanceof RegExp ? error.search(item) !== -1 : item === error));
 
-    const entries = registry.getAllEntries();
+    const hasFailed: Filter<ReactiveTaskRecord> = {
+        $or: [{ executionHistory: { $elemMatch: { status: 'failed', at: { $gte: since } } } }, { lastError: { $ne: null }, lastFinalizedAt: { $gte: since } }],
+    };
+    const errorsFound: Array<{ at: Date; text: string }> = [];
 
-    const errorsFound: Array<{
-        task: string;
-        sourceDocId: unknown;
-        error: string;
-        at: Date;
-    }> = [];
+    for (const entry of scheduler.getRegistry().getAllEntries()) {
+        const query = await narrowToWhitelist(hasFailed, whitelist, entry);
+        if (!query) continue;
 
-    const hasWhitelist = options.whitelist && options.whitelist.length > 0;
-
-    for (const entry of entries) {
-        // If whitelist is active, check if this collection is relevant
-        let whitelistFilter: Filter<ReactiveTaskRecord> | null = null;
-        if (hasWhitelist) {
-            const resolution = await resolveWhitelistFilter(options.whitelist!, entry.sourceCollection);
-            if (resolution === 'skip') continue;
-            if (resolution !== 'matchAll') {
-                whitelistFilter = resolution;
-            }
-        }
-
-        // Build independent query for each collection
-        const baseQuery: Filter<ReactiveTaskRecord> = {
-            $or: [{ 'executionHistory.status': 'failed', 'executionHistory.at': { $gte: options.since } }],
-        };
-
-        const query = whitelistFilter ? { $and: [baseQuery, whitelistFilter] } : baseQuery;
-
-        const tasksWithHistory = await entry.tasksCollection.find(query).toArray();
-
-        for (const taskRecord of tasksWithHistory) {
-            if (!taskRecord.executionHistory) continue;
-
-            for (const item of taskRecord.executionHistory) {
-                // 1. Check Date
-                if (item.at < options.since) continue;
-                // 2. Check Status
-                if (item.status !== 'failed') continue;
-
-                const errorMessage = item.error || 'Unknown error';
-
-                // 3. Check Whitelist (excludeErrors)
-                let isExcluded = false;
-                if (options.excludeErrors) {
-                    for (const pattern of options.excludeErrors) {
-                        if (typeof pattern === 'string') {
-                            if (pattern === errorMessage) {
-                                isExcluded = true;
-                                break;
-                            }
-                        } else if (pattern instanceof RegExp) {
-                            if (pattern.test(errorMessage)) {
-                                isExcluded = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if (!isExcluded) {
-                    errorsFound.push({
-                        task: taskRecord.task,
-                        sourceDocId: taskRecord.sourceDocId,
-                        error: errorMessage,
-                        at: item.at,
-                    });
-                }
+        for (const record of await entry.tasksCollection.find(query).toArray()) {
+            for (const { at, error } of getFailedRuns(record, since)) {
+                if (isExcluded(error)) continue;
+                errorsFound.push({ at, text: `[${at.toISOString()}] Task '${record.task}' (Doc: ${record.sourceDocId}): ${error}` });
             }
         }
     }
 
     if (errorsFound.length > 0) {
-        const errorDetails = errorsFound
-            .sort((a, b) => a.at.getTime() - b.at.getTime())
-            .map((e) => `[${e.at.toISOString()}] Task '${e.task}' (Doc: ${e.sourceDocId}): ${e.error}`)
-            .join('\n');
-
-        throw new Error(`Found ${errorsFound.length} unexpected reactive task errors:\n${errorDetails}`);
+        errorsFound.sort((a, b) => a.at.getTime() - b.at.getTime());
+        throw new Error(`Found ${errorsFound.length} unexpected reactive task errors:\n${errorsFound.map(({ text }) => text).join('\n')}`);
     }
+}
+
+function toValidDate(value: Date): Date {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) {
+        throw new Error(`'since' must be a Date, but it is ${inspect(value)}. Pass the time when the test started.`);
+    }
+    return date;
+}
+
+/** Only for a record that matches `hasFailed`: when its history shows no failed run, `lastError` was the match. */
+function getFailedRuns({ executionHistory = [], lastError, lastFinalizedAt }: ReactiveTaskRecord, since: Date): Array<{ at: Date; error: string }> {
+    const failedRuns = executionHistory.filter(({ status, at }) => status === 'failed' && at >= since);
+    const runs = failedRuns.length > 0 ? failedRuns : [{ at: lastFinalizedAt!, error: lastError }];
+    return runs.map(({ at, error }) => ({ at, error: error || 'Unknown error' }));
 }

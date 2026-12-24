@@ -1,9 +1,14 @@
 import { noop } from 'lodash';
+import { createSandbox } from 'sinon';
 import { getNewInstance, wait, waitUntil } from '../testHelpers';
+import { shiftClientClock } from '../testHelpersClock';
 
 jest.setTimeout(30000);
 
+const HOUR = 60 * 60 * 1000;
+
 describe('waitUntilReactiveTasksIdle', () => {
+    const sandbox = createSandbox();
     let sourceCol: any;
     let tasksCol: any;
     let globalsCol: any;
@@ -57,6 +62,7 @@ describe('waitUntilReactiveTasksIdle', () => {
     });
 
     afterEach(async () => {
+        sandbox.restore();
         if (stopReactiveTasks) await stopReactiveTasks();
         await instance.cleanUpInstance();
     });
@@ -192,6 +198,87 @@ describe('waitUntilReactiveTasksIdle', () => {
         expect(attempts).toBe(1);
     });
 
+    it.each([{ timeoutMs: undefined, stabilityDurationMs: undefined }, { timeoutMs: Infinity }])(
+        'waits for a task that is due after the default debounce with %p',
+        async (options) => {
+            const handler = jest.fn();
+            await reactiveTask({ task: 'debounced', collection: 'test_idle_source', handler });
+            await startReactiveTasks();
+            await sourceCol.insertOne({});
+            await waitForTaskRecord(tasksCol, { status: 'pending' });
+
+            await waitUntilReactiveTasksIdle(options);
+
+            expect(handler).toHaveBeenCalledTimes(1);
+        },
+    );
+
+    it('is idle only after 200 ms of silence by default', async () => {
+        const start = Date.now();
+        await waitUntilReactiveTasksIdle({ stabilityDurationMs: undefined });
+        expect(Date.now() - start).toBeGreaterThanOrEqual(190);
+    });
+
+    it('waits for a retry that is due by the date of the test, which is ahead of the server', async () => {
+        const errors: string[] = [];
+        instance.setOnError((error) => errors.push(error.message));
+        const handler = jest.fn().mockRejectedValueOnce(new Error('once'));
+        await reactiveTask({ task: 'retried', collection: 'test_idle_source', debounce: 0, retryPolicy: { type: 'fixed', interval: '1s' }, handler });
+        await startReactiveTasks();
+        shiftClientClock(sandbox, HOUR);
+        await sourceCol.insertOne({});
+        await waitUntil(() => handler.mock.calls.length > 0, { message: 'the first run has started' });
+
+        await waitUntilReactiveTasksIdle();
+
+        expect(handler).toHaveBeenCalledTimes(2);
+        expect(errors).toEqual(['once']);
+    });
+
+    it('is not idle while the date of the test is behind the date of the planned tasks', async () => {
+        await reactiveTask({ task: 'planned_by_the_server', collection: 'test_idle_source', handler: async () => {} });
+        await startReactiveTasks();
+        shiftClientClock(sandbox, -HOUR);
+        await sourceCol.insertOne({});
+        await waitForTaskRecord(tasksCol);
+
+        await expect(waitUntilReactiveTasksIdle({ timeoutMs: 1000 })).rejects.toThrow("Unfinished tasks in 'test_idle_source_tasks': 1.");
+    });
+
+    it('waits for a handler that goes on after it has completed its task', async () => {
+        let finished = false;
+        await reactiveTask({
+            task: 'completed_early',
+            collection: 'test_idle_source',
+            debounce: 0,
+            handler: async ({ markCompleted }: any) => {
+                await markCompleted();
+                await wait(300);
+                finished = true;
+            },
+        });
+        await startReactiveTasks();
+        await sourceCol.insertOne({});
+        await waitForTaskRecord(tasksCol, { status: 'completed' });
+
+        await waitUntilReactiveTasksIdle({ stabilityDurationMs: 0 });
+
+        expect(finished).toBe(true);
+    });
+
+    it('is not idle while a task runs whose document has changed again', async () => {
+        await reactiveTask({ task: 'changed', collection: 'test_idle_source', handler: async () => {} });
+        await tasksCol.insertOne({ task: 'changed', sourceDocId: 1, status: 'processing_dirty', nextRunAt: new Date(Date.now() + HOUR) });
+
+        await expect(waitUntilReactiveTasksIdle({ timeoutMs: 300 })).rejects.toThrow("Unfinished tasks in 'test_idle_source_tasks': 1.");
+    });
+
+    it.each([undefined, [{ collection: 'test_idle_source' }]])('is not idle while the planner holds a change, with the whitelist %j', async (whitelist) => {
+        sandbox.stub(instance.mongodash._scheduler, 'taskPlannerInstance').get(() => ({ isEmpty: false }));
+
+        await expect(waitUntilReactiveTasksIdle({ timeoutMs: 300, whitelist })).rejects.toThrow('The planner has changes that are not planned yet.');
+    });
+
     describe('Isolation (whitelist)', () => {
         it('should wait for matched entity (via separate collection) and ignore others', async () => {
             let fastTaskProcessed = false;
@@ -215,6 +302,7 @@ describe('waitUntilReactiveTasksIdle', () => {
             await reactiveTask({
                 task: 'slow_task',
                 collection: 'test_idle_source_slow',
+                debounce: 0,
                 handler: () => slowTaskGate,
             });
 
@@ -232,7 +320,7 @@ describe('waitUntilReactiveTasksIdle', () => {
                 const slowTasksCol = instance.mongodash.getCollection('test_idle_source_slow_tasks');
 
                 await waitForTaskRecord(fastTasksCol);
-                await waitForTaskRecord(slowTasksCol);
+                await waitForTaskRecord(slowTasksCol, { status: 'processing' });
 
                 // Wait ONLY for Fast Collection
                 await waitUntilReactiveTasksIdle({
@@ -241,10 +329,7 @@ describe('waitUntilReactiveTasksIdle', () => {
 
                 expect(fastTaskProcessed).toBe(true);
 
-                // Verify slow task exists
-                const slowTask = await slowTasksCol.findOne({});
-                expect(slowTask).toBeTruthy();
-                expect(['pending', 'processing']).toContain(slowTask!.status);
+                expect(await slowTasksCol.findOne({})).toMatchObject({ status: 'processing' });
             } finally {
                 releaseSlowTask();
             }
