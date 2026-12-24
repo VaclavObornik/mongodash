@@ -67,6 +67,7 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
         await instance.initInstance({
             runCronTasks: false,
             reactiveTaskConcurrency: CONCURRENCY,
+            monitoring: { enabled: true },
             onInfo: (info: any) => infoCodes.push(info.code),
         });
 

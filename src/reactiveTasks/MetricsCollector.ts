@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import type { Document } from 'mongodb';
+import type * as PromClient from 'prom-client';
 import type { Counter, Gauge, Histogram, MetricObjectWithValues, MetricValue, Registry } from 'prom-client';
 import { getRealTime } from '../getRealTime';
 import { GlobalsCollection } from '../globalsCollection';
@@ -7,7 +8,15 @@ import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
 import { LeaderElector } from './LeaderElector';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
-import { MetaDocument, PLANNER_STATE_DOC_ID, ReactiveTaskSchedulerOptions, ReactiveTaskStatus, RegistryDocument } from './ReactiveTaskTypes';
+import {
+    MetaDocument,
+    PLANNER_STATE_DOC_ID,
+    PrometheusClient,
+    PrometheusRegistry,
+    ReactiveTaskSchedulerOptions,
+    ReactiveTaskStatus,
+    RegistryDocument,
+} from './ReactiveTaskTypes';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 // ============================================================================
@@ -78,10 +87,13 @@ let lastRunNumber = 0;
  */
 type MetricsJson = MetricObjectWithValues<MetricValue<string>>[];
 
+/** `@prometheus-io/client` keeps `AggregatorRegistry` only as a deprecated alias of `ClusterRegistry`. */
+type PromClientModule = typeof PromClient & { ClusterRegistry?: typeof PromClient.AggregatorRegistry };
+
 type MonitoringOptions = NonNullable<ReactiveTaskSchedulerOptions['monitoring']>;
 
 const DEFAULT_OPTIONS: Required<Pick<MonitoringOptions, 'enabled' | 'scrapeMode' | 'readPreference' | 'pushIntervalMs'>> = {
-    enabled: true,
+    enabled: false,
     scrapeMode: 'cluster',
     readPreference: 'secondaryPreferred',
     pushIntervalMs: DEFAULT_PUSH_INTERVAL,
@@ -89,20 +101,30 @@ const DEFAULT_OPTIONS: Required<Pick<MonitoringOptions, 'enabled' | 'scrapeMode'
 
 // Keep each `require` a literal directly inside a `try`: that is the form in
 // which bundlers include the package and tolerate it missing.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function loadPromClient(allowSuccessor: boolean): any {
+function loadInstalledClient(): PromClientModule | null {
     try {
-        return require('prom-client');
+        return require('@prometheus-io/client');
     } catch {
-        if (!allowSuccessor) {
-            return null;
-        }
         try {
-            return require('@prometheus-io/client');
+            return require('prom-client');
         } catch {
             return null;
         }
     }
+}
+
+function getMissingParts(client: Partial<PromClientModule>): string[] {
+    const parts = {
+        Registry: client.Registry,
+        'Registry.merge': client.Registry?.merge,
+        Counter: client.Counter,
+        Gauge: client.Gauge,
+        Histogram: client.Histogram,
+        'ClusterRegistry (or AggregatorRegistry).aggregate': (client.ClusterRegistry ?? client.AggregatorRegistry)?.aggregate,
+    };
+    return Object.entries(parts)
+        .filter(([, part]) => typeof part !== 'function')
+        .map(([name]) => name);
 }
 
 // ============================================================================
@@ -135,10 +157,7 @@ export class MetricsCollector {
     private readonly leaderElector: LeaderElector;
     private readonly onError: OnError;
 
-    // `prom-client` or its successor `@prometheus-io/client` (optional peer dependencies).
-    // Using 'any' because neither may be installed. Full type: typeof import('prom-client')
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    private promClientModule: any;
+    private promClientModule: PromClientModule | null = null;
 
     // Registries
     private localPromRegistry?: Registry;
@@ -181,13 +200,11 @@ export class MetricsCollector {
         this.globalsCollection = globalsCollection;
         this.leaderElector = leaderElector;
         this.options = { ...DEFAULT_OPTIONS, ...omitUndefined(options ?? {}) };
-        // `enabled: undefined` means off, not the default: an unset config value must not start database writes.
-        this.enabled = Boolean({ ...DEFAULT_OPTIONS, ...options }.enabled);
+        this.enabled = Boolean(this.options.enabled);
         this.onError = onError;
 
         if (this.enabled) {
-            // Apps that already had `@prometheus-io/client` installed got no monitoring before it was supported.
-            this.initPrometheus(options?.enabled === true);
+            this.initPrometheus(options?.client);
         }
     }
 
@@ -195,14 +212,20 @@ export class MetricsCollector {
     // Initialization
     // ========================================================================
 
-    private initPrometheus(explicitlyEnabled: boolean): void {
-        this.promClientModule = loadPromClient(explicitlyEnabled);
-        if (!this.promClientModule) {
-            this.enabled = false;
-            const missing = explicitlyEnabled ? '"prom-client" is not installed (nor "@prometheus-io/client")' : '"prom-client" is not installed';
-            this.onError(new Error(`ReactiveTasks Monitoring is enabled but ${missing}. Monitoring disabled.`));
+    private initPrometheus(client: PrometheusClient | undefined): void {
+        const promClient = (client as unknown as PromClientModule | undefined) ?? loadInstalledClient();
+        if (!promClient) {
+            this.disable('neither "@prometheus-io/client" nor "prom-client" could be loaded. Install one of them or pass it as "monitoring.client".');
             return;
         }
+        const missingParts = getMissingParts(promClient);
+        if (missingParts.length > 0) {
+            this.disable(
+                `the Prometheus client has no ${missingParts.join(', ')}. "monitoring.client" must be the whole module, e.g. require('@prometheus-io/client').`,
+            );
+            return;
+        }
+        this.promClientModule = promClient;
 
         this.localPromRegistry = new this.promClientModule.Registry();
         this.globalStatsRegistry = new this.promClientModule.Registry();
@@ -211,31 +234,38 @@ export class MetricsCollector {
         this.initGlobalStatsMetrics();
     }
 
+    private disable(reason: string): void {
+        this.enabled = false;
+        this.onError(new Error(`Monitoring of reactive tasks is off: ${reason}`));
+    }
+
     private initLocalMetrics(): void {
+        const promClient = this.promClientModule!;
+
         this.metricDuration = this.getOrCreateMetric(
             METRIC_NAMES.DURATION,
-            this.promClientModule.Histogram,
+            promClient.Histogram,
             { help: 'Distribution of task execution durations.', labelNames: ['task_name', 'status'] },
             this.localPromRegistry!,
         );
 
         this.metricRetries = this.getOrCreateMetric(
             METRIC_NAMES.RETRIES,
-            this.promClientModule.Counter,
+            promClient.Counter,
             { help: 'Total number of retries attempted.', labelNames: ['task_name'] },
             this.localPromRegistry!,
         );
 
         this.metricLeaderElections = this.getOrCreateMetric(
             METRIC_NAMES.LEADER_ELECTIONS,
-            this.promClientModule.Counter,
+            promClient.Counter,
             { help: 'Number of times this instance became leader. A high rate indicates leader flapping.', labelNames: [] },
             this.localPromRegistry!,
         );
 
         this.metricLockLost = this.getOrCreateMetric(
             METRIC_NAMES.LOCK_LOST,
-            this.promClientModule.Counter,
+            promClient.Counter,
             {
                 help: 'Number of tasks whose execution lock was stolen by another worker (CAS detection). Indicates visibility-timeout pressure or a slow worker.',
                 labelNames: ['task_name'],
@@ -245,14 +275,14 @@ export class MetricsCollector {
 
         this.metricStreamErrors = this.getOrCreateMetric(
             METRIC_NAMES.STREAM_ERRORS,
-            this.promClientModule.Counter,
+            promClient.Counter,
             { help: 'Number of change-stream errors observed by this instance.', labelNames: [] },
             this.localPromRegistry!,
         );
 
         this.metricFlushFailures = this.getOrCreateMetric(
             METRIC_NAMES.FLUSH_FAILURES,
-            this.promClientModule.Counter,
+            promClient.Counter,
             { help: 'Number of planner flush batches that failed and required a stream restart.', labelNames: [] },
             this.localPromRegistry!,
         );
@@ -260,7 +290,7 @@ export class MetricsCollector {
 
     private initGlobalStatsMetrics(): void {
         const registry = this.globalStatsRegistry!;
-        const promClient = this.promClientModule;
+        const promClient = this.promClientModule!;
 
         // Queue Depth gauge (triggers collectQueueMetrics)
         new promClient.Gauge({
@@ -407,7 +437,7 @@ export class MetricsCollector {
     // Public API: Scraping Metrics
     // ========================================================================
 
-    public async getPrometheusMetrics(): Promise<Registry | null> {
+    public async getPrometheusMetrics(): Promise<PrometheusRegistry | null> {
         if (!this.enabled || !this.promClientModule) return null;
 
         return this.options.scrapeMode === 'cluster' ? this.getClusterMetrics() : this.getLocalMetrics();
@@ -448,8 +478,7 @@ export class MetricsCollector {
         if (allMetrics.length === 0) return null;
 
         try {
-            // `@prometheus-io/client` keeps `AggregatorRegistry` only as a deprecated alias.
-            const { ClusterRegistry, AggregatorRegistry } = this.promClientModule;
+            const { ClusterRegistry, AggregatorRegistry } = this.promClientModule!;
             return await (ClusterRegistry ?? AggregatorRegistry).aggregate(allMetrics);
         } catch (e) {
             this.onError(e as Error);
@@ -477,7 +506,7 @@ export class MetricsCollector {
         if (registries.length === 0) return null;
         if (registries.length === 1) return registries[0];
 
-        return this.promClientModule.Registry.merge(registries);
+        return this.promClientModule!.Registry.merge(registries);
     }
 
     // ========================================================================
@@ -770,8 +799,8 @@ export class MetricsCollector {
 
     private getOrCreateMetric<M extends Counter | Histogram | Gauge>(
         name: string,
-        MetricClass: { new (opt: Record<string, unknown>): M },
-        config: Record<string, unknown>,
+        MetricClass: new (config: { name: string; help: string; labelNames: string[]; registers: Registry[] }) => M,
+        config: { help: string; labelNames: string[] },
         registry: Registry,
     ): M {
         const existing = registry.getSingleMetric(name);

@@ -1,11 +1,16 @@
 import * as _debug from 'debug';
 import { noop } from 'lodash';
 import { Collection } from 'mongodb';
+import { Registry } from 'prom-client';
 import * as Mongodash from '../src';
-import { InitOptions, OnError } from '../src';
+import { InitOptions, OnError, PrometheusRegistry } from '../src';
 const { getConnectionString, cleanTestingDatabases } = require('../tools/testingDatabase');
 
 const debug = _debug('mongodash:testHelpers');
+
+type MongodashWithPromClient = Omit<typeof Mongodash, 'getPrometheusMetrics'> & {
+    getPrometheusMetrics<TRegistry extends PrometheusRegistry = Registry>(): Promise<TRegistry | null>;
+};
 
 export function getNewInstance() {
     debug('getNewInstance');
@@ -68,7 +73,7 @@ export function getNewInstance() {
         cleanUpInstance,
         setOnError,
         collectionCalls,
-        mongodash: mongodash as typeof Mongodash,
+        mongodash: mongodash as MongodashWithPromClient,
         initInstance,
     };
 }

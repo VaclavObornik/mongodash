@@ -69,7 +69,7 @@ describe('Reactive tasks - names with special characters in the meta document', 
             prepare,
             batchSize,
             monitoring,
-        }: { prepare?: (source: Collection) => Promise<void>; batchSize?: number; monitoring?: { pushIntervalMs: number } } = {},
+        }: { prepare?: (source: Collection) => Promise<void>; batchSize?: number; monitoring?: { enabled: boolean; pushIntervalMs: number } } = {},
     ) {
         const instance = getNewInstance();
         instances.push(instance);
@@ -245,7 +245,7 @@ describe('Reactive tasks - names with special characters in the meta document', 
 
     it('stores metrics of tasks whose names start with "$"', async () => {
         await insertDocuments(1);
-        await boot([{ task: '$orders' }], { monitoring: { pushIntervalMs: 50 } });
+        await boot([{ task: '$orders' }], { monitoring: { enabled: true, pushIntervalMs: 50 } });
         const registries = db.collection<GlobalsRegistryDoc>(GLOBALS_COLLECTION);
 
         const labels = await waitUntil(async () => {

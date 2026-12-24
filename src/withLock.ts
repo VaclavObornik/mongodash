@@ -111,7 +111,7 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
                 [{ $replaceWith: { $cond: [isFree, newLock, '$$ROOT'] } }],
                 { upsert: true, returnDocument: 'after', includeResultMetadata: true } as CompatibleFindOneAndUpdateOptions,
             );
-            isAcquired = lockId.equals((result as unknown as CompatibleModifyResult<LockDocument>).value?.lockId);
+            isAcquired = lockId.equals((result as unknown as CompatibleModifyResult<LockDocument>).value?.lockId as ObjectId);
 
             for (let n = 0; isAcquired && getReplyMs() >= maxReplyMs; n++) {
                 const isWaitOver = Date.now() >= maxDate.getTime();

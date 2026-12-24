@@ -70,6 +70,8 @@ export {
     getReactiveTasks,
     PagedResult,
     PaginationOptions,
+    PrometheusClient,
+    PrometheusRegistry,
     reactiveTask,
     ReactiveTask,
     ReactiveTaskCaller,
@@ -155,6 +157,9 @@ function validatePureOptions(options: InitOptions): void {
     if (options.reactiveTaskCleanupInterval !== undefined) {
         // Throws for a non-positive / unparsable interval.
         createIntervalFunction(options.reactiveTaskCleanupInterval);
+    }
+    if (options.monitoring && (options.monitoring.enabled ?? null) === null) {
+        throw new Error("The option 'monitoring' needs 'enabled: true' or 'enabled: false'. Monitoring is off by default since version 3.0.");
     }
 }
 

@@ -25,7 +25,7 @@ Requirements:
   - `withTransaction` needs a replica set or a sharded cluster.
   - Reactive tasks read documents and their own records from the primary, also with `readPreference=secondaryPreferred` in the connection string. A secondary may not have the newest change yet.
   - Cron tasks, `withLock` and the rest work with every type of deployment.
-- MongoDB Node.js driver 4.1 or newer (tested with 4.1, 5.x, 6.x, 7.x and 8.x). Driver 8 needs mongodash 2.10.0 or newer.
+- MongoDB Node.js driver 4.9 or newer (tested with 4.9, 5.x, 6.x, 7.x and 8.x).
 - Node.js 20 or newer. Driver 8 itself needs Node.js 22.24 or newer.
 
 Initialization
@@ -190,6 +190,8 @@ See detailed description [here](https://vaclavobornik.github.io/mongodash/dashbo
 
 ## getPrometheusMetrics
 
+Install `prom-client` or `@prometheus-io/client` and turn monitoring on with `monitoring: { enabled: true }` in the `init` options.
+
 ```typescript
 import { getPrometheusMetrics } from 'mongodash';
 
@@ -249,6 +251,7 @@ MONGODB_URI='mongodb://127.0.0.1:27017/mongodashTesting?replicaSet=rs0' \
 | `npm run test:watch` | Jest watch mode with coverage. |
 | `npm run test:lint` | ESLint. |
 | `npm run test:ts` | Type-check both `src/` and `test/`. |
+| `npm run test:types` | Type-check an example app against the packed library with every supported driver line. |
 | `npm run docs:dev` | Run the VitePress docs on `localhost:5173`. |
 | `npm run test:stryker` | Mutation testing (slow — run before major releases). |
 
