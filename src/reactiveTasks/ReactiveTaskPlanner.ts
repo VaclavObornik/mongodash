@@ -26,8 +26,8 @@ import { adoptStateOf2x } from './adoptStateOf2x';
 import { getTokenTime } from './getTokenTime';
 import { getConfigOf2x, getHandlerVersion, getVersionOfLeader, loadSharedTasks, SharedTask, shareNeededVersion, shareTasks } from './leaderState';
 import { buildUnescapedStateMigration, toMetaKey } from './metaDocumentKeys';
-import { BARRIER, dependsOnTime, FILTER_COLLATION, isEmptyFilter, selectAll, toChangeStreamFilter } from './queryFilter';
 import { getOperationTime } from './operationTime';
+import { BARRIER, dependsOnTime, FILTER_COLLATION, isEmptyFilter, selectAll, toChangeStreamFilter } from './queryFilter';
 import { PlanningResult, ReactiveTaskOps } from './ReactiveTaskOps';
 import { ReactiveTaskReconciler } from './ReactiveTaskReconciler';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
@@ -133,14 +133,8 @@ const createStreamProgress = (savedPosition: Document | null): StreamProgress =>
 });
 
 /**
- * Responsible for listening to MongoDB Change Stream events and planning tasks.
- *
- * Responsibilities:
- * - Manages the lifecycle of the Change Stream (start, stop, error handling).
- * - Batches Change Stream events to reduce database load.
- * - Coordinates with `ReactiveTaskOps` to generate and execute task operations.
- * - Coordinates with `ReactiveTaskReconciler` to handle reconciliation when the stream is interrupted or history is lost.
- * - Recovers from a lost oplog history (codes 280 and 286) with a full reconciliation.
+ * The work of the leader: reads the change stream, plans the tasks of the changed documents in batches, and lets `ReactiveTaskReconciler`
+ * scan the documents whose changes the stream cannot show.
  */
 export class ReactiveTaskPlanner {
     /** Some work still waits for a reply that will not come. Such a planner must not start again: everything new would wait for that work. */
@@ -225,7 +219,7 @@ export class ReactiveTaskPlanner {
                 await this.claimState(run);
                 if (this.isStopped(run)) return;
 
-                // Before anything polls.
+                // First, because no worker finds these records before that.
                 await this.migrateLegacyTaskRecords(run);
 
                 await this.checkEvolutionStrategies(run);
@@ -531,8 +525,8 @@ export class ReactiveTaskPlanner {
     }
 
     /**
-     * We assume all monitored collections are in the same database for now. A `timeoutMS` of the client would end the wait for
-     * the next change, and with any value, also 0, some drivers repeat a failed start of the stream without a pause or an end.
+     * All tasks have the same one, see addTask(). A `timeoutMS` of the client would end the wait for the next change, and with
+     * any value, also 0, some drivers repeat a failed start of the stream without a pause or an end.
      */
     private getWatchedDatabase(): Db {
         const [task] = this.registry.getAllTasks();
@@ -739,7 +733,7 @@ export class ReactiveTaskPlanner {
 
         const progress = this.streamProgress;
         const { lastToken, lastTime } = progress;
-        const lastClusterTime = this.lastClusterTime ? new Date(this.lastClusterTime * 1000) : undefined; // Capture time associated with this batch (approx)
+        const lastClusterTime = this.lastClusterTime ? new Date(this.lastClusterTime * 1000) : undefined;
         this.isFlushing = true;
         this.flushReplies.noteReply();
 
@@ -780,7 +774,6 @@ export class ReactiveTaskPlanner {
 
     private groupEventsByCollection(events: PlannedEvent[]) {
         const idsByCollection = new Map<string, Set<unknown>>();
-        // Map<TaskName, Set<SourceId>>
         const deletedIdsByTask = new Map<string, Set<unknown>>();
         const tasksOfReplacedCollections: string[] = [];
 
@@ -837,8 +830,7 @@ export class ReactiveTaskPlanner {
                 const taskDef = this.registry.getTask(taskName);
                 if (ids.size === 0 || !taskDef) return;
 
-                // We use deleteOrphanedTasks but limit it to the source IDs we just saw deleted.
-                // This reuses the EXACT same logic (including keepFor checks) as the background cleaner.
+                // The document can be back by now, and `keepFor` counts here too, so this checks as much as the periodic cleanup.
                 await taskDef.repository.deleteOrphanedTasks(
                     taskName,
                     taskDef.sourceCollection,

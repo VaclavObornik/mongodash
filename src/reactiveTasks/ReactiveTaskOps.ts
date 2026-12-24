@@ -79,17 +79,14 @@ const PLANNING_INDEX_NAME = /sourceDocId_1_task_1/;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function isPlanningUniqueViolation(err: any): boolean {
     if (![11000, 11001].includes(getErrorCode(err))) return false;
-    // Without a keyPattern we cannot tell which index was hit; treat it as the
-    // planning index only if the message names both of its fields, so an
-    // unrelated unique index is never silently swallowed.
+    // Without them, only the message tells which index it was, and a unique index of the app must never count.
     const pattern = err.keyPattern ?? err.keyValue;
     if (pattern && typeof pattern === 'object') {
         const keys = Object.keys(pattern);
         return keys.length === PLANNING_UNIQUE_KEYS.length && PLANNING_UNIQUE_KEYS.every((k) => keys.includes(k));
     }
     const message = String(err.errmsg ?? err.message ?? '');
-    // Prefer the index name MongoDB reports; fall back to whole-word matches so
-    // an app index on e.g. `taskType` is not mistaken for `task`.
+    // Whole words, or an index of the app on `taskType` would count as one on `task`.
     return PLANNING_INDEX_NAME.test(message) || PLANNING_UNIQUE_KEYS.every((k) => new RegExp(`\\b${k}\\b`).test(message));
 }
 
@@ -184,8 +181,7 @@ export class ReactiveTaskOps {
             if (!refused) result.unfinishedTasks.push({ task: task.task, error });
         };
 
-        // A failure does not keep the other tasks from being planned, but the batch must fail as a whole:
-        // the caller then replays it from the last resume token.
+        // A failure does not keep the other tasks from being planned, but the whole batch has to fail, so that the caller plans it again.
         const errors: unknown[] = [];
         const executeRemaining = async (): Promise<void> => {
             for (let run = runs.shift(); run && !shouldStop(); run = runs.shift()) {
@@ -399,16 +395,15 @@ export class ReactiveTaskOps {
                                 dueAt: {
                                     $cond: {
                                         if: '$hasChanged',
-                                        then: '$$new.dueAt', // Always reset dueAt for the new version
+                                        then: '$$new.dueAt',
                                         else: '$dueAt',
                                     },
                                 },
                                 nextRunAt: {
                                     $switch: {
                                         branches: [
-                                            // Self-heal a legacy straggler: a pre-2.3.1 record written
-                                            // after the one-time migration ran has no dated nextRunAt and
-                                            // is invisible to polling. Same mapping as migrateLegacyScheduledFields.
+                                            // A record that a version before 2.3.1 has written after the migration has no
+                                            // `nextRunAt`, so nobody would ever claim it.
                                             {
                                                 case: {
                                                     $and: [

@@ -5,8 +5,8 @@ import { getMongoClient } from '../getMongoClient';
 import { getRealTime } from '../getRealTime';
 import { GlobalsCollection } from '../globalsCollection';
 import { initPromise } from '../initPromise';
-import { omitUndefined } from '../omitUndefined';
 import { commandReplyWithin } from '../mongoCompatibility';
+import { omitUndefined } from '../omitUndefined';
 import { createIntervalFunction } from '../parseInterval';
 import { TaskFilter } from '../taskFilter';
 import { LeaderElector } from './LeaderElector';
@@ -27,8 +27,8 @@ import {
     ReactiveTaskSchedulerOptions,
 } from './ReactiveTaskTypes';
 import { ReactiveTaskWorker } from './ReactiveTaskWorker';
-import { UnplannedTasks } from './UnplannedTasks';
 import { SpeedUpTimers } from './SpeedUpTimers';
+import { UnplannedTasks } from './UnplannedTasks';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 const debug = _debug('mongodash:reactiveTasks');
@@ -36,7 +36,6 @@ const debug = _debug('mongodash:reactiveTasks');
 /** A leader that lasted this many hang limits had other trouble than the one before it. */
 const LONG_LEAD = 10;
 
-// Re-export types for backward compatibility
 export {
     AnyIdDocumentFilter,
     CleanupDeleteWhen,
@@ -95,27 +94,16 @@ let globalsCollection: GlobalsCollection;
 /** One start() call; `launching` is pending until that call has finished. */
 type SchedulerRun = { stopped: boolean; launching: Promise<void> | null; checkTimer?: NodeJS.Timeout; checking: Promise<void> | null };
 
-/**
- * Main entry point for the Reactive Tasks system.
- *
- * Responsibilities:
- * - Orchestrates the initialization and configuration of the system.
- * - Manages the lifecycle of `LeaderElector`, `ReactiveTaskPlanner`, and `ReactiveTaskWorker`.
- * - Provides the public API for registering tasks and starting/stopping the system.
- * - Configures the `ConcurrentRunner` for worker execution.
- */
+/** Starts, connects and stops the parts of the reactive tasks: the election, the planner, the workers and the metrics. */
 export class ReactiveTaskScheduler {
     private options: ReactiveTaskSchedulerOptions = {
         reactiveTaskConcurrency: 5,
     };
 
-    // Registry for consumers and collections
     private registry = new ReactiveTaskRegistry();
 
-    // Instance ID for this scheduler
     private _instanceId?: string;
 
-    // Internal state
     private currentRun: SchedulerRun = { stopped: true, launching: null, checking: null };
     // Settles when the last stop() has finished; never rejects.
     private stopPromise: Promise<void> = Promise.resolve();
@@ -146,7 +134,7 @@ export class ReactiveTaskScheduler {
         batchSize: 1000,
         batchIntervalMs: 500,
         minBatchIntervalMs: 50,
-        getNextCleanupDate: (d?: Date) => new Date((d?.getTime() ?? Date.now()) + 24 * 60 * 60 * 1000), // 24h default
+        getNextCleanupDate: (d?: Date) => new Date((d?.getTime() ?? Date.now()) + 24 * 60 * 60 * 1000),
     };
 
     private get isRunning(): boolean {
@@ -154,14 +142,10 @@ export class ReactiveTaskScheduler {
     }
 
     constructor() {
-        // Registry is created, instanceId is lazy-generated or configured later
         // An idle worker polls only every few seconds. The ones of other instances find the tasks with their next poll.
         this.taskManager = new ReactiveTaskManager(this.registry, (tasksCollectionName) => this.concurrentRunner?.speedUp(tasksCollectionName));
     }
 
-    /**
-     * Get the instanceId, generating one if not configured.
-     */
     private get instanceId(): string {
         if (!this._instanceId) {
             const { ObjectId } = require('mongodb');
@@ -176,7 +160,6 @@ export class ReactiveTaskScheduler {
                 'Cannot configure reactive task scheduler after it has already been configured. Call configure() (or init()) only once, before startReactiveTasks().',
             );
         }
-        // Configure instanceId if provided
         if (options.instanceId) {
             this._instanceId = options.instanceId;
         }
@@ -200,12 +183,9 @@ export class ReactiveTaskScheduler {
         debug(`[Scheduler ${this.instanceId}] Configured.`);
     }
 
-    /**
-     * Updates internal options (for testing purposes).
-     */
+    /** For tests. */
     public updateInternalOptions(options: Partial<typeof this.internalOptions>): void {
         this.internalOptions = { ...this.internalOptions, ...omitUndefined(options) };
-        // If runner exists, update its config
         if (this.concurrentRunner) {
             this.concurrentRunner.updateAllSources({
                 minPollMs: options.minPollMs,
@@ -239,14 +219,10 @@ export class ReactiveTaskScheduler {
 
         this.taskFilter?.refusePromise(taskDef.task);
 
-        // The registry stores tasks type-erased to Document; each task's handler
-        // was captured with its concrete T so it stays type-safe at invocation time.
+        // The registry does not need the type of the document. The compiler has checked the handler against it already.
         await this.registry.addTask(taskDef as unknown as ReactiveTask<Document>);
     }
 
-    /**
-     * Starts the entire system - leader election and workers.
-     */
     public async start(): Promise<void> {
         if (this.isRunning) {
             debug(`[Scheduler ${this.instanceId}] Attempt to start already running scheduler.`);
@@ -277,7 +253,7 @@ export class ReactiveTaskScheduler {
     private async launch(run: SchedulerRun, concurrentRunner: ConcurrentRunner): Promise<void> {
         await this.stopPromise;
         debug(`[Scheduler ${this.instanceId}] Starting...`);
-        await initPromise; // Ensure init is complete
+        await initPromise;
         if (run.stopped) return;
 
         // For the tasks that were registered before init() had set the filter.
@@ -332,7 +308,6 @@ export class ReactiveTaskScheduler {
             this.metricsCollector,
         );
 
-        // Start Leader Election
         await this.leaderElector.start();
         if (run.stopped) return;
 
@@ -343,7 +318,6 @@ export class ReactiveTaskScheduler {
         await this.taskPlanner.waitForBackgroundWork();
         if (run.stopped) return;
 
-        // Start Workers
         concurrentRunner.start((collectionName) => this.worker!.tryRunATask(collectionName));
 
         this.scheduleSkippedChecks(run);
@@ -455,9 +429,6 @@ export class ReactiveTaskScheduler {
         this.scheduleSkippedChecks(run);
     }
 
-    /**
-     * Stops the entire system.
-     */
     public async stop(): Promise<void> {
         if (!this.isRunning) {
             await this.stopPromise;
@@ -521,7 +492,7 @@ export class ReactiveTaskScheduler {
         return this.registry;
     }
 
-    // --- INTERNAL GETTERS FOR TESTING ---
+    // Only for `mongodash/testing` and the tests.
     public get concurrentRunnerInstance(): ConcurrentRunner | undefined {
         return this.concurrentRunner;
     }
@@ -531,11 +502,8 @@ export class ReactiveTaskScheduler {
     }
 }
 
-// --- SINGLETON INSTANCE ---
 /** @internal Only for the dashboard and for the tests of mongodash. It can change in any version. */
 const scheduler = new ReactiveTaskScheduler();
-
-// --- PUBLIC INITIALIZATION FUNCTION ---
 
 export function init(initOptions: InitOptions): void {
     const { globalsCollection: _globalsCollection, ...schedulerOptions } = initOptions;
