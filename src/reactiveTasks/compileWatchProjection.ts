@@ -32,11 +32,7 @@ export function compileWatchProjection(projection?: Document): Document | string
         return result;
     }
 
-    const keys = Object.keys(projection);
-    const innerKey = keys.find((key) => keys.some((other) => key.startsWith(`${other}.`)));
-    if (innerKey !== undefined) {
-        throw new Error(`'${innerKey}' in the watchProjection is a part of another field there. Keep only one of them.`);
-    }
+    refuseOverlappingKeys(projection);
 
     const expression: Document = {};
     for (const [key, value] of Object.entries(projection)) {
@@ -78,6 +74,17 @@ export function compileWatchProjection(projection?: Document): Document | string
 
     projectionCache.set(projection, expression);
     return expression;
+}
+
+function refuseOverlappingKeys(projection: Document): void {
+    for (const [outerKey, value] of Object.entries(projection)) {
+        const innerKey = Object.keys(projection).find((key) => key.startsWith(`${outerKey}.`));
+        if (innerKey === undefined) continue;
+        const isWholeField = value === 1 || value === true || value === `$${outerKey}`;
+        const adviceForParts = hasFields(value) ? 'Put both into one object, or write both with dots.' : 'Give one of them another name.';
+        const advice = isWholeField ? 'Keep only one of them.' : adviceForParts;
+        throw new Error(`'${innerKey}' in the watchProjection is a part of '${outerKey}' there. ${advice}`);
+    }
 }
 
 /** In an expression, a number or a text is a constant, also where `find()` reads it as a field. Only `$getField` takes a plain name. */

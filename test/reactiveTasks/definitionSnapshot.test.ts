@@ -36,9 +36,10 @@ describe('Reactive tasks - a definition counts as it was at the registration', (
         return runs.sort();
     };
 
-    it('reads the getters and the methods of a class', async () => {
+    it('reads the getters, the methods and the own fields of a class', async () => {
         class SendMail {
             debounce = 0;
+            constructor(private readonly log: string[]) {}
             get task() {
                 return 'send-mail';
             }
@@ -55,13 +56,13 @@ describe('Reactive tasks - a definition counts as it was at the registration', (
                 return { handlerVersion: 7 };
             }
             noteRun(docId: unknown) {
-                runs.push(`${this.task}: ${docId}`);
+                this.log.push(`${this.task}: ${docId}`);
             }
             async handler({ docId }: { docId: unknown }) {
                 this.noteRun(docId);
             }
         }
-        await instance.mongodash.reactiveTask(new SendMail() as any);
+        await instance.mongodash.reactiveTask(new SendMail(runs) as any);
         expect(await getRunsForMessages()).toEqual(['send-mail: mail']);
 
         await messages.updateMany({}, { $inc: { price: 1 } });

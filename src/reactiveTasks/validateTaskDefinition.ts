@@ -1,6 +1,6 @@
 import { Document } from 'mongodb';
 import { inspect } from 'util';
-import { describeUnknownNames } from '../unknownValues';
+import { describeUnknownNames, findSimilarName } from '../unknownValues';
 import { isContainer } from './queryFilter';
 import { CleanupDeleteWhen, CleanupPolicy, ReactiveTask, RetryPolicy } from './ReactiveTaskTypes';
 
@@ -44,10 +44,12 @@ export function toHistoryLimit(limit: number | undefined | null): number {
     return Number.isNaN(integer) ? DEFAULT_HISTORY_LIMIT : Math.max(1 - 2 ** 31, Math.min(integer, 2 ** 31));
 }
 
+const isPlainObject = (value: object): boolean => [Object.prototype, null].includes(Object.getPrototypeOf(value));
+
 /** Keeps the values themselves: a copy of an ObjectId or of an object with its own `toBSON()` would mean something else. */
 function copyContainers<T>(value: T): T {
     if (Array.isArray(value)) return value.map(copyContainers) as T;
-    if (!isContainer(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return value;
+    if (!isContainer(value) || !isPlainObject(value)) return value;
     return Object.fromEntries(Object.entries(value).map(([key, part]) => [key, copyContainers(part)])) as T;
 }
 
@@ -55,8 +57,11 @@ function copyContainers<T>(value: T): T {
 export function readTaskDefinition(definition: ReactiveTask<Document>): ReactiveTask<Document> {
     const names = Object.keys(TASK_OPTIONS) as (keyof ReactiveTask<Document>)[];
     const known = Object.fromEntries(names.map((name) => [name, copyContainers(definition[name])]));
-    // With the unknown options, which the validation refuses.
-    const options = { ...definition, ...known } as ReactiveTask<Document>;
+    // An instance of a class can have fields of its own, such as an injected service. Only a likely typo of an option is a mistake there.
+    const isMistake = (name: string) => isPlainObject(definition) || (!name.startsWith('_') && findSimilarName(name, names) !== undefined);
+    const mistakes = Object.entries(definition).filter(([name]) => !Object.keys(known).includes(name) && isMistake(name));
+    // The validation refuses the mistakes.
+    const options = { ...known, ...Object.fromEntries(mistakes) } as ReactiveTask<Document>;
     if (typeof options.handler === 'function') options.handler = options.handler.bind(definition);
     return options;
 }

@@ -142,6 +142,24 @@ describe('reactiveTasks - validation of the task options', () => {
             await register({ fliter: undefined });
             expect(errors).toEqual([]);
         });
+
+        it('are allowed as own fields of a class instance, except for likely typos', async () => {
+            class ValidatedTask {
+                task = 'validated-class';
+                collection = 'validated';
+                mailer = {};
+                _filter = { status: 'paid' };
+                get filter() {
+                    return this._filter;
+                }
+                async handler() {}
+            }
+            const misspelled = Object.assign(new ValidatedTask(), { debonce: 0 });
+            await expect(instance.mongodash.reactiveTask(misspelled as any)).rejects.toThrow(`unknown options: debonce (did you mean 'debounce'?).`);
+
+            await instance.mongodash.reactiveTask(new ValidatedTask() as any);
+            expect(instance.mongodash._scheduler.getRegistry().getTask('validated-class')!.filter).toEqual({ status: 'paid' });
+        });
     });
 
     describe('retryPolicy', () => {

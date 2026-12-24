@@ -20,7 +20,8 @@ function countEdits(from: string, to: string): number {
     return previous[to.length];
 }
 
-function findSimilarName(name: string, known: readonly string[]): string | undefined {
+/** The known name that this one is most likely a typo of. */
+export function findSimilarName(name: string, known: readonly string[]): string | undefined {
     const maxEdits = Math.min(2, name.length / 3);
     // First by the length, because a name from an HTTP request can have a million letters.
     const [closest] = known
