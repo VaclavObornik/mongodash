@@ -25,29 +25,28 @@ describe('processInBatches - size of the server replies', () => {
         await instance.cleanUpInstance();
     });
 
-    it.each([
-        ['a query', {}, 1000],
-        ['a pipeline', [{ $sort: { _id: 1 } }], 1000],
-        ['a query with small batches', {}, 1],
-        ['a query with large batches', {}, 5000],
-    ])('loads %s in replies of at most 1000 documents', async (_name, query, batchSize) => {
-        const ids: number[] = [];
-        const sizes: number[] = [];
+    describe.each([
+        ['a query', {}],
+        ['a pipeline', [{ $sort: { _id: 1 } }]],
+    ])('%s', (_name, query) => {
+        it.each([
+            [1000, 1000, 3],
+            [1, 100, DOCUMENTS],
+            [500, 500, 5],
+            [500.5, 501, 5],
+            [5000, 1000, 1],
+            [NaN, 1000, 1],
+        ])('with a batchSize of %p is read in replies of %p documents and calls executeBatch %p times', async (batchSize, replySize, batches) => {
+            const ids: number[] = [];
+            const saveBatch = jest.fn(async (batch: number[]) => void ids.push(...batch));
 
-        await instance.mongodash.processInBatches(
-            collection,
-            query,
-            ({ _id }) => _id,
-            async (batch: number[]) => {
-                sizes.push(batch.length);
-                ids.push(...batch);
-            },
-            { batchSize },
-        );
+            await instance.mongodash.processInBatches(collection, query, ({ _id }) => _id, saveBatch, { batchSize });
 
-        expect(Math.max(...replies)).toBeLessThanOrEqual(1000);
-        expect(replies.length).toBeLessThanOrEqual(5);
-        expect(ids.sort((a, b) => a - b)).toEqual(Array.from({ length: DOCUMENTS }, (_, i) => i));
-        expect(Math.max(...sizes)).toBe(Math.min(batchSize, DOCUMENTS));
+            // MongoDB can end with an empty reply.
+            const expectedReplies = Array.from({ length: Math.ceil(DOCUMENTS / replySize) }, (_, i) => Math.min(replySize, DOCUMENTS - i * replySize));
+            expect(replies.filter((size) => size > 0)).toEqual(expectedReplies);
+            expect(saveBatch).toHaveBeenCalledTimes(batches);
+            expect(ids.sort((a, b) => a - b)).toEqual(Array.from({ length: DOCUMENTS }, (_, i) => i));
+        });
     });
 });

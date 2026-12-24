@@ -129,6 +129,36 @@ describe('processInBatches', () => {
         expect(result.operationsPerformed).toBe(3);
     });
 
+    it('should count all operations when executeBatch empties its array', async () => {
+        await collection.insertMany(Array.from({ length: 25 }, (_, i) => ({ _id: i as any })));
+
+        const result = await processInBatches(
+            collection,
+            {},
+            (doc) => doc._id,
+            async (batch) => void batch.splice(0),
+            { batchSize: 10 },
+        );
+
+        expect(result).toEqual({ processedDocuments: 25, operationsPerformed: 25 });
+    });
+
+    it('should accept a very large array from transform', async () => {
+        await collection.insertOne({ _id: 1 as any });
+        const operations = Array.from({ length: 200_000 }, (_, i) => i);
+        const sent: number[][] = [];
+
+        const result = await processInBatches(
+            collection,
+            {},
+            () => operations,
+            async (batch) => void sent.push(batch),
+        );
+
+        expect(sent).toEqual([operations]);
+        expect(result).toEqual({ processedDocuments: 1, operationsPerformed: 200_000 });
+    });
+
     it('should handle empty collection', async () => {
         const result = await processInBatches(
             collection,
