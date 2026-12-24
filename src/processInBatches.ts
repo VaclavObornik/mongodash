@@ -2,6 +2,11 @@ import { AggregateOptions, CollationOptions, Collection, Document, Filter } from
 import { EXACT_IDS } from './mongoCompatibility';
 
 export interface ProcessInBatchesOptions {
+    /**
+     * The number of operations for one call of `executeBatch`, 1000 by default.
+     * MongoDB also sends the documents in replies of this size, but never less than 100 or more than 1000.
+     * It closes a cursor that nobody reads for 30 minutes, so the work on one reply must be shorter.
+     */
     batchSize?: number;
     shouldStop?: () => boolean;
     collation?: CollationOptions;
@@ -12,6 +17,8 @@ export interface ProcessInBatchesResult {
     operationsPerformed: number;
 }
 
+/** Smaller replies make a job that skips most documents many times slower. */
+const MIN_DOCUMENTS_IN_REPLY = 100;
 /** Newer drivers set no limit, and a reply of 16 MB can carry half a million small documents. */
 const MAX_DOCUMENTS_IN_REPLY = 1000;
 
@@ -37,6 +44,10 @@ export async function processIdsInBatches<TDoc extends Document, TField extends 
     await readInBatches(collection, stages, (doc) => [doc[idField]], executeBatch, options, EXACT_IDS);
 }
 
+function getReplySize(batchSize: number): number {
+    return batchSize < MAX_DOCUMENTS_IN_REPLY ? Math.max(MIN_DOCUMENTS_IN_REPLY, Math.ceil(batchSize)) : MAX_DOCUMENTS_IN_REPLY;
+}
+
 async function readInBatches<TDoc extends Document, TOp>(
     collection: Collection<TDoc>,
     queryOrPipeline: Filter<TDoc> | Document[],
@@ -45,7 +56,7 @@ async function readInBatches<TDoc extends Document, TOp>(
     { batchSize = 1000, shouldStop, collation }: ProcessInBatchesOptions,
     readOptions: AggregateOptions = {},
 ): Promise<ProcessInBatchesResult> {
-    const cursorOptions = { batchSize: MAX_DOCUMENTS_IN_REPLY, ...(collation && { collation }), ...readOptions };
+    const cursorOptions = { batchSize: getReplySize(batchSize), ...(collation && { collation }), ...readOptions };
     const cursor = Array.isArray(queryOrPipeline)
         ? collection.aggregate<TDoc>(queryOrPipeline, cursorOptions)
         : collection.find<TDoc>(queryOrPipeline, cursorOptions);
@@ -53,6 +64,14 @@ async function readInBatches<TDoc extends Document, TOp>(
     let batch: TOp[] = [];
     let processedDocuments = 0;
     let operationsPerformed = 0;
+
+    const sendBatch = async () => {
+        // executeBatch may empty the array that it gets.
+        const { length } = batch;
+        await executeBatch(batch);
+        operationsPerformed += length;
+        batch = [];
+    };
 
     try {
         while (await cursor.hasNext()) {
@@ -68,22 +87,20 @@ async function readInBatches<TDoc extends Document, TOp>(
 
             if (result !== null && result !== undefined) {
                 if (Array.isArray(result)) {
-                    batch.push(...result);
+                    // Not `push(...result)`: Node.js allows only about 100 000 arguments.
+                    for (const operation of result) batch.push(operation);
                 } else {
                     batch.push(result);
                 }
             }
 
             if (batch.length > 0 && batch.length >= batchSize) {
-                await executeBatch(batch);
-                operationsPerformed += batch.length;
-                batch = [];
+                await sendBatch();
             }
         }
 
         if (batch.length > 0) {
-            await executeBatch(batch);
-            operationsPerformed += batch.length;
+            await sendBatch();
         }
     } finally {
         try {
