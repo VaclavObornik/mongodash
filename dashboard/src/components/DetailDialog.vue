@@ -11,7 +11,10 @@ const emit = defineEmits<{ close: []; retry: [] }>()
       <div><strong>{{ hasData ? 'This data can be old. The current data was not loaded.' : 'Failed to load the details.' }}</strong> {{ loadError }}</div>
       <button type="button" class="btn btn-secondary" :disabled="loading" @click="emit('retry')">Try again</button>
     </div>
-    <slot v-if="hasData" />
+    <template v-if="hasData">
+      <div class="detail-actions"><slot name="actions" /></div>
+      <slot />
+    </template>
     <p v-else-if="loading">Loading…</p>
     <p v-else-if="!loadError">This task does not exist.</p>
   </ModalDialog>
@@ -28,4 +31,10 @@ const emit = defineEmits<{ close: []; retry: [] }>()
 }
 
 .btn { white-space: nowrap; }
+
+.detail-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 12px;
+}
 </style>
