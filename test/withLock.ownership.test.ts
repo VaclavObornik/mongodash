@@ -10,7 +10,7 @@ const LONG_MS = 60_000;
 
 interface LockDocument {
     _id: string;
-    lockId: ObjectId;
+    lockId: string | ObjectId;
     expiresAt: Date;
 }
 

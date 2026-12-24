@@ -2,6 +2,7 @@ import * as _debug from 'debug';
 import { Collection, Document } from 'mongodb';
 import { getOwnCollection, getPrimaryCollection } from '../getCollection';
 import { getMongoClient } from '../getMongoClient';
+import { assertClientOfSameDriver } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { compileWatchProjection } from './compileWatchProjection';
@@ -99,6 +100,7 @@ export class ReactiveTaskRegistry {
         this.refuseCollidingName('Task', taskDef.task, [...this.tasksByIdentifiers.keys()]);
 
         validateTaskDefinition(taskDef);
+        assertClientOfSameDriver(getMongoClient());
 
         assertQueryFilter(taskDef.filter, taskDef.task);
         let watchExpression: Document | string;

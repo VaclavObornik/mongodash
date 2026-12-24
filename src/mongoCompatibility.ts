@@ -1,5 +1,5 @@
 import * as mongodb from 'mongodb';
-import { BSONSerializeOptions, BulkWriteOptions, ClientSession, Collection, Document, FindOneAndUpdateOptions, MongoError } from 'mongodb';
+import { BSONSerializeOptions, BulkWriteOptions, ClientSession, Collection, Document, FindOneAndUpdateOptions, MongoClient, MongoError } from 'mongodb';
 
 /** Without `includeResultMetadata`, drivers 6 and newer reply with the document alone, and the older ones always with `{ value }`. */
 export interface CompatibleFindOneAndUpdateOptions extends Omit<FindOneAndUpdateOptions, 'includeResultMetadata'> {
@@ -88,3 +88,23 @@ interface CompatibleBSON {
  * The typings of driver 4.x do not declare the `BSON` export.
  */
 export const { EJSON, calculateObjectSize, serialize, deserialize } = (mongodb as unknown as { BSON: CompatibleBSON }).BSON;
+
+/** Every major version of the driver has its own one. Undefined for 4.x, which does not mark its values. */
+const getBsonVersion = (value: unknown): unknown => (value as Record<symbol, unknown>)[Symbol.for('@@mdb.bson.version')];
+
+/**
+ * A driver refuses the values of another major version. One such value, read or sent, would keep the change stream closed for good.
+ * The id of a session shows the version without a request.
+ */
+export function assertClientOfSameDriver(client: MongoClient): void {
+    const session = client.startSession?.();
+    if (!session) return;
+    const { id } = session.id as { id: unknown };
+    session.endSession().catch(() => undefined);
+    if (getBsonVersion(id) === getBsonVersion(mongodb.ObjectId.prototype)) return;
+    throw new Error(
+        `Reactive tasks cannot work with this MongoClient: it comes from another major version of the package 'mongodb' ` +
+            `than the one that mongodash uses. 'npm ls mongodb' shows both. Install the version of the client in your app, ` +
+            `see https://vaclavobornik.github.io/mongodash/initialization.`,
+    );
+}
