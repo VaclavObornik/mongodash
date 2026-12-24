@@ -4,8 +4,6 @@ import { describeUnknownNames, findSimilarName } from '../unknownValues';
 import { isContainer } from './queryFilter';
 import { CleanupDeleteWhen, CleanupPolicy, ReactiveTask, RetryPolicy } from './ReactiveTaskTypes';
 
-const { Duration } = require('@sapphire/duration');
-
 type KeyOfUnion<T> = T extends unknown ? keyof T : never;
 
 // Records, so that a new option does not compile until it is listed here.
@@ -122,15 +120,4 @@ function findUnknownOptions(options: unknown, known: object, prefix = ''): strin
     if (typeof options !== 'object' || options === null) return [];
     const names = Object.entries(options).flatMap(([name, value]) => (value === undefined ? [] : name));
     return describeUnknownNames(names, Object.keys(known)).map((description) => prefix + description);
-}
-
-/**
- * Strict, because the cleanup deletes records for good: `Duration` alone reads '3M' as 3 minutes and leaves out what it does not know.
- *
- * @returns NaN when the text is not a list of numbers with their units.
- */
-export function parseKeepFor(text: string): number {
-    const parts = /^(\s*(\d+|\d*\.\d+)\s*[a-zµμ]+)+\s*$/i.test(text) ? text.match(/[\d.]+\s*[a-zµμ]+/gi)! : [];
-    const isKnown = (part: string) => !/\dM$/.test(part.replace(/\s/g, '')) && new Duration(part.replace(/[\d.]+/, '1')).offset > 0;
-    return parts.length > 0 && parts.every(isKnown) ? new Duration(text).offset : NaN;
 }

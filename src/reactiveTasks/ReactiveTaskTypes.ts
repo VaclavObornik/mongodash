@@ -314,6 +314,7 @@ export type RetryPolicy = {
     | { type: 'linear'; interval: string }
     | { type: 'fixed'; interval: string }
     | { type: 'series'; intervals: string[] }
+    /** The time zone is `cronExpressionParserOptions.tz`, or the one of the process. */
     | { type: 'cron'; expression: string }
 );
 
@@ -437,7 +438,8 @@ export interface ReactiveTaskSchedulerOptions {
     };
     /**
      * How often to run periodic cleanup of orphaned task records.
-     * Accepts duration strings ('24h'), milliseconds, or cron expressions ('CRON 0 3 * * *').
+     * Accepts duration strings ('24h'), milliseconds, or cron expressions ('CRON 0 3 * * *'). The time zone of a cron expression is
+     * `cronExpressionParserOptions.tz`, or the one of the process.
      * Default: '24h'
      */
     reactiveTaskCleanupInterval?: number | string;

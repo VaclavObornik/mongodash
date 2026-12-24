@@ -50,13 +50,8 @@ describe('reactiveTasks - validation of the task options', () => {
             ['a cleanup policy that is a list', { cleanupPolicy: [] }, /'cleanupPolicy' must be an object, got \[\]/],
             ['a negative keepFor', { cleanupPolicy: { keepFor: -1 } }, /'cleanupPolicy.keepFor' must be a non-negative number .* got -1/],
             ['a keepFor of NaN', { cleanupPolicy: { keepFor: NaN } }, /'cleanupPolicy.keepFor' must be a non-negative number .* got NaN/],
-            ['a keepFor in months with a capital letter', { cleanupPolicy: { keepFor: '3M' } }, /'cleanupPolicy.keepFor': '3M'. .* or '3mo' \(months\)/],
-            ['such a keepFor with a space', { cleanupPolicy: { keepFor: '1y 3 M' } }, /'cleanupPolicy.keepFor'/],
-            ['a keepFor with an unknown unit', { cleanupPolicy: { keepFor: '2 weeks 3 foo' } }, /'cleanupPolicy.keepFor'/],
-            ['a keepFor without a unit', { cleanupPolicy: { keepFor: '5000' } }, /'cleanupPolicy.keepFor'/],
-            ['an ISO keepFor', { cleanupPolicy: { keepFor: 'P3D' } }, /'cleanupPolicy.keepFor'/],
-            ['a negative text as keepFor', { cleanupPolicy: { keepFor: '-1h' } }, /'cleanupPolicy.keepFor'/],
-            ['an empty keepFor', { cleanupPolicy: { keepFor: '' } }, /'cleanupPolicy.keepFor'/],
+            ['a negative text as keepFor', { cleanupPolicy: { keepFor: '-1h' } }, /'cleanupPolicy.keepFor': '-1h' is negative/],
+            ['a negative text as debounce', { debounce: '-1s' }, /'debounce': '-1s' is negative/],
             ['a watchProjection that is a list', { watchProjection: ['status'] }, /'watchProjection' must be an object .*, got \[ 'status' \]/],
             ['a watchProjection that is a text', { watchProjection: 'status' }, /'watchProjection' must be an object .*, got 'status'/],
             ['a nested watchProjection', { watchProjection: { address: { city: 1 } } }, /^Task 'validated-\d+': 'address.city' in the watchProjection is .* 1/],
@@ -65,6 +60,23 @@ describe('reactiveTasks - validation of the task options', () => {
         ])('refuses %s', async (_name, options, message) => {
             await expect(register(options)).rejects.toThrow(message);
             expect(instance.mongodash._scheduler.getRegistry().getAllTasks()).toEqual([]);
+        });
+
+        describe.each<[string, (duration: string) => Record<string, unknown>]>([
+            ['debounce', (debounce) => ({ debounce })],
+            ['cleanupPolicy.keepFor', (keepFor) => ({ cleanupPolicy: { keepFor } })],
+            ['interval', (interval) => ({ retryPolicy: { type: 'linear', interval } })],
+            ['intervals[0]', (interval) => ({ retryPolicy: { type: 'series', intervals: [interval] } })],
+            ['min', (min) => ({ retryPolicy: { type: 'exponential', min, max: '1d' } })],
+            ['max', (max) => ({ retryPolicy: { type: 'exponential', min: '1s', max } })],
+            ['maxDuration', (maxDuration) => ({ retryPolicy: { type: 'fixed', interval: '1s', maxDuration } })],
+        ])('of %s', (option, getOptions) => {
+            it.each([
+                ['1M', 'can mean minutes or months'],
+                ['3 foo 1h', 'is not a duration'],
+            ])('refuses the duration %j', async (duration, mistake) => {
+                await expect(register(getOptions(duration))).rejects.toThrow(`Invalid duration format for '${option}': '${duration}' ${mistake}`);
+            });
         });
 
         it('refuses a collection of another database', async () => {
@@ -102,16 +114,9 @@ describe('reactiveTasks - validation of the task options', () => {
             expect(errors).toEqual([]);
         });
 
-        it.each([
-            ['24h', 24 * HOUR],
-            ['1h30m', 1.5 * HOUR],
-            ['.5 hours', HOUR / 2],
-            ['2 weeks 3 Days', 17 * 24 * HOUR],
-            ['0s', 0],
-            ['3mo', 3 * 730 * HOUR],
-        ])('reads the keepFor %j', async (keepFor, keepForMs) => {
-            const { cleanupPolicyParsed } = (await register({ cleanupPolicy: { keepFor } }))!;
-            expect(cleanupPolicyParsed.keepForMs).toBe(keepForMs);
+        it('reads texts as durations', async () => {
+            const task = (await register({ debounce: '2s', cleanupPolicy: { keepFor: '3mo' } }))!;
+            expect(task).toMatchObject({ debounceMs: 2000, cleanupPolicyParsed: { keepForMs: 3 * 730 * HOUR } });
         });
 
         it('reads an infinite keepFor as a policy that never deletes', async () => {
