@@ -6,7 +6,7 @@ import { FaultyProxy } from './testHelpersProxy';
 jest.setTimeout(60_000);
 
 const FINISH = 'runLog.0.error';
-const GIVE_BACK = '$pop';
+const GIVE_BACK = '$lockedTillByServer.claim.runSince';
 
 describe('cronTasks - when a request to the database fails', () => {
     let instance: Instance;
@@ -116,5 +116,106 @@ describe('cronTasks - when a request to the database fails', () => {
         await waitUntil(async () => (await readTask()).lockedTill === null, { timeoutMs: 20_000, message: 'the task is given back' });
         expect(await readTask()).toMatchObject({ runImmediately: true, runLog: [] });
         expect(runs).toBe(0);
+    });
+
+    describe('and the claim was stored although it ended with an error', () => {
+        const loseNextReplyToClaim = () => {
+            const { findOneAndUpdate } = tasks;
+            tasks.findOneAndUpdate = (async (...args: Parameters<typeof findOneAndUpdate>) => {
+                const result = await findOneAndUpdate.apply(tasks, args);
+                if (result === null || (result as any).value === null) return result;
+                tasks.findOneAndUpdate = findOneAndUpdate;
+                throw Object.assign(new Error('waiting for replication timed out'), { code: 64 });
+            }) as any;
+        };
+
+        it('lets the next runCronTask() start at once', async () => {
+            await registerTask();
+            const before = await readTask();
+            loseNextReplyToClaim();
+
+            await expect(instance.mongodash.runCronTask('task')).rejects.toThrow('timed out');
+            await waitUntil(async () => (await readTask()).lockedTill === null, { message: 'the task is given back' });
+            expect(await readTask()).toEqual(before);
+
+            await instance.mongodash.runCronTask('task');
+            await expectFinishedRun();
+        });
+
+        it.each([
+            ['an ordered', () => instance.mongodash.scheduleCronTaskImmediately('task')],
+            ['a due', () => tasks.updateOne({ _id: 'task' }, { $set: { runSince: new Date() } })],
+        ])('starts %s run again at once', async (_name, makeDue) => {
+            await registerTask();
+            loseNextReplyToClaim();
+            await makeDue();
+            instance.mongodash.startCronTasks();
+
+            await waitUntil(() => runs === 1, { timeoutMs: 10_000, message: 'the task runs' });
+
+            await expectFinishedRun();
+            expect(errors).toEqual(['waiting for replication timed out']);
+        });
+
+        it('keeps an order that comes before the task is given back', async () => {
+            await registerTask();
+            const { updateOne } = tasks;
+            tasks.updateOne = async (...args) => {
+                if (!JSON.stringify(args[1]).includes(GIVE_BACK)) return updateOne.apply(tasks, args);
+                tasks.updateOne = updateOne;
+                await instance.mongodash.scheduleCronTaskImmediately('task');
+                return updateOne.apply(tasks, args);
+            };
+            loseNextReplyToClaim();
+
+            await expect(instance.mongodash.runCronTask('task')).rejects.toThrow('timed out');
+
+            await waitUntil(() => runs === 1, { timeoutMs: 10_000, message: 'the ordered run starts' });
+        });
+    });
+
+    describe('because a connection was cut without a word', () => {
+        const COMPATIBILITY = '../src/mongoCompatibility';
+        beforeAll(() => {
+            jest.doMock(COMPATIBILITY, () => ({ ...jest.requireActual(COMPATIBILITY), replyWithin: () => ({ socketTimeoutMS: 2000 }) }));
+        });
+        afterAll(() => {
+            jest.dontMock(COMPATIBILITY);
+        });
+
+        const isList = (data: Buffer) => data.includes('\x02find\x00') && data.includes('limit');
+
+        it.each<[string, string | ((data: Buffer) => boolean)]>([
+            ['the list', isList],
+            ['the number of tasks', 'aggregate'],
+        ])('lists the tasks when the reply with %s never comes', async (_name, request) => {
+            await registerTask();
+            const silence = proxy.silenceNext(request);
+
+            const { items, total } = await instance.mongodash.getCronTasksList();
+
+            await silence;
+            expect({ ids: items.map(({ _id }) => _id), total }).toEqual({ ids: ['task'], total: 1 });
+        });
+
+        const isDueTimeQuery = (data: Buffer) => data.includes('\x02find\x00') && data.includes('sort');
+
+        it.each<[string, string | ((data: Buffer) => boolean)]>([
+            ['the claim', 'findAndModify'],
+            ['the outcome', FINISH],
+            ['the question for the next due time', isDueTimeQuery],
+        ])('goes on when the reply to %s never comes', async (_name, request) => {
+            await registerTask();
+            await waitUntil(async () => (await tasks.indexes()).length === 3, { message: 'the registration has ended' });
+            const silence = proxy.silenceNext(request);
+            instance.mongodash.startCronTasks();
+            await instance.mongodash.scheduleCronTaskImmediately('task');
+            await silence;
+
+            await waitUntil(() => runs === 1, { timeoutMs: 20_000, message: 'the task runs' });
+
+            await expectFinishedRun();
+            expect(errors).toEqual([]);
+        });
     });
 });

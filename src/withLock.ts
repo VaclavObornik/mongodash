@@ -5,7 +5,7 @@ import { createContinuousLock, getRenewalDelay } from './createContinuousLock';
 import { getOwnCollection } from './getCollection';
 import { startStopwatch } from './getRealTime';
 import { isLockExpired, lockExpirationFields } from './lockExpiration';
-import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult } from './mongoCompatibility';
+import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult, replyWithin } from './mongoCompatibility';
 import { onError } from './OnError';
 
 export type LockKey = string | number | ObjectId;
@@ -35,7 +35,7 @@ async function getLockerCollection() {
     if (!collectionPromise) {
         const setup = (async () => {
             const collection = getOwnCollection<LockDocument>('locks');
-            await collection.createIndex({ [expirationKey]: 1 }, { name: 'expiresAtIndex', expireAfterSeconds: 0 });
+            await collection.createIndexes([{ key: { [expirationKey]: 1 }, name: 'expiresAtIndex', expireAfterSeconds: 0 }], replyWithin());
             return collection;
         })().catch((err) => {
             // A failed setup is not kept, or no lock would work until the process restarts. A newer one stays.
@@ -106,11 +106,13 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
 
     const collection = await getLockerCollection();
 
-    const releaseLock = async () => collection.deleteOne({ _id: stringKey, lockId });
-
     const getExpirationFields = () => lockExpirationFields(expirationKey, expireIn, { ttlIndexed: true });
     // A renewal reaches the server one reply time and one renewal delay after the previous write, so both must fit in expireIn.
     const maxReplyMs = expireIn - getRenewalDelay(expireIn);
+    // The driver sends a request twice.
+    const replyLimit = replyWithin(maxReplyMs / 2);
+
+    const releaseLock = async () => collection.deleteOne({ _id: stringKey, lockId }, replyLimit);
 
     let lastAttemptMs = 0;
     const acquireLock = async () => {
@@ -126,7 +128,7 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
             const result = await collection.findOneAndUpdate(
                 { _id: stringKey, [expirationKey]: { $type: 'date' } },
                 [{ $replaceWith: { $cond: [isFree, newLock, '$$ROOT'] } }],
-                { upsert: true, returnDocument: 'after', includeResultMetadata: true } as CompatibleFindOneAndUpdateOptions,
+                { upsert: true, returnDocument: 'after', includeResultMetadata: true, ...replyLimit } as CompatibleFindOneAndUpdateOptions,
             );
             isAcquired = (result as unknown as CompatibleModifyResult<LockDocument>).value?.lockId === lockId;
 
@@ -138,7 +140,7 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
                     break;
                 }
                 getReplyMs = startStopwatch();
-                const { matchedCount } = await collection.updateOne({ _id: stringKey, lockId }, [{ $set: getExpirationFields() }]);
+                const { matchedCount } = await collection.updateOne({ _id: stringKey, lockId }, [{ $set: getExpirationFields() }], replyLimit);
                 isAcquired = matchedCount > 0;
             }
         } catch (err) {

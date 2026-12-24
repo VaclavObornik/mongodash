@@ -1,7 +1,7 @@
 import * as assert from 'assert';
 import * as _debug from 'debug';
 // @ts-ignore
-import { isEmpty, isEqual, matches, noop, pick, times, uniqueId } from 'lodash';
+import { isEmpty, isEqual, noop, pick, times, uniqueId } from 'lodash';
 import { Collection, UpdateFilter } from 'mongodb';
 import * as sinon from 'sinon';
 import { createSandbox, SinonSpy, SinonStub } from 'sinon';
@@ -102,7 +102,7 @@ describe('cronTasks - regressions / internal invariants', () => {
     let prolongLockStub: SinonStub;
     let registerTaskStub: SinonStub;
     let findNextRunSinceStub: SinonStub;
-    let createIndexStub: SinonStub;
+    let createIndexesStub: SinonStub;
 
     beforeEach(() => {
         findNextTaskStub = sandbox.stub(collection, 'findOneAndUpdate').callThrough();
@@ -117,7 +117,10 @@ describe('cronTasks - regressions / internal invariants', () => {
         finishTaskStub.wrappedMethod = updateOneStub.wrappedMethod;
 
         // @ts-ignore
-        returnTaskStub = updateOneStub.withArgs(sinon.match.any, sinon.match(matches({ $pop: { runLog: -1 } })));
+        returnTaskStub = updateOneStub.withArgs(
+            sinon.match.any,
+            sinon.match((update: UpdateFilter<TaskDocument>[]) => Array.isArray(update) && 'runLog' in update[0].$set!),
+        );
 
         // @ts-ignore
         prolongLockStub = updateOneStub.withArgs(
@@ -136,7 +139,7 @@ describe('cronTasks - regressions / internal invariants', () => {
 
         findNextRunSinceStub = sandbox.stub(collection, 'findOne').callThrough();
 
-        createIndexStub = sandbox.stub(collection, 'createIndex').callThrough();
+        createIndexesStub = sandbox.stub(collection, 'createIndexes').callThrough();
     });
 
     function distantFutureInterval() {
@@ -256,7 +259,7 @@ describe('cronTasks - regressions / internal invariants', () => {
         }
 
         assert(registerTaskStub.notCalled, 'No registerTask query while idle');
-        assert(createIndexStub.notCalled, 'No createIndex while idle');
+        assert(createIndexesStub.notCalled, 'No createIndexes while idle');
         assert(findNextRunSinceStub.notCalled, 'No findOne while idle');
         assert(prolongLockStub.notCalled, 'No prolongLock while idle');
         assert(finishTaskStub.notCalled, 'No finishTask while idle');
@@ -294,7 +297,7 @@ describe('cronTasks - regressions / internal invariants', () => {
                 `Index ${index.name} must exist with key ${JSON.stringify(index.key)}`,
             );
         });
-        assert(createIndexStub.calledTwice, 'createIndex must be called exactly twice');
+        assert(createIndexesStub.calledOnce, 'the indexes must be created exactly once');
     });
 
     /**
@@ -646,21 +649,21 @@ describe('cronTasks - transient index failure (regression)', () => {
     afterEach(() => sandbox.verifyAndRestore());
 
     /**
-     * Recovery invariant: cronTask() does not gate on createIndex. A transient
-     * createIndex failure (e.g. a primary election) must (1) not reject the
+     * Recovery invariant: cronTask() does not gate on createIndexes. A transient
+     * createIndexes failure (e.g. a primary election) must (1) not reject the
      * registration, (2) not keep the scheduler from running the task (the
      * lockedTill lock is correct without the indexes), and (3) reset the
      * ensure-index memo so a later registration retries the index creation.
      */
-    it('registration resolves, the task runs, and a later registration retries createIndex', async () => {
+    it('registration resolves, the task runs, and a later registration retries createIndexes', async () => {
         const collection: Collection<TaskDocument> = getCollection('cronTasks');
 
         const onError = sandbox.spy();
         setOnError(onError);
 
-        const indexError = new Error('transient createIndex failure');
-        const createIndexStub = sandbox.stub(collection, 'createIndex').callThrough();
-        createIndexStub.onFirstCall().rejects(indexError);
+        const indexError = new Error('transient createIndexes failure');
+        const createIndexesStub = sandbox.stub(collection, 'createIndexes').callThrough();
+        createIndexesStub.onFirstCall().rejects(indexError);
 
         startCronTasks();
 
@@ -668,7 +671,7 @@ describe('cronTasks - transient index failure (regression)', () => {
         let intervalCalls = 0;
         const runOnceNow = () => (intervalCalls++ === 0 ? new Date() : distantFuture());
 
-        // (1) The registration must resolve despite the rejected createIndex...
+        // (1) The registration must resolve despite the rejected createIndexes...
         let taskRuns = 0;
         await cronTask('index-retry-task', runOnceNow, async () => {
             taskRuns++;
@@ -676,8 +679,8 @@ describe('cronTasks - transient index failure (regression)', () => {
 
         // ...and the failure is reported instead of thrown.
         assert(onError.calledWith(indexError), 'the index failure must be reported via onError');
-        const callsAfterFirstRegistration = createIndexStub.callCount;
-        assert(callsAfterFirstRegistration >= 1, 'createIndex must have been attempted');
+        const callsAfterFirstRegistration = createIndexesStub.callCount;
+        assert(callsAfterFirstRegistration >= 1, 'createIndexes must have been attempted');
 
         // (2) The scheduler still picks the task up and runs it.
         await waitUntil(() => taskRuns > 0, { timeoutMs: 10000, message: 'task did not run after the index failure' });
@@ -685,8 +688,8 @@ describe('cronTasks - transient index failure (regression)', () => {
         // (3) The memo was reset on failure: the next registration retries.
         await cronTask('index-retry-task-2', distantFuture, () => undefined);
         assert(
-            createIndexStub.callCount > callsAfterFirstRegistration,
-            `createIndex must be retried by a later registration (was ${callsAfterFirstRegistration}, now ${createIndexStub.callCount})`,
+            createIndexesStub.callCount > callsAfterFirstRegistration,
+            `createIndexes must be retried by a later registration (was ${callsAfterFirstRegistration}, now ${createIndexesStub.callCount})`,
         );
 
         // The retry succeeded - both scheduler indexes exist now.

@@ -201,13 +201,13 @@ describe('cronTasks - lock ownership', () => {
 
         const run = createGate();
         await first.mongodash.cronTask(TASK_ID, distantFuture, run.pass);
+        const updateOne = sandbox.spy(collection, 'updateOne');
         const result = first.mongodash.runCronTask(TASK_ID);
         await run.reached;
 
         const lockedByFirst = await getDocument();
         await waitUntil(async () => (await getDocument()).lockedTill! > lockedByFirst.lockedTill!, { message: 'the lock is renewed' });
 
-        const updateOne = sandbox.spy(collection, 'updateOne');
         const countRefusedUpdates = async () => (await Promise.all(updateOne.returnValues)).filter(({ matchedCount }) => matchedCount === 0).length;
         const lockedByOldVersion = await takeOverByOldVersion();
         const callsUntilTakeOver = updateOne.callCount;
@@ -258,7 +258,7 @@ describe('cronTasks - lock ownership', () => {
             return result;
         });
         const updateOne = sandbox.spy(collection, 'updateOne');
-        const findRevert = () => updateOne.getCalls().find(({ args }) => '$pop' in args[1]);
+        const findRevert = () => updateOne.getCalls().find(({ args }) => Array.isArray(args[1]) && 'runLog' in args[1][0].$set!);
 
         first.mongodash.startCronTasks();
         const revert = await waitUntil(findRevert, { intervalMs: 10, message: 'the cancelled run is reverted' });

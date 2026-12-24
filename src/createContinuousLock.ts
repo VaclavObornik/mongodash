@@ -1,5 +1,6 @@
 import { Collection, Filter, ObjectId } from 'mongodb';
 import { lockExpirationFields, LockExpirationOptions } from './lockExpiration';
+import { replyWithin } from './mongoCompatibility';
 import { onError } from './OnError';
 
 type StopContinuousLock = () => Promise<void>;
@@ -70,7 +71,7 @@ export function createContinuousLock<DocumentType extends { _id: string | Object
 
                     const newValue = newFields[lockProperty as string];
                     ownValues = [...ownValues, newValue];
-                    const result = await collection.updateOne(filter, [{ $set: newFields }]);
+                    const result = await collection.updateOne(filter, [{ $set: newFields }], replyWithin(getRenewalDelay(lockTime)));
 
                     if ((casEnabled || options?.ownerFilter) && result.matchedCount === 0) {
                         taskInProgress = false;
