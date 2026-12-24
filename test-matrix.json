@@ -10,6 +10,6 @@
         { "node-version": "24", "mongodb-version": "8", "mongodb-driver-version": "6.x" },
         { "node-version": "20", "mongodb-version": "9", "mongodb-driver-version": "6.x" },
         { "node-version": "26", "mongodb-version": "9", "mongodb-driver-version": "5.x" },
-        { "node-version": "26", "mongodb-version": "9", "mongodb-driver-version": "4.1" }
+        { "node-version": "26", "mongodb-version": "9", "mongodb-driver-version": "4.9" }
     ]
 }

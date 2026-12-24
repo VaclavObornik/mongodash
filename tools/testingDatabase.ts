@@ -15,20 +15,7 @@ export function getConnectionString() {
 }
 
 export async function cleanTestingDatabases(all = false) {
-    let client: MongoClient;
-    try {
-        client = new MongoClient(getConnectionString(), {
-            // @ts-expect-error useUnifiedTopology is legacy but might be needed for older drivers or specific testing setups
-            useUnifiedTopology: true,
-        });
-    } catch (err) {
-        if (/MongoParseError: option useunifiedtopology is not supported/i.test((err as Error).toString())) {
-            client = new MongoClient(getConnectionString());
-        } else {
-            throw err;
-        }
-    }
-
+    const client = new MongoClient(getConnectionString());
     await client.connect();
     const db = client.db();
 
