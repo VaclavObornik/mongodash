@@ -1,3 +1,4 @@
+import { times } from 'lodash';
 import { createIntervalFunction } from '../src/parseInterval';
 
 describe('createIntervalFunction', () => {
@@ -82,6 +83,35 @@ describe('createIntervalFunction', () => {
             const refDate2 = new Date('2023-01-05T10:00:00Z');
             const next2 = getNext(refDate2);
             expect(next2.toISOString()).toBe('2023-01-06T03:00:00.000Z');
+        });
+
+        describe('with H', () => {
+            const getMonth = (options: Parameters<typeof createIntervalFunction>[1]) => {
+                const getNext = createIntervalFunction('CRON H 3 * * *', options);
+                const dates = [new Date('2027-01-01T00:00:00Z')];
+                while (dates.length <= 30) dates.push(getNext(dates[dates.length - 1]));
+                return dates.slice(1).map((date) => date.toISOString());
+            };
+            const daysAt = (minute: string) => times(30, (n) => `2027-01-${`${n + 1}`.padStart(2, '0')}T03:${minute}:00.000Z`);
+            const minuteOf = ([first]: string[]) => first.slice(14, 16);
+
+            it.each([
+                ['of the seed', { hashSeed: 'invoices' }],
+                ['of the expression when there is no seed', {}],
+            ])('should keep one time %s', (_name, { hashSeed }: { hashSeed?: string }) => {
+                const month = getMonth({ cronOptions: { tz: 'UTC', hashSeed: undefined }, hashSeed });
+                expect(month).toEqual(daysAt(minuteOf(month)));
+            });
+
+            it('should give two seeds two times', () => {
+                const [first, second] = ['invoices', 'reports'].map((hashSeed) => minuteOf(getMonth({ hashSeed })));
+                expect(first).not.toBe(second);
+            });
+
+            it('should prefer the seed of the app', () => {
+                const [first, second] = ['invoices', 'reports'].map((hashSeed) => getMonth({ cronOptions: { hashSeed: 'app' }, hashSeed }));
+                expect(first).toEqual(second);
+            });
         });
 
         it('should be case insensitive for CRON prefix', () => {
