@@ -29,6 +29,7 @@ import {
     ReactiveTaskStatsOptions,
     ReactiveTaskStatsResult,
     ReactiveTaskStatus,
+    SeenPlanning,
 } from './ReactiveTaskTypes';
 import { getErrorCode, isRefusedByServer } from './serverErrors';
 import { getEndOfYieldedTimes, toYieldedTime } from './yieldedTime';
@@ -43,6 +44,9 @@ const ATTEMPTS_BEFORE_CLAIM = { $max: [0, { $subtract: ['$attempts', 1] }] };
 
 /** When a record that was changed or retried during its run starts again. Without a date nobody would ever claim it. */
 const DUE_AT = { $ifNull: ['$dueAt', '$$NOW'] };
+
+/** The end of a skipped run sets the values aside. When its process stops at that moment, the next run needs them again. */
+const VALUES = { $ifNull: ['$lastObservedValues', '$skippedValues', '$lastObservedValues'] };
 
 const LOST_RUNS_PAUSE_MS = 30 * 1000;
 
@@ -60,6 +64,13 @@ const FORGET_PAGE_SIZE = 5000;
 interface RecordsPage<T extends Document> {
     records: ReactiveTaskRecord<T>[];
     lastId: ReactiveTaskRecord['_id'] | null;
+}
+
+export interface YieldOptions {
+    /** A transaction of the handler has completed the task. */
+    wasCompleted?: boolean;
+    /** Default: until the lock of the claim ends. */
+    canRepeat?: () => boolean;
 }
 
 /** With another `previousStatus` than `pending`, the last run ended without an outcome, e.g. because its process stopped. */
@@ -162,7 +173,8 @@ export class ReactiveTaskRepository<T extends Document> {
         // The partial index needs the type.
         const ownClaim = { task: { $in: tasks }, $and: [claim.filter, { nextRunAt: { $type: 'date' } }] } as Filter<ReactiveTaskRecord<T>>;
         const claimed = { status: 'processing' as const, nextRunAt: claim.lockFields.nextRunAt, startedAt: now };
-        const update: Document[] = [{ $set: { ...claim.lockFields, ...claimed, attempts: { $add: [{ $ifNull: ['$attempts', 0] }, 1] } } }];
+        const attempts = { $add: [{ $ifNull: ['$attempts', 0] }, 1] };
+        const update: Document[] = [{ $set: { ...claim.lockFields, ...claimed, attempts, lastObservedValues: VALUES } }, { $unset: 'skippedValues' }];
         const readOptions = { ...getNumberOptions(taskDefs[0].sourceCollection), ...EXACT_IDS };
         const claimFirst = async (condition: Filter<ReactiveTaskRecord<T>>, change: Document[]) => {
             const result = await this.tasksCollection.findOneAndUpdate(condition, change, {
@@ -194,7 +206,10 @@ export class ReactiveTaskRepository<T extends Document> {
             const previous = await claimFirst(filter, update).catch(makeRoomAndClaim).catch(readStoredClaim);
             if (takesLostRuns) this.lostRunsPausedUntil = 0;
             if (!previous) return null;
-            return { ...previous, ...droppedFields, ...claimed, attempts: Number(previous.attempts ?? 0) + 1, previousStatus: previous.status };
+            const { skippedValues, ...record } = previous;
+            const lastObservedValues = record.lastObservedValues ?? skippedValues;
+            const claimedAttempts = Number(record.attempts ?? 0) + 1;
+            return { ...record, lastObservedValues, ...droppedFields, ...claimed, attempts: claimedAttempts, previousStatus: record.status };
         } catch (claimError) {
             if (takesLostRuns) this.lostRunsPausedUntil = getRealTime() + Math.min(options.visibilityTimeoutMs, LOST_RUNS_PAUSE_MS);
             const isStopped = () => Boolean(options.isStopped?.());
@@ -245,7 +260,7 @@ export class ReactiveTaskRepository<T extends Document> {
         error?: Error,
         executionStats?: { durationMs: number },
         executionHistoryLimit = 5,
-        { session, skippedWith }: { session?: import('mongodb').ClientSession; skippedWith?: string } = {},
+        { session, wasSkipped = false }: { session?: import('mongodb').ClientSession; wasSkipped?: boolean } = {},
     ): Promise<ReactiveTaskStatus | undefined> {
         const isError = !!error;
         const errorMessage = getErrorText(error);
@@ -308,18 +323,20 @@ export class ReactiveTaskRepository<T extends Document> {
             updateSet.attempts = { $cond: { if: { $eq: ['$status', 'processing_dirty'] }, then: 0, else: '$attempts' } };
         }
 
-        if (skippedWith !== undefined) {
+        if (wasSkipped) {
             // No run has seen the document, so the next leader whose filter selects it plans it again.
-            updateSet.lastObservedValues = { $cond: { if: { $eq: ['$status', 'processing_dirty'] }, then: '$lastObservedValues', else: null } };
-            // Planned with another config, the task can still be taken back.
-            const isPlannedElsewhere = { $not: [{ $in: [{ $ifNull: ['$triggerSignature', null] }, [skippedWith, null]] }] };
-            updateSet.skippedValues = {
-                $cond: { if: { $and: [{ $eq: ['$status', 'processing'] }, isPlannedElsewhere] }, then: '$lastObservedValues', else: '$$REMOVE' },
-            };
+            updateSet.lastObservedValues = { $cond: { if: { $eq: ['$status', 'processing_dirty'] }, then: VALUES, else: null } };
+            // After a transaction, the task can still be given back.
+            updateSet.skippedValues = session
+                ? { $cond: { if: { $eq: ['$status', 'processing'] }, then: '$lastObservedValues', else: '$$REMOVE' } }
+                : '$$REMOVE';
         }
 
         if (taskRecord.yieldedSince) {
             updateSet.yieldedSince = '$$REMOVE';
+        }
+        if (taskRecord.plannedAgain) {
+            updateSet.plannedAgain = { $cond: { if: { $eq: ['$status', 'processing_dirty'] }, then: '$plannedAgain', else: '$$REMOVE' } };
         }
 
         const durationMs = executionStats?.durationMs ?? 0;
@@ -433,17 +450,6 @@ export class ReactiveTaskRepository<T extends Document> {
         return this.tasksCollection.countDocuments(filter, replyWithin());
     }
 
-    public async updateTasks(
-        filter: Filter<ReactiveTaskRecord<T>>,
-        update: UpdateFilter<ReactiveTaskRecord<T>> | Document[],
-    ): Promise<{ matchedCount: number; modifiedCount: number }> {
-        const result = await this.tasksCollection.updateMany(filter, update);
-        return {
-            matchedCount: result.matchedCount,
-            modifiedCount: result.modifiedCount,
-        };
-    }
-
     public async resetTasks(filter: Filter<ReactiveTaskRecord<T>>, options?: UpdateOptions): Promise<{ matchedCount: number; modifiedCount: number }> {
         const updatePipeline: Document[] = [
             {
@@ -482,17 +488,45 @@ export class ReactiveTaskRepository<T extends Document> {
      * Gives a claimed task back for an instance with another config, as if it had not been claimed.
      * Returns `false` when this worker no longer owns the record, like the finalize path.
      */
-    public async yieldTask(taskRecord: ReactiveTaskRecord<T>): Promise<boolean> {
+    public async yieldTask(taskRecord: ReactiveTaskRecord<T>, { wasCompleted = false, canRepeat }: YieldOptions = {}): Promise<boolean> {
         const now = new Date();
-        return this.giveBack(taskRecord, toYieldedTime(now), { $ifNull: ['$yieldedSince', now] });
+        const condition = wasCompleted ? { status: 'completed' } : {};
+        return this.giveBack(taskRecord, toYieldedTime(now), { $ifNull: ['$yieldedSince', now] }, condition, canRepeat);
+    }
+
+    /** Gives back a task whose handler did not run, when it has been planned with this config since the claim. Otherwise it returns `false`. */
+    public async returnTaskPlannedWith(triggerSignature: string, taskRecord: ReactiveTaskRecord<T>): Promise<boolean> {
+        return this.giveBack(taskRecord, taskRecord.startedAt!, '$$REMOVE', { triggerSignature });
+    }
+
+    /**
+     * From now on, every planning that selects the document of a skipped run sees a change. Returns the last planning until now,
+     * or null when the task is already open for a newer version or another worker has it.
+     */
+    public async setValuesAside({ _id, startedAt }: ReactiveTaskRecord<T>): Promise<SeenPlanning | null> {
+        // A transaction of the handler can have completed the task.
+        const ownRun = { _id, startedAt, status: { $in: ['processing', 'completed'] } } as Filter<ReactiveTaskRecord<T>>;
+        const update = [{ $set: { skippedValues: { $ifNull: ['$lastObservedValues', '$skippedValues'] }, lastObservedValues: null } }];
+        const result = await this.tasksCollection.findOneAndUpdate(ownRun, update, {
+            projection: { updatedAt: 1, triggerSignature: 1 },
+            includeResultMetadata: true,
+            ...replyWithin(),
+        } as CompatibleFindOneAndUpdateOptions);
+        return (result as unknown as CompatibleModifyResult<ReactiveTaskRecord<T>>).value ?? null;
     }
 
     /** When the document changed after the claim, the task is a plain new version with its own time. */
-    private async giveBack(taskRecord: ReactiveTaskRecord<T>, nextRunAt: Date, yieldedSince: unknown): Promise<boolean> {
-        const ifUnchanged = (value: unknown, otherwise: unknown) => ({ $cond: [{ $eq: ['$status', 'processing'] }, value, otherwise] });
+    private async giveBack(
+        taskRecord: ReactiveTaskRecord<T>,
+        nextRunAt: Date,
+        yieldedSince: unknown,
+        condition: Document = {},
+        canRepeat?: () => boolean,
+    ): Promise<boolean> {
+        const ifUnchanged = (value: unknown, otherwise: unknown) => ({ $cond: [{ $ne: ['$status', 'processing_dirty'] }, value, otherwise] });
 
         const { _id, startedAt, nextRunAt: lockedTill } = taskRecord;
-        const ownRun = { _id, startedAt, status: { $in: ['processing', 'processing_dirty'] } } as Filter<ReactiveTaskRecord<T>>;
+        const ownRun = { _id, startedAt, status: { $in: ['processing', 'processing_dirty'] }, ...condition } as Filter<ReactiveTaskRecord<T>>;
         const update = [
             {
                 $set: {
@@ -500,17 +534,16 @@ export class ReactiveTaskRepository<T extends Document> {
                     attempts: ATTEMPTS_BEFORE_CLAIM,
                     nextRunAt: ifUnchanged(nextRunAt, DUE_AT),
                     yieldedSince: ifUnchanged(yieldedSince, '$$REMOVE'),
+                    lastObservedValues: VALUES,
                 },
             },
-            { $unset: serverFieldOf('nextRunAt') },
+            { $unset: [serverFieldOf('nextRunAt'), 'skippedValues'] },
         ];
 
         const lockLeftMs = lockedTill!.getTime() - Date.now();
         const getElapsedMs = startStopwatch();
-        const result = await repeatWrite(
-            () => this.tasksCollection.updateOne(ownRun, update, replyWithin()),
-            () => getElapsedMs() < lockLeftMs,
-        );
+        const isLocked = () => getElapsedMs() < lockLeftMs;
+        const result = await repeatWrite(() => this.tasksCollection.updateOne(ownRun, update, replyWithin()), canRepeat ?? isLocked);
         return result.matchedCount > 0;
     }
 

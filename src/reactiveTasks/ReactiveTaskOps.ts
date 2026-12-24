@@ -1,12 +1,13 @@
 import * as _debug from 'debug';
 import { AggregateOptions, Document, Timestamp } from 'mongodb';
-import { ANY_TEXT, calculateObjectSize } from '../mongoCompatibility';
+import { getMongoClient } from '../getMongoClient';
+import { ANY_TEXT, calculateObjectSize, commandReplyWithin, replyWithin } from '../mongoCompatibility';
 import { compileWatchProjection } from './compileWatchProjection';
 import { findRefusedIds, MAX_REFUSED_DOCUMENTS, splitIds } from './idBatches';
 import { getOperationTime, readAfter } from './operationTime';
 import { FILTER_COLLATION, selectByIds } from './queryFilter';
 import { ReactiveTaskRegistry, TaskMapEntry } from './ReactiveTaskRegistry';
-import { ReactiveTaskInternal } from './ReactiveTaskTypes';
+import { ReactiveTaskInternal, SeenPlanning } from './ReactiveTaskTypes';
 import { getErrorCode, isRefusedByServer } from './serverErrors';
 import { surviveFailover } from './surviveFailover';
 import { findUnreadableIds } from './unreadableIds';
@@ -60,7 +61,15 @@ interface PlanningOrder {
     isScan: boolean;
     /** Plannings with a time up to this one can still be under way, also those that nobody waits for any more. */
     olderUntil: Timestamp;
+    /** The only planning that this one replaces. */
+    replaced?: SeenPlanning;
 }
+
+/** The server ends the planning of a worker before the worker goes on without it. Later, it could bring back an old version. */
+const WORKER_LIMITS = { ...replyWithin(30 * 1000), maxTimeMS: 24 * 1000 };
+
+/** Another version has another text. Only decimal places make no difference. */
+export const DOCUMENT_VERSION = { $toString: { $toHashedIndexKey: '$$ROOT' } };
 
 /** Keys of the unique index that the planning `$merge` legitimately races on. */
 const PLANNING_UNIQUE_KEYS = ['sourceDocId', 'task'];
@@ -138,6 +147,13 @@ export class ReactiveTaskOps {
         }
     }
 
+    /** Plans one document for a worker whose record does not fit it. Newer plannings stay, also those of 2.x, which have no time. */
+    public async planAgain({ task, sourceCollection }: PlannedTask, sourceDocId: unknown, replaced: SeenPlanning): Promise<void> {
+        const time = (await getOperationTime(commandReplyWithin(getMongoClient())))!;
+        const order = { time, isTimeOfEvent: false, isScan: true, olderUntil: time, replaced };
+        await this.planDocuments(sourceCollection.collectionName, [sourceDocId], { allowedTaskNames: new Set([task]) }, order);
+    }
+
     private async planDocuments(
         collectionName: string,
         sourceDocIds: unknown[],
@@ -205,11 +221,11 @@ export class ReactiveTaskOps {
     private async executePipeline(
         { sourceCollection, repository }: TaskMapEntry,
         pipeline: Document[],
-        { time, isTimeOfEvent }: PlanningOrder,
+        { time, isTimeOfEvent, replaced }: PlanningOrder,
         shouldStop: () => boolean,
     ): Promise<void> {
-        const execute = (options?: AggregateOptions) =>
-            sourceCollection.aggregate(pipeline, { collation: FILTER_COLLATION, ...ANY_TEXT, ...surviveFailover(sourceCollection), ...options }).toArray();
+        const callOptions = { collation: FILTER_COLLATION, ...ANY_TEXT, ...surviveFailover(sourceCollection), ...(replaced && WORKER_LIMITS) };
+        const execute = (options?: AggregateOptions) => sourceCollection.aggregate(pipeline, { ...callOptions, ...options }).toArray();
         // $merge looks for a record and inserts it in two steps. When the change stream and a scan plan the same
         // new document at once, one of them fails with a duplicate key. The next attempt finds the record.
         const maxAttempts = 3;
@@ -243,7 +259,12 @@ export class ReactiveTaskOps {
         }
     }
 
-    private generatePlanningPipeline(entry: TaskMapEntry, groups: PlannedTask[][], ids: unknown[], { time, isScan, olderUntil }: PlanningOrder): Document[] {
+    private generatePlanningPipeline(
+        entry: TaskMapEntry,
+        groups: PlannedTask[][],
+        ids: unknown[],
+        { time, isScan, olderUntil, replaced }: PlanningOrder,
+    ): Document[] {
         const isUnfinished: Document = { $not: [{ $in: ['$status', ['completed', 'failed']] }] };
         // `$merge` reads the documents first and can wait long before it writes. The last change of a document is planned
         // with its time or a later one, so only a planning with an earlier time can have read an older version.
@@ -253,6 +274,10 @@ export class ReactiveTaskOps {
                 { $gt: [{ $tsSecond: '$planning' }, { $add: [{ $tsSecond: '$$CLUSTER_TIME' }, MAX_PLANNING_LEAD_S] }] },
             ],
         };
+        const isReplaced = replaced && [
+            { $eq: ['$updatedAt', replaced.updatedAt] },
+            { $eq: [{ $ifNull: ['$triggerSignature', null] }, { $literal: replaced.triggerSignature ?? null }] },
+        ];
         const hasOtherValues: Document = { $ne: ['$lastObservedValues', '$$new.lastObservedValues'] };
         const hasOtherConfig: Document = { $ne: ['$triggerSignature', '$$new.triggerSignature'] };
         const isRewritten: Document = { $or: ['$hasChanged', { $and: ['$isPlannedAnew', isUnfinished] }] };
@@ -263,12 +288,15 @@ export class ReactiveTaskOps {
             $and: [{ $not: [{ $in: ['$status', ['processing', 'processing_dirty']] }] }, { $eq: [{ $ifNull: ['$firstErrorAt', null] }, null] }],
         };
 
+        const plannedAgain = { updatedAt: '$updatedAt', version: '$$new.plannedAgain.version' };
+
         const [firstBranch, ...otherBranches] = groups.map((tasks): Document[] => [
             ...selectByIds(ids, tasks[0].filter),
             {
                 $project: {
                     _id: 0,
                     sourceDocId: '$_id',
+                    ...(replaced && { version: DOCUMENT_VERSION }),
                     tasks: tasks.map((task) => ({
                         task: { $literal: task.task },
                         watchedValues: compileWatchProjection(task.watchProjection),
@@ -299,6 +327,7 @@ export class ReactiveTaskOps {
                     // For the update below. A new record keeps it, but nobody reads it there.
                     resetRetriesOnDataChange: { $ifNull: ['$tasks.resetRetriesOnDataChange', true] },
                     triggerSignature: '$tasks.triggerSignature',
+                    ...(replaced && { plannedAgain: { updatedAt: '$$NOW', version: '$version' } }),
                 },
             },
             {
@@ -308,7 +337,7 @@ export class ReactiveTaskOps {
                     whenNotMatched: 'insert',
                     // Parsed for every record, so its size must not depend on the number of tasks.
                     whenMatched: [
-                        { $set: { isLatest } },
+                        { $set: { isLatest: isReplaced ? { $and: [isLatest, ...isReplaced] } : isLatest } },
                         {
                             $set: {
                                 hasChanged: { $and: ['$isLatest', hasOtherValues] },
@@ -423,6 +452,7 @@ export class ReactiveTaskOps {
                                 },
                             },
                         },
+                        ...(replaced ? [{ $set: { plannedAgain: { $cond: ['$isPlannedAnew', plannedAgain, '$plannedAgain'] } } }] : []),
                         { $unset: ['isLatest', 'hasChanged', 'isPlannedAnew'] },
                     ],
                 },

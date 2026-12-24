@@ -1,5 +1,5 @@
 import * as _debug from 'debug';
-import { ClientSession, Document, Filter, FindOptions } from 'mongodb';
+import { ClientSession, Document, FindOptions } from 'mongodb';
 import { inspect, types } from 'util';
 import { callTask } from '../callTask';
 import { createContinuousLock, getRenewalDelay } from '../createContinuousLock';
@@ -14,7 +14,9 @@ import { getErrorText } from './getErrorText';
 import { LeaderState } from './leaderState';
 import { runOutsideOfReactiveHandler, runReactiveHandler } from './nestedReactiveCalls';
 import { BARRIER, selectByIds } from './queryFilter';
+import { DOCUMENT_VERSION } from './ReactiveTaskOps';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
+import { YieldOptions } from './ReactiveTaskRepository';
 import {
     CODE_REACTIVE_TASK_DEFER_IGNORED,
     CODE_REACTIVE_TASK_FAILED,
@@ -31,9 +33,11 @@ import {
     ReactiveTaskInternal,
     ReactiveTaskRecord,
     ReactiveTaskStatus,
+    SeenPlanning,
     TaskConditionFailedError,
 } from './ReactiveTaskTypes';
 import { readDocument } from './readDocument';
+import { isRefusedByServer } from './serverErrors';
 import { STOP_WAIT_MS } from './waitForInFlight';
 
 import { MetricsCollector } from './MetricsCollector';
@@ -42,6 +46,7 @@ export interface WorkerCallbacks {
     onTaskFound: (collectionName: string) => void;
     loadLeaderState: (taskName: string) => Promise<LeaderState>;
     noteYieldedRun: (taskName: string) => Promise<void>;
+    planAgain: (taskDef: ReactiveTaskInternal<Document>, sourceDocId: unknown, replaced: SeenPlanning) => Promise<void>;
 }
 
 const debug = _debug('mongodash:reactiveTasks:worker');
@@ -59,6 +64,7 @@ const LOST_RUN_ERROR = 'The run did not finish. Its process probably stopped.';
 interface Completion {
     durationMs: number;
     isInTransaction: boolean;
+    wasSkipped: boolean;
     /** In a transaction, and after an error, only the record shows whether the completion is there. */
     isUncertain: boolean;
 }
@@ -80,6 +86,10 @@ interface TaskRun {
     isOver: boolean;
     /** The last getDocument() has found no document. */
     wasSkipped: boolean;
+    /** It has found none although the document is still the one that a worker has just planned. */
+    isUnstable: boolean;
+    /** No instance with the config of the leader takes the task. */
+    isLeftToNobody: boolean;
     /** Of the handler or the caller, without their events yet. */
     failures: Failure[];
     deferredTo?: Date;
@@ -103,6 +113,8 @@ const createRun = (taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTa
     isLockLost: false,
     isOver: false,
     wasSkipped: false,
+    isUnstable: false,
+    isLeftToNobody: false,
     failures: [],
     hasEnded: false,
 });
@@ -145,6 +157,7 @@ export class ReactiveTaskWorker {
     private skipsYieldedUntil = 0;
     private yieldedRunNotedAt = new Map<string, number>();
     private tasksWithAbandonedConfig = new Set<string>();
+    private unstableTasks = new Set<string>();
 
     constructor(
         private instanceId: string,
@@ -164,7 +177,7 @@ export class ReactiveTaskWorker {
         this.isRefusingTasks = true;
     }
 
-    /** Includes the write of the outcome, and of a skip that is taken back: without them the task would run again, or never. */
+    /** Includes the write of the outcome: without it the task would run again. */
     public async waitForTasks(): Promise<void> {
         while (this.runningTasks.size > 0) {
             await Promise.all([...this.runningTasks].map((task) => task.catch(() => undefined)));
@@ -292,19 +305,16 @@ export class ReactiveTaskWorker {
         getClaimAgeMs: () => number,
         wasRunLost: boolean,
     ): Promise<void> {
-        const hasOwnConfig = !taskRecord.triggerSignature || taskRecord.triggerSignature === taskDef.triggerSignature;
-        const leader = hasOwnConfig ? undefined : await this.askForLeader(taskRecord.task);
-        const hasRightConfig = hasOwnConfig || (leader !== undefined && this.hasConfigOfLeader(taskDef, leader));
+        const hasOwnSignature = taskRecord.triggerSignature === taskDef.triggerSignature;
+        const leader = hasOwnSignature ? undefined : await this.askForLeader(taskRecord.task);
+        const hasRightConfig = hasOwnSignature || this.hasConfigOfLeader(taskDef, leader);
 
         if (hasRightConfig || this.isRefusingTasks || !(await this.matchesOnlyElsewhere(taskRecord, taskDef))) {
             if (hasRightConfig && taskRecord.yieldedSince) await this.noteYieldedRun(taskRecord.task);
+            if (hasRightConfig && !hasOwnSignature && !this.isRefusingTasks && (await this.planWithOwnConfig(taskRecord, taskDef))) return;
             // Straight after the claim, a task runs also with a slow database and a short visibility timeout.
-            const hasWaited = wasRunLost || !hasOwnConfig || !!taskRecord.yieldedSince;
-            await this.runTask(taskRecord, taskDef, hasWaited ? getClaimAgeMs : () => 0, async () => {
-                const run = createRun(taskRecord, taskDef);
-                await this.processTask(run);
-                if (run.wasSkipped) await this.takeBackSkip(taskRecord, taskDef);
-            });
+            const hasWaited = wasRunLost || !hasOwnSignature || !!taskRecord.yieldedSince;
+            await this.runTask(taskRecord, taskDef, hasWaited ? getClaimAgeMs : () => 0, () => this.processTask(createRun(taskRecord, taskDef)));
             return;
         }
 
@@ -312,50 +322,105 @@ export class ReactiveTaskWorker {
         const waitingSince = Math.max(taskRecord.yieldedSince?.getTime() ?? now, leader?.yieldedRunAt?.getTime() ?? 0);
         if (leader && now - waitingSince >= MAX_YIELD_MS) {
             this.reportAbandonedConfig(taskRecord.task);
-            await this.runTask(taskRecord, taskDef, getClaimAgeMs, () => this.processTask(createRun(taskRecord, taskDef)));
+            await this.runTask(taskRecord, taskDef, getClaimAgeMs, () => this.processTask({ ...createRun(taskRecord, taskDef), isLeftToNobody: true }));
             return;
         }
-
-        // Not later with every further task, or a steady flow of them would hide the older ones for ever.
-        if (getRealTime() >= this.skipsYieldedUntil) this.skipsYieldedUntil = getRealTime() + SKIP_YIELDED_MS;
-        if (await taskDef.repository.yieldTask(taskRecord)) {
-            onInfo({
-                message: `Reactive task '${taskRecord.task}' left to an instance with the filter and watchProjection of the leader.`,
-                ...identify(taskRecord),
-                code: CODE_REACTIVE_TASK_YIELDED,
-            });
-        }
+        await this.leaveToOthers(taskRecord, taskDef);
     }
 
     /**
-     * A leader with another config may have planned the record during the run. It saw a task that was still open, so it will
-     * not plan the skipped one again. When it has not come to the record yet, the signature is still the one of this instance.
+     * The values of another watchProjection never equal the own ones, and the handler does not know them. Returns `false` when the
+     * task has to run as it is, because its document is not selected or cannot be planned now.
      */
-    private async takeBackSkip(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<void> {
-        const leader = await this.askForLeader(taskRecord.task);
-        if (leader && this.hasConfigOfLeader(taskDef, leader)) return;
-        // Every instance skips the task of a deleted document, so it would come back without end.
-        if (!(await taskDef.sourceCollection.findOne({ _id: taskRecord.sourceDocId }, { projection: { _id: 1 }, ...replyWithin() }))) return;
+    private async planWithOwnConfig(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<boolean> {
+        try {
+            await this.callbacks.planAgain(taskDef, taskRecord.sourceDocId, taskRecord);
+            return await taskDef.repository.returnTaskPlannedWith(taskDef.triggerSignature, taskRecord);
+        } catch (error) {
+            this.reportFailure(error);
+            return false;
+        }
+    }
 
-        await taskDef.repository.updateTasks(
-            {
-                _id: taskRecord._id,
-                startedAt: taskRecord.startedAt,
-                status: 'completed',
-                lastObservedValues: null,
-                triggerSignature: { $nin: [taskDef.triggerSignature, null] },
-            } as Filter<ReactiveTaskRecord<Document>>,
-            [{ $set: { status: 'pending', attempts: 0, nextRunAt: new Date(), lastObservedValues: '$skippedValues' } }, { $unset: 'skippedValues' }],
-        );
+    /** Returns `false` when this run does not own the task any more. */
+    private async leaveToOthers(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>, options?: YieldOptions): Promise<boolean> {
+        // Not later with every further task, or a steady flow of them would hide the older ones for ever.
+        if (getRealTime() >= this.skipsYieldedUntil) this.skipsYieldedUntil = getRealTime() + SKIP_YIELDED_MS;
+        if (!(await taskDef.repository.yieldTask(taskRecord, options))) return false;
+        onInfo({
+            message: `Reactive task '${taskRecord.task}' left to an instance with the filter and watchProjection of the leader.`,
+            ...identify(taskRecord),
+            code: CODE_REACTIVE_TASK_YIELDED,
+        });
+        return true;
+    }
+
+    /**
+     * A skip shows only that the planned version is outdated. A newer one can match here or in an instance with the config of the
+     * leader, and nobody else plans it when its event came while the record still had the old values. So this comes before the outcome.
+     * Returns `true` when the task was left to others and has no outcome.
+     */
+    private async settleSkip(run: TaskRun, wasCompleted = false): Promise<boolean> {
+        const { taskRecord, taskDef } = run;
+        try {
+            const seen = await taskDef.repository.setValuesAside(taskRecord);
+            if (!seen) return false;
+            if (run.isUnstable && seen.triggerSignature === taskDef.triggerSignature) {
+                this.reportUnstableTask(taskRecord);
+                return false;
+            }
+            if (await this.hasRightConfigFor(seen, taskDef)) {
+                await this.callbacks.planAgain(taskDef, taskRecord.sourceDocId, seen);
+                return false;
+            }
+            // Every instance skips the task of a deleted document, so it would come back without end.
+            if (run.isLeftToNobody || !(await this.isFound(taskRecord, taskDef))) return false;
+        } catch (error) {
+            this.reportFailure(error);
+            if (isRefusedByServer(error)) return false;
+        }
+        const isLeft = await this.leaveToOthers(taskRecord, taskDef, { wasCompleted, canRepeat: this.limitRepeats() });
+        if (!isLeft && !wasCompleted) this.loseLock(run);
+        return true;
+    }
+
+    private async hasRightConfigFor({ triggerSignature }: SeenPlanning, taskDef: ReactiveTaskInternal<Document>): Promise<boolean> {
+        return triggerSignature === taskDef.triggerSignature || this.hasConfigOfLeader(taskDef, await this.askForLeader(taskDef.task));
     }
 
     private async matchesOnlyElsewhere(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<boolean> {
         try {
-            const isFound = async (stages: Document[]) =>
-                (await readDocument(taskDef.sourceCollection, taskRecord.sourceDocId, stages, { projection: { _id: 1 } })) !== undefined;
-            return !(await isFound(this.createDocumentStages(taskRecord, taskDef))) && (await isFound(selectByIds([taskRecord.sourceDocId], undefined)));
-        } catch {
+            return !(await this.isFound(taskRecord, taskDef, this.createDocumentStages(taskRecord, taskDef))) && (await this.isFound(taskRecord, taskDef));
+        } catch (error) {
             // The run of the handler meets the same error and counts it as a failure.
+            if (isRefusedByServer(error)) return false;
+            this.reportFailure(error);
+            return true;
+        }
+    }
+
+    private async isFound(
+        { sourceDocId }: ReactiveTaskRecord<Document>,
+        { sourceCollection }: ReactiveTaskInternal<Document>,
+        stages = selectByIds([sourceDocId], undefined),
+    ): Promise<boolean> {
+        return (await readDocument(sourceCollection, sourceDocId, stages, { projection: { _id: 1 } })) !== undefined;
+    }
+
+    /**
+     * After a worker has planned a skipped task again, a second skip is normal only when the document has changed since then. Both
+     * answers come from one read of the document. Otherwise, a random value in a `$function` would repeat the task without end.
+     */
+    private async isSkippedWithoutChange({ taskRecord, taskDef }: TaskRun): Promise<boolean> {
+        const { plannedAgain, updatedAt, sourceDocId } = taskRecord;
+        if (!plannedAgain || plannedAgain.updatedAt.getTime() !== updatedAt.getTime()) return false;
+        const isSame = [{ $match: { $expr: { $eq: [DOCUMENT_VERSION, plannedAgain.version] } } }, { $project: { _id: 1 } }];
+        const isSelected = [...this.createDocumentStages(taskRecord, taskDef), { $project: { _id: 1 } }];
+        const stages = [...selectByIds([sourceDocId], undefined), { $facet: { isSame, isSelected } }, { $match: { isSame: { $ne: [] }, isSelected: [] } }];
+        try {
+            return await this.isFound(taskRecord, taskDef, stages);
+        } catch (error) {
+            this.reportFailure(error);
             return false;
         }
     }
@@ -370,8 +435,8 @@ export class ReactiveTaskWorker {
     }
 
     /** Also true when no leader has stored a config: there is nobody to leave the task to. */
-    private hasConfigOfLeader({ triggerSignature }: ReactiveTaskInternal<Document>, leader: LeaderState): boolean {
-        return (leader.signature ?? triggerSignature) === triggerSignature;
+    private hasConfigOfLeader({ triggerSignature }: ReactiveTaskInternal<Document>, leader: LeaderState | undefined): boolean {
+        return leader !== undefined && (leader.signature ?? triggerSignature) === triggerSignature;
     }
 
     /** Tells the instances that leave such tasks to others that somebody works on them. */
@@ -433,6 +498,18 @@ export class ReactiveTaskWorker {
         );
     }
 
+    private reportUnstableTask({ task, sourceDocId }: ReactiveTaskRecord<Document>): void {
+        if (this.unstableTasks.has(task)) return;
+        this.unstableTasks.add(task);
+        onError(
+            new Error(
+                `Reactive task '${task}' was planned and skipped twice, although the document ${inspect(sourceDocId, { breakLength: Infinity })} looks unchanged. ` +
+                    `It ends without a run now. Its filter or watchProjection probably gives another result each time: ` +
+                    `a $function there must not use random numbers or the current time.`,
+            ),
+        );
+    }
+
     private async processTask(run: TaskRun): Promise<void> {
         const { taskRecord, taskDef } = run;
         // Before the lock: nobody would stop the renewals if this threw.
@@ -468,6 +545,7 @@ export class ReactiveTaskWorker {
             getDocument: async (options?: FindOptions) => {
                 const sourceDoc = await readDocument(taskDef.sourceCollection, taskRecord.sourceDocId, this.createDocumentStages(taskRecord, taskDef), options);
                 run.wasSkipped = !sourceDoc;
+                run.isUnstable = !sourceDoc && (await this.isSkippedWithoutChange(run));
                 if (!sourceDoc) throw new TaskConditionFailedError();
                 return sourceDoc;
             },
@@ -496,12 +574,14 @@ export class ReactiveTaskWorker {
         }
         if (isStored) return;
 
-        const completion = { durationMs: run.getDurationMs(), isInTransaction: !!session, isUncertain: !!session };
+        const { wasSkipped } = run;
+        const completion = { durationMs: run.getDurationMs(), isInTransaction: !!session, wasSkipped, isUncertain: !!session };
         run.completion = completion;
         await run.stopLock();
         if (!run.isLockLost) {
             const complete = () => this.finalizeTask(run, completion.durationMs, undefined, session);
             try {
+                if (!session && wasSkipped && (await this.settleSkip(run))) return;
                 if (!(await (session ? complete() : this.repeatUntilStored(run, complete)))) this.loseLock(run);
             } catch (error) {
                 completion.isUncertain = true;
@@ -601,6 +681,8 @@ export class ReactiveTaskWorker {
             // Without a status, another run has already begun, so nobody knows whether the completion was rolled back.
             run.outcome = status && 'completed';
             this.reportCompletion(run, completion, handlerError);
+            // Not before: a write next to the transaction would conflict with it.
+            if (completion.isInTransaction && completion.wasSkipped) await this.settleSkip(run, true);
             return;
         }
 
@@ -611,6 +693,7 @@ export class ReactiveTaskWorker {
             const error = handlerError ?? this.reportRollback(run, durationMs);
             // Before the write, so that a scrape in between sees the run.
             this.metricsCollector?.recordTaskExecution(taskRecord.task, error ? 'failed' : 'success', durationMs);
+            if (!error && run.wasSkipped && (await this.settleSkip(run))) return;
             store = () => this.finalizeTask(run, durationMs, error);
         }
         run.outcome = await this.repeatUntilStored(run, store);
@@ -649,9 +732,9 @@ export class ReactiveTaskWorker {
     }
 
     private finalizeTask(run: TaskRun, durationMs: number, error?: Error, session?: ClientSession): Promise<ReactiveTaskStatus | undefined> {
-        const { repository, retryStrategy, executionHistoryLimit, triggerSignature } = run.taskDef;
-        const skippedWith = run.wasSkipped && !error ? triggerSignature : undefined;
-        return repository.finalizeTask(run.taskRecord, retryStrategy, error, { durationMs }, executionHistoryLimit, { session, skippedWith });
+        const { repository, retryStrategy, executionHistoryLimit } = run.taskDef;
+        const wasSkipped = run.wasSkipped && !error;
+        return repository.finalizeTask(run.taskRecord, retryStrategy, error, { durationMs }, executionHistoryLimit, { session, wasSkipped });
     }
 
     /** Undefined when another worker has taken the task. */
@@ -670,10 +753,14 @@ export class ReactiveTaskWorker {
      * Safe also for a write that comes too late: it changes only a record that still belongs to its run. A stop does not wait until
      * the database is back, but a short fault during a deploy must not repeat finished work.
      */
-    private repeatWhileLocked<T>(request: () => Promise<T>): Promise<T> {
+    private limitRepeats(): () => boolean {
         const getElapsedMs = startStopwatch();
         const { visibilityTimeoutMs } = this.internalOptions;
-        return repeatWrite(request, () => getElapsedMs() < (this.isRefusingTasks ? STOP_WAIT_MS : visibilityTimeoutMs));
+        return () => getElapsedMs() < (this.isRefusingTasks ? STOP_WAIT_MS : visibilityTimeoutMs);
+    }
+
+    private repeatWhileLocked<T>(request: () => Promise<T>): Promise<T> {
+        return repeatWrite(request, this.limitRepeats());
     }
 
     private async readStoredOutcome(run: TaskRun, session?: ClientSession): Promise<ReactiveTaskStatus | undefined> {

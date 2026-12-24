@@ -106,8 +106,10 @@ export interface ReactiveTaskRecord<T = Document> {
     planning?: Timestamp;
     /** Internal: identifies the filter and watchProjection the task was planned with. */
     triggerSignature?: string;
-    /** Internal: the values of a task that was finished without a run, while it can still be taken back. */
+    /** Internal: the values of a run that found no matching document, while it can still be left to others. */
     skippedValues?: Record<string, unknown> | null;
+    /** Internal, by a worker: the version of the document. It counts only while `updatedAt` is the one of the record. */
+    plannedAgain?: { updatedAt: Date; version: string };
     /** Internal: since when instances with another filter or watchProjection have been leaving the task to others. */
     yieldedSince?: Date;
     lastSuccess?: {
@@ -121,6 +123,9 @@ export interface ReactiveTaskRecord<T = Document> {
         error?: string;
     }>;
 }
+
+/** What a worker has seen in a record. Every new version of the document changes the first field, another config the second one. */
+export type SeenPlanning = Pick<ReactiveTaskRecord, 'updatedAt' | 'triggerSignature'>;
 
 export interface PlannerLeader {
     instanceId: string;
