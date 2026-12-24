@@ -265,12 +265,8 @@ describe('Reactive Task Monitoring', () => {
             monitoring: { enabled: true, pushIntervalMs: 100, scrapeMode: 'local', readPreference: 'primary' },
         });
 
-        // Register a dummy task so planner starts (optimization prevents start with 0 tasks)
-        await instance.mongodash.reactiveTask({
-            collection: 'dummy',
-            task: 'dummy',
-            handler: async (_context: any) => {},
-        });
+        // An instance without a task never leads.
+        await instance.mongodash.reactiveTask({ collection: 'dummy', task: 'dummy', handler: async () => undefined });
 
         const startedAt = Date.now();
         await instance.mongodash.startReactiveTasks(); // the first reconciliation is over once it resolves
@@ -348,6 +344,8 @@ describe('Reactive Task Monitoring', () => {
 
     it('the leader removes the old entries of version 2.x and adds none', async () => {
         await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, pushIntervalMs: 500 } });
+        await instance.mongodash.reactiveTask({ collection: 'dummy', task: 'dummy', handler: async () => undefined });
+
         const globals = instance.mongodash.getCollection<GlobalsRegistryDoc>(GLOBAL_COLLECTION_NAME);
         await globals.insertOne({
             _id: 'reactive_tasks_metrics_registry',
@@ -368,6 +366,7 @@ describe('Reactive Task Monitoring', () => {
 
     it('should answer every one of several concurrent scrapes in cluster mode', async () => {
         await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true } });
+        await instance.mongodash.reactiveTask({ collection: 'dummy', task: 'dummy', handler: async () => undefined });
         await instance.mongodash.startReactiveTasks();
 
         const answers = await Promise.all(times(10, () => scrape()));
@@ -376,6 +375,7 @@ describe('Reactive Task Monitoring', () => {
 
     it('should return the queue in cluster mode when the registry document is missing', async () => {
         await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, scrapeMode: 'cluster' } });
+        await instance.mongodash.reactiveTask({ collection: 'dummy', task: 'dummy', handler: async () => undefined });
         await instance.mongodash.startReactiveTasks();
 
         const globalsCollection = instance.mongodash.getCollection<GlobalsRegistryDoc>(GLOBAL_COLLECTION_NAME);
@@ -528,9 +528,8 @@ describe('Reactive Task Monitoring', () => {
             monitoring: { enabled: true, scrapeMode: 'cluster' },
         });
 
-        // We need to be Leader to generate Global Stats
-        // And we are the only instance, so we are Leader.
-
+        // The only instance with a task leads, and only the leader adds the Global Stats.
+        await instance.mongodash.reactiveTask({ collection: 'dummy', task: 'dummy', handler: async () => undefined });
         await instance.mongodash.startReactiveTasks();
 
         const scheduler = (instance.mongodash as any)._scheduler;
@@ -551,53 +550,32 @@ describe('Reactive Task Monitoring', () => {
         await instance.mongodash.stopReactiveTasks();
     });
 
-    it('should return aggregated metrics (including external Global Stats) when in Cluster Mode as Follower', async () => {
-        // Single-instance cluster: the instance becomes Leader on start
-        // and MetricsCollector.start() pushes both local metrics and the
-        // fresh global stats to the registry doc immediately. A follower
-        // scrape (simulated by stubbing `isLeader` to false afterwards)
-        // must return the previously-pushed global stats from the DB -
-        // the whole point of the "cluster" mode contract documented in
-        // docs/reactive-tasks/monitoring.md.
-        // The default push interval keeps the pushed stats fresh for two minutes.
-        await instance.initInstance({
-            globalsCollection: GLOBAL_COLLECTION_NAME,
-            monitoring: { enabled: true, scrapeMode: 'cluster' },
-        });
+    it('should return aggregated metrics (including the Global Stats of the leader) from a follower without a task', async () => {
+        const follower = getNewInstance();
+        otherInstances.push(follower);
+        const options = { globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, scrapeMode: 'cluster' as const } };
+        await instance.initInstance(options);
+        await follower.initInstance(options, true);
+        await instance.mongodash.reactiveTask({ collection: 'dummy', task: 'dummy', handler: async () => undefined });
 
+        await follower.mongodash.startReactiveTasks();
         await instance.mongodash.startReactiveTasks();
 
-        // Poll the registry doc for the leader's pushed globalStats rather
-        // than relying on a fixed sleep (flaky on slow CI).
-        const globalsCollection = instance.mongodash.getCollection<GlobalsRegistryDoc>(GLOBAL_COLLECTION_NAME);
-        await waitUntil(
+        const json = await waitUntil(
             async () => {
-                const doc = await globalsCollection.findOne({ _id: 'reactive_tasks_metrics_registry' });
-                return !!doc?.globalStats;
+                const scraped = await scrape(follower);
+                return some(scraped, { name: 'reactive_tasks_queue_depth' }) && scraped;
             },
-            { timeoutMs: 5000, message: 'leader pushed globalStats to the registry doc' },
+            { message: 'the follower shows the stats that the leader stored' },
         );
-
-        const scheduler = (instance.mongodash as any)._scheduler;
-        sinon.stub(scheduler.leaderElector, 'isLeader').get(() => false);
-
-        const registry = await instance.mongodash.getPrometheusMetrics();
-        const json = await registry!.getMetricsAsJSON();
-
-        // Queue depth was pushed by the (pre-stub) leader; follower
-        // now reads it from the DB registry doc.
-        expect(find(json, { name: 'reactive_tasks_queue_depth' })).toBeDefined();
-        expect(find(json, { name: 'reactive_tasks_global_lag_seconds' })).toBeDefined();
-
-        // Local metrics still present.
-        expect(find(json, { name: 'reactive_tasks_duration_seconds' })).toBeDefined();
-
-        await instance.mongodash.stopReactiveTasks();
+        expect(json.map(({ name }) => name)).toEqual(expect.arrayContaining(['reactive_tasks_global_lag_seconds', 'reactive_tasks_duration_seconds']));
+        expect((follower.mongodash as any)._scheduler.leaderElector.isLeader).toBe(false);
     });
 
     it('a follower with a fast clock reports what the leader and the other instances saved', async () => {
         const pushIntervalMs = 5000;
         await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, pushIntervalMs } });
+        await instance.mongodash.reactiveTask({ collection: 'dummy', task: 'dummy', handler: async () => undefined });
         await instance.mongodash.startReactiveTasks();
         const globals = instance.mongodash.getCollection<GlobalsRegistryDoc>(GLOBAL_COLLECTION_NAME);
         await waitUntil(async () => (await globals.findOne({ _id: 'reactive_tasks_metrics_registry' }))?.globalStats, { message: 'the leader saved' });

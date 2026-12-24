@@ -2,7 +2,7 @@ import * as _debug from 'debug';
 import { ModifyResult } from 'mongodb';
 import { GlobalsCollection } from '../globalsCollection';
 import { isLockExpired, lockExpirationFields } from '../lockExpiration';
-import { CompatibleFindOneAndUpdateOptions } from '../mongoCompatibility';
+import { CompatibleFindOneAndUpdateOptions, replyWithin } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { CODE_REACTIVE_TASK_LEADER_LOCK_LOST, isClientClosedError, REACTIVE_TASK_META_DOC_ID, SharedDocument } from './ReactiveTaskTypes';
@@ -14,12 +14,16 @@ export interface LeaderElectorCallbacks {
     onBecomeLeader: () => Promise<void>;
     onLoseLeader: () => Promise<void>;
     onHeartbeat: () => Promise<void>;
+    /** Fired in every round that another instance wins, with the names of the tasks that it plans. A leader of 2.x does not tell them. */
+    onFollow?: (plannedTasks: string[] | undefined) => void;
 }
 
 export interface LeaderElectorOptions {
     lockTtlMs: number;
     lockHeartbeatMs: number;
     metaDocId?: string;
+    /** An instance without any does not run for the lead. It would plan nothing, and no other instance could. */
+    getTaskNames: () => string[];
 }
 
 /**
@@ -48,6 +52,11 @@ export class LeaderElector {
     private losing: Promise<void> | null = null;
     /** The last release of the lock; never rejects. */
     private releasing: Promise<void> | null = null;
+    /**
+     * Without a reply, the next round would never come. After a renewal, the round of the next heartbeat has the rest of the TTL until
+     * another instance can take the lock, and the driver sends each request twice.
+     */
+    private readonly replyLimit: object;
 
     constructor(
         private globalsCollection: GlobalsCollection,
@@ -58,6 +67,7 @@ export class LeaderElector {
         private onError: OnError = defaultOnError,
     ) {
         this.metaDocId = options.metaDocId || this.metaDocId;
+        this.replyLimit = replyWithin((options.lockTtlMs - options.lockHeartbeatMs) / 2);
     }
 
     public get isLeader(): boolean {
@@ -80,6 +90,7 @@ export class LeaderElector {
             upsert: true,
             returnDocument: 'after',
             includeResultMetadata: true,
+            ...this.replyLimit,
         } as CompatibleFindOneAndUpdateOptions)) as unknown as ModifyResult<SharedDocument>;
         return Number(result.value!.leaderRunCounter);
     }
@@ -106,26 +117,39 @@ export class LeaderElector {
      * It counts as an election in the metrics, see invariant 6 in CLAUDE.md.
      */
     public forceLoseLeader(): void {
-        if (!this._isLeader) return;
         void this.loseLeadership();
     }
 
-    private loseLeadership(): Promise<void> {
-        this._isLeader = false;
-        this.losing = this.callbacks.onLoseLeader().catch((err) => this.onError(err as Error));
+    /**
+     * The result resolves when the planner has stopped, also when an earlier call is still stopping it.
+     * It is never a new promise: `resign()` must go on before a round that waits for the same stop.
+     */
+    private loseLeadership(): Promise<void> | null {
+        if (this._isLeader) {
+            this._isLeader = false;
+            this.losing = this.callbacks.onLoseLeader().catch((err) => this.onError(err as Error));
+        }
         return this.losing;
     }
 
     /** Gives up the leadership and the lock, so that another instance can take over at once. */
     public async resign(): Promise<void> {
         await waitForInFlight(this.currentLoopPromise);
-        if (this._isLeader) {
-            await this.loseLeadership();
-        }
+        await this.loseLeadership();
         const releasing = this.releaseLock();
         // The next round gets a higher number. So a release that lands late cannot remove its lock, and nobody has to wait for it.
         this.runId = null;
+        // A whole heartbeat, so that every other instance runs for the lead before this one.
+        if (!this.currentLoopPromise) this.planNextRound();
         await releasing;
+    }
+
+    private planNextRound(): void {
+        clearTimeout(this.leaderTimer ?? undefined);
+        if (!this.isRunning) return;
+        this.leaderTimer = setTimeout(() => {
+            this.currentLoopPromise = this.runElectionRound();
+        }, this.options.lockHeartbeatMs);
     }
 
     /** Gives up the leadership and runs for it again at once, not at the next heartbeat. */
@@ -150,16 +174,19 @@ export class LeaderElector {
             this.onError(error as Error);
         } finally {
             this.currentLoopPromise = null;
-            if (this.isRunning) {
-                this.leaderTimer = setTimeout(() => {
-                    this.currentLoopPromise = this.runElectionRound();
-                }, this.options.lockHeartbeatMs);
-            }
+            this.planNextRound();
         }
     }
 
     private async tryAcquireLock(): Promise<void> {
         try {
+            const taskNames = this.options.getTaskNames();
+            if (taskNames.length === 0) {
+                await this.loseLeadership();
+                await this.releaseLock();
+                return;
+            }
+
             debug(`[Scheduler ${this.instanceId}] Trying to acquire lock on ${this.metaDocId} in ${this.globalsCollection.collectionName}`);
 
             this.runId ??= await this.allocateRunId();
@@ -182,7 +209,7 @@ export class LeaderElector {
                                         { $and: [{ $eq: ['$lock.instanceId', instanceId] }, { $lte: ['$lock.runId', runId] }] },
                                     ],
                                 },
-                                then: { ...lockExpirationFields('expiresAt', this.options.lockTtlMs), instanceId, runId },
+                                then: { ...lockExpirationFields('expiresAt', this.options.lockTtlMs), instanceId, runId, tasks: { $literal: taskNames } },
                                 else: '$lock',
                             },
                         },
@@ -194,6 +221,7 @@ export class LeaderElector {
                 upsert: true,
                 returnDocument: 'after',
                 includeResultMetadata: true,
+                ...this.replyLimit,
             } as CompatibleFindOneAndUpdateOptions)) as unknown as ModifyResult<SharedDocument>;
 
             const lock = result.value?.lock;
@@ -227,6 +255,7 @@ export class LeaderElector {
                     this.onInfo({ message: `Leader lock lost.`, code: CODE_REACTIVE_TASK_LEADER_LOCK_LOST });
                     await this.loseLeadership();
                 }
+                this.callbacks.onFollow?.(lock?.tasks);
             }
         } catch (error) {
             const closedErrorAfterStop = !this.isRunning && isClientClosedError(error);
@@ -234,9 +263,7 @@ export class LeaderElector {
                 this.onError(error as Error);
             }
 
-            if (this._isLeader) {
-                await this.loseLeadership();
-            }
+            await this.loseLeadership();
         }
     }
 
@@ -256,6 +283,7 @@ export class LeaderElector {
                     'lock.runId': runId,
                 },
                 { $unset: { lock: '' } },
+                this.replyLimit,
             );
             debug(`[Scheduler ${this.instanceId}] Leader lock released.`);
         } catch (error) {

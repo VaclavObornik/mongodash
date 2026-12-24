@@ -70,6 +70,15 @@ export function replyWithin(limitMs = REPLY_LIMIT_MS): object {
     return { socketTimeoutMS: Math.min(Math.max(limitMs, 1000), REPLY_LIMIT_MS) };
 }
 
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** The same for `Db.command()`, which is never repeated. Drivers from 6.13 on know only the signal there, and 6.0 to 6.12 have no limit. */
+export function commandReplyWithin(client: MongoClient, limitMs = REPLY_LIMIT_MS): object {
+    // The signal also runs while the driver waits for a server. That wait has its own limit, and 0 means none.
+    const selectionMs = client.options.serverSelectionTimeoutMS || MAX_TIMER_MS;
+    return { ...replyWithin(limitMs), signal: AbortSignal.timeout(Math.min(limitMs + selectionMs, MAX_TIMER_MS)) };
+}
+
 /** For every id that is sent back to the server. A client with `promoteBuffers` reads a UUID as plain bytes, which is another id. */
 export const EXACT_IDS = { promoteBuffers: false };
 

@@ -50,6 +50,7 @@ describe('Reactive Task Observability Metrics', () => {
             onInfo: noop,
             monitoring: { enabled: true, scrapeMode: 'local' },
         });
+        await instance.mongodash.reactiveTask({ collection: 'leads', task: 'leads', handler: async () => undefined });
 
         await instance.mongodash.startReactiveTasks();
         const scheduler = (instance.mongodash as any)._scheduler;

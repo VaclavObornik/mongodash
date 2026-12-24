@@ -1,16 +1,17 @@
 import createDebug from 'debug';
-import { noop } from 'lodash';
+import { noop, times } from 'lodash';
 import * as sinon from 'sinon';
 import { createSandbox } from 'sinon';
 import { GlobalsCollection } from '../../src/globalsCollection';
 import { LeaderElector } from '../../src/reactiveTasks/LeaderElector';
 import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { waitUntil } from '../../src/testing';
-import { createGate, createReusableWaitableStub, getNewInstance } from '../testHelpers';
+import { createGate, createReusableWaitableStub, getNewInstance, wait } from '../testHelpers';
 
 jest.setTimeout(30_000);
 
 const _debug = createDebug('mongodash:test:LeaderElector');
+const getTaskNames = () => ['task'];
 
 describe('LeaderElector', () => {
     let instance: ReturnType<typeof getNewInstance>;
@@ -43,10 +44,13 @@ describe('LeaderElector', () => {
             lockTtlMs: 1000,
             lockHeartbeatMs: 200,
             metaDocId: REACTIVE_TASK_META_DOC_ID,
+            getTaskNames,
         };
 
         return new LeaderElector(globalsCollection, instanceId, { ...defaultOptions, ...options }, { ...defaultCallbacks, ...callbacks }, noop, noop);
     };
+
+    const readLock = async () => (await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))?.lock;
 
     it('should acquire lock when free', async () => {
         const callbacks = {
@@ -283,6 +287,35 @@ describe('LeaderElector', () => {
         await elector.stop();
     });
 
+    it('gives up the lead without a task, and frees the lock when the planner has stopped', async () => {
+        const loss = createGate();
+        const onLoseLeader = sandbox.stub().callsFake(loss.pass);
+        const taskNames = ['task'];
+        const elector = createElector('inst1', { onLoseLeader }, { lockTtlMs: 30_000, lockHeartbeatMs: 50, getTaskNames: () => taskNames });
+        await elector.start();
+        const updateOne = sandbox.spy(globalsCollection, 'updateOne');
+
+        taskNames.pop();
+        await loss.reached;
+        await new Promise((resolve) => setImmediate(resolve));
+        sinon.assert.notCalled(updateOne);
+        loss.open();
+        await waitUntil(async () => (await readLock()) === undefined);
+
+        expect(elector.isLeader).toBe(false);
+        sinon.assert.calledOnce(onLoseLeader);
+        await elector.stop();
+    });
+
+    it('stores the names of its tasks as they are', async () => {
+        const taskNames = ['$name', '$$NOW'];
+        const elector = createElector('inst1', {}, { getTaskNames: () => taskNames });
+        await elector.start();
+
+        expect((await readLock())?.tasks).toEqual(taskNames);
+        await elector.stop();
+    });
+
     it('should be idempotent on stop', async () => {
         const elector = createElector('inst1');
         await elector.start();
@@ -301,7 +334,7 @@ describe('LeaderElector', () => {
         const elector = new LeaderElector(
             globalsCollection,
             'inst1',
-            { lockTtlMs: 1000, lockHeartbeatMs: 100, metaDocId: REACTIVE_TASK_META_DOC_ID },
+            { lockTtlMs: 1000, lockHeartbeatMs: 100, metaDocId: REACTIVE_TASK_META_DOC_ID, getTaskNames },
             callbacks,
             noop,
             onError,
@@ -327,7 +360,7 @@ describe('LeaderElector', () => {
         const elector = new LeaderElector(
             globalsCollection,
             'inst1',
-            { lockTtlMs: 30000, lockHeartbeatMs: 10000, metaDocId: REACTIVE_TASK_META_DOC_ID },
+            { lockTtlMs: 30000, lockHeartbeatMs: 10000, metaDocId: REACTIVE_TASK_META_DOC_ID, getTaskNames },
             {
                 onBecomeLeader: sandbox.stub().resolves(),
                 onLoseLeader: sandbox.stub().resolves(),
@@ -477,7 +510,7 @@ describe('LeaderElector', () => {
         const elector = new LeaderElector(
             globalsCollection,
             'inst1',
-            { lockTtlMs: 1000, lockHeartbeatMs: 100, metaDocId: REACTIVE_TASK_META_DOC_ID },
+            { lockTtlMs: 1000, lockHeartbeatMs: 100, metaDocId: REACTIVE_TASK_META_DOC_ID, getTaskNames },
             callbacks,
             noop,
             onError,
@@ -516,8 +549,6 @@ describe('LeaderElector', () => {
             expect(await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID })).not.toHaveProperty('lock');
             await resigning;
         });
-
-        const readLock = async () => (await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))?.lock;
 
         it('ignores a late answer to a renewal that was sent before', async () => {
             const onBecomeLeader = sandbox.stub().resolves();
@@ -567,13 +598,29 @@ describe('LeaderElector', () => {
             expect(await readLock()).toBeUndefined();
         });
 
-        it('releases the lock only after the planner has stopped', async () => {
+        it('waits a whole heartbeat before it runs for the lead again, so that the others come first', async () => {
+            const lockHeartbeatMs = 600;
+            const elector = createElector('inst1', {}, { lockHeartbeatMs });
+            await elector.start();
+            await wait(lockHeartbeatMs / 2);
+            const acquire = sandbox.spy(globalsCollection, 'findOneAndUpdate');
+
+            const resignedAt = performance.now();
+            await elector.resign();
+            await waitUntil(() => acquire.called, { pollIntervalMs: 5 });
+
+            // A timer can be a millisecond early.
+            expect(performance.now() - resignedAt).toBeGreaterThan(lockHeartbeatMs - 5);
+            await elector.stop();
+        });
+
+        it.each([1, 2])('releases the lock only after the planner has stopped (calls at once: %d)', async (calls) => {
             const loss = createGate();
             const elector = createElector('inst1', { onLoseLeader: loss.pass }, { lockHeartbeatMs: 60_000 });
             await elector.start();
             const updateOne = sandbox.spy(globalsCollection, 'updateOne');
 
-            const resigning = elector.resign();
+            const resigning = Promise.all(times(calls, () => elector.resign()));
             await loss.reached;
             await new Promise((resolve) => setImmediate(resolve));
             sinon.assert.notCalled(updateOne);
