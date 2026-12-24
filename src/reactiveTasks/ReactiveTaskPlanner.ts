@@ -24,7 +24,7 @@ import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { adoptStateOf2x } from './adoptStateOf2x';
 import { getTokenTime } from './getTokenTime';
-import { getConfigOf2x, loadSharedConfigs, shareSignatures } from './leaderState';
+import { getConfigOf2x, getHandlerVersion, getVersionOfLeader, loadSharedTasks, SharedTask, shareNeededVersion, shareTasks } from './leaderState';
 import { buildUnescapedStateMigration, toMetaKey } from './metaDocumentKeys';
 import { BARRIER, dependsOnTime, FILTER_COLLATION, isEmptyFilter, selectAll, toChangeStreamFilter } from './queryFilter';
 import { getOperationTime } from './operationTime';
@@ -42,6 +42,7 @@ import {
     PlannerLeader,
     PlannerState,
     ReactiveTaskInternal,
+    ReactiveTaskRecord,
     SeenPlanning,
 } from './ReactiveTaskTypes';
 import { readMetaDocument } from './readMetaDocument';
@@ -1051,7 +1052,7 @@ export class ReactiveTaskPlanner {
         const storedTasks = metaDoc?.tasks || {};
         const update: Document = {};
         const tasksToReconcile: string[] = [];
-        const sharedConfigs = await loadSharedConfigs(this.globalsCollection);
+        const sharedTasks = await loadSharedTasks(this.globalsCollection);
 
         const allTasks = this.registry.getAllTasks();
         this.probeAnswers.clear();
@@ -1069,11 +1070,12 @@ export class ReactiveTaskPlanner {
 
             const storedState = storedTasks[toMetaKey(taskName)];
 
-            const configOf2x = getConfigOf2x(sharedConfigs.get(toMetaKey(taskName)));
+            const sharedTask = sharedTasks.get(toMetaKey(taskName));
+            const configOf2x = getConfigOf2x(sharedTask?.triggerConfig);
             await this.checkTriggerEvolution(taskName, taskDef, evolution, storedState, configOf2x, update, tasksToReconcile);
             if (this.isStopped(run)) return;
 
-            await this.checkLogicEvolution(taskName, taskDef, evolution, storedState, update);
+            if (!(await this.checkHandlerVersion(run, taskDef, storedState, sharedTask, update))) return;
         }
 
         // This leader does not plan the tasks it does not have. The next leader that has them misses the config and scans their documents.
@@ -1092,13 +1094,14 @@ export class ReactiveTaskPlanner {
         if (this.isStopped(run)) return;
         if (Object.keys(update).length > 0) {
             debug(`[DEBUG] Updating meta doc with: %O`, update);
-            await this.updateState(update);
+            // A failover must not undo a reset that the leader takes for done.
+            await this.updateState(update, surviveFailover(this.globalsCollection));
         } else {
             debug(`[DEBUG] No updates needed for meta doc.`);
         }
 
         if (run.stopped) return;
-        const isLeader = await shareSignatures(this.globalsCollection, run.leader, allTasks, sharedConfigs);
+        const isLeader = await shareTasks(this.globalsCollection, run.leader, allTasks, sharedTasks);
         if (!isLeader && !run.stopped) this.callbacks.onRequestRestart?.();
     }
 
@@ -1179,39 +1182,43 @@ export class ReactiveTaskPlanner {
         return answer;
     }
 
-    private async checkLogicEvolution(
-        taskName: string,
+    /** Lets a new handler run finished tasks again. Returns false when this planner does not lead any more. */
+    private async checkHandlerVersion(
+        run: PlannerRun,
         taskDef: ReactiveTaskInternal<Document>,
-        evolution: EvolutionConfig,
-        storedState: { handlerVersion?: number } | undefined,
+        storedState: { handlerVersion?: number; resetVersion?: number } | undefined,
+        sharedTask: SharedTask | undefined,
         update: Document,
-    ): Promise<void> {
-        const currentVersion = evolution.handlerVersion ?? 1;
-        const storedVersion = storedState?.handlerVersion ?? (storedState ? 0 : 1);
+    ): Promise<boolean> {
+        const { task, evolution, repository } = taskDef;
+        const path = `tasks.${toMetaKey(task)}`;
+        const policy = evolution?.onHandlerVersionChange || 'none';
+        const version = getHandlerVersion(taskDef);
+        const doneVersion = Math.max(storedState?.handlerVersion ?? (storedState ? 0 : 1), sharedTask?.handlerVersion ?? 0);
+        // Never a lower one: going back to an older handler and forth again is not an upgrade.
+        const reached: Document = { [`${path}.handlerVersion`]: Math.max(version, doneVersion) };
 
-        if (currentVersion > storedVersion) {
-            const policy = evolution.onHandlerVersionChange || 'none';
-            debug(`Handler upgraded for [${taskName}](v${storedVersion} -> v${currentVersion}).Policy: ${policy} `);
-
-            const entry = this.registry.getEntry(taskDef.sourceCollection.collectionName);
-            if (entry) {
-                if (policy === 'reprocess_failed') {
-                    await entry.repository.resetTasksForUpgrade(taskName, 'failed');
-                } else if (policy === 'reprocess_all') {
-                    await entry.repository.resetTasksForUpgrade(taskName, 'all');
-                }
+        const isUpgrade = version > doneVersion;
+        // Under a leader with an older handler, or of 2.x, old handlers run the reset tasks too.
+        const isRepair = !isUpgrade && storedState?.resetVersion === version && getVersionOfLeader(sharedTask?.triggerConfig) < version;
+        if (policy !== 'none' && (isUpgrade || isRepair)) {
+            debug(`Handler upgraded for [${task}] (v${doneVersion} -> v${version}). Policy: ${policy}`);
+            if (!(await shareNeededVersion(this.globalsCollection, run.leader, taskDef))) {
+                if (!run.stopped) this.callbacks.onRequestRestart?.();
+                return false;
             }
-
-            if (!update.$set) update.$set = {};
-            update.$set[`tasks.${toMetaKey(taskName)}.handlerVersion`] = currentVersion;
-        } else if (currentVersion < storedVersion) {
-            debug(
-                `[mongodash] ReactiveTask[${taskName}]: Current handlerVersion(${currentVersion}) is LOWER than stored version(${storedVersion}).Rollback detected ? `,
-            );
-        } else if (!storedState && currentVersion === 1) {
-            // Safe Adoption
-            if (!update.$set) update.$set = {};
-            update.$set[`tasks.${toMetaKey(taskName)}.handlerVersion`] = currentVersion;
+            const reset = { task, mode: policy === 'reprocess_all' ? 'all' : 'failed', version, isRepair } as const;
+            let lastId: ReactiveTaskRecord['_id'] | null = null;
+            do {
+                if (this.isStopped(run)) return false;
+                lastId = await repository.resetTasksForUpgrade(reset, lastId);
+            } while (lastId !== null);
+            if (this.isStopped(run)) return false;
+            reached[`${path}.resetVersion`] = version;
+            // At once, so that an interrupted reset of the next task does not repeat this one.
+            if (storedState) await this.updateState({ $set: reached });
         }
+        update.$set = { ...update.$set, ...reached };
+        return true;
     }
 }

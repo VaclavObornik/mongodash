@@ -38,6 +38,8 @@ import { getEndOfYieldedTimes, toYieldedTime } from './yieldedTime';
 const MAX_HISTORY_TEXT = 1_000_000;
 const MAX_DOCUMENT_BYTES = 16 * 1024 * 1024;
 const VALIDATION_FAILURE_CODE = 121;
+const HAS_NO_ROOM = { $expr: { $gt: [{ $bsonSize: '$$ROOT' }, MAX_DOCUMENT_BYTES - 1024] } };
+const DROPPED_FIELDS = { lastObservedValues: null, executionHistory: [] };
 
 /** The planner may have set the attempts to 0 since the claim. */
 const ATTEMPTS_BEFORE_CLAIM = { $max: [0, { $subtract: ['$attempts', 1] }] };
@@ -47,6 +49,21 @@ const DUE_AT = { $ifNull: ['$dueAt', '$$NOW'] };
 
 /** The end of a skipped run sets the values aside. When its process stops at that moment, the next run needs them again. */
 const VALUES = { $ifNull: ['$lastObservedValues', '$skippedValues', '$lastObservedValues'] };
+
+const IS_RUNNING = { $in: ['$status', ['processing', 'processing_dirty']] };
+
+const RESET = {
+    updatedAt: '$$NOW',
+    dueAt: '$$NOW',
+    attempts: 0,
+    firstErrorAt: null,
+    status: { $cond: [IS_RUNNING, 'processing_dirty', 'pending'] },
+    // While a task is processed, nextRunAt is the expiration of its lock.
+    nextRunAt: { $cond: [IS_RUNNING, '$nextRunAt', '$$NOW'] },
+};
+
+/** Bounded, so that every step of the reset ends before a client or the leader gives up. */
+const UPGRADE_PAGE_SIZE = 1000;
 
 const LOST_RUNS_PAUSE_MS = 30 * 1000;
 
@@ -64,6 +81,15 @@ const FORGET_PAGE_SIZE = 5000;
 interface RecordsPage<T extends Document> {
     records: ReactiveTaskRecord<T>[];
     lastId: ReactiveTaskRecord['_id'] | null;
+}
+
+/** Lets a new version of the handler run finished tasks again. */
+export interface HandlerReset {
+    task: string;
+    mode: 'failed' | 'all';
+    version: number;
+    /** Only the tasks of an earlier reset for this version that no such handler has ever run. */
+    isRepair?: boolean;
 }
 
 export interface YieldOptions {
@@ -190,9 +216,8 @@ export class ReactiveTaskRepository<T extends Document> {
         let droppedFields = {};
         const makeRoomAndClaim = async (error: unknown) => {
             if (!isTooLarge(error)) throw error;
-            droppedFields = { lastObservedValues: null, executionHistory: [] };
-            const hasNoRoom = { $expr: { $gt: [{ $bsonSize: '$$ROOT' }, MAX_DOCUMENT_BYTES - 1024] } };
-            return claimFirst({ $and: [filter, hasNoRoom] } as Filter<ReactiveTaskRecord<T>>, [...update, { $set: droppedFields }]);
+            droppedFields = DROPPED_FIELDS;
+            return claimFirst({ $and: [filter, HAS_NO_ROOM] } as Filter<ReactiveTaskRecord<T>>, [...update, { $set: droppedFields }]);
         };
         const readStoredClaim = async (error: unknown) => {
             if (!isUnreadableReply(error)) throw error;
@@ -260,7 +285,7 @@ export class ReactiveTaskRepository<T extends Document> {
         error?: Error,
         executionStats?: { durationMs: number },
         executionHistoryLimit = 5,
-        { session, wasSkipped = false }: { session?: import('mongodb').ClientSession; wasSkipped?: boolean } = {},
+        { session, wasSkipped = false, handlerVersion = 1 }: { session?: import('mongodb').ClientSession; wasSkipped?: boolean; handlerVersion?: number } = {},
     ): Promise<ReactiveTaskStatus | undefined> {
         const isError = !!error;
         const errorMessage = getErrorText(error);
@@ -284,22 +309,26 @@ export class ReactiveTaskRepository<T extends Document> {
         const shouldFail = isError && strategy.shouldFail(attempts, taskRecord.firstErrorAt);
         const nextRetryScheduledAt = isError && !shouldFail ? strategy.calculateNextRetry(attempts) : null;
 
+        // A reset during the run is for a newer handler, which gets its own try when this one has failed for good.
+        const wasReset = { $ne: [{ $ifNull: ['$handlerUpgrade.resetAt', null] }, taskRecord.handlerUpgrade?.resetAt ?? null] };
+
         // The planner has already reset the history of a dirty record, unless the policy says to keep it.
         const keepsHistoryOnChange = strategy.policy.resetRetriesOnDataChange === false;
 
+        const finalizedAt = new Date();
         const updateSet: Document = {
             status: {
                 $cond: {
                     if: { $eq: ['$status', 'processing_dirty'] },
                     then: 'pending',
-                    else: isError ? (shouldFail ? 'failed' : 'pending') : 'completed',
+                    else: isError ? (shouldFail ? { $cond: [wasReset, 'pending', 'failed'] } : 'pending') : 'completed',
                 },
             },
             nextRunAt: {
                 $cond: {
                     if: { $eq: ['$status', 'processing_dirty'] },
                     then: DUE_AT,
-                    else: isError ? (shouldFail ? null : nextRetryScheduledAt) : null,
+                    else: isError ? (shouldFail ? { $cond: [wasReset, now, null] } : nextRetryScheduledAt) : null,
                 },
             },
             completedAt: {
@@ -317,7 +346,7 @@ export class ReactiveTaskRepository<T extends Document> {
                 },
             },
             lastError: getLastErrorUpdate(errorMessage),
-            lastFinalizedAt: new Date(),
+            lastFinalizedAt: finalizedAt,
         };
         if (keepsHistoryOnChange && !isError) {
             updateSet.attempts = { $cond: { if: { $eq: ['$status', 'processing_dirty'] }, then: 0, else: '$attempts' } };
@@ -337,6 +366,11 @@ export class ReactiveTaskRepository<T extends Document> {
         }
         if (taskRecord.plannedAgain) {
             updateSet.plannedAgain = { $cond: { if: { $eq: ['$status', 'processing_dirty'] }, then: '$plannedAgain', else: '$$REMOVE' } };
+        }
+
+        if (taskRecord.handlerUpgrade && !wasSkipped) {
+            const isNewEnough = { $lte: ['$handlerUpgrade.version', handlerVersion] };
+            updateSet['handlerUpgrade.ranAt'] = { $cond: [isNewEnough, finalizedAt, '$handlerUpgrade.ranAt'] };
         }
 
         const durationMs = executionStats?.durationMs ?? 0;
@@ -451,33 +485,7 @@ export class ReactiveTaskRepository<T extends Document> {
     }
 
     public async resetTasks(filter: Filter<ReactiveTaskRecord<T>>, options?: UpdateOptions): Promise<{ matchedCount: number; modifiedCount: number }> {
-        const updatePipeline: Document[] = [
-            {
-                $set: {
-                    updatedAt: '$$NOW',
-                    dueAt: '$$NOW',
-                    attempts: 0,
-                    firstErrorAt: null,
-                    status: {
-                        $cond: {
-                            if: { $in: ['$status', ['processing', 'processing_dirty']] },
-                            then: 'processing_dirty',
-                            else: 'pending',
-                        },
-                    },
-                    nextRunAt: {
-                        // While a task is processed, nextRunAt is the expiration of its lock.
-                        $cond: {
-                            if: { $in: ['$status', ['processing', 'processing_dirty']] },
-                            then: '$nextRunAt',
-                            else: '$$NOW',
-                        },
-                    },
-                },
-            },
-        ];
-
-        const result = await this.tasksCollection.updateMany(filter, updatePipeline, options);
+        const result = await this.tasksCollection.updateMany(filter, [{ $set: RESET }], options);
         return {
             matchedCount: result.matchedCount,
             modifiedCount: result.modifiedCount,
@@ -568,11 +576,40 @@ export class ReactiveTaskRepository<T extends Document> {
         return { records, lastId: records.length < limit ? null : records[records.length - 1]._id };
     }
 
-    public async resetTasksForUpgrade(taskName: string, mode: 'failed' | 'all'): Promise<{ modifiedCount: number }> {
-        const filter = { task: taskName, status: mode === 'failed' ? 'failed' : { $in: ['failed', 'completed'] } } as Filter<ReactiveTaskRecord<T>>;
+    /**
+     * One bounded step through the collection. Returns the place that it has reached, or null at the end.
+     * An interrupted reset begins again from the start, because an older handler can have run the tasks before that place meanwhile.
+     */
+    public async resetTasksForUpgrade(
+        { task, mode, version, isRepair = false }: HandlerReset,
+        afterId: ReactiveTaskRecord['_id'] | null,
+    ): Promise<ReactiveTaskRecord['_id'] | null> {
+        const { records, lastId } = await this.readNextRecords(afterId, UPGRADE_PAGE_SIZE, { _id: 1 });
 
-        const result = await this.resetTasks(filter);
-        return { modifiedCount: result.modifiedCount };
+        // A waiting task only gets the mark, so that it still waits for its retry. An old handler can be at work on a running one.
+        const isWaiting = { $eq: ['$status', 'pending'] };
+        const isReset = mode === 'all' ? { $not: [isWaiting] } : { $eq: ['$status', 'failed'] };
+        const isFinished = { $in: ['$status', ['completed', 'failed']] };
+        const hasRun = { $and: [isFinished, { $eq: ['$handlerUpgrade.ranAt', { $ifNull: ['$lastFinalizedAt', null] }] }] };
+        const isDone = { $and: [{ $gte: ['$handlerUpgrade.version', version] }, { $or: [isWaiting, hasRun] }] };
+        const selected: Document = {
+            _id: { $in: records.map(({ _id }) => _id) },
+            task,
+            ...(mode === 'failed' && { status: { $ne: 'completed' } }),
+            ...(isRepair && { 'handlerUpgrade.version': { $gte: version }, 'handlerUpgrade.ranAt': null }),
+            $expr: { $not: [isDone] },
+        };
+        const handlerUpgrade = { version: { $max: ['$handlerUpgrade.version', version] }, resetAt: '$$NOW' };
+        const reset = (filter: Document, fields: Document = {}) =>
+            this.tasksCollection.updateMany(filter as Filter<ReactiveTaskRecord<T>>, [
+                { $replaceWith: { $mergeObjects: ['$$ROOT', { $cond: [isReset, RESET, {}] }, { handlerUpgrade, ...fields }] } },
+            ]);
+        await reset(selected).catch(async (error) => {
+            if (!isTooLarge(error)) throw error;
+            await reset({ $and: [selected, HAS_NO_ROOM] }, DROPPED_FIELDS);
+            await reset(selected);
+        });
+        return lastId;
     }
 
     private async ensureIndexes(isStopped: () => boolean): Promise<void> {

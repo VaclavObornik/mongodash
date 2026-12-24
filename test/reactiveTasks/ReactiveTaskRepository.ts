@@ -1,4 +1,4 @@
-import { noop } from 'lodash';
+import { noop, range } from 'lodash';
 import { ClientSession, Collection, Document, MongoError, MongoNetworkError, ObjectId, Timestamp } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { MAX_REFUSED_DOCUMENTS } from '../../src/reactiveTasks/idBatches';
@@ -299,6 +299,138 @@ describe('ReactiveTaskRepository', () => {
             expect(await repository.finalizeTask(record, createTaskDef().retryStrategy)).toBe('completed');
 
             expect(await tasksCollection.findOne()).toMatchObject({ status: 'completed', lastObservedValues: null });
+        });
+
+        it('has room for the reset for a new handler version', async () => {
+            await insertFull({ status: 'completed', nextRunAt: null }, 20);
+
+            await repository.resetTasksForUpgrade({ task: 'test-task', mode: 'all', version: 2 }, null);
+
+            expect(await tasksCollection.findOne()).toMatchObject({ status: 'pending', handlerUpgrade: { version: 2 }, lastObservedValues: null });
+        });
+    });
+
+    describe('resetTasksForUpgrade', () => {
+        const FIRST_RUN = new Date(1000);
+        const LAST_RUN = new Date(2000);
+
+        async function reset(mode: 'all' | 'failed', version = 2): Promise<number> {
+            let steps = 0;
+            let lastId = null;
+            do {
+                lastId = await repository.resetTasksForUpgrade({ task: 'test-task', mode, version }, lastId);
+                steps++;
+            } while (lastId !== null);
+            return steps;
+        }
+
+        const LATER = new Date(Date.now() + 60_000);
+        const RESET = { version: 2, resetAt: expect.any(Date) };
+
+        it.each<[string, 'all' | 'failed', Document, Document]>([
+            ['runs a completed task again', 'all', { status: 'completed', attempts: 3 }, { status: 'pending', attempts: 0 }],
+            ['runs a failed task again', 'failed', { status: 'failed', attempts: 3 }, { status: 'pending', attempts: 0 }],
+            ['runs a running task once more', 'all', { status: 'processing', nextRunAt: LATER }, { status: 'processing_dirty', nextRunAt: LATER }],
+            [
+                'repeats what an old handler has run after the reset',
+                'all',
+                { status: 'completed', lastFinalizedAt: LAST_RUN, handlerUpgrade: { version: 2 } },
+                { status: 'pending' },
+            ],
+            [
+                'repeats what an old handler has run after the new one',
+                'all',
+                { status: 'completed', lastFinalizedAt: LAST_RUN, handlerUpgrade: { version: 2, ranAt: FIRST_RUN } },
+                { status: 'pending' },
+            ],
+            [
+                'repeats what somebody runs at the moment, also after the new handler',
+                'all',
+                { status: 'processing', lastFinalizedAt: LAST_RUN, handlerUpgrade: { version: 2, ranAt: LAST_RUN } },
+                { status: 'processing_dirty' },
+            ],
+            [
+                'repeats what ran with the previous version',
+                'all',
+                { status: 'completed', lastFinalizedAt: LAST_RUN, handlerUpgrade: { version: 1, ranAt: LAST_RUN } },
+                { status: 'pending' },
+            ],
+            ['only marks a task that waits for its retry', 'all', { status: 'pending', attempts: 3, nextRunAt: LATER }, { attempts: 3, nextRunAt: LATER }],
+            ['only marks a running task that can still succeed', 'failed', { status: 'processing', attempts: 1 }, { status: 'processing', attempts: 1 }],
+        ])('%s', async (_, mode, before, after) => {
+            await tasksCollection.insertOne({ task: 'test-task', sourceDocId: 1, ...before } as any);
+            await reset(mode);
+            const record = (await tasksCollection.findOne())!;
+            expect(record).toMatchObject(after);
+            expect(record.handlerUpgrade).toEqual(RESET);
+        });
+
+        it.each<[string, 'all' | 'failed', Document]>([
+            ['a completed task with reprocess_failed', 'failed', { status: 'completed' }],
+            ['a task that the new handler has run', 'all', { status: 'completed', lastFinalizedAt: LAST_RUN, handlerUpgrade: { version: 2, ranAt: LAST_RUN } }],
+            [
+                'a task that has failed with the new handler',
+                'failed',
+                { status: 'failed', lastFinalizedAt: LAST_RUN, handlerUpgrade: { version: 3, ranAt: LAST_RUN } },
+            ],
+            ['a task of another name', 'all', { task: 'other', status: 'completed' }],
+        ])('does not change %s', async (_, mode, fields) => {
+            await tasksCollection.insertOne({ task: 'test-task', sourceDocId: 1, ...fields } as any);
+            const before = await tasksCollection.findOne();
+            await reset(mode);
+            expect(await tasksCollection.findOne()).toEqual(before);
+        });
+
+        it('goes through the collection in bounded steps', async () => {
+            const createIds = (count: number) => range(count).map((sourceDocId) => ({ task: 'test-task', sourceDocId, status: 'completed' }));
+            await tasksCollection.insertMany([{ _id: 'text', task: 'test-task', sourceDocId: 'text', status: 'completed' }, ...createIds(2000)] as any);
+
+            expect(await reset('all')).toBe(3);
+
+            expect(await tasksCollection.countDocuments({ status: 'pending' })).toBe(2001);
+        });
+
+        const claim = async () => (await repository.findAndLockNextTask([createTaskDef()], { visibilityTimeoutMs: 60_000 }))!;
+        const finalize = (record: ReactiveTaskRecord<any>, handlerVersion: number, { error, wasSkipped }: { error?: Error; wasSkipped?: boolean } = {}) => {
+            const strategy = new ReactiveTaskRetryStrategy({ type: 'fixed', interval: '1s', maxAttempts: 1 });
+            return repository.finalizeTask(record, strategy, error, undefined, undefined, { handlerVersion, wasSkipped });
+        };
+
+        it.each<[string, number, Parameters<typeof finalize>[2], boolean]>([
+            ['the needed version', 2, {}, true],
+            ['a newer version', 3, { error: new Error('failed') }, true],
+            ['an older version', 1, {}, false],
+            ['the needed version that found no matching document', 2, { wasSkipped: true }, false],
+        ])('knows the end of a run with %s', async (_, handlerVersion, outcome, isNoted) => {
+            await tasksCollection.insertOne({ task: 'test-task', sourceDocId: 1, status: 'completed' } as any);
+            await reset('all');
+            await finalize(await claim(), handlerVersion, outcome);
+
+            const { lastFinalizedAt, handlerUpgrade } = (await tasksCollection.findOne())!;
+            expect(handlerUpgrade).toEqual({ ...RESET, ...(isNoted && { ranAt: lastFinalizedAt }) });
+        });
+
+        it('does not count a run that has begun before a reset for a still newer handler', async () => {
+            await tasksCollection.insertOne({ task: 'test-task', sourceDocId: 1, status: 'completed' } as any);
+            await reset('all');
+            const claimed = await claim();
+            await reset('all', 3);
+            await finalize(claimed, 2);
+
+            expect((await tasksCollection.findOne())!).toMatchObject({ status: 'pending', handlerUpgrade: { version: 3 } });
+            expect((await tasksCollection.findOne())!.handlerUpgrade).not.toHaveProperty('ranAt');
+        });
+
+        it('gives a task that fails for good after a reset during its run to the new handler, but only once', async () => {
+            await tasksCollection.insertOne({ task: 'test-task', sourceDocId: 1, status: 'pending', nextRunAt: new Date(0) } as any);
+            const error = new Error('failed');
+            const claimed = await claim();
+            await reset('failed');
+
+            await finalize(claimed, 1, { error });
+            expect(await tasksCollection.findOne()).toMatchObject({ status: 'pending', nextRunAt: expect.any(Date) });
+            await finalize(await claim(), 2, { error });
+            expect(await tasksCollection.findOne()).toMatchObject({ status: 'failed', nextRunAt: null });
         });
     });
 

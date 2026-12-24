@@ -110,6 +110,11 @@ export interface ReactiveTaskRecord<T = Document> {
     skippedValues?: Record<string, unknown> | null;
     /** Internal, by a worker: the version of the document. It counts only while `updatedAt` is the one of the record. */
     plannedAgain?: { updatedAt: Date; version: string };
+    /**
+     * Internal, since the last reset for a new handler: the version that the task needs, and when a run with this version or a newer one has
+     * ended last. When `ranAt` is not `lastFinalizedAt`, which every version of the library writes, an older handler has run later.
+     */
+    handlerUpgrade?: { version: number; resetAt: Date; ranAt?: Date };
     /** Internal: since when instances with another filter or watchProjection have been leaving the task to others. */
     yieldedSince?: Date;
     lastSuccess?: {
@@ -158,7 +163,9 @@ export interface SharedDocument {
     yieldedRuns?: {
         [taskKey: string]: Date; // When a task that instances with another config had left was started last
     };
-    /** The config of the leader, see leaderState.ts. */
+    /** The versions of the handlers that a leader has begun to reset tasks for. The end of its start removes them. */
+    neededVersions?: { [taskKey: string]: number };
+    /** The config of the leader and the version of the handler, see leaderState.ts. */
     tasks?: { [taskKey: string]: Document };
 }
 
@@ -188,7 +195,8 @@ export interface PlannerState {
             collection?: string; // The source collection that the config and the finished scan belong to
             hasSkippedScan?: boolean; // The config changed with `reconcileOnTriggerChange: false`, so not every document that it selects is planned
             hasRefusedDocuments?: boolean; // The server could not evaluate the task on some documents since the config was stored
-            handlerVersion?: number;
+            handlerVersion?: number; // The highest version whose reset is done, by 2.x or by 3.x
+            resetVersion?: number; // The last version that 3.x has reset tasks for
         };
     };
     lastReconciledAt?: Date;
@@ -347,7 +355,7 @@ export interface EvolutionConfig {
      * Policy to apply when the handler version increases.
      * - 'none': Do nothing.
      * - 'reprocess_failed': Reset 'failed' tasks to 'pending'.
-     * - 'reprocess_all': Reset ALL tasks (completed & failed) to 'pending'.
+     * - 'reprocess_all': Reset ALL tasks (completed & failed) to 'pending'. A task that is running then runs once more.
      * Default: 'none'
      */
     onHandlerVersionChange?: 'none' | 'reprocess_failed' | 'reprocess_all';
@@ -525,7 +533,7 @@ export const CODE_REACTIVE_TASK_FAILED = 'reactiveTaskFailed';
 export const CODE_REACTIVE_TASK_LOCK_LOST = 'reactiveTaskLockLost';
 /** Emitted when a task runs again after a run that ended without an outcome. */
 export const CODE_REACTIVE_TASK_RUN_LOST = 'reactiveTaskRunLost';
-/** The task was left to an instance that has the same filter and watchProjection as the leader. */
+/** The task was left to an instance that has the same filter, watchProjection and handlerVersion as the leader. */
 export const CODE_REACTIVE_TASK_YIELDED = 'reactiveTaskYielded';
 /** The handler threw after it had already durably completed the task via `markCompleted()`. */
 export const CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION = 'reactiveTaskThrewAfterCompletion';

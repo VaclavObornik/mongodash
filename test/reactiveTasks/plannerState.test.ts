@@ -77,7 +77,7 @@ describe('Planner state', () => {
         });
     }
 
-    it('adopts the state of 2.x, and leaves it to 2.x except for the config of the leader', async () => {
+    it('adopts the state of 2.x, and leaves it to 2.x except for the config of the leader and the version of the handler', async () => {
         const filter = { $eq: [{ $ifNull: ['$status', null] }, 'paid'] };
         await writeStateOf2x(filter);
         const stateOf2x = await readStateOf2x();
@@ -96,11 +96,14 @@ describe('Planner state', () => {
         await instance.cleanUpInstance();
         await init({ keepDatabase: true });
         const { signature } = (await readStateOf2x())!.tasks[TASK].triggerConfig;
-        const configOf = (sign: string) => ({ triggerConfig: { filter: sign, watchProjection: {}, signature: sign } });
+        const configOf = (sign: string, handlerVersion: number) => ({
+            triggerConfig: { filter: sign, watchProjection: {}, signature: sign, handlerVersion },
+            handlerVersion,
+        });
         expect(await readStateOf2x()).toEqual({
             ...stateOf2x,
             leaderRunCounter: expect.anything(),
-            tasks: { [TASK]: { ...configOf(signature), handlerVersion: 3 }, other: configOf(expect.any(String) as any) },
+            tasks: { [TASK]: configOf(signature, 3), other: configOf(expect.any(String) as any, 1) },
         });
     });
 
@@ -328,6 +331,37 @@ describe('Planner state', () => {
             expect(await tasks.find({ status: 'pending' }).toArray()).toEqual([expect.objectContaining({ sourceDocId: 2 })]);
             expect(await deploy({ filter: { status: 'paid' }, evolution })).toBe(0);
             expect(await tasks.countDocuments({ status: 'pending' })).toBe(1);
+        });
+    });
+
+    describe('with reprocess_all', () => {
+        const withVersion = (handlerVersion: number): Options => ({ evolution: { handlerVersion, onHandlerVersionChange: 'reprocess_all' } });
+        const getSharedVersion = async () => (await readStateOf2x())!.tasks[TASK].handlerVersion;
+
+        beforeEach(async () => {
+            await source.insertOne({ _id: 1 });
+            await deploy(withVersion(1));
+            await tasks.updateMany({}, { $set: { status: 'completed', nextRunAt: null } });
+        });
+
+        it.each([
+            { own: 1, shared: 2, deployed: 2, resets: 0, sharedLater: 2 },
+            { own: 2, shared: 1, deployed: 2, resets: 0, sharedLater: 2 },
+            { own: 1, shared: 2, deployed: 3, resets: 1, sharedLater: 3 },
+            { own: 2, shared: 3, deployed: 2, resets: 0, sharedLater: 3 },
+        ])('version $deployed after $own on 3.x and $shared on 2.x resets $resets tasks', async ({ own, shared, deployed, resets, sharedLater }) => {
+            const setVersion = (_id: string, version: number) => globals.updateOne({ _id }, { $set: { [`tasks.${TASK}.handlerVersion`]: version } });
+            await setVersion(PLANNER_STATE_DOC_ID, own);
+            await setVersion(REACTIVE_TASK_META_DOC_ID, shared);
+
+            await deploy(withVersion(deployed));
+
+            expect(await tasks.countDocuments({ status: 'pending' })).toBe(resets);
+            expect(await getSharedVersion()).toBe(sharedLater);
+        });
+
+        it('stores the version of a new task for 2.x, which would run all its tasks again otherwise', async () => {
+            expect(await getSharedVersion()).toBe(1);
         });
     });
 

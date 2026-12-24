@@ -36,7 +36,7 @@ export async function adoptStateOf2x(globalsCollection: GlobalsCollection, shoul
 
     // An interrupted scan of 2.x starts again, because 2.x stores its place per collection and 3.x per task.
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { _id, lock, leaderRunCounter, yieldedRuns, tasks, reconciliationState, ...state } = ((await readMetaDocument(
+    const { _id, lock, leaderRunCounter, neededVersions, yieldedRuns, tasks, reconciliationState, ...state } = ((await readMetaDocument(
         globalsCollection,
         REACTIVE_TASK_META_DOC_ID,
         CONFIG_READ_OPTIONS,
