@@ -19,20 +19,26 @@ describe('cronTask - arguments', () => {
 
     afterEach(() => instance.cleanUpInstance());
 
+    async function expectNothingRegistered() {
+        expect(mongodash.getRegisteredCronTaskIds()).toEqual([]);
+        expect(await mongodash.getCollection('cronTasks').countDocuments()).toBe(0);
+        expect(errors).toEqual([]);
+    }
+
     it.each([
         ['undefined', undefined],
         ['object', {}],
         ['object', new Date()],
         ['object', new ObjectId()],
+        ['object', ['task']],
+        ['bigint', BigInt(5)],
         ['function', () => 'task'],
-    ])('registers a task whose id is of the type %s, and reports it once', async (type, taskId) => {
-        await mongodash.cronTask(taskId as string, distantFuture, handler);
-        await mongodash.cronTask('another', distantFuture, handler);
+        ['symbol', Symbol('task')],
+    ])('refuses a task whose id is of the type %s', async (type, taskId) => {
+        const registration = mongodash.cronTask(taskId as string, distantFuture, handler);
 
-        expect(mongodash.getRegisteredCronTaskIds()).toContain(taskId);
-        expect(errors).toEqual([
-            `The id of a cron task must be a string, not a value of the type ${type}. The task will never run. Version 3.0 refuses such an id.`,
-        ]);
+        await expect(registration).rejects.toThrow(`The id of a cron task must be a string, not a value of the type ${type}.`);
+        await expectNothingRegistered();
     });
 
     it.each([
@@ -40,40 +46,17 @@ describe('cronTask - arguments', () => {
         ['object', null],
         ['string', 'task'],
         ['object', {}],
-    ])('registers a task that is a value of the type %s, and reports it once', async (type, task) => {
-        await mongodash.cronTask('task', distantFuture, task as any);
+    ])('refuses a task that is a value of the type %s', async (type, task) => {
+        const registration = mongodash.cronTask('task', distantFuture, task as any);
 
-        expect(mongodash.getRegisteredCronTaskIds()).toEqual(['task']);
-        expect(errors).toEqual([
-            `The cron task 'task' must be a function, not a value of the type ${type}. Every run will fail. Version 3.0 refuses such a task.`,
-        ]);
-        await expect(mongodash.runCronTask('task')).rejects.toThrow('task.task is not a function');
+        await expect(registration).rejects.toThrow(`The cron task 'task' must be a function, not a value of the type ${type}.`);
+        await expectNothingRegistered();
     });
 
-    it('does not report every attempt to run a task whose id is not a string', async () => {
-        await mongodash.cronTask(new ObjectId() as any, () => new Date(), handler);
-        await mongodash.cronTask('another', distantFuture, handler);
+    it('refuses them also before init()', async () => {
+        const { mongodash: notInitialized } = getNewInstance();
 
-        mongodash.startCronTasks();
-        const cronTasks = mongodash.getCollection<any>('cronTasks');
-        await waitUntil(() => cronTasks.findOne({ lockedTill: { $ne: null } }), { intervalMs: 10, message: 'the task is found' });
-        await mongodash.runCronTask('another');
-
-        expect(errors).toEqual([expect.stringContaining('The id of a cron task must be a string')]);
-    });
-
-    it('rejects runCronTask() with an id that is not a string', async () => {
-        const taskId = new ObjectId() as any;
-        await mongodash.cronTask(taskId, distantFuture, handler);
-
-        await expect(mongodash.runCronTask(taskId)).rejects.toThrow(`The cron task '${taskId}' cannot run, because its id is not a string.`);
-    });
-
-    it('does not report a registration that fails anyway', async () => {
-        await expect(mongodash.cronTask(['task'] as any, distantFuture, handler)).rejects.toThrow();
-        await expect(mongodash.cronTask('task', 'not an interval', undefined as any)).rejects.toThrow();
-
-        expect(errors).toEqual([]);
+        await expect(notInitialized.cronTask(undefined as any, distantFuture, handler)).rejects.toThrow('must be a string');
     });
 
     it('an interval longer than the longest timer of Node.js does not make the scheduler spin', async () => {

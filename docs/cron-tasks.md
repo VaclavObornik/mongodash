@@ -27,7 +27,7 @@ cronTask('my-task-id', '5m 20s', async () => {
 
 That's it! Now the task will run every 5 minutes and 20 seconds!
 
-The promise is rejected when `taskId` is already used or when the interval is not valid. When `taskId` is not a string or `taskFunction` is not a function, the task cannot work. Such a task is registered, but the mistake is reported to [`onError`](./error-handling.md#onerror). Version 3.0 rejects the promise instead.
+The promise is rejected when `taskId` is not a string or is already used, when the interval is not valid, or when `taskFunction` is not a function.
 
 ## When a task runs
 
