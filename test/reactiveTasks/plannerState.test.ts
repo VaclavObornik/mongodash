@@ -33,11 +33,18 @@ describe('Planner state', () => {
         return infos;
     }
 
+    const isProbe = (pipeline: Document[]) => pipeline.some((stage) => stage.$limit === 1);
+    const getProbes = () => jest.mocked(source.aggregate).mock.calls.filter(([pipeline]) => isProbe(pipeline!));
+
     /** Starts a new process on the same database and returns the number of its scans. */
-    async function deploy({ task = TASK, ...options }: Options): Promise<number> {
+    async function deploy({ task = TASK, ...options }: Options, probeError?: Error): Promise<number> {
         await instance.cleanUpInstance();
         const infos = await init(true);
-        const aggregate = jest.spyOn(source, 'aggregate');
+        const original = source.aggregate.bind(source) as any;
+        const aggregate = jest.spyOn(source, 'aggregate').mockImplementation((pipeline: any, aggregateOptions: any) => {
+            const cursor = original(pipeline, aggregateOptions);
+            return probeError && isProbe(pipeline) ? { toArray: () => Promise.reject(probeError) } : cursor;
+        });
         await instance.mongodash.reactiveTask({ task, collection: 'items', debounce: 0, handler: async () => {}, ...options } as any);
         await instance.mongodash.startReactiveTasks();
         await waitUntil(() => infos.includes('Reconciliation complete.'), { timeoutMs: 30000, message: 'the start is complete' });
@@ -230,9 +237,47 @@ describe('Planner state', () => {
             await deploy({ filter });
             await deploy({ filter: { $nor: [filter] } });
 
-            const pipelines = jest.mocked(source.aggregate).mock.calls.map(([pipeline]) => pipeline as Document[]);
-            const probe = pipelines.find((pipeline) => pipeline.some((stage) => stage.$limit === 1))!;
-            expect(probe.map((stage) => Object.keys(stage)[0])).toEqual(['$match', '$limit', '$match', '$limit', '$match', '$limit', '$project']);
+            const [[probe]] = getProbes();
+            expect(probe!.map((stage) => Object.keys(stage)[0])).toEqual(['$match', '$limit', '$match', '$limit', '$match', '$limit', '$project']);
+        });
+
+        it('asks the database only once and for a short time, because the change stream is not open yet', async () => {
+            await source.insertMany(DOCUMENTS);
+            await writeStateOf2x({ $eq: ['$status', 'paid'] });
+
+            expect(await deploy({ filter: { status: 'paid' } })).toBe(0);
+
+            expect(getProbes().map(([, options]) => options!.maxTimeMS)).toEqual([2000]);
+        });
+
+        it('scans when the time for the answer is over', async () => {
+            await source.insertMany(DOCUMENTS);
+            await writeStateOf2x({ $eq: ['$status', 'paid'] });
+
+            expect(await deploy({ filter: { status: 'paid' } }, Object.assign(new Error('operation exceeded time limit'), { code: 50 }))).toBe(1);
+            expect(errors).toEqual([]);
+        });
+
+        it('asks nothing more when all the questions together have taken too long', async () => {
+            await deploy({ filter: { status: 'paid' } });
+            const { taskPlannerInstance: planner } = instance.mongodash._scheduler as any;
+            const taskDef = instance.mongodash._scheduler.getRegistry().getTask(TASK)!;
+            planner.probesEndAt = Date.now();
+
+            expect(await planner.selectsUnplannedDocuments(taskDef, taskDef.storedConfig)).toBe(true);
+            expect(getProbes()).toEqual([]);
+        });
+
+        it('remembers a scan that reconcileOnTriggerChange: false has skipped, until a later change scans', async () => {
+            await source.insertMany(DOCUMENTS);
+            expect(await deploy({ filter: { status: 'paid' } })).toBe(1);
+            const withoutScan = { evolution: { reconcileOnTriggerChange: false } };
+            expect(await deploy({ filter: { status: { $in: ['paid', 'new'] } }, ...withoutScan })).toBe(0);
+            expect(await deploy({ filter: { status: { $in: ['paid', 'new', 'old'] } }, ...withoutScan })).toBe(0);
+
+            expect(await deploy({ filter: { status: 'new' } })).toBe(1);
+            expect(await getPlannedIds()).toEqual([1, 2, 3]);
+            expect(await deploy({ filter: { status: 'new', n: 9 } })).toBe(0);
         });
 
         it('plans what the new filter selects in addition, and nothing twice', async () => {

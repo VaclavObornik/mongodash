@@ -1,4 +1,5 @@
 import { Collection, Document } from 'mongodb';
+import { inspect } from 'util';
 import { getMongoClient } from '../getMongoClient';
 import { getServerReason, isRefusedByServer } from './serverErrors';
 
@@ -10,6 +11,9 @@ import { getServerReason, isRefusedByServer } from './serverErrors';
 const LOGICAL_OPERATORS = ['$and', '$or', '$nor'];
 const TOP_LEVEL_OPERATORS = [...LOGICAL_OPERATORS, '$expr', '$jsonSchema', '$comment'];
 const OPERATORS_WITH_OWN_SYNTAX = ['$regex', '$options', '$expr'];
+const COMPARISONS = ['$eq', '$ne', '$gt', '$gte', '$lt', '$lte'];
+const COMPARISONS_WITH_LIST = ['$in', '$nin'];
+const REFERENCE_FIELDS = ['$ref', '$id', '$db'];
 const UNSUPPORTED_OPERATORS: Record<string, string> = {
     $where: 'Use $expr instead.',
     $text: 'Use $regex instead.',
@@ -49,6 +53,18 @@ function assertSupported(operator: string): void {
     }
 }
 
+const getOperator = (value: unknown): string | undefined => (isContainer(value) ? Object.keys(value).find((key) => key.startsWith('$')) : undefined);
+
+/** `find()` accepts an expression here, but it reads it as a plain object, which no document has. */
+function assertPlainValue(value: unknown, field: string): void {
+    const operator = getOperator(value);
+    if (operator === undefined || REFERENCE_FIELDS.includes(operator)) return;
+    throw new Error(
+        `'${field}' is compared with the expression '${operator}', but a query knows only plain values here. Write the value itself, ` +
+            `or put the whole comparison into $expr, such as { $expr: { $eq: ['$${field}', { ${operator}: ... }] } }.`,
+    );
+}
+
 function assertOperand(operand: unknown, field: string): void {
     if (typeof operand === 'string' && operand.startsWith('$')) {
         throw new Error(
@@ -62,11 +78,21 @@ function assertOperand(operand: unknown, field: string): void {
     } else if (isContainer(operand)) {
         for (const [key, value] of Object.entries(operand)) {
             assertSupported(key);
+            if (COMPARISONS.includes(key)) assertPlainValue(value, field);
+            if (COMPARISONS_WITH_LIST.includes(key) && Array.isArray(value)) value.forEach((item) => assertPlainValue(item, field));
             if (!OPERATORS_WITH_OWN_SYNTAX.includes(key)) {
                 assertOperand(value, field);
             }
         }
     }
+}
+
+/** Tells `{ $or: [{ status: 'paid' }] }` from the expression `{ $or: ['$paid'] }`. */
+function hasOnlyConditions(value: unknown): boolean {
+    if (!isContainer(value)) return false;
+    return Object.entries(value).every(([key, part]) =>
+        LOGICAL_OPERATORS.includes(key) ? Array.isArray(part) && part.every(hasOnlyConditions) : !key.startsWith('$') || TOP_LEVEL_OPERATORS.includes(key),
+    );
 }
 
 function assertQuery(query: unknown): void {
@@ -75,10 +101,15 @@ function assertQuery(query: unknown): void {
     }
     for (const [key, value] of Object.entries(query)) {
         assertSupported(key);
+        if (key === '$not' && [value].flat().every(hasOnlyConditions)) {
+            throw new Error(`'$not' does not start a query. To negate conditions, use { $nor: [{ ... }] }.`);
+        }
         if (key.startsWith('$') && !TOP_LEVEL_OPERATORS.includes(key)) {
             throw new Error(`'${key}' does not start a query. An aggregation expression belongs inside $expr: { $expr: { ${key}: ... } }.`);
         }
-        if (LOGICAL_OPERATORS.includes(key) && Array.isArray(value)) {
+        if (LOGICAL_OPERATORS.includes(key)) {
+            // The server never sees `undefined` when the client has the option `ignoreUndefined`.
+            if (!Array.isArray(value)) throw new Error(`'${key}' needs a list of queries, not ${inspect(value)}.`);
             value.forEach(assertQuery);
         } else if (key === '$expr') {
             getOperatorsAndVariables(value).forEach(assertSupported);
@@ -244,7 +275,8 @@ export async function findFilterRefusal(collection: Collection<Document>, filter
     const nothing = { $match: { _id: { $in: [] } } };
 
     const parseForCollection = async (query: Document): Promise<void> => {
-        const stages: Document[] = [nothing, BARRIER, { $match: query }];
+        // Together with a `$project`, the server refuses names of fields such as '' and '$x'.
+        const stages: Document[] = [nothing, BARRIER, { $match: query }, { $project: { _id: 1 } }];
         await collection.aggregate([...stages, { $unionWith: { coll: from, pipeline: stages } }]).toArray();
     };
     const parseForChangeStream = async (query: Document): Promise<void> => {

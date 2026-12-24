@@ -75,6 +75,10 @@ const STREAM_ENDED = 'ended by the server';
  */
 const MAX_CLOSES_IN_A_ROW = 10;
 
+/** The change stream opens only after these questions, so a slow one is answered by a scan, which works in the background. */
+const MAX_PROBE_MS = 2000;
+const MAX_ALL_PROBES_MS = 10 * 1000;
+
 /** So many full batches may wait for the running flush. Then the planner stops reading, which keeps the memory bounded. */
 const MAX_WAITING_BATCHES = 10;
 
@@ -128,6 +132,10 @@ export class ReactiveTaskPlanner {
     private streamFailures = new RepeatedFailures(1);
     private lostPositions = new RepeatedFailures();
     private lastClusterTime: number | null = null;
+
+    /** Of the running check of all tasks, by the collection and both filters. */
+    private probeAnswers = new Map<string, boolean>();
+    private probesEndAt = 0;
 
     private currentRun: PlannerRun;
     /** The running start, reconciliation or cleanup; never rejects. */
@@ -952,6 +960,8 @@ export class ReactiveTaskPlanner {
         const sharedConfigs = await loadSharedConfigs(this.globalsCollection);
 
         const allTasks = this.registry.getAllTasks();
+        this.probeAnswers.clear();
+        this.probesEndAt = Date.now() + MAX_ALL_PROBES_MS;
 
         for (const taskDef of allTasks) {
             if (this.isStopped(run)) return;
@@ -968,6 +978,7 @@ export class ReactiveTaskPlanner {
             const configOf2x = getConfigOf2x(sharedConfigs.get(toMetaKey(taskName)));
             const triggerChanged = await this.checkTriggerEvolution(taskName, taskDef, evolution, storedState, configOf2x, update, tasksToReconcile);
             if (triggerChanged) needsUpdate = true;
+            if (this.isStopped(run)) return;
 
             const logicChanged = await this.checkLogicEvolution(taskName, taskDef, evolution, storedState, update);
             if (logicChanged) needsUpdate = true;
@@ -1004,7 +1015,7 @@ export class ReactiveTaskPlanner {
         taskName: string,
         taskDef: ReactiveTaskInternal<Document>,
         evolution: EvolutionConfig,
-        storedState: { triggerConfig?: StoredTriggerConfig | null; hasRefusedDocuments?: boolean } | undefined,
+        storedState: { triggerConfig?: StoredTriggerConfig | null; hasRefusedDocuments?: boolean; hasSkippedScan?: boolean } | undefined,
         configOf2x: StoredTriggerConfig | null | undefined,
         update: Document,
         tasksToReconcile: string[],
@@ -1017,7 +1028,8 @@ export class ReactiveTaskPlanner {
             !previous ||
             previous.watchProjection !== currentConfig.watchProjection ||
             !!storedState?.hasRefusedDocuments ||
-            (await this.selectsUnplannedDocuments(taskDef, readStoredFilter(previous)));
+            !!storedState?.hasSkippedScan ||
+            (await this.selectsUnplannedDocuments(taskDef, previous));
 
         const hasChanged = !isSame(storedConfig);
         // Workers of 2.x finish the tasks that only this version selects, and its cleanup removes them, while a leader of 2.x is at work.
@@ -1039,19 +1051,32 @@ export class ReactiveTaskPlanner {
         const path = `tasks.${toMetaKey(taskName)}`;
         update.$set = { ...update.$set, [`${path}.triggerConfig`]: currentConfig };
         update.$unset = { ...update.$unset, [`${path}.hasRefusedDocuments`]: '' };
+        if (evolution.reconcileOnTriggerChange === false) {
+            update.$set[`${path}.hasSkippedScan`] = true;
+        } else {
+            update.$unset[`${path}.hasSkippedScan`] = '';
+        }
         return true;
     }
 
     /** What the previous filter selects too was planned at its last change, unless it has started to match without a change. */
-    private async selectsUnplannedDocuments({ sourceCollection, filter }: ReactiveTaskInternal<Document>, previousFilter: Document): Promise<boolean> {
+    private async selectsUnplannedDocuments(
+        { sourceCollection, filter, storedConfig }: ReactiveTaskInternal<Document>,
+        previousConfig: StoredTriggerConfig,
+    ): Promise<boolean> {
+        const previousFilter = readStoredFilter(previousConfig);
         if (dependsOnTime(filter as Document | undefined) || dependsOnTime(previousFilter)) return true;
-        try {
+
+        const key = [sourceCollection.collectionName, storedConfig.filter, previousConfig.filter].join('\n');
+        const ask = async (maxTimeMS: number): Promise<boolean> => {
+            if (maxTimeMS <= 0) return true;
             const pipeline = [...selectAll(filter).flat(), BARRIER, { $match: { $nor: [previousFilter] } }, { $limit: 1 }, { $project: { _id: 1 } }];
-            return (await sourceCollection.aggregate(pipeline, { collation: FILTER_COLLATION }).toArray()).length > 0;
-        } catch {
-            // The previous filter can fail on some documents. The scan does not need it.
-            return true;
-        }
+            return (await sourceCollection.aggregate(pipeline, { collation: FILTER_COLLATION, maxTimeMS }).toArray()).length > 0;
+        };
+        // The time can be over, and the previous filter can fail on some documents. The scan does not need it.
+        const answer = this.probeAnswers.get(key) ?? (await ask(Math.min(MAX_PROBE_MS, this.probesEndAt - Date.now())).catch(() => true));
+        this.probeAnswers.set(key, answer);
+        return answer;
     }
 
     private async checkLogicEvolution(

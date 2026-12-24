@@ -1,6 +1,7 @@
 import * as _debug from 'debug';
 import { Collection, Document } from 'mongodb';
 import { getPrimaryCollection } from '../getCollection';
+import { getMongoClient } from '../getMongoClient';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { compileWatchProjection } from './compileWatchProjection';
@@ -9,6 +10,7 @@ import { assertQueryFilter, findFilterRefusal, findWatchProjectionRefusal, isEmp
 import { ReactiveTaskRepository } from './ReactiveTaskRepository';
 import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 import { CODE_REACTIVE_TASK_INITIALIZED, EvolutionConfig, ReactiveTask, ReactiveTaskInternal, ReactiveTaskRecord, RetryPolicy } from './ReactiveTaskTypes';
+import { isRefusedByServer } from './serverErrors';
 import { createTriggerSignature, StoredTriggerConfig, toStoredConfig } from './triggerSignature';
 import { parseKeepFor, toHistoryLimit, validateTaskDefinition } from './validateTaskDefinition';
 const debug = _debug('mongodash:ReactiveTaskRegistry');
@@ -275,6 +277,7 @@ export class ReactiveTaskRegistry {
         { task, sourceCollection, filter, watchProjection }: ReactiveTaskInternal<Document>,
         watchExpression: Document | string,
     ): Promise<void> {
+        await this.checkCollectionType(task, sourceCollection);
         const refusals = [
             { subject: 'watchProjection', reason: watchProjection ? await findWatchProjectionRefusal(sourceCollection, watchExpression) : null },
             { subject: 'filter', reason: isEmptyFilter(filter) ? null : await findFilterRefusal(sourceCollection, filter as Document) },
@@ -284,6 +287,20 @@ export class ReactiveTaskRegistry {
                 throw new Error(`Task '${task}': MongoDB cannot run the ${subject}: ${reason}`);
             }
         }
+    }
+
+    /** MongoDB sends no changes of a view or a time-series collection, so the task would handle only the documents of the first scan. */
+    private async checkCollectionType(taskName: string, { dbName, collectionName }: Collection<Document>): Promise<void> {
+        const findCollection = async () => getMongoClient().db(dbName).listCollections({ name: collectionName }, { nameOnly: true }).toArray();
+        const [found] = await findCollection().catch((error) => {
+            // A user without the privilege to list them can still have a good collection.
+            if (isRefusedByServer(error)) return [];
+            throw new ServerCheckUnavailableError(error.message);
+        });
+        const type = found?.type ?? 'collection';
+        if (type === 'collection') return;
+        const kind = type === 'view' ? 'a view' : `a collection of the type '${type}'`;
+        throw new Error(`Task '${taskName}': '${collectionName}' is ${kind}. MongoDB does not report changes of it, so a reactive task cannot work there.`);
     }
 
     private removeTask(taskName: string, entry: TaskMapEntry): void {
