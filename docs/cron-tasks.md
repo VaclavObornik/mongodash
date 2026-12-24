@@ -121,7 +121,7 @@ runCronTask('my-task-id');
 **Do not use the runCronTask method inside a cron task.**
 Use non-blocking [`scheduleCronTaskImmediately`](#schedulecrontaskimmediately-taskid-promise) instead.
 
-The called task needs a free worker, and by default there is only one: the one that runs the calling task. If the calling task waits for the called one, both wait forever, and no other cron task runs. A call before the first `await` of the task is rejected. Later calls are only reported to [`onError`](./error-handling.md#onerror), once per calling task. Version 3.0 rejects all of them.
+The called task needs a free worker, and by default there is only one: the one that runs the calling task. So every such call is rejected with an error, also when the calling task does not wait for it, and also in `cronTaskCaller` and in the function that computes the interval of a task. Code that is still running after the task has ended may call `runCronTask`.
 
 ## stopCronTasks() => Promise
 
@@ -131,7 +131,7 @@ stopCronTasks() => Promise<void>
 
 Stop triggering registered tasks. No scheduled task starts after the call. The promise resolves when the tasks that are already running have finished, so you can wait for them before you close the database connection. `stopReactiveTasks()` works the same way. It never rejects; errors of the running tasks go to `onError` as usual.
 
-It waits for running tasks however long they take. When nothing runs and the database does not answer, it waits for 2 seconds at most.
+It waits for running tasks however long they take, and for the write of their result. With a database that does not answer, this write ends only after the timeouts of the driver, often more than a minute. When nothing runs and the database does not answer, it waits for 2 seconds at most.
 
 ```typescript
 import { stopCronTasks } from 'mongodash'; 
@@ -140,7 +140,7 @@ await stopCronTasks();
 
 You do not have to await it. This is useful for automated tests, where it is usually not desired to run tasks in the background. Calling `stopCronTasks` before the first `cronTask` registration prevents running any task. It also works while `init()` is still running, but a call made before `init()` has no effect.
 
-Inside a cron task the promise resolves at once, because the task would wait for itself.
+Inside a cron task and in `cronTaskCaller` the promise resolves at once, because the task would wait for itself.
 
 ## startCronTasks() => void
 

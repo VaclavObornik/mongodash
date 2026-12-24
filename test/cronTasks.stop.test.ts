@@ -33,10 +33,10 @@ describe('the promise returned by stopCronTasks', () => {
     let instance: Instance;
     let errors: Error[];
 
-    const start = async (cronTaskConcurrency = 1) => {
+    const start = async (cronTaskConcurrency = 1, options: Parameters<Instance['initInstance']>[0] = {}) => {
         errors = [];
         instance = getNewInstance();
-        await instance.initInstance({ cronTaskConcurrency, onError: (error) => errors.push(error), onInfo: noop });
+        await instance.initInstance({ cronTaskConcurrency, onError: (error) => errors.push(error), onInfo: noop, ...options });
     };
     const getDocuments = () => instance.mongodash.getCollection<CronDocument>('cronTasks').find({}).toArray();
     const runNow = async (...tasks: ReturnType<typeof makeBlockedTask>[]) => {
@@ -199,6 +199,43 @@ describe('the promise returned by stopCronTasks', () => {
         next.release();
         await stopped;
         expect(next.finished).toBe(1);
+    });
+
+    it('resolves at once inside a cron task, which would wait for itself', async () => {
+        await start();
+        const { mongodash } = instance;
+        let runs = 0;
+        await mongodash.cronTask('only once', inAnHour, async () => {
+            runs++;
+            await mongodash.stopCronTasks();
+        });
+        await mongodash.cronTask('another', inAnHour, async () => void runs++);
+        await mongodash.scheduleCronTaskImmediately('only once');
+        await waitUntil(async () => (await getDocuments()).some(({ runLog }) => runLog[0]?.finishedAt), { message: 'the task has ended' });
+
+        await mongodash.stopCronTasks();
+        await mongodash.scheduleCronTaskImmediately('another');
+        expect(runs).toBe(1);
+        expect(errors).toEqual([]);
+    });
+
+    it.each(['cronTaskCaller', 'taskCaller'])('resolves at once in %s, for which the run waits', async (option) => {
+        let isCallerDone = false;
+        const caller = async (task: () => Promise<unknown>) => {
+            await instance.mongodash.stopCronTasks();
+            await task();
+            await instance.mongodash.stopCronTasks();
+            isCallerDone = true;
+        };
+        await start(1, { [option]: caller });
+        await instance.mongodash.cronTask('task', inAnHour, noop);
+        await instance.mongodash.scheduleCronTaskImmediately('task');
+        await waitUntil(() => isCallerDone, { message: 'the caller has ended' });
+
+        await instance.mongodash.stopCronTasks();
+        const [{ runLog }] = await getDocuments();
+        expect(runLog[0].finishedAt).toBeInstanceOf(Date);
+        expect(errors).toEqual([]);
     });
 
     describe('with a database that does not answer', () => {
