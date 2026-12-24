@@ -505,58 +505,129 @@ export class ReactiveTaskRepository<T extends Document> {
         if (deleteWhen === 'never') {
             return [];
         }
-        const isOldRecord = {
-            task: taskName,
-            $expr: {
-                $lt: [{ $max: ['$updatedAt', { $ifNull: ['$lastFinalizedAt', '$createdAt'] }] }, new Date(Date.now() - keepForMs)],
-            },
-        };
-        const requiredFilter = deleteWhen === 'sourceDocumentDeletedOrNoLongerMatching' && !isEmptyFilter(taskFilter) ? taskFilter : undefined;
-        // Only the default collation of the collection can use the index on a text `_id`. The exact comparison follows below.
-        const collation = requiredFilter ? FILTER_COLLATION : undefined;
-
+        const expired = this.getExpiredFilter(taskName, keepForMs);
+        const requiredFilter = deleteWhen === 'sourceDocumentDeletedOrNoLongerMatching' ? taskFilter : undefined;
         const refused: RefusedId[] = [];
-        const deleteOrphans = async (ids: unknown[]): Promise<void> => {
-            const keptIds: unknown[] = [];
-            const keepMatching = async (part: unknown[]): Promise<void> => {
-                const pipeline = [...selectByIds(part, requiredFilter), { $project: { _id: 1 } }];
-                const documents = await sourceCollection.aggregate(pipeline, { collation, promoteValues: false }).toArray();
-                keptIds.push(...documents.map(({ _id }) => _id));
-            };
-            try {
-                await keepMatching(ids);
-            } catch (error) {
-                if (!isRefusedByServer(error)) throw error;
-                const refusedIds = await findRefusedIds(ids, keepMatching, MAX_REFUSED_DOCUMENTS, shouldStop);
-                // The next cleanup tries it again.
-                if (!refusedIds) return;
-                refused.push(...refusedIds);
-                keptIds.push(...refusedIds.map(({ id }) => id));
-            }
-
-            const orphans = { ...isOldRecord, sourceDocId: { $in: ids, $nin: keptIds } } as Filter<ReactiveTaskRecord<T>>;
-            const { deletedCount } = await this.tasksCollection.deleteMany(orphans);
-            if (deletedCount === 0) return;
-            this.onInfo({
-                message: `Cleaned up ${deletedCount} orphaned tasks for '${taskName}'`,
-                code: CODE_REACTIVE_TASK_CLEANUP,
-                meta: { count: deletedCount },
-            });
-        };
 
         await processInBatches(
             this.tasksCollection,
-            [{ $match: { ...isOldRecord, ...(limitToSourceIds ? { sourceDocId: { $in: limitToSourceIds } } : {}) } }, { $project: { _id: 0, sourceDocId: 1 } }],
+            [{ $match: { ...expired, ...(limitToSourceIds ? { sourceDocId: { $in: limitToSourceIds } } : {}) } }, { $project: { _id: 0, sourceDocId: 1 } }],
             ({ sourceDocId }) => sourceDocId,
             async (ids) => {
-                for (const part of splitIds(ids)) {
-                    if (shouldStop()) return;
-                    await deleteOrphans(part);
-                }
+                const deletedCount = await this.deleteOrphans(expired, ids, sourceCollection, requiredFilter, refused, shouldStop);
+                if (deletedCount === 0) return;
+                this.onInfo({
+                    message: `Cleaned up ${deletedCount} orphaned tasks for '${taskName}'`,
+                    code: CODE_REACTIVE_TASK_CLEANUP,
+                    meta: { count: deletedCount },
+                });
             },
             { batchSize: 1000, shouldStop },
         );
         return refused;
+    }
+
+    /**
+     * One bounded step through the whole collection, in the order of `_id`: applies the cleanup policies
+     * to the next `limit` records after `afterId`. `lastId` is null at the end of the collection.
+     */
+    public async cleanUpNextRecords(
+        taskDefs: ReactiveTaskInternal<T>[],
+        afterId: ReactiveTaskRecord['_id'] | null,
+        limit: number,
+        shouldStop: () => boolean,
+    ): Promise<{ lastId: ReactiveTaskRecord['_id'] | null; deletedByTask: Map<string, number> }> {
+        const deletedByTask = new Map<string, number>();
+        // $expr compares ids of different types too; a plain $gt would stop at the first other type.
+        const position = (afterId === null ? {} : { $expr: { $gt: ['$_id', { $literal: afterId }] } }) as Filter<ReactiveTaskRecord<T>>;
+        const page = await this.tasksCollection
+            .find(position, { projection: { task: 1, sourceDocId: 1 }, sort: { _id: 1 }, limit, promoteValues: false })
+            .toArray();
+
+        for (const { task, filter, sourceCollection, cleanupPolicyParsed } of taskDefs) {
+            const { deleteWhen, keepForMs } = cleanupPolicyParsed;
+            const ids = page.filter((record) => record.task === task).map(({ sourceDocId }) => sourceDocId);
+            if (deleteWhen === 'never' || ids.length === 0) continue;
+
+            const requiredFilter = deleteWhen === 'sourceDocumentDeletedOrNoLongerMatching' ? (filter as Document | undefined) : undefined;
+            const expired = this.getExpiredFilter(task, keepForMs);
+            // A document that the server cannot check keeps its record, and planning reports it.
+            const deletedCount = await this.deleteOrphans(expired, ids, sourceCollection as unknown as Collection<Document>, requiredFilter, [], shouldStop);
+            if (deletedCount > 0) deletedByTask.set(task, deletedCount);
+        }
+
+        return { lastId: page.length < limit ? null : page[page.length - 1]._id, deletedByTask };
+    }
+
+    private getExpiredFilter(taskName: string, keepForMs: number): Document {
+        const lastActivity = { $max: ['$updatedAt', { $ifNull: ['$lastFinalizedAt', '$createdAt'] }] };
+        return {
+            task: taskName,
+            $expr: { $lt: [lastActivity, new Date(Date.now() - keepForMs)] },
+            // The result of a run is stored in the record, so a running task keeps it. nextRunAt is the expiration of its lock.
+            $or: [{ status: { $nin: ['processing', 'processing_dirty'] } }, { $expr: isLockExpired('nextRunAt') }],
+        };
+    }
+
+    /**
+     * A document can come back at any moment. The planner changes the record of a returned document only when its watched
+     * values differ, so they are cleared first: a changed record is not expired any more.
+     *
+     * @param refused Gets the documents that the server cannot check. Their records stay.
+     */
+    private async deleteOrphans(
+        expired: Document,
+        sourceDocIds: unknown[],
+        sourceCollection: Collection<Document>,
+        requiredFilter: Document | undefined,
+        refused: RefusedId[],
+        shouldStop: () => boolean,
+    ): Promise<number> {
+        let deletedCount = 0;
+        // The queries below contain the ids twice.
+        for (const ids of splitIds(sourceDocIds, 2)) {
+            const selectOrphans = async (refusedIds: RefusedId[]): Promise<Filter<ReactiveTaskRecord<T>> | null> => {
+                if (shouldStop()) return null;
+                const keptIds = await this.findKeptIds(ids, sourceCollection, requiredFilter, refusedIds, shouldStop);
+                return keptIds && !shouldStop() ? ({ ...expired, sourceDocId: { $in: ids, $nin: keptIds } } as Filter<ReactiveTaskRecord<T>>) : null;
+            };
+            const orphans = await selectOrphans(refused);
+            if (!orphans) continue;
+            const clearValues = { $set: { lastObservedValues: null } } as UpdateFilter<ReactiveTaskRecord<T>>;
+            const { matchedCount } = await this.tasksCollection.updateMany(orphans, clearValues);
+            const confirmedOrphans = matchedCount > 0 ? await selectOrphans([]) : null;
+            if (!confirmedOrphans) continue;
+            deletedCount += (await this.tasksCollection.deleteMany(confirmedOrphans)).deletedCount;
+        }
+        return deletedCount;
+    }
+
+    /** Null when too many documents are refused. The next cleanup tries it again. */
+    private async findKeptIds(
+        ids: unknown[],
+        sourceCollection: Collection<Document>,
+        requiredFilter: Document | undefined,
+        refused: RefusedId[],
+        shouldStop: () => boolean,
+    ): Promise<unknown[] | null> {
+        const isFiltered = !isEmptyFilter(requiredFilter);
+        // Only the default collation of the collection can use the index on a text `_id`. The deletion compares the ids exactly.
+        const options = { collation: isFiltered ? FILTER_COLLATION : undefined, promoteValues: false };
+        const keptIds: unknown[] = [];
+        const keepMatching = async (part: unknown[]): Promise<void> => {
+            const documents = await sourceCollection.aggregate([...selectByIds(part, requiredFilter), { $project: { _id: 1 } }], options).toArray();
+            keptIds.push(...documents.map(({ _id }) => _id));
+        };
+        try {
+            await keepMatching(ids);
+        } catch (error) {
+            if (!isRefusedByServer(error)) throw error;
+            const refusedIds = await findRefusedIds(ids, keepMatching, MAX_REFUSED_DOCUMENTS, shouldStop);
+            if (!refusedIds) return null;
+            refused.push(...refusedIds);
+            keptIds.push(...refusedIds.map(({ id }) => id));
+        }
+        return keptIds;
     }
 
     public async getStatistics(filter: Filter<ReactiveTaskRecord<T>>, options: ReactiveTaskStatsOptions): Promise<ReactiveTaskStatsResult> {
