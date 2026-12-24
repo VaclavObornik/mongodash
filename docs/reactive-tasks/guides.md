@@ -344,14 +344,14 @@ await reactiveTask({
 
 ## Graceful Shutdown
 
-When shutting down your application, call `stopReactiveTasks()` in your termination signal handlers to ensure in-progress tasks complete and resources are released cleanly.
+When shutting down your application, call `stopReactiveTasks()` in your termination signal handlers to ensure in-progress tasks complete and resources are released cleanly. If you use cron tasks too, call `stopCronTasks()` the same way.
 
 It waits until the running handlers have finished and their outcomes are stored, however long that takes. For everything else it waits only up to 2 seconds when the database does not answer.
 
 **Recommended Pattern:**
 
 ```typescript
-import { getMongoClient, stopReactiveTasks } from 'mongodash';
+import { getMongoClient, stopCronTasks, stopReactiveTasks } from 'mongodash';
 
 const gracefulShutdown = async (signal: string) => {
   console.log(`${signal} received, shutting down...`);
@@ -363,7 +363,8 @@ const gracefulShutdown = async (signal: string) => {
   }, 30000);
   
   try {
-    await stopReactiveTasks();  // Stop tasks BEFORE closing DB
+    // Stop tasks BEFORE closing DB
+    await Promise.all([stopReactiveTasks(), stopCronTasks()]);
     server.close();              // Close your HTTP server
     await getMongoClient().close(); // Close database connection
     
@@ -380,7 +381,7 @@ process.on('SIGINT', () => gracefulShutdown('SIGINT'));   // Ctrl+C
 ```
 
 > [!IMPORTANT]
-> Always call `stopReactiveTasks()` **before** closing database connections, as the stop process needs to communicate with MongoDB.
+> Always call `stopReactiveTasks()` and `stopCronTasks()` **before** closing database connections, as the stop process needs to communicate with MongoDB.
 
 > [!NOTE]
 > **Self-Healing Design**: While graceful shutdown is recommended best practice, the system is designed to be resilient. If your application crashes or is forcefully terminated, task locks will automatically expire after a timeout (default: 1 minute), allowing other instances to pick up and process the unfinished tasks. Similarly, leadership locks expire, ensuring another instance takes over. See the [delivery guarantees](#delivery-guarantees).

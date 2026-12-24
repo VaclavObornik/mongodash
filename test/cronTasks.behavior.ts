@@ -411,13 +411,6 @@ describe('cronTasks - behavior', () => {
             assert.strictEqual(handler.callCount, runsBeforeStop, 'no new runs after stopCronTasks');
         }, 20000);
 
-        it('returns void from stopCronTasks (public API invariant)', () => {
-            // NOTE: callers pass stopCronTasks where () => void is expected (e.g. onShutdown hooks).
-            // The public return type must stay `void`, not Promise<void>.
-            const result: void = stopCronTasks();
-            assert.strictEqual(result, undefined);
-        });
-
         it('does not run tasks registered while stopped', async () => {
             stopCronTasks();
             const { taskId, handler } = makeTask();

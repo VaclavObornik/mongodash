@@ -146,6 +146,7 @@ export async function cron(): Promise<void> {
     startCronTasks();
     const stop: () => void = stopCronTasks;
     stop();
+    expectType<Promise<void>, ReturnType<typeof stopCronTasks>>();
 
     expectType<string[], ReturnType<typeof getRegisteredCronTaskIds>>();
     const list = await getCronTasksList({ filter: 'interval', limit: 10, skip: 0, sort: { field: 'nextRunAt', direction: 1 } });
