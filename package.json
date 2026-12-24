@@ -15,7 +15,8 @@
             "types": "./dist/types/testing/index.d.ts",
             "import": "./dist/lib/testing/index.js",
             "default": "./dist/lib/testing/index.js"
-        }
+        },
+        "./package.json": "./package.json"
     },
     "typesVersions": {
         "*": {

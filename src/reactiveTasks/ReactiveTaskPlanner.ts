@@ -807,7 +807,7 @@ export class ReactiveTaskPlanner {
     }
 
     /**
-     * Asks with a plain command: the change streams of drivers before 4.8 report every failed resume as "ChangeStream is closed".
+     * Asks with a plain command: the driver reports a stream that the server has ended only as "ChangeStream is closed".
      * Returns null when the server accepts the position, and undefined when it did not answer.
      */
     private async askForRefusal(position: Document, readToEnd: boolean): Promise<number | string | null | undefined> {

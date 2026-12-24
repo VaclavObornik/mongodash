@@ -80,7 +80,7 @@ other documents. A downgrade to 2.11 is safe.
   exactly as `find()` does. Reported are, for example, an expression next to a
   query without `$expr`, `$not` with a list, regular expressions in `$in`, and
   `$type: 'number'`. The
-  [configuration page](https://vaclavobornik.github.io/mongodash/reactive-tasks/configuration#filters-that-are-not-read-as-written)
+  [configuration page of 2.12](https://github.com/VaclavObornik/mongodash/blob/v2.12.0/docs/reactive-tasks/configuration.md#filters-that-are-not-read-as-written)
   has the whole list and shows what to write instead.
 - Also reported now and refused in 3.0: a wrong `cleanupPolicy`,
   `handlerVersion: NaN`, an `executionHistoryLimit` that is not a whole number,
