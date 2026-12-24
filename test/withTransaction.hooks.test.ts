@@ -1,5 +1,5 @@
 import { ClientSession, Collection } from 'mongodb';
-import { getNewInstance } from './testHelpers';
+import { createGate, getNewInstance } from './testHelpers';
 
 describe('withTransaction - post-commit hook contract', () => {
     let instance: ReturnType<typeof getNewInstance>;
@@ -10,6 +10,13 @@ describe('withTransaction - post-commit hook contract', () => {
 
     const hook = (name: string) => () => {
         hookCalls.push(name);
+    };
+    /** The commit fails, and the driver repeats the callback. */
+    const rollBack = async (session: ClientSession) => {
+        await mongodash
+            .getMongoClient()
+            .db('admin')
+            .command({ killSessions: [session.id] });
     };
 
     beforeEach(async () => {
@@ -125,22 +132,49 @@ describe('withTransaction - post-commit hook contract', () => {
     });
 
     it('runs only the hooks of the last attempt when the driver repeats the callback after a failed commit', async () => {
-        const { withTransaction, registerPostCommitHook, getMongoClient } = mongodash;
+        const { withTransaction, registerPostCommitHook } = mongodash;
         let attempts = 0;
 
         await withTransaction(async (session: ClientSession) => {
             attempts++;
             await collection.insertOne({ attempt: attempts }, { session });
             registerPostCommitHook(session, hook(`attempt ${attempts}`));
-            if (attempts === 1) {
-                await getMongoClient()
-                    .db('admin')
-                    .command({ killSessions: [session.id] });
-            }
+            if (attempts === 1) await rollBack(session);
         });
 
         expect(attempts).toBe(2);
         expect(await collection.distinct('attempt')).toEqual([2]);
+        expect(hookCalls).toEqual(['attempt 2']);
+    });
+
+    it('runs the hook of a job in a shared queue, also when the job starts in the context of a rolled back attempt', async () => {
+        const { withTransaction, registerPostCommitHook } = mongodash;
+        const jobs: (() => Promise<unknown>)[] = [];
+        // Like `p-limit`: the end of one job starts the next one.
+        const runJobs = async () => {
+            for (let job = jobs.shift(); job; job = jobs.shift()) await job();
+        };
+        const firstJob = createGate();
+        let attempts = 0;
+
+        await withTransaction(async (session: ClientSession) => {
+            attempts++;
+            await collection.insertOne({ attempt: attempts }, { session });
+            if (attempts === 1) {
+                jobs.push(firstJob.pass);
+                void runJobs();
+                return rollBack(session);
+            }
+            await new Promise<void>((resolve) => {
+                jobs.push(async () => {
+                    registerPostCommitHook(session, hook(`attempt ${attempts}`));
+                    resolve();
+                });
+                firstJob.open();
+            });
+        });
+
+        expect(attempts).toBe(2);
         expect(hookCalls).toEqual(['attempt 2']);
     });
 

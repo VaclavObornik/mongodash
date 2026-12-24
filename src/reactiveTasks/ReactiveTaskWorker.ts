@@ -379,7 +379,7 @@ export class ReactiveTaskWorker {
     ): Promise<boolean> {
         const { _id, startedAt } = taskRecord;
         const status: Filter<ReactiveTaskRecord<Document>>['status'] = { $nin: ['processing', 'processing_dirty'] };
-        return (await tasksCollection.findOne({ _id, startedAt, status }, { session })) !== null;
+        return (await tasksCollection.findOne({ _id, startedAt, status }, { session, readPreference: 'primary' })) !== null;
     }
 
     private async processTask(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>, run = { wasSkipped: false }): Promise<void> {
