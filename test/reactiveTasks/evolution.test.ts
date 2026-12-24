@@ -15,7 +15,11 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
     // We keep track of instances to clean them up
     const activeInstances: ReturnType<typeof getNewInstance>[] = [];
 
-    async function deployApp(versionLabel: string, setupFn: (api: typeof instance.mongodash) => Promise<void>, skipDbClean = true) {
+    async function deployApp(
+        versionLabel: string,
+        setupFn: (api: typeof instance.mongodash, setOnError: typeof instance.setOnError) => Promise<void>,
+        skipDbClean = true,
+    ) {
         const app = getNewInstance();
         activeInstances.push(app);
 
@@ -23,7 +27,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
         // We ensure we reuse the same global collection name
         await app.initInstance({ globalsCollection: GLOBALS_COLLECTION }, skipDbClean);
 
-        await setupFn(app.mongodash);
+        await setupFn(app.mongodash, app.setOnError);
         const { waitUntilSettled } = await createPlanningProbe(app.mongodash);
 
         await app.mongodash.startReactiveTasks();
@@ -217,7 +221,8 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
 
         const { mongodash } = await deployApp(
             'v2',
-            async (api) => {
+            async (api, setOnError) => {
+                setOnError(noop);
                 await api.reactiveTask({
                     task: TASK_NAME,
                     collection: COLLECTION_NAME,

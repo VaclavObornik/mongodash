@@ -258,15 +258,20 @@ export interface ReactiveTaskContext<T = Document> {
      * The task runs again at that time, or earlier: a change of a watched field or a retry by hand ends the wait.
      * Use this for temporary external failures (e.g. rate limits) or to postpone processing.
      * This preserves the original baseline `dueAt` for global lag calculation.
+     *
+     * @param delay A number of milliseconds, or a Date as a point in time. Any other value throws a TypeError.
      */
     deferCurrent(delay: number | Date): void;
     /**
-     * Pauses ALL tasks of this type (on this instance only) until the specified time.
+     * Pauses ALL tasks of this type (on this instance only).
      * Useful for instance-local backoff (e.g. rate limits), but note that other instances will continue processing.
+     * The pause starts at once and also holds when the handler throws. The last call counts.
      *
      * The current task will be marked as successful unless you also call `deferCurrent()` or throw an error.
+     *
+     * @param delay A number of milliseconds, or a Date as a point in time. Any other value throws a TypeError.
      */
-    throttleAll(until: number | Date): void;
+    throttleAll(delay: number | Date): void;
 
     // --- Transaction Support ---
     /**

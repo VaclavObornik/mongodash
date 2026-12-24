@@ -1,9 +1,9 @@
 import * as _debug from 'debug';
 import { ClientSession, Document, Filter, FindOptions } from 'mongodb';
-import { inspect } from 'util';
+import { inspect, types } from 'util';
 import { callTask } from '../callTask';
 import { createContinuousLock, getRenewalDelay } from '../createContinuousLock';
-import { startStopwatch } from '../getRealTime';
+import { getRealTime, startStopwatch } from '../getRealTime';
 import { replyWithin, toClientValue } from '../mongoCompatibility';
 import { onError } from '../OnError';
 import { onInfo } from '../OnInfo';
@@ -50,6 +50,8 @@ const SKIP_YIELDED_MS = 10 * 1000;
 /** Longer than a usual rolling deploy. */
 const MAX_YIELD_MS = 60 * 60 * 1000;
 const NOTE_YIELDED_RUN_MS = 60 * 1000;
+/** A longer delay can only be a point in time, such as `Date.now() + 60000`. */
+const LONGEST_DELAY_MS = 10 * 365 * 24 * 60 * 60 * 1000;
 const LOST_RUN_ERROR = 'The run did not finish. Its process probably stopped.';
 
 /** Made by markCompleted(). */
@@ -64,7 +66,7 @@ interface Completion {
 interface TaskRun {
     taskRecord: ReactiveTaskRecord<Document>;
     taskDef: ReactiveTaskInternal<Document>;
-    startedAt: number;
+    getDurationMs: () => number;
     /** An outcome changes `nextRunAt`, and the next renewal would take that for a lost lock. So this comes before every outcome. */
     stopLock: () => Promise<void>;
     isLockLost: boolean;
@@ -72,14 +74,19 @@ interface TaskRun {
     wasSkipped: boolean;
     isFailureReported: boolean;
     deferredTo?: Date;
-    throttledUntil?: Date;
     completion?: Completion;
 }
+
+/** Not with `Date`, which can be set back during a run. */
+const measureDuration = (): (() => number) => {
+    const startedAt = getRealTime();
+    return () => Math.round(getRealTime() - startedAt);
+};
 
 const createRun = (taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): TaskRun => ({
     taskRecord,
     taskDef,
-    startedAt: Date.now(),
+    getDurationMs: measureDuration(),
     stopLock: async () => {},
     isLockLost: false,
     wasSkipped: false,
@@ -88,6 +95,17 @@ const createRun = (taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTa
 
 const describeTask = ({ task, sourceDocId }: ReactiveTaskRecord<Document>): string =>
     `the reactive task '${task}' for the document ${inspect(sourceDocId, { breakLength: Infinity })}`;
+
+/** Another value would break every claim of this instance, or park the task for ever. */
+function toTime(taskName: string, method: string, delay: unknown): Date {
+    const isDelay = typeof delay === 'number' && delay <= LONGEST_DELAY_MS;
+    const time = new Date(isDelay ? Date.now() + delay : types.isDate(delay) ? delay.getTime() : NaN);
+    if (Number.isNaN(time.getTime())) {
+        const value = inspect(delay, { depth: 0, breakLength: Infinity });
+        throw new TypeError(`Reactive task '${taskName}': ${method}() needs a delay in milliseconds (at most 10 years) or a valid Date, not ${value}.`);
+    }
+    return time;
+}
 
 const isOpen = (status?: ReactiveTaskStatus): boolean => status === 'processing' || status === 'processing_dirty';
 
@@ -423,12 +441,10 @@ export class ReactiveTaskWorker {
         } catch (rejection) {
             error = toFailure(rejection);
         }
-        const durationMs = Date.now() - run.startedAt;
+        const durationMs = run.getDurationMs();
         // The caller failed itself. One that wraps the error of the handler does not count.
         if (error && !run.isFailureReported) this.reportFailedRun(taskRecord, error, durationMs);
         await run.stopLock();
-
-        if (run.throttledUntil && !error) this.throttledUntil.set(taskRecord.task, run.throttledUntil);
         // The new owner of the task stores its own outcome.
         if (!run.isLockLost) await this.endRun(run, durationMs, error);
     }
@@ -445,10 +461,10 @@ export class ReactiveTaskWorker {
                 return sourceDoc;
             },
             deferCurrent: (delay: number | Date) => {
-                run.deferredTo = typeof delay === 'number' ? new Date(Date.now() + delay) : delay;
+                run.deferredTo = toTime(taskRecord.task, 'deferCurrent', delay);
             },
-            throttleAll: (until: number | Date) => {
-                run.throttledUntil = typeof until === 'number' ? new Date(Date.now() + until) : until;
+            throttleAll: (delay: number | Date) => {
+                this.throttledUntil.set(taskRecord.task, toTime(taskRecord.task, 'throttleAll', delay));
             },
             markCompleted: (options?: { session?: ClientSession }) => this.markCompleted(run, options?.session),
         };
@@ -459,7 +475,7 @@ export class ReactiveTaskWorker {
         // rolled back then, and another worker may have taken the task meanwhile.
         if (run.completion && (!run.completion.isUncertain || (await this.isOutcomeStored(run, session)))) return;
 
-        const completion = { durationMs: Date.now() - run.startedAt, isInTransaction: !!session, isUncertain: !!session };
+        const completion = { durationMs: run.getDurationMs(), isInTransaction: !!session, isUncertain: !!session };
         run.completion = completion;
         await run.stopLock();
         if (!run.isLockLost) {
@@ -504,7 +520,7 @@ export class ReactiveTaskWorker {
         run.isFailureReported = false;
         run.deferredTo = undefined;
         // Without the time that the `reactiveTaskCaller` needs before it calls the handler.
-        const startedAt = Date.now();
+        const getDurationMs = measureDuration();
         onInfo({ message: `Reactive task '${task}' started.`, taskId, code: CODE_REACTIVE_TASK_STARTED });
 
         let note = '';
@@ -514,13 +530,13 @@ export class ReactiveTaskWorker {
             const error = toFailure(rejection);
             if (!(error instanceof TaskConditionFailedError)) {
                 run.isFailureReported = true;
-                this.reportFailedRun(taskRecord, error, Date.now() - startedAt);
+                this.reportFailedRun(taskRecord, error, getDurationMs());
                 throw error;
             }
             debug(`[Scheduler ${this.instanceId}] Source document ${taskRecord.sourceDocId} not found or does not match filter for task ${taskId}.`);
             note = ' (skipped - filter mismatch)';
         }
-        const duration = Date.now() - startedAt;
+        const duration = getDurationMs();
         onInfo({ message: `Reactive task '${task}' finished in ${duration}ms${note}.`, taskId, code: CODE_REACTIVE_TASK_FINISHED, duration });
     }
 
