@@ -5,6 +5,8 @@ import { ReactiveTaskRecord as BackendReactiveTaskRecord } from '../reactiveTask
 
 export type ReactiveTaskStatus = BackendReactiveTaskRecord['status'];
 
+type InternalFields = 'lastObservedValues' | 'nextRunAtByServer' | 'triggerSignature' | 'yieldedSince';
+
 /**
  * Frontend-optimized ReactiveTaskRecord.
  * - _id is always string.
@@ -13,7 +15,7 @@ export type ReactiveTaskStatus = BackendReactiveTaskRecord['status'];
  *   Note: In standard JSON, Dates are strings. The FE likely constructs Date objects.
  *   But existing types said Date. We'll keep Date for TS compatibility assuming transformation or simple casting for now.
  */
-export type ReactiveTaskRecord<T = unknown> = Omit<BackendReactiveTaskRecord<T>, '_id' | 'sourceDocId'> & {
+export type ReactiveTaskRecord<T = unknown> = Omit<BackendReactiveTaskRecord<T>, '_id' | 'sourceDocId' | InternalFields> & {
     _id: string; // Enforce string for API usage
     sourceDocId: string | number | unknown; // Allow any for FE flexibility, typically string/ObjectId
 };
@@ -45,12 +47,10 @@ export interface ReactiveTaskRecordFilter {
 export interface GetReactiveTasksRequest extends ReactiveTaskRecordFilter {
     limit?: number;
     skip?: number;
-    sortField?: keyof ReactiveTaskRecord;
-    sortDirection?: 1 | -1;
 }
 
 export interface FacetStats {
-    statuses: { _id: string; count: number }[];
+    statuses: { _id: ReactiveTaskStatus; count: number }[];
     errorCount: number;
 }
 
@@ -91,7 +91,6 @@ export interface TriggerCronTaskRequest {
 
 export interface TriggerCronTaskResponse {
     success: boolean;
-    message?: string;
 }
 
 // System Info
@@ -112,6 +111,6 @@ export interface GetInfoResponse {
         id: string;
         status: CronTaskStatus;
         lastRunError?: string | null;
-        nextRunAt?: Date | string;
+        nextRunAt: Date | string;
     }[];
 }

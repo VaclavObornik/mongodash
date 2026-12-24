@@ -2,47 +2,19 @@ import { ReactiveTaskScheduler } from '../reactiveTasks/index';
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore
 import { Document, ObjectId } from 'mongodb';
-import { blankToUndefined, refuseBlankFields } from '../blankFilter';
-import { clientError } from '../clientError';
 import { CronTaskQuery, getCronTasksList, scheduleCronTaskImmediately } from '../cronTasks';
 import { getMongoClient } from '../getMongoClient';
 import { onInfo } from '../OnInfo';
 import { CODE_MANUAL_TRIGGER, ReactiveTaskQuery, ReactiveTaskStatus } from '../reactiveTasks/ReactiveTaskTypes';
+import { apiRoutes, pageFields, reactiveTaskSchema, Route, taskFilterFields } from './apiDefinition';
+import { applyBlankRule, readFields } from './apiInput';
 import { ReactiveTaskRecordFilter } from './types';
-
-const DEFAULT_PAGE_LIMIT = 50;
-/** Upper bound for a dashboard page; the endpoint is unauthenticated by design. */
-const MAX_PAGE_LIMIT = 500;
-
-/** Floors and rejects non-finite input: `?skip=Infinity` would otherwise reach the driver. */
-const toFiniteInt = (value: unknown): number => {
-    const n = Math.floor(Number(value));
-    return Number.isFinite(n) ? n : 0;
-};
-/** Note `toFiniteInt(x) || DEFAULT` also maps 0, '' and NaN to the default - and MongoDB reads `limit: 0` as unlimited. */
-const clampLimit = (value: unknown): number => Math.min(Math.max(toFiniteInt(value) || DEFAULT_PAGE_LIMIT, 1), MAX_PAGE_LIMIT);
-const clampSkip = (value: unknown): number => Math.max(toFiniteInt(value), 0);
-
-/** The types do not hold for request data: an object from a JSON body would reach MongoDB as a query operator. */
-function requireString(name: string, value: unknown): string {
-    if (typeof value !== 'string') throw clientError(400, `${name} must be a string`);
-    return value;
-}
-const requireStringOrList = (name: string, value: unknown): string | string[] =>
-    Array.isArray(value) ? value.map((item) => requireString(name, item)) : requireString(name, value);
 
 /** Search boxes are plain text. The programmatic API reads the same values as regular expressions. */
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-export function parseFlag(name: string, value: unknown): boolean | undefined {
-    if (value === undefined) return undefined;
-    if (value === true || value === 'true') return true;
-    if (value === false || value === 'false') return false;
-    throw clientError(400, `${name} must be true or false`);
-}
-
 function createSmartIdFilter(sourceDocId: string) {
-    const input = requireString('sourceDocId', sourceDocId).trim();
+    const input = sourceDocId.trim();
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const candidates: any[] = [input];
 
@@ -60,68 +32,39 @@ function createSmartIdFilter(sourceDocId: string) {
     return { _id: { $in: candidates } };
 }
 
-/** Shared by the list and the retry, so that both select the same records. */
-function buildReactiveTaskQuery(scheduler: ReactiveTaskScheduler, filter: ReactiveTaskRecordFilter): ReactiveTaskQuery<Document> {
-    const query: ReactiveTaskQuery<Document> = {};
+const publicFields = Object.keys(reactiveTaskSchema.properties);
 
-    if (filter.task !== undefined) {
-        query.task = requireStringOrList('task', filter.task);
-    }
-    if (filter.collection !== undefined) {
-        const collection = requireString('collection', filter.collection);
+/** A stored record also has internal fields, and `lastObservedValues` can contain sensitive data. */
+const toPublicRecord = <T extends object>(record: T): T => Object.fromEntries(Object.entries(record).filter(([name]) => publicFields.includes(name))) as T;
+
+/** Shared by the list and the retry, so that both select the same records. */
+function buildReactiveTaskQuery(scheduler: ReactiveTaskScheduler, route: Route, filter: object): ReactiveTaskQuery<Document> {
+    const { collection, status, errorMessage, sourceDocId, ...fields } = readFields(taskFilterFields, applyBlankRule(route, filter), route.unknownValues);
+    const query: ReactiveTaskQuery<Document> = fields;
+
+    if (collection !== undefined) {
         const allTasks = scheduler.getRegistry().getAllTasks();
         const inOtherCollections = new Set(allTasks.filter((t) => t.sourceCollection.collectionName !== collection).map((t) => t.task));
         const candidates = query.task === undefined ? allTasks.map((t) => t.task) : [query.task].flat();
         query.task = candidates.filter((task) => !inOtherCollections.has(task));
     }
-    if (filter.status !== undefined) {
-        query.status = [requireStringOrList('status', filter.status)]
-            .flat()
-            .flatMap((status) => status.split(','))
-            .map((status) => status.trim()) as ReactiveTaskStatus[];
-    }
-    if (filter.errorMessage !== undefined) {
-        query.errorMessage = escapeRegExp(requireString('errorMessage', filter.errorMessage));
-    }
-    const hasError = parseFlag('hasError', filter.hasError);
-    if (hasError !== undefined) {
-        query.hasError = hasError;
-    }
-    if (filter.sourceDocId !== undefined) {
-        query.sourceDocFilter = createSmartIdFilter(filter.sourceDocId);
-    }
-    if (filter._id !== undefined) {
-        query._id = requireStringOrList('_id', filter._id);
-    }
+    if (status !== undefined) query.status = status as ReactiveTaskStatus[];
+    if (errorMessage !== undefined) query.errorMessage = escapeRegExp(errorMessage);
+    if (sourceDocId !== undefined) query.sourceDocFilter = createSmartIdFilter(sourceDocId);
 
     return query;
 }
 
 export function buildRetryQuery(scheduler: ReactiveTaskScheduler, filter: ReactiveTaskRecordFilter): ReactiveTaskQuery<Document> {
-    refuseBlankFields(filter);
-    return buildReactiveTaskQuery(scheduler, filter);
+    return buildReactiveTaskQuery(scheduler, apiRoutes.retryReactiveTasks, filter);
 }
 
 export class OperationalTaskController {
     constructor(private scheduler: ReactiveTaskScheduler) {}
 
     public async getReactiveTasks(params: ReactiveTaskRecordFilter & { limit?: number; skip?: number }) {
-        const query = buildReactiveTaskQuery(this.scheduler, {
-            task: params.task || undefined,
-            collection: params.collection || undefined,
-            status: params.status || undefined,
-            errorMessage: params.errorMessage || undefined,
-            hasError: blankToUndefined(params.hasError),
-            sourceDocId: blankToUndefined(params.sourceDocId),
-            _id: blankToUndefined(params._id),
-        });
-
-        // Resolved once so the empty short-circuit below and the real query
-        // cannot drift apart. Clamped, because this endpoint has no built-in
-        // auth and MongoDB treats `limit: 0` as UNLIMITED - `?limit=0` (or an
-        // empty `?limit=`) would otherwise buffer the whole tasks collection.
-        const limit = clampLimit(params.limit);
-        const skip = clampSkip(params.skip);
+        const query = buildReactiveTaskQuery(this.scheduler, apiRoutes.listReactiveTasks, params);
+        const { limit, skip } = readFields(pageFields, params);
 
         if (Array.isArray(query.task) && query.task.length === 0) {
             return {
@@ -147,13 +90,7 @@ export class OperationalTaskController {
             this.scheduler.getTaskManager().getTaskStats(statsQuery),
         ]);
 
-        // Hide sensitive internal data
-        result.items.forEach((item) => {
-            delete item.lastObservedValues;
-            delete item.nextRunAtByServer;
-        });
-
-        return { ...result, stats };
+        return { ...result, items: result.items.map(toPublicRecord), stats };
     }
 
     public async retryReactiveTasks(body: ReactiveTaskRecordFilter) {
@@ -169,22 +106,18 @@ export class OperationalTaskController {
     }
 
     public async getCronTasks(params: CronTaskQuery) {
-        return getCronTasksList({
-            filter: params.filter ? escapeRegExp(requireString('filter', params.filter)) : undefined,
-            limit: clampLimit(params.limit),
-            skip: clampSkip(params.skip),
-            sort: params.sort,
-        });
+        const { filter, limit, skip } = readFields(apiRoutes.listCronTasks.fields, applyBlankRule(apiRoutes.listCronTasks, params));
+        return getCronTasksList({ filter: filter && escapeRegExp(filter), limit, skip, sort: params.sort });
     }
 
     public async triggerCronTask(body: { taskId: string }) {
-        if (!body.taskId) throw clientError(400, 'taskId is required');
-        await scheduleCronTaskImmediately(requireString('taskId', body.taskId));
+        const { taskId } = readFields(apiRoutes.triggerCronTask.fields, body);
+        await scheduleCronTaskImmediately(taskId);
         onInfo({
-            message: `Manual intervention via Dashboard: Triggered Cron Task '${body.taskId}'`,
+            message: `Manual intervention via Dashboard: Triggered Cron Task '${taskId}'`,
             code: CODE_MANUAL_TRIGGER,
             action: 'triggerCron',
-            taskId: body.taskId,
+            taskId,
         });
         return { success: true };
     }

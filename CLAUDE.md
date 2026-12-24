@@ -636,6 +636,12 @@ Flaky CI jobs: `gh run rerun <run-id> --failed` is the friend.
 - **Reconciliation**: `ReactiveTaskReconciler.ts`. Runs on planner start
   and after oplog loss (errors 280 and 286). Uses `processInBatches` to scan source
   collections and plan tasks for each match.
+- **Dashboard HTTP API**: `src/task-management/apiDefinition.ts` defines the
+  routes, their fields and their responses. The request checks
+  (`apiInput.ts`) and `dist/openapi.json` (`tools/generate-openapi.ts`, a
+  step of `npm run build`) both come from it. Do not check a field or add a
+  route anywhere else; `openApiContract.test.ts` compares it with real
+  responses.
 - **Metrics**: `MetricsCollector.ts`. `cluster` vs `local` scrape modes.
   Leader pushes global stats to `reactive_tasks_metrics_registry` doc so
   followers can serve complete metrics during an LB scrape.
