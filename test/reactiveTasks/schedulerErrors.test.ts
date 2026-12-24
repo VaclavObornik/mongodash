@@ -189,6 +189,7 @@ describe('ReactiveTaskScheduler - Replica Set Check', () => {
                 close: jest.fn(),
             }),
             collection: jest.fn().mockReturnValue({
+                collectionName: 'test',
                 createIndex: jest.fn(),
                 findOne: jest.fn(),
                 updateOne: jest.fn(),

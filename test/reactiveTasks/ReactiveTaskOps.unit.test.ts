@@ -246,6 +246,24 @@ describe('ReactiveTaskOps.executePlanningPipeline with an error of the server', 
     });
 });
 
+describe('ReactiveTaskOps.executePlanningPipeline with many tasks', () => {
+    it.each<[string, Document[]]>([
+        ['one filter', range(30).map(() => ({ n: 1 }))],
+        ['a filter each', range(30).map((n) => ({ n }))],
+    ])('gives $merge the same update for one task and for many with %s, because the server parses it for every record', async (_, filters) => {
+        const getUpdates = async (usedFilters: Document[]) => {
+            const entry = makeEntry(() => ({ toArray: async () => [] }), usedFilters);
+            for (const task of entry.tasks.values()) Object.assign(task, { watchProjection: { a: 1, b: { c: 1, d: 1 } } });
+            await new ReactiveTaskOps({ getEntry: () => entry } as never, jest.fn()).executePlanningPipeline('src', [1]);
+            return entry.sourceCollection.aggregate.mock.calls.map(([pipeline]) => pipeline[pipeline.length - 1].$merge.whenMatched);
+        };
+
+        const [updateOfOneTask] = await getUpdates(filters.slice(0, 1));
+
+        for (const update of await getUpdates(filters)) expect(update).toEqual(updateOfOneTask);
+    });
+});
+
 describe('ReactiveTaskOps.executePlanningPipeline with long ids and filters', () => {
     const MAX_COMMAND_BYTES = 16 * 1024 * 1024;
 

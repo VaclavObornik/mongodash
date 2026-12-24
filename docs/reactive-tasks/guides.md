@@ -26,7 +26,7 @@ These filters work in `find()`, but not in a task:
 | `$sampleRate`, and `$rand` inside `$expr` | `'$rand' cannot be used in the filter of a task. It gives another result every time.` |
 | `$$USER_ROLES` inside `$expr` | `'$$USER_ROLES' cannot be used in the filter of a task. It describes the connection, not the document.` |
 | `$alwaysTrue`, `$alwaysFalse` | `'$alwaysTrue' does not start a query.` For a task without a condition, leave the `filter` out. |
-| `$meta` and `$$SEARCH_META` inside `$expr` | `MongoDB cannot use the filter:` and the reason of the server. They need a text search. |
+| `$meta` and `$$SEARCH_META` inside `$expr` | `MongoDB cannot run the filter:` and the reason of the server. They need a text search. |
 
 In versions before 3.0, a text that starts with `$` was read as a field or a variable. That is why it is refused now. To match such a text, write `{ $expr: { $eq: ['$currency', { $literal: '$usd' }] } }`.
 
@@ -34,17 +34,22 @@ In versions before 3.0, a text that starts with `$` was read as a field or a var
 
 `{ $expr: { $in: ['admin', '$roles'] } }` is an error for a document without the array `roles`. The query `{ roles: 'admin' }` never fails, so use a query when you can.
 
-When you need an expression, protect it with a condition next to it. The library checks such conditions first, everywhere:
+When you need an expression, protect it with a condition next to it. The library checks such conditions first, everywhere, also inside `$or` and `$nor`:
 
 ```typescript
 filter: { roles: { $type: 'array' }, $expr: { $in: ['admin', '$roles'] } }
 ```
 
-When an expression in the `filter` or in the `watchProjection` still fails:
+The `watchProjection` can rely on the whole `filter`: it is computed only for documents that match.
 
--   `onError` names the task and the reason, once and then every hour.
--   Other tasks are not affected.
--   The task does not get the documents that were changed at the same moment as the failing one. The library scans the collection for this task again and again. The first scan without a failure plans everything that is missing. So repair the document or the filter; nothing is lost.
+When an expression in the `filter` or in the `watchProjection` still fails on a document:
+
+-   The task does not run for this document. As soon as the document changes and the expression works, the task runs.
+-   All the other documents and all the other tasks go on.
+-   `onError` names the task, the reason and one such document, once and then every hour.
+-   When you change the `filter` or the `watchProjection`, the library scans the collection and finds these documents.
+
+When the expression fails on more than 10 documents that were changed at the same moment, the filter itself is probably wrong. Then all the documents of this moment wait for a scan of the collection for this task alone. The scan starts within seconds and plans every document that it can. When this happens again and again, the library waits between two scans, at most 10 minutes. Nothing is lost.
 
 ### Performance
 
@@ -55,7 +60,7 @@ filter: { status: 'open', $expr: { $gt: ['$spent', '$budget'] } }
 ```
 
 > [!NOTE]
-> The filter compares text byte by byte, also in a collection with a default [collation](https://www.mongodb.com/docs/manual/reference/collation/). There, `find()` without options can return other documents. In such a collection MongoDB cannot use the index for an `_id` that is a text, so planning is slow when the collection is large.
+> The filter compares text byte by byte, also in a collection with a default [collation](https://www.mongodb.com/docs/manual/reference/collation/). There, `find()` without options can return other documents. In such a collection MongoDB cannot use the index for an `_id` that is a text. It reads the whole collection for every batch of changes, for every `getDocument()`, and for every 1000 records of a cleanup with `sourceDocumentDeletedOrNoLongerMatching`. That is slow when the collection is large.
 
 ## Understanding Logic: Filter vs WatchProjection
 
@@ -173,7 +178,7 @@ The library performs a **runtime check** when you call `await context.getDocumen
 
 #### Advanced Usage: Options & Transactions
 
-The `getDocument(options)` method accepts standard MongoDB `FindOptions`, allowing you to optimize performance or ensure consistency.
+The `getDocument(options)` method accepts standard MongoDB `FindOptions`, allowing you to optimize performance or ensure consistency. `sort`, `skip` and `limit` are ignored, because there is only one document.
 
 **1. Projections (Partial Fetch)**
 If your source document is large but you only need a few fields, use `projection`.

@@ -121,6 +121,21 @@ describe('Planner state', () => {
         expect(await deploy({ filter: { status: 'paid' } })).toBe(0);
     });
 
+    it('starts an interrupted scan of 2.x again, because 2.x has scanned with another filter', async () => {
+        await source.insertMany([
+            { _id: 1, tags: ['a'] },
+            { _id: 2, tags: ['a'] },
+        ]);
+        // 2.x keeps the checkpoint by the name of the collection, which can also be the name of a task.
+        await writeStateOf2x({ $eq: ['$tags', 'a'] }, { task: 'items' });
+        const reconciliationState = { items: { lastId: 1, taskNames: ['items'], updatedAt: new Date() } };
+        await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { reconciliationState }, $unset: { reconciliation: '' } });
+
+        expect(await deploy({ task: 'items', filter: { tags: 'a' }, evolution: { reconcileOnTriggerChange: false } })).toBe(1);
+
+        expect(await getPlannedIds()).toEqual([1, 2]);
+    });
+
     it.each(['a.b', 'a.triggerConfig', '$name'])('adopts what versions up to 2.10.5 stored about the task %j', async (task) => {
         const state = { triggerConfig: { filter: { $eq: ['$status', 'paid'] }, watchProjection: {} }, handlerVersion: 1 };
         const nest = (value: unknown) => task.split('.').reduceRight<unknown>((inner, name) => ({ [name]: inner }), value) as Document;
@@ -208,6 +223,16 @@ describe('Planner state', () => {
 
             expect(await deploy(after)).toBe(expectedScans);
             if (expectedScans > 0) expect(await getPlannedIds()).toEqual([4]);
+        });
+
+        it('never joins the old and the new filter in one query, because MongoDB 7 can crash on both together', async () => {
+            const filter = { $jsonSchema: { maxProperties: 3 } };
+            await deploy({ filter });
+            await deploy({ filter: { $nor: [filter] } });
+
+            const pipelines = jest.mocked(source.aggregate).mock.calls.map(([pipeline]) => pipeline as Document[]);
+            const probe = pipelines.find((pipeline) => pipeline.some((stage) => stage.$limit === 1))!;
+            expect(probe.map((stage) => Object.keys(stage)[0])).toEqual(['$match', '$limit', '$match', '$limit', '$match', '$limit', '$project']);
         });
 
         it('plans what the new filter selects in addition, and nothing twice', async () => {

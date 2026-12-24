@@ -67,7 +67,6 @@ describe('assertQueryFilter', () => {
 });
 
 describe('toChangeStreamFilter', () => {
-    const withDocument = (condition: Document) => ({ $and: [{ fullDocument: { $type: 'object' } }, condition] });
     const EXPRESSION = { $expr: { $lte: ['$dueAt', '$$NOW'] } };
 
     it.each<[Document, Document]>([
@@ -76,8 +75,9 @@ describe('toChangeStreamFilter', () => {
         [{ a: 1, $or: [{ b: 1 }, EXPRESSION] }, { 'fullDocument.a': 1 }],
         [{ a: 1, $nor: [{ $or: [{ b: 1 }, EXPRESSION] }] }, { 'fullDocument.a': 1 }],
         [EXPRESSION, {}],
+        [{ $and: [EXPRESSION, { $and: [EXPRESSION] }] }, {}],
     ])('leaves the expressions of %j to the planning', (filter, expected) => {
-        expect(toChangeStreamFilter(filter)).toEqual(withDocument(expected));
+        expect(toChangeStreamFilter(filter)).toEqual(expected);
     });
 
     it.each<[Document]>([
@@ -87,13 +87,13 @@ describe('toChangeStreamFilter', () => {
         [{ items: { $all: [{ $elemMatch: { $gt: 1 } }] } }],
         [{ $or: [{ b: 1 }, { items: { $elemMatch: { $or: [{ tags: { $elemMatch: { $gt: 1 } } }] } } }] }],
     ])('leaves the $elemMatch on plain values of %j to the planning', (filter) => {
-        expect(toChangeStreamFilter({ a: 1, ...filter })).toEqual(withDocument({ 'fullDocument.a': 1 }));
+        expect(toChangeStreamFilter({ a: 1, ...filter })).toEqual({ 'fullDocument.a': 1 });
     });
 
     it('keeps an $elemMatch on documents, and does not change values', () => {
         const at = new Date();
         const filter = { at, code: /a/i, items: { $elemMatch: { $or: [{ sku: 'a' }, { n: { $gt: 1 } }] } } };
-        expect(toChangeStreamFilter(filter)).toEqual(withDocument({ 'fullDocument.at': at, 'fullDocument.code': /a/i, 'fullDocument.items': filter.items }));
+        expect(toChangeStreamFilter(filter)).toEqual({ 'fullDocument.at': at, 'fullDocument.code': /a/i, 'fullDocument.items': filter.items });
     });
 });
 

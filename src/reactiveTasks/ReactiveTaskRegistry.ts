@@ -18,7 +18,7 @@ import {
     RetryPolicy,
 } from './ReactiveTaskTypes';
 import { createTriggerSignature, StoredTriggerConfig, toStoredConfig } from './triggerSignature';
-import { findUnknownOptions, OnMistake, toHistoryLimit, validateTaskDefinition } from './validateTaskDefinition';
+import { findUnknownOptions, toHistoryLimit, validateTaskDefinition } from './validateTaskDefinition';
 const debug = _debug('mongodash:ReactiveTaskRegistry');
 
 const { Duration } = require('@sapphire/duration');
@@ -103,8 +103,7 @@ export class ReactiveTaskRegistry {
         }
         this.refuseCollidingName('Task', taskDef.task, [...this.tasksByIdentifiers.keys()]);
 
-        const onMistake: OnMistake = (mistake) => this.reportMistake(`Task '${taskDef.task}': ${mistake}`);
-        validateTaskDefinition(taskDef, onMistake);
+        validateTaskDefinition(taskDef);
 
         assertQueryFilter(taskDef.filter, taskDef.task);
         let watchExpression: Document | string;
@@ -181,9 +180,9 @@ export class ReactiveTaskRegistry {
         const sourceCollection = getPrimaryCollection<Document>(sourceCollectionName);
         const requestedDb = typeof taskDef.collection === 'string' ? undefined : taskDef.collection.dbName;
         if (requestedDb && sourceCollection.dbName && requestedDb !== sourceCollection.dbName) {
-            onMistake(
-                `'collection' is in the database '${requestedDb}', but reactive tasks watch only the default database of the connection. ` +
-                    `The task runs for the collection '${sourceCollectionName}' in '${sourceCollection.dbName}' now.`,
+            throw new Error(
+                `Task '${taskDef.task}': 'collection' is in the database '${requestedDb}', but reactive tasks watch only the default database ` +
+                    `of the connection, '${sourceCollection.dbName}'.`,
             );
         }
 
@@ -288,11 +287,6 @@ export class ReactiveTaskRegistry {
         if (other !== undefined) {
             throw new Error(`${kind} name '${name}' cannot be used together with '${other}': both would be stored under the same key. Rename one of them.`);
         }
-    }
-
-    /** An app that has always run with a mistake must still start after an upgrade within 2.x. Version 3.0: throw the error here. */
-    private reportMistake(mistake: string): void {
-        this.onError(new Error(`${mistake} Version 3.0 will refuse it.`));
     }
 
     /** One expression that MongoDB refuses would stop the change stream or the planning of all tasks. */

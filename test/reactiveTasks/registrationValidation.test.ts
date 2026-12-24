@@ -43,16 +43,30 @@ describe('reactiveTasks - validation of the task options', () => {
             ['a debounce of NaN', { debounce: NaN }, /'debounce' must be a non-negative number/],
             ['an infinite debounce', { debounce: Infinity }, /'debounce' must be a non-negative number/],
             ['a debounce of null', { debounce: null }, /'debounce'/],
+            ['a name that is a number', { task: 5 }, /invalid 'task' name: 5/],
+            ['a missing handler', { handler: undefined }, /'handler' must be a function, got undefined/],
+            ['a history limit of NaN', { executionHistoryLimit: NaN }, /'executionHistoryLimit' must be an integer, got NaN/],
+            ['a history limit with a fraction', { executionHistoryLimit: 2.5 }, /'executionHistoryLimit' must be an integer, got 2\.5/],
+            ['a history limit that is too large', { executionHistoryLimit: Infinity }, /'executionHistoryLimit' must be an integer, got Infinity/],
+            ['a cleanup policy that is a text', { cleanupPolicy: 'never' }, /'cleanupPolicy' must be an object, got 'never'/],
+            ['a cleanup policy that is true', { cleanupPolicy: true }, /'cleanupPolicy' must be an object, got true/],
+            ['an unknown deleteWhen', { cleanupPolicy: { deleteWhen: 'Never' } }, /'cleanupPolicy.deleteWhen' must be one of .*, got 'Never'/],
+            ['a handler version of NaN', { evolution: { handlerVersion: NaN } }, /'evolution.handlerVersion' must be .* got NaN/],
         ])('refuses %s', async (_name, options, message) => {
             await expect(register(options)).rejects.toThrow(message);
+            expect(instance.mongodash._scheduler.getRegistry().getAllTasks()).toEqual([]);
+        });
+
+        it('refuses a collection of another database', async () => {
+            const collection = instance.mongodash.getMongoClient().db('mongodashOther').collection('validated');
+            await expect(register({ collection })).rejects.toThrow(`in the database 'mongodashOther', but reactive tasks watch only the default database`);
         });
     });
 
     // Older drivers refuse the name on their own, so the registration cannot be used here.
-    it.each<unknown>(['', 5, {}])('only reports a collection of %j', (collection) => {
-        const mistakes: string[] = [];
-        validateTaskDefinition({ task: 'tested', collection, handler: async () => {} } as any, (mistake) => mistakes.push(mistake));
-        expect(mistakes).toEqual([expect.stringMatching(/'collection' must be .* The task never runs now\./)]);
+    it.each<unknown>(['', 5, {}])('refuses a collection of %j', (collection) => {
+        const validate = () => validateTaskDefinition({ task: 'tested', collection, handler: async () => {} } as any);
+        expect(validate).toThrow(/^Task 'tested': 'collection' must be a collection name or a Collection, got /);
     });
 
     it('accepts a collection of the default database', async () => {

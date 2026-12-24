@@ -1,6 +1,7 @@
 import { ReactiveTaskPlanner } from '../../src/reactiveTasks/ReactiveTaskPlanner';
 
 import { noop } from 'lodash';
+import { Document } from 'mongodb';
 
 describe('ReactiveTaskPlanner', () => {
     describe('getChangeStreamPipeline', () => {
@@ -48,39 +49,52 @@ describe('ReactiveTaskPlanner', () => {
             expect(Object.keys(lastStage.$project)).not.toContain('updateDescription');
         });
 
-        // Deletes carry no fullDocument, so a positive filter would drop them
-        // server-side and real-time cleanup would never fire. They are let
-        // through - but only where the cleanup policy actually acts on them.
-        const buildPipeline = (deleteWhen: string) => {
-            const mockRegistry: any = {
-                getAllTasks: () => [
-                    {
-                        sourceCollection: { collectionName: 'testColl' },
-                        filter: { $eq: ['$status', 'active'] },
-                        tasksCollection: { collectionName: 'testColl_tasks' },
-                        task: 'testTask',
-                        cleanupPolicyParsed: { deleteWhen, keepForMs: 0 },
-                    },
-                ],
-                getEntry: () => undefined,
-            };
-            const planner = new ReactiveTaskPlanner({ findOne: jest.fn() } as any, 'instance-id', mockRegistry, { onStreamError: noop, onTaskPlanned: noop }, {
-                batchSize: 100,
-                batchIntervalMs: 1000,
-                getNextCleanupDate: () => new Date(),
-            } as any);
-            const pipeline = (planner as any).getChangeStreamPipeline();
-            return pipeline[0].$match.$or[0].$or as Array<Record<string, unknown>>;
-        };
+        const PAID = { 'fullDocument.status': 'paid' };
+        const DELETE = { operationType: 'delete' };
+        const NO_DELETE = { operationType: { $ne: 'delete' } };
 
-        it('lets delete events bypass the fullDocument filter when cleanup acts on deletes', () => {
-            const clauses = buildPipeline('sourceDocumentDeleted');
-            expect(clauses.some((c) => c.operationType === 'delete')).toBe(true);
+        function getConditions(...tasks: [collectionName: string, filter?: Document, deleteWhen?: string][]): Document[] {
+            const getAllTasks = () =>
+                tasks.map(([collectionName, filter, deleteWhen]) => ({
+                    sourceCollection: { collectionName },
+                    filter,
+                    cleanupPolicyParsed: deleteWhen && { deleteWhen, keepForMs: 0 },
+                }));
+            const planner = new ReactiveTaskPlanner({} as any, 'instance-id', { getAllTasks } as any, { onStreamError: noop, onTaskPlanned: noop }, {} as any);
+            return (planner as any).getChangeStreamPipeline()[0].$match.$or;
+        }
+
+        it('has one condition for all the collections where every change counts', () => {
+            const expression = { $expr: { $gt: ['$a', '$b'] } };
+            expect(getConditions(['a'], ['b', {}], ['c', expression], ['d', { status: 'paid' }], ['d'], ['d', { status: 'new' }])).toEqual([
+                { 'ns.coll': { $in: ['a', 'b', 'c', 'd'] } },
+            ]);
         });
 
-        it('does not stream deletes for collections whose cleanup policy is never', () => {
-            const clauses = buildPipeline('never');
-            expect(clauses.some((c) => c.operationType === 'delete')).toBe(false);
+        it('has a condition for each collection where only some changes count', () => {
+            expect(getConditions(['a', { status: 'paid' }], ['a', { total: { $gt: 5 } }], ['b'], ['c', { status: 'paid' }])).toEqual([
+                { 'ns.coll': 'a', $or: [PAID, { 'fullDocument.total': { $gt: 5 } }, DELETE] },
+                { 'ns.coll': 'c', $or: [PAID, DELETE] },
+                { 'ns.coll': { $in: ['b'] } },
+            ]);
+        });
+
+        it('reads the deletes only where the cleanup policy of some task needs them', () => {
+            expect(
+                getConditions(
+                    ['a', { status: 'paid' }, 'never'],
+                    ['b', { status: 'paid' }, 'never'],
+                    ['b', { status: 'paid' }, 'sourceDocumentDeleted'],
+                    ['c', {}, 'never'],
+                    ['d', {}, 'never'],
+                    ['e', {}, 'sourceDocumentDeletedOrNoLongerMatching'],
+                ),
+            ).toEqual([
+                { 'ns.coll': 'a', ...NO_DELETE, $or: [PAID] },
+                { 'ns.coll': 'b', $or: [PAID, PAID, DELETE] },
+                { 'ns.coll': { $in: ['e'] } },
+                { 'ns.coll': { $in: ['c', 'd'] }, ...NO_DELETE },
+            ]);
         });
     });
 });
