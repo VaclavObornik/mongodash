@@ -52,13 +52,13 @@ parsing the human-readable `message`:
 ```typescript
 import {
     init,
-    InitOptions,
+    OnInfo,
     CODE_CRON_TASK_FAILED,
     CODE_REACTIVE_TASK_FAILED,
     CODE_REACTIVE_TASK_LOCK_LOST,
 } from 'mongodash';
 
-const onInfo: InitOptions['onInfo'] = (event) => {
+const onInfo: OnInfo = (event) => {
     switch (event.code) {
         case CODE_CRON_TASK_FAILED:
             metrics.increment('cron_tasks.failed', { task: event.taskId });

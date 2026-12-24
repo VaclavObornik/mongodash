@@ -81,6 +81,7 @@ await init({
         });
     },
     
+    // Prometheus metrics, off by default. See the Monitoring page.
     monitoring: {
         enabled: true,
         pushIntervalMs: 60000

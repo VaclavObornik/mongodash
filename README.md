@@ -25,7 +25,7 @@ Requirements:
   - `withTransaction` needs a replica set or a sharded cluster.
   - Reactive tasks read documents and their own records from the primary, also with `readPreference=secondaryPreferred` in the connection string. A secondary may not have the newest change yet.
   - Cron tasks, `withLock` and the rest work with every type of deployment.
-- MongoDB Node.js driver 4.9 or newer (tested with 4.9, 5.x, 6.x, 7.x and 8.x).
+- MongoDB Node.js driver 4.9 or newer (tested with 4.9, 4.17, 5.x, 6.x, 7.x and 8.x).
 - Node.js 20 or newer. Driver 8 itself needs Node.js 22.24 or newer.
 
 Initialization
