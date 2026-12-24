@@ -1,7 +1,7 @@
 import { range } from 'lodash';
-import { Binary, BSONRegExp, Collection, Document, MongoClient, MongoClientOptions } from 'mongodb';
-import * as Mongodash from '../../src';
-import { CODE_REACTIVE_TASK_YIELDED, PLANNER_STATE_DOC_ID, REACTIVE_TASK_META_DOC_ID, ReactiveTask } from '../../src/reactiveTasks';
+import { Binary, BSONRegExp, Collection, Document, MongoClient, MongoClientOptions, MongoNetworkError, MongoServerError } from 'mongodb';
+import { CODE_REACTIVE_TASK_YIELDED, PLANNER_STATE_DOC_ID, REACTIVE_TASK_META_DOC_ID, ReactiveTask, ReactiveTaskContext } from '../../src/reactiveTasks';
+import { DOCUMENT_VERSION } from '../../src/reactiveTasks/ReactiveTaskOps';
 import { createTriggerSignature } from '../../src/reactiveTasks/triggerSignature';
 import { getEndOfYieldedTimes, toYieldedTime } from '../../src/reactiveTasks/yieldedTime';
 import { getNewInstance, wait, waitUntil } from '../testHelpers';
@@ -9,13 +9,14 @@ import { getNewInstance, wait, waitUntil } from '../testHelpers';
 const { getConnectionString } = require('../../tools/testingDatabase');
 
 type Config = Pick<ReactiveTask<Document>, 'filter' | 'watchProjection' | 'retryPolicy' | 'evolution'> & {
-    onRun?: (docId: number) => unknown;
+    onRun?: (docId: number, context: ReactiveTaskContext<Document>) => unknown;
     otherTasks?: string[];
     clientOptions?: MongoClientOptions;
     beforeStart?: (globals: Collection<any>) => void;
 };
 
 const MINUTE = 60 * 1000;
+// `n: 1` matches only WIDE, `n: 100` matches both. A task that an instance leaves to others is "yielded" in the code.
 const WIDE: Config = { filter: { n: { $gte: 0 } } };
 const NARROW: Config = { filter: { n: { $gte: 100 } } };
 
@@ -67,9 +68,10 @@ describe('Reactive tasks - instances with different filters at the same time', (
                 watchProjection: watchProjection as any,
                 retryPolicy,
                 evolution,
-                handler: async ({ docId, getDocument }) => {
+                handler: async (context) => {
+                    const { docId, getDocument } = context;
                     started.push(docId as any);
-                    await onRun?.(docId as any);
+                    await onRun?.(docId as any, context);
                     await getDocument();
                     finished.push(docId as any);
                 },
@@ -83,6 +85,17 @@ describe('Reactive tasks - instances with different filters at the same time', (
         };
         return { mongodash, errors, started, finished, yielded, stop };
     }
+    /** Plans tasks and runs none. */
+    const startPlannerOnly = (config: Config) => startInstance(config, 0);
+
+    type Instance = Awaited<ReturnType<typeof startInstance>>;
+    /** `answer` replies when the worker asks for the config of the leader. `ask` reads the real one. */
+    function onLeaderQuestion({ mongodash }: Instance, answer: (ask: () => Promise<unknown>) => Promise<unknown>) {
+        const { callbacks } = (mongodash._scheduler as any).worker;
+        const { loadLeaderState } = callbacks;
+        callbacks.loadLeaderState = (task: string) => answer(() => loadLeaderState(task));
+    }
+
     const signatureOf = ({ filter, watchProjection }: Config) => createTriggerSignature({ filter, watchProjection } as Document);
     const setConfigOfLeader = (config: Config) =>
         globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { 'tasks.task.triggerConfig': { filter: '', signature: signatureOf(config) } } });
@@ -97,11 +110,11 @@ describe('Reactive tasks - instances with different filters at the same time', (
         waitUntil(async () => (await tasks.countDocuments(filter)) === count, { timeoutMs: 30000, message: `${count} records ${JSON.stringify(filter)}` });
 
     it.each<[string, Config, Config]>([
-        ['filter', { filter: { n: { $gte: 0 } } }, { filter: { n: { $gte: 100 } } }],
+        ['filter', WIDE, NARROW],
         ['watchProjection', { watchProjection: { n: 1, m: 1 } }, { watchProjection: { n: 1 } }],
     ])('leaves a task that was planned with another %s to an instance that has it', async (_, newConfig, oldConfig) => {
         const ids = range(20);
-        await startInstance(newConfig, 0);
+        await startPlannerOnly(newConfig);
         const oldWorker = await startInstance(oldConfig);
         await source.insertMany(ids.map((_id) => ({ _id, n: _id, m: _id })));
 
@@ -117,7 +130,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
     });
 
     it('runs a task of another config when the document matches here too, and finishes one whose document is deleted', async () => {
-        await startInstance({ filter: { n: { $gte: 0 } } }, 0);
+        await startPlannerOnly(WIDE);
         await source.insertMany([
             { _id: 1, n: 100 },
             { _id: 2, n: 1 },
@@ -125,7 +138,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
         await waitForCount(2, {});
         await source.deleteOne({ _id: 2 });
 
-        const worker = await startInstance({ filter: { n: { $gte: 100 } } });
+        const worker = await startInstance(NARROW);
         await waitForCount(2, { status: 'completed' });
 
         expect(worker.finished).toEqual([1]);
@@ -133,7 +146,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
     });
 
     it('stops waiting after an hour and reports it once', async () => {
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         await source.insertMany(range(6).map((_id) => ({ _id, n: 1 })));
         await waitForCount(6, {});
         await tasks.updateMany({}, { $set: { yieldedSince: new Date(Date.now() - 61 * MINUTE) } });
@@ -155,7 +168,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
         ['planned with that config', WIDE],
         ['planned with a third config', { filter: { n: { $gte: -1 } } }],
     ])('waits longer than an hour while an instance with the config of the leader works on such tasks, here one %s', async (_, plannedWith) => {
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         await source.insertOne({ _id: 1, n: 1 });
         await waitForCount(1, { status: 'pending' });
         await tasks.updateOne({}, { $set: { yieldedSince: new Date(), triggerSignature: signatureOf(plannedWith) } });
@@ -178,7 +191,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
     });
 
     it('takes a task that it left to others only once in a while, and takes other tasks in the meantime', async () => {
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         const worker = await startInstance(NARROW);
         await source.insertMany(range(20).map((_id) => ({ _id, n: 1 })));
         await waitForCount(20, { yieldedSince: { $exists: true } });
@@ -194,7 +207,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
     });
 
     it('finishes the tasks that it left to others when the leader has its config later', async () => {
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         const worker = await startInstance(NARROW);
         await source.insertMany(range(20).map((_id) => ({ _id, n: 1 })));
         await waitForCount(20, { yieldedSince: { $exists: true } });
@@ -206,7 +219,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
     });
 
     it('shows when a task that was left to others was due', async () => {
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         const { mongodash } = await startInstance(NARROW);
         await source.insertOne({ _id: 1, n: 1 });
         await waitForCount(1, { yieldedSince: { $exists: true } });
@@ -219,7 +232,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
     });
 
     it('notes at most once a minute that an instance with the config of the leader works on such tasks', async () => {
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         await source.insertMany([1, 2].map((_id) => ({ _id, n: 100 })));
         await waitForCount(2, { status: 'pending' });
         await tasks.updateMany({}, { $set: { yieldedSince: new Date() } });
@@ -234,7 +247,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
     });
 
     it('takes a task that others have just left when its document matches here', async () => {
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         await source.insertOne({ _id: 1, n: 1 });
         await waitForCount(1, { status: 'pending' });
         await tasks.updateOne({}, { $set: { yieldedSince: new Date(), nextRunAt: toYieldedTime(new Date()) } });
@@ -247,7 +260,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
     });
 
     it('finishes waiting tasks at once when the leader has another filter than before', async () => {
-        const oldLeader = await startInstance(WIDE, 0);
+        const oldLeader = await startPlannerOnly(WIDE);
         await source.insertMany([
             { _id: 1, n: 100 },
             { _id: 2, n: 1 },
@@ -265,7 +278,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
     });
 
     it('finishes a task when no leader has stored a config', async () => {
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         await source.insertOne({ _id: 1, n: 1 });
         await waitForCount(1, { status: 'pending' });
         await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $unset: { 'tasks.task.triggerConfig': '' } });
@@ -278,7 +291,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
     });
 
     it('runs a task that an instance with another filter finished without a run, when the leader has the right filter again', async () => {
-        const firstNew = await startInstance(WIDE, 0);
+        const firstNew = await startPlannerOnly(WIDE);
         await source.insertOne({ _id: 1, n: 1 });
         await waitForCount(1, { status: 'pending' });
         await firstNew.stop();
@@ -300,19 +313,30 @@ describe('Reactive tasks - instances with different filters at the same time', (
 
     describe('when a leader with another config starts during the run', () => {
         const OLD: Config = { filter: { active: true }, watchProjection: { n: 1 } };
-        const NEW: Config = { filter: { n: { $gte: 0 } }, watchProjection: { n: 1 } };
+        const NEW: Config = { ...WIDE, watchProjection: { n: 1 } };
 
         /** What a new leader does: it stores its config and scans the documents. */
-        async function scanAsLeader(config: Config, { mongodash }: { mongodash: typeof Mongodash }) {
+        async function scanAsLeader(config: Config, { mongodash }: Instance) {
             await setConfigOfLeader(config);
             await (mongodash._scheduler.taskPlannerInstance as any).ops.executePlanningPipeline('items', [1]);
+        }
+
+        /** During its first run, the document stops matching OLD, and an instance with the new config leads. */
+        async function startOldWorker(newConfig = NEW) {
+            await startPlannerOnly(OLD);
+            const newPlanner = await startPlannerOnly(newConfig);
+            const onRun = async () => {
+                await source.updateOne({ _id: 1 }, { $set: { active: false } });
+                await scanAsLeader(newConfig, newPlanner);
+            };
+            return startInstance({ ...OLD, onRun });
         }
 
         it.each<[string, Config]>([
             ['its own config', OLD],
             ['the config of the new leader', NEW],
         ])('does not finish a task planned with %s as skipped', async (_, plannedWith) => {
-            const planners = { old: await startInstance(OLD, 0), new: await startInstance(NEW, 0) };
+            const planners = { old: await startPlannerOnly(OLD), new: await startPlannerOnly(NEW) };
             await source.insertOne({ _id: 1, n: 1, active: true });
             await waitForCount(1, { status: 'pending' });
             await scanAsLeader(plannedWith, plannedWith === OLD ? planners.old : planners.new);
@@ -332,16 +356,52 @@ describe('Reactive tasks - instances with different filters at the same time', (
             expect(newWorker.finished).toEqual([1]);
         });
 
+        it('does not finish a skipped task before it knows the leader', async () => {
+            const worker = await startOldWorker();
+            const statuses: string[] = [];
+            onLeaderQuestion(worker, async (ask) => {
+                statuses.push((await tasks.findOne({}))!.status);
+                return ask();
+            });
+
+            await source.insertOne({ _id: 1, n: 1, active: true });
+            await waitForCount(1, { status: 'pending', yieldedSince: { $exists: true } });
+
+            expect(statuses).toEqual(['processing']);
+        });
+
+        it('notices a new leader that plans a skipped task just before its end', async () => {
+            await startPlannerOnly(OLD);
+            const newPlanner = await startPlannerOnly(NEW);
+            const worker = await startInstance({ ...OLD, onRun: () => source.updateOne({ _id: 1 }, { $set: { active: false } }) });
+            const { callbacks } = (worker.mongodash._scheduler as any).worker;
+            const { planAgain } = callbacks;
+            callbacks.planAgain = async (...args: unknown[]) => {
+                await scanAsLeader(NEW, newPlanner);
+                return planAgain(...args);
+            };
+
+            await source.insertOne({ _id: 1, n: 1, active: true });
+            await waitForCount(1, { status: 'pending', yieldedSince: { $exists: true } });
+
+            expect(await tasks.findOne({})).toMatchObject({ lastObservedValues: { n: 1 }, triggerSignature: signatureOf(NEW) });
+        });
+
+        it('does not finish a skipped task when it cannot ask for the config of the leader', async () => {
+            const worker = await startOldWorker();
+            onLeaderQuestion(worker, () => Promise.reject(new Error('no answer')));
+
+            await source.insertOne({ _id: 1, n: 1, active: true });
+            await waitForCount(1, { status: 'pending', yieldedSince: { $exists: true } });
+
+            expect(worker.started).toEqual([1]);
+            expect(worker.errors[0]).toBe('no answer');
+        });
+
         it('keeps the watched values of a skipped task as they are stored', async () => {
             const n = new Map([105, 23].map((key) => [String(key), 1])) as any;
             const WITH_NUMBER: Config = { ...NEW, filter: { n: { $exists: true } } };
-            await startInstance(OLD, 0);
-            const newPlanner = await startInstance(WITH_NUMBER, 0);
-            const onRun = async () => {
-                await source.updateOne({ _id: 1 }, { $set: { active: false } });
-                await scanAsLeader(WITH_NUMBER, newPlanner);
-            };
-            const worker = await startInstance({ ...OLD, onRun });
+            const worker = await startOldWorker(WITH_NUMBER);
             await source.insertOne({ _id: 1, n, active: true });
             await waitForCount(1, { status: 'pending', yieldedSince: { $exists: true } });
 
@@ -357,8 +417,8 @@ describe('Reactive tasks - instances with different filters at the same time', (
             ['of a deleted document', null],
             ['that the new leader does not select either', { _id: 1, n: -1 }],
         ])('finishes a task %s', async (_, newDocument) => {
-            await startInstance(OLD, 0);
-            const newPlanner = await startInstance(NEW, 0);
+            await startPlannerOnly(OLD);
+            const newPlanner = await startPlannerOnly(NEW);
             const onRun = async (docId: number) => {
                 if (docId !== 1) return;
                 if (newDocument) await source.replaceOne({ _id: 1 }, newDocument);
@@ -374,42 +434,62 @@ describe('Reactive tasks - instances with different filters at the same time', (
             expect(worker.started).toEqual([1, 2]);
         });
 
-        it('stops only after a skipped task is open again', async () => {
-            const LONGER_THAN_THE_STOP_LIMIT_MS = 3000;
-            await startInstance(OLD, 0);
-            const newPlanner = await startInstance(NEW, 0);
-            const onRun = async () => {
+        it('does not finish a skipped task that its handler has completed in a transaction', async () => {
+            await startPlannerOnly(OLD);
+            const newPlanner = await startPlannerOnly(NEW);
+            const onRun: Config['onRun'] = async (_, { getDocument, markCompleted }) => {
                 await source.updateOne({ _id: 1 }, { $set: { active: false } });
                 await scanAsLeader(NEW, newPlanner);
+                await getDocument().catch(() => undefined);
+                await worker.mongodash.withTransaction((session) => markCompleted({ session }));
             };
-            const worker = await startInstance({ ...OLD, onRun });
-            const { callbacks } = (worker.mongodash._scheduler as any).worker;
-            const { loadLeaderState } = callbacks;
+            const worker: Instance = await startInstance({ ...OLD, onRun });
+
+            await source.insertOne({ _id: 1, n: 1, active: true });
+            await waitForCount(1, { status: 'pending', yieldedSince: { $exists: true } });
+
+            expect(worker.started).toEqual([1]);
+            expect(await tasks.findOne({})).toMatchObject({ lastObservedValues: { n: 1 }, attempts: 0 });
+        });
+
+        it('stops only after a skipped task is open again', async () => {
+            const LONGER_THAN_THE_STOP_LIMIT_MS = 3000;
+            const worker = await startOldWorker();
             let isAsking = false;
-            callbacks.loadLeaderState = async (task: string) => {
+            onLeaderQuestion(worker, async (ask) => {
                 isAsking = true;
                 await wait(LONGER_THAN_THE_STOP_LIMIT_MS);
-                return loadLeaderState(task);
-            };
+                return ask();
+            });
             await source.insertOne({ _id: 1, n: 1, active: true });
-            await waitUntil(() => isAsking, { message: 'the skipped task is stored, and the worker asks for the config of the leader' });
+            await waitUntil(() => isAsking, { message: 'the worker asks for the config of the leader' });
 
             await worker.mongodash.stopReactiveTasks();
 
             expect(await tasks.findOne({})).toMatchObject({ status: 'pending', attempts: 0, lastObservedValues: { n: 1 } });
         });
+
+        it('stops soon also when a skipped task cannot be given back', async () => {
+            const worker = await startOldWorker();
+            const { tasksCollection } = (worker.mongodash._scheduler as any).registry.getTask('task');
+            const write = jest.spyOn(tasksCollection, 'updateOne').mockRejectedValue(new MongoNetworkError('no connection'));
+            await source.insertOne({ _id: 1, n: 1, active: true });
+            await waitUntil(() => write.mock.calls.length > 0, { message: 'the worker gives the task back' });
+
+            await worker.mongodash.stopReactiveTasks();
+
+            expect(await tasks.findOne({})).toMatchObject({ status: 'processing' });
+        });
     });
 
     it('starts no handler once a stop has begun', async () => {
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         const worker = await startInstance(NARROW);
-        const { callbacks } = (worker.mongodash._scheduler as any).worker;
-        const { loadLeaderState } = callbacks;
         let stopping: Promise<void> | undefined;
-        callbacks.loadLeaderState = async (task: string) => {
+        onLeaderQuestion(worker, async (ask) => {
             stopping ??= worker.mongodash.stopReactiveTasks();
-            return loadLeaderState(task);
-        };
+            return ask();
+        });
 
         await source.insertOne({ _id: 1, n: 100 });
         await waitUntil(() => stopping !== undefined, { message: 'the worker asks for the config of the leader' });
@@ -424,10 +504,9 @@ describe('Reactive tasks - instances with different filters at the same time', (
         ['counts the time of the claim too', NARROW, 500, 400, true],
         ['runs a task at once when there was nothing to ask', WIDE, 900, 0, false],
     ])('%s', async (_, config, claimMs, questionMs, isGivenBack) => {
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         const worker = await startInstance(config, 1);
-        const { callbacks, internalOptions } = (worker.mongodash._scheduler as any).worker;
-        internalOptions.visibilityTimeoutMs = 1000;
+        (worker.mongodash._scheduler as any).worker.internalOptions.visibilityTimeoutMs = 1000;
         const { repository } = (worker.mongodash._scheduler as any).registry.getEntry('items');
         const findAndLockNextTask = repository.findAndLockNextTask.bind(repository);
         const startedBeforeClaim: number[] = [];
@@ -436,11 +515,10 @@ describe('Reactive tasks - instances with different filters at the same time', (
             if (record && startedBeforeClaim.push(worker.started.length) === 1) await wait(claimMs);
             return record;
         };
-        const { loadLeaderState } = callbacks;
-        callbacks.loadLeaderState = async (task: string) => {
+        onLeaderQuestion(worker, async (ask) => {
             if (startedBeforeClaim.length === 1) await wait(questionMs);
-            return loadLeaderState(task);
-        };
+            return ask();
+        });
 
         await source.insertOne({ _id: 1, n: 100 });
         await waitForCount(1, { status: 'completed', attempts: 1 });
@@ -450,7 +528,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
     });
 
     it('looks at the older tasks that it left to others also while new ones keep coming', async () => {
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         const worker = await startInstance(NARROW);
         await source.insertOne({ _id: 1, n: 1 });
         await waitForCount(1, { yieldedSince: { $exists: true } });
@@ -480,25 +558,93 @@ describe('Reactive tasks - instances with different filters at the same time', (
         expect(worker.errors).toEqual([]);
     });
 
-    it.each<[string, Document]>([
-        ['of its own config', {}],
-        ['without a signature', { $unset: { triggerSignature: '' } }],
-    ])('does not check a task %s before the run', async (_, update) => {
-        await startInstance(NARROW, 0);
+    it('does not check a task of its own config before the run', async () => {
+        await startPlannerOnly(NARROW);
         await source.insertOne({ _id: 1, n: 100 });
         await waitForCount(1, { status: 'pending' });
-        await tasks.updateOne({}, { $set: { 'lastObservedValues.n': 101 }, ...update });
+        await tasks.updateOne({}, { $set: { 'lastObservedValues.n': 101 } });
         await setConfigOfLeader(WIDE);
 
         const worker = await startInstance(NARROW);
-        await waitForCount(1, { status: 'completed' });
+        await waitForCount(1, { status: 'completed', 'lastObservedValues.n': 100 });
 
-        expect(worker.started).toEqual([1]);
+        expect(worker.started).toEqual([1, 1]);
+        expect(worker.finished).toEqual([1]);
         expect(worker.yielded).toEqual([]);
     });
 
+    describe('when a task was planned with another watchProjection', () => {
+        const evolution: Config['evolution'] = { reconcileOnTriggerChange: false };
+        const OLD: Config = { watchProjection: { n: 1 }, evolution };
+        const NEW: Config = { watchProjection: { n: 1, m: 1 }, evolution };
+
+        async function planWithOldConfig(change: Document = {}) {
+            const oldLeader = await startPlannerOnly(OLD);
+            await source.insertOne({ _id: 1, n: 1, m: 2 });
+            await waitForCount(1, { status: 'pending' });
+            await oldLeader.stop();
+            await tasks.updateOne({}, { $set: { attempts: 0 }, ...change });
+        }
+
+        it.each<[string, Document, Config['evolution']]>([
+            ['is due', {}, {}],
+            ['waits for its next attempt', { $set: { attempts: 1, firstErrorAt: new Date(), lastError: 'failure' } }, {}],
+            ['has no signature, because a version before 2.12 planned it', { $unset: { triggerSignature: '' } }, {}],
+            [
+                'has failed and starts again for a new handler version',
+                { $set: { status: 'failed', nextRunAt: null, attempts: 5 } },
+                { handlerVersion: 2, onHandlerVersionChange: 'reprocess_failed' },
+            ],
+        ])('runs it once, with the values of the own one, when it %s', async (_, change, ofHandler) => {
+            await planWithOldConfig(change);
+
+            const instance = await startInstance({ ...NEW, evolution: { ...evolution, ...ofHandler } });
+            await waitForCount(1, { status: 'completed' });
+
+            expect(instance.started).toEqual([1]);
+            expect(instance.finished).toEqual([1]);
+            expect(await tasks.findOne({})).toMatchObject({ lastObservedValues: { n: 1, m: 2 }, triggerSignature: signatureOf(NEW), attempts: 1 });
+        });
+
+        it('does not run a finished one again', async () => {
+            await planWithOldConfig({ $set: { status: 'completed', nextRunAt: null } });
+
+            const instance = await startInstance(NEW);
+            await source.insertOne({ _id: 2, n: 2 });
+            await waitForCount(2, { status: 'completed' });
+
+            expect(instance.started).toEqual([2]);
+        });
+
+        it('starts the handler as before when the document does not match any more', async () => {
+            await planWithOldConfig();
+
+            const instance = await startInstance({ ...NEW, ...NARROW });
+            await waitForCount(1, { status: 'completed', lastObservedValues: null });
+
+            expect(instance.started).toEqual([1]);
+            expect(instance.errors).toEqual([]);
+        });
+
+        it('runs it with the own values also when the first planning fails', async () => {
+            const instance = await startInstance(NEW);
+            await source.insertOne({ _id: 1, n: 1, m: 2 });
+            await waitForCount(1, { status: 'completed' });
+            const { callbacks } = (instance.mongodash._scheduler as any).worker;
+            jest.spyOn(callbacks, 'planAgain').mockRejectedValueOnce(new Error('no answer'));
+
+            const planned = { status: 'pending', nextRunAt: new Date(), lastObservedValues: { n: 1 }, triggerSignature: signatureOf(OLD) };
+            await tasks.updateOne({}, { $set: planned });
+            await waitForCount(1, { status: 'completed', 'lastObservedValues.m': 2 });
+
+            expect(instance.started).toEqual([1, 1, 1]);
+            expect(instance.finished).toEqual([1, 1]);
+            expect(instance.errors).toEqual(['no answer']);
+        });
+    });
+
     it('plans unfinished tasks again in a scan with a new config, and leaves finished ones as they are', async () => {
-        const oldLeader = await startInstance(NARROW, 0);
+        const oldLeader = await startPlannerOnly(NARROW);
         await source.insertMany(range(2).map((_id) => ({ _id, n: 100 })));
         await source.insertOne({ _id: 2, n: 1 });
         await waitForCount(2, { status: 'pending', triggerSignature: signatureOf(NARROW) });
@@ -508,7 +654,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
         await tasks.updateOne({ sourceDocId: 1 }, { $set: { status: 'completed', nextRunAt: null } });
         const [unfinished, finished] = await tasks.find().sort({ sourceDocId: 1 }).toArray();
 
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         await waitForCount(1, { sourceDocId: 2 });
 
         const { yieldedSince, ...others } = unfinished;
@@ -525,7 +671,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
         ['succeeds', () => undefined],
         ['fails', () => Promise.reject(new Error('failure'))],
     ])('forgets how long the task waited when a run %s', async (_, onRun) => {
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         await source.insertOne({ _id: 1, n: 1 });
         await waitForCount(1, { status: 'pending' });
         await tasks.updateOne({}, { $set: { yieldedSince: new Date() } });
@@ -563,7 +709,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
             { filter: { id: { $ne: new Binary(Buffer.alloc(16), Binary.SUBTYPE_UUID) } }, clientOptions: { promoteBuffers: true } },
         ],
     ])('starts again and does not scan the documents for the same config %s', async (_, config) => {
-        const first = await startInstance(config, 0);
+        const first = await startPlannerOnly(config);
         await waitForReconciliation();
         await first.stop();
         await source.insertOne({ _id: 1, s: 'abc' });
@@ -578,15 +724,13 @@ describe('Reactive tasks - instances with different filters at the same time', (
     });
 
     it('runs nothing after a stop that did not wait for the config of the leader', async () => {
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         const worker = await startInstance(NARROW);
-        const { callbacks } = (worker.mongodash._scheduler as any).worker;
-        const { loadLeaderState } = callbacks;
         let answer: (() => void) | undefined;
-        callbacks.loadLeaderState = async (task: string) => {
+        onLeaderQuestion(worker, async (ask) => {
             await new Promise<void>((resolve) => (answer = resolve));
-            return loadLeaderState(task);
-        };
+            return ask();
+        });
         await source.insertOne({ _id: 1, n: 100 });
         await waitUntil(() => answer !== undefined, { message: 'the worker asks for the config of the leader' });
 
@@ -597,16 +741,49 @@ describe('Reactive tasks - instances with different filters at the same time', (
         expect(worker.started).toEqual([]);
     });
 
+    it('leaves a task to others also when an instance of theirs has planned the same version of the document again', async () => {
+        const watchProjection = { k: 1 };
+        await startPlannerOnly({ ...WIDE, watchProjection });
+        await source.insertOne({ _id: 1, n: 1, k: 1 });
+        await waitForCount(1, { status: 'pending' });
+        const [{ version }] = await source.aggregate([{ $project: { version: DOCUMENT_VERSION } }]).toArray();
+        await tasks.updateOne({}, [{ $set: { plannedAgain: { updatedAt: '$updatedAt', version } } }]);
+        await source.updateOne({ _id: 1 }, { $set: { n: 100 } });
+
+        const worker = await startInstance({ ...NARROW, watchProjection, onRun: () => source.updateOne({ _id: 1 }, { $set: { n: 1 } }) });
+        await waitForCount(1, { status: 'pending', yieldedSince: { $exists: true } });
+
+        expect(worker.started).toEqual([1]);
+        expect(worker.errors).toEqual([]);
+    });
+
+    it.each<[string, Error, number[]]>([
+        ['leaves a task to others when the connection breaks', new MongoNetworkError('connection reset'), []],
+        ['runs a task when the server refuses the check', new MongoServerError({ message: 'cannot do this', code: 2 }), [1]],
+    ])('%s while it checks the document', async (_name, error, started) => {
+        const instance = await startPlannerOnly(WIDE);
+        const worker = await startInstance(NARROW);
+        const { sourceCollection } = (worker.mongodash._scheduler as any).registry.getTask('task');
+        const check = jest.spyOn(sourceCollection, 'aggregate').mockImplementation(() => ({ toArray: () => Promise.reject(error) }));
+
+        await source.insertOne({ _id: 1, n: 1 });
+        await waitForCount(1, started.length ? { attempts: 1, firstErrorAt: { $ne: null } } : { attempts: 0, yieldedSince: { $exists: true } });
+        await wait(300);
+        const checks = check.mock.calls.length;
+        check.mockRestore();
+
+        expect(worker.started).toEqual(started);
+        expect(checks).toBeLessThan(5);
+        expect(instance.errors).toEqual([]);
+    });
+
     it.each<[string, number, Document, number[]]>([
         ['runs a task whose document matches here', 100, { status: 'completed', attempts: 1 }, [1]],
         ['leaves another task to others', 5, { status: 'pending', attempts: 0, yieldedSince: { $exists: true } }, []],
     ])('%s when it cannot ask for the config of the leader', async (_name, n, expected, started) => {
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         const worker = await startInstance(NARROW);
-        const { callbacks } = (worker.mongodash._scheduler as any).worker;
-        callbacks.loadLeaderState = async () => {
-            throw new Error('no answer');
-        };
+        onLeaderQuestion(worker, () => Promise.reject(new Error('no answer')));
 
         await source.insertOne({ _id: 1, n });
 
@@ -616,12 +793,12 @@ describe('Reactive tasks - instances with different filters at the same time', (
     });
 
     it('lets any instance finish a task that was retried by hand', async () => {
-        const oldLeader = await startInstance({ filter: { n: { $gte: 0 } } });
+        const oldLeader = await startInstance(WIDE);
         await source.insertOne({ _id: 1, n: 1 });
         await waitForCount(1, { status: 'completed' });
         await oldLeader.stop();
 
-        const instance = await startInstance({ filter: { n: { $gte: 100 } } });
+        const instance = await startInstance(NARROW);
         await instance.mongodash.retryReactiveTasks({ task: 'task' });
         await waitUntil(() => instance.started.length === 1, { message: 'the task ran again' });
         await waitForCount(1, { status: 'completed', yieldedSince: { $exists: false } });
@@ -630,7 +807,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
     });
 
     it('leaves a task to an instance of 2.x only while a leader of 2.x is at work', async () => {
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         await source.insertOne({ _id: 1, n: 1 });
         await waitForCount(1, { status: 'pending' });
         await tasks.updateOne({}, { $set: { triggerSignature: 'of 2.x' } });
@@ -647,7 +824,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
     });
 
     it('counts a failed check of the document as a run, never as a reason to finish the task', async () => {
-        await startInstance(WIDE, 0);
+        await startPlannerOnly(WIDE);
         await source.insertOne({ _id: 1, n: 0 });
         await waitForCount(1, { status: 'pending' });
 
@@ -658,8 +835,8 @@ describe('Reactive tasks - instances with different filters at the same time', (
     });
 
     it('starts the hour again when the document changes', async () => {
-        await startInstance({ filter: { n: { $gte: 0 } } }, 0);
-        const worker = await startInstance({ filter: { n: { $gte: 100 } } });
+        await startPlannerOnly(WIDE);
+        const worker = await startInstance(NARROW);
         await source.insertOne({ _id: 1, n: 1 });
         const { yieldedSince } = await waitUntil(() => tasks.findOne({ yieldedSince: { $exists: true } }), { message: 'the task is left to others' });
 

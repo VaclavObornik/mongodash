@@ -42,6 +42,7 @@ import {
     PlannerLeader,
     PlannerState,
     ReactiveTaskInternal,
+    SeenPlanning,
 } from './ReactiveTaskTypes';
 import { readMetaDocument } from './readMetaDocument';
 import { getCause, RepeatedFailures } from './RepeatedFailures';
@@ -192,6 +193,11 @@ export class ReactiveTaskPlanner {
     public updateOptions(options: Partial<typeof this.internalOptions>): void {
         this.internalOptions = { ...this.internalOptions, ...omitUndefined(options) };
         // The reconciler keeps the options from the constructor.
+    }
+
+    /** For the workers. It does not depend on the leadership. */
+    public planAgain(task: ReactiveTaskInternal<Document>, sourceDocId: unknown, replaced: SeenPlanning): Promise<void> {
+        return this.ops.planAgain(task, sourceDocId, replaced);
     }
 
     /**

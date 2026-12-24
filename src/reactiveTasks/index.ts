@@ -322,6 +322,7 @@ export class ReactiveTaskScheduler {
                 },
                 loadLeaderState: (taskName) => loadLeaderState(globalsCollection, taskName),
                 noteYieldedRun: (taskName) => noteYieldedRun(globalsCollection, taskName),
+                planAgain: (task, sourceDocId, replaced) => this.taskPlanner!.planAgain(task, sourceDocId, replaced),
             },
             {
                 visibilityTimeoutMs: this.internalOptions.visibilityTimeoutMs,

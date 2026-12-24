@@ -2,8 +2,8 @@ import { AggregateOptions, Timestamp } from 'mongodb';
 import { getMongoClient } from '../getMongoClient';
 
 /** The cluster time of the newest write of the primary. `command()` does not follow the read preference of the client. */
-export async function getOperationTime(): Promise<Timestamp | undefined> {
-    return (await getMongoClient().db().command({ hello: 1 })).operationTime;
+export async function getOperationTime(options: object = {}): Promise<Timestamp | undefined> {
+    return (await getMongoClient().db().command({ hello: 1 }, options)).operationTime;
 }
 
 /**

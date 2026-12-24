@@ -121,6 +121,32 @@ describe('Plannings of the same document', () => {
         });
     });
 
+    it.each([
+        ['replaces the planning that it has seen', {}, 'paid'],
+        ['does not replace a newer version, also when 2.x has planned it, without a time', { updatedAt: new Date(0) }, 'new'],
+        ['does not replace a planning with another config', { triggerSignature: 'another' }, 'new'],
+    ])('one by a worker %s', async (_, change, plannedStatus) => {
+        await orders.insertOne({ _id: '1', status: 'new' });
+        await plan(createPlanner(), ['1']);
+        const seen = (await getRecord('1')) as any;
+        await tasks.updateOne({}, { $set: { ...change, seen: true } });
+        await setStatus('1', 'paid');
+
+        await createPlanner().planAgain(instance.mongodash._scheduler.getRegistry().getTask('mail')!, '1', seen);
+
+        expect(await getPlannedStatus('1')).toBe(plannedStatus);
+    });
+
+    it('one by a worker ends on the server before the worker stops waiting for it', async () => {
+        const task = instance.mongodash._scheduler.getRegistry().getTask('mail')!;
+        const aggregate = jest.spyOn(task.sourceCollection, 'aggregate');
+
+        await createPlanner().planAgain(task, '1', { updatedAt: new Date() });
+
+        const { maxTimeMS, socketTimeoutMS } = aggregate.mock.calls[0][1] as { maxTimeMS: number; socketTimeoutMS: number };
+        expect(maxTimeMS).toBeLessThan(socketTimeoutMS);
+    });
+
     it('have the time of their last change, and in a scan the one of the server after a wait for the writes before it', async () => {
         const { getMongoClient, startReactiveTasks } = instance.mongodash;
         const waitedFor: (Timestamp | undefined)[] = [];
