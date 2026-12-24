@@ -477,7 +477,8 @@ export type PrometheusClient = {
 } & ({ ClusterRegistry: PrometheusAggregator } | { AggregatorRegistry: PrometheusAggregator });
 
 /**
- * Filter function to restrict which tasks are processed by the worker.
+ * Filter function to restrict which tasks are processed by the worker. Called in every poll, so it must return true or false at once.
+ * When it throws, this instance does not run the task, and `onError` gets a report.
  */
 export interface ReactiveTaskFilter {
     ({ task }: { task: string }): boolean;

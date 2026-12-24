@@ -8,6 +8,7 @@ import { initPromise } from '../initPromise';
 import { omitUndefined } from '../omitUndefined';
 import { commandReplyWithin } from '../mongoCompatibility';
 import { createIntervalFunction } from '../parseInterval';
+import { TaskFilter } from '../taskFilter';
 import { LeaderElector } from './LeaderElector';
 import { loadLeaderState, noteYieldedRun } from './leaderState';
 import { MetricsCollector } from './MetricsCollector';
@@ -130,6 +131,7 @@ export class ReactiveTaskScheduler {
     // after a graceful shutdown.
     private plannedSpeedUpTimers = new Set<NodeJS.Timeout>();
 
+    private taskFilter: TaskFilter | undefined;
     private concurrentRunner: ConcurrentRunner | undefined;
     private leaderElector: LeaderElector | undefined;
     private taskPlanner: ReactiveTaskPlanner | undefined;
@@ -195,6 +197,11 @@ export class ReactiveTaskScheduler {
             this.internalOptions.visibilityTimeoutMs = options.visibilityTimeoutMs;
         }
 
+        const { reactiveTaskFilter } = options;
+        if (reactiveTaskFilter) {
+            this.taskFilter = new TaskFilter('reactiveTaskFilter', (task) => reactiveTaskFilter({ task }));
+        }
+
         this.options = { ...this.options, ...omitUndefined(options) };
         this.concurrentRunner = new ConcurrentRunner({ concurrency: this.options.reactiveTaskConcurrency }, onError);
         this.registry.setCallbacks(onInfo, onError);
@@ -252,6 +259,8 @@ export class ReactiveTaskScheduler {
         if (this.registry.getTask(taskDef.task)) {
             throw new Error(`Task with name '${taskDef.task}' already exists.`);
         }
+
+        this.taskFilter?.refusePromise(taskDef.task);
 
         // The registry stores tasks type-erased to Document; each task's handler
         // was captured with its concrete T so it stays type-safe at invocation time.
@@ -392,7 +401,7 @@ export class ReactiveTaskScheduler {
                 visibilityTimeoutMs: this.internalOptions.visibilityTimeoutMs,
             },
             this.options.reactiveTaskCaller,
-            this.options.reactiveTaskFilter,
+            this.taskFilter && (({ task }) => this.taskFilter!.allows(task)),
             this.metricsCollector,
         );
 

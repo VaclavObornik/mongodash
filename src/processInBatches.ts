@@ -8,7 +8,8 @@ export interface ProcessInBatchesOptions {
      * It closes a cursor that nobody reads for 30 minutes, so the work on one reply must be shorter.
      */
     batchSize?: number;
-    shouldStop?: () => boolean;
+    /** Called before each document. */
+    shouldStop?: () => boolean | Promise<boolean>;
     collation?: CollationOptions;
 }
 
@@ -75,7 +76,7 @@ async function readInBatches<TDoc extends Document, TOp>(
 
     try {
         while (await cursor.hasNext()) {
-            if (shouldStop && shouldStop()) {
+            if (shouldStop && (await shouldStop())) {
                 break;
             }
 
