@@ -3,6 +3,10 @@ const CronParser = require('cron-parser');
 const { Duration } = require('@sapphire/duration');
 import { CronExpressionOptions } from 'cron-parser';
 
+export function isCronExpression(interval: number | string): boolean {
+    return typeof interval === 'string' && /^CRON /i.test(interval);
+}
+
 /**
  * Create a function that returns the next run Date based on an interval specification.
  *
@@ -13,10 +17,8 @@ import { CronExpressionOptions } from 'cron-parser';
  */
 export function createIntervalFunction(
     interval: number | string | ((date?: Date) => Date | number),
-    options: { cronOptions?: CronExpressionOptions } = {},
+    options: { cronOptions?: CronExpressionOptions; hashSeed?: string } = {},
 ): (referenceDate?: Date) => Date {
-    const { cronOptions = {} } = options;
-
     if (typeof interval === 'number') {
         if (!Number.isFinite(interval)) {
             throw new Error(`Error: Interval number has to be finite.`);
@@ -33,10 +35,12 @@ export function createIntervalFunction(
         throw new Error('Error: Invalid interval.');
     }
 
-    // Check for CRON prefix (case insensitive)
-    if (/^CRON /i.test(interval)) {
+    if (isCronExpression(interval)) {
         try {
             const expression = interval.slice(5); // Remove "CRON " prefix
+            // Without a seed, every parsing chooses another time for `H`.
+            const hashSeed = options.cronOptions?.hashSeed ?? options.hashSeed ?? expression;
+            const cronOptions = { ...options.cronOptions, hashSeed };
 
             // Validate immediately
             CronParser.CronExpressionParser.parse(expression, cronOptions);

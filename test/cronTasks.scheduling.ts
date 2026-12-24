@@ -130,6 +130,26 @@ describe('cronTasks - scheduling semantics', () => {
             assert.deepStrictEqual((await getDocument(taskId)).runSince, expectedNextJan1);
         });
 
+        it.each([
+            ['a text', 'CRON H H 1 1 *'],
+            ['a function', () => 'CRON H H 1 1 *'],
+        ])('gives every task its own fixed time for H in %s', async (_name, interval) => {
+            const ids = ['invoices', 'reports'].map((name) => `${name}-${typeof interval}`);
+            const register = async () => {
+                const instance = getNewInstance();
+                await instance.initInstance({ runCronTasks: false }, true);
+                await collection.deleteMany({});
+                for (const id of ids) await instance.mongodash.cronTask(id, interval, sinon.spy());
+                await instance.cleanUpInstance();
+                return Promise.all(ids.map(async (id) => (await getDocument(id)).runSince));
+            };
+
+            const [invoices, reports] = await register();
+
+            assert.notDeepStrictEqual(invoices, reports);
+            assert.deepStrictEqual(await register(), [invoices, reports]);
+        });
+
         it('rejects invalid CRON expressions at registration time', async () => {
             const taskId = nextTaskId();
 
@@ -150,6 +170,76 @@ describe('cronTasks - scheduling semantics', () => {
                 // so we must clean up even on rejection to avoid a leaked connection.
                 await instance.cleanUpInstance();
             }
+        });
+    });
+
+    describe('the CRON time after a run', () => {
+        const instance = getNewInstance();
+        const sandbox = sinon.createSandbox();
+
+        // Shares the testing database with the outer suite.
+        beforeAll(() => instance.initInstance({ runCronTasks: false, cronExpressionParserOptions: { tz: 'Europe/Prague' } }, true));
+        afterEach(() => sandbox.restore());
+        afterAll(() => instance.cleanUpInstance());
+
+        it.each([
+            {
+                name: 'is on the next day when the run ends in the repeated hour of the night',
+                expression: '30 2 * * *',
+                registeredAt: '2027-10-30T12:00:00Z',
+                startedAt: '2027-10-31T00:30:00Z',
+                endedAt: '2027-10-31T01:10:00Z',
+                expected: '2027-11-01T01:30:00Z',
+            },
+            {
+                name: 'is on the next day when the run started late, in the repeated hour',
+                expression: '30 2 * * *',
+                registeredAt: '2027-10-30T12:00:00Z',
+                startedAt: '2027-10-31T01:05:00Z',
+                endedAt: '2027-10-31T01:10:00Z',
+                expected: '2027-11-01T01:30:00Z',
+            },
+            {
+                name: 'is on the next day when the clock was set back during the run',
+                expression: '0 3 * * *',
+                registeredAt: '2027-06-01T00:00:00Z',
+                startedAt: '2027-06-01T01:00:00.050Z',
+                endedAt: '2027-06-01T00:59:59.600Z',
+                expected: '2027-06-02T01:00:00Z',
+            },
+            {
+                name: 'is in the coming night after a manual run at noon',
+                expression: '0 3 * * *',
+                registeredAt: '2027-06-01T09:00:00Z',
+                startedAt: '2027-06-01T10:00:00Z',
+                endedAt: '2027-06-01T10:05:00Z',
+                expected: '2027-06-02T01:00:00Z',
+            },
+            {
+                name: 'is one hour later for an hourly task in the night when the clocks go back',
+                expression: '0 * * * *',
+                registeredAt: '2027-10-30T23:59:00Z',
+                startedAt: '2027-10-31T00:00:00Z',
+                endedAt: '2027-10-31T00:05:00Z',
+                expected: '2027-10-31T01:00:00Z',
+            },
+            {
+                name: 'is in the future when the run took longer than its interval',
+                expression: '*/5 * * * *',
+                registeredAt: '2027-06-01T09:56:00Z',
+                startedAt: '2027-06-01T10:00:00Z',
+                endedAt: '2027-06-01T10:12:00Z',
+                expected: '2027-06-01T10:15:00Z',
+            },
+        ])('$name', async ({ expression, registeredAt, startedAt, endedAt, expected }) => {
+            const taskId = nextTaskId();
+            const clock = sandbox.useFakeTimers({ now: new Date(registeredAt), toFake: ['Date'] });
+            await instance.mongodash.cronTask(taskId, `CRON ${expression}`, async () => void clock.setSystemTime(new Date(endedAt)));
+
+            clock.setSystemTime(new Date(startedAt));
+            await instance.mongodash.runCronTask(taskId);
+
+            assert.deepStrictEqual((await getDocument(taskId)).runSince, new Date(expected));
         });
     });
 

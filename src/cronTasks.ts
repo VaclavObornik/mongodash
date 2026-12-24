@@ -10,7 +10,7 @@ import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult } from './mon
 import { isCalledByCronHandler, runCronHandler, runOutsideOfCronHandler } from './nestedCronCalls';
 import { onError } from './OnError';
 import { onInfo } from './OnInfo';
-import { createIntervalFunction } from './parseInterval';
+import { createIntervalFunction, isCronExpression } from './parseInterval';
 import { isClientClosedError } from './reactiveTasks/ReactiveTaskTypes';
 import { waitForInFlight } from './reactiveTasks/waitForInFlight';
 import { toFailure } from './toFailure';
@@ -130,7 +130,12 @@ class TaskDocument implements Document {
     ) {}
 }
 
-type LockedRun = { task: Task; startedAt: Date };
+type LockedRun = {
+    task: Task;
+    startedAt: Date;
+    /** The time that the run was planned for, or its start when it was started earlier. */
+    dueAt: Date;
+};
 
 /** One start of the runner. The database can answer a poll long after the stop, when nobody waits for it any more. */
 type Polling = { isGivenUp: boolean };
@@ -185,8 +190,12 @@ export interface CronTaskFilter {
     ({ taskId }: { taskId: TaskId }): boolean;
 }
 
-function createIntervalFunctionFromScalar(interval: ScalarInterval): () => Date {
-    return createIntervalFunction(interval, { cronOptions: state.cronExpressionParserOptions });
+function getNextTime(taskId: TaskId, interval: ScalarInterval, lastDueAt?: Date): Date {
+    const getNext = createIntervalFunction(interval, { cronOptions: state.cronExpressionParserOptions, hashSeed: `${taskId}` });
+    if (!lastDueAt || !isCronExpression(interval)) return getNext();
+    // When the clocks go back during a run, the time that it was planned for comes again after its end.
+    const next = getNext(lastDueAt);
+    return next > new Date() ? next : getNext();
 }
 
 // Gap applied when a computed next run is not in the future. Such a date would
@@ -203,10 +212,14 @@ const minNextRunMs = 200;
  * write that follows, leaving a past `runSince` that re-runs the task on every
  * lock expiry. At registration the default (throw) applies, failing fast.
  */
-async function getNextRunDate(intervalFunction: IntervalFunction, { recoverFromInvalid = false } = {}): Promise<Date> {
+async function getNextRunDate(
+    taskId: TaskId,
+    intervalFunction: IntervalFunction,
+    { recoverFromInvalid = false, lastDueAt }: { recoverFromInvalid?: boolean; lastDueAt?: Date } = {},
+): Promise<Date> {
     const computeNext = async (): Promise<Date> => {
         const maybeDate: StaticInterval = await intervalFunction();
-        const next = maybeDate instanceof Date ? maybeDate : createIntervalFunctionFromScalar(maybeDate)();
+        const next = maybeDate instanceof Date ? maybeDate : getNextTime(taskId, maybeDate, lastDueAt);
         // An Invalid Date would pass the non-future clamp below (NaN <= now is
         // false) and bson serializes it as epoch 0 - a perpetually-due hot loop.
         if (Number.isNaN(next.getTime())) {
@@ -307,6 +320,8 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Pollin
                 $set: {
                     ...lockExpirationFields('lockedTill', lockTime),
                     runImmediately: false,
+                    // An ordered run stays due until its end is stored, or it would get lost with its process.
+                    runSince: { $cond: ['$runImmediately', startedAt, '$runSince'] },
                     runLog: {
                         $slice: [{ $concatArrays: [[{ startedAt, finishedAt: null, error: null }], { $ifNull: ['$runLog', []] }] }, 5],
                     },
@@ -319,7 +334,7 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Pollin
                 runSince: 1, // prefer more delayed tasks
                 'runLog.0.finishedAt': 1, // prefer tasks waiting longer
             },
-            projection: { _id: true, runImmediately: true },
+            projection: { _id: true, runImmediately: true, runSince: true },
             includeResultMetadata: true,
         } as CompatibleFindOneAndUpdateOptions,
     );
@@ -334,16 +349,20 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Pollin
         return null;
     }
 
-    const run: LockedRun = { task: state.tasks.get(document._id)!, startedAt };
+    const run: LockedRun = {
+        task: state.tasks.get(document._id)!,
+        startedAt,
+        dueAt: document.runSince < startedAt ? document.runSince : startedAt,
+    };
 
     if (polling.isGivenUp || (!enforcedTask && !state.runCronTasks)) {
         // the stopCronTasks has been called during finding a task, rollback the lock
-        // we update runImmediately back only if it was truthy before
-        const runImmediatelyUpdate = document.runImmediately ? { runImmediately: true } : null;
+        // we restore the order only if there was one: a new one can have come meanwhile
+        const { runImmediately, runSince } = document;
         await state.collection.updateOne(getOwnRunFilter(run), {
             $set: {
                 lockedTill: null,
-                ...runImmediatelyUpdate,
+                ...(runImmediately && { runImmediately, runSince }),
             },
             $unset: { [serverFieldOf('lockedTill')]: '' },
             $pop: { runLog: -1 }, // remove last runLog entry (0 index)
@@ -398,7 +417,10 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
 
             // Reschedule path: never throw here (see getNextRunDate) - the write
             // below must happen or the task re-runs on every lock expiry.
-            nextRunDate = await getNextRunDate(() => runCronHandler(task.intervalFunction), { recoverFromInvalid: true });
+            nextRunDate = await getNextRunDate(task.taskId, () => runCronHandler(task.intervalFunction), {
+                recoverFromInvalid: true,
+                lastDueAt: run.dueAt,
+            });
             debug(`scheduling task ${task.taskId} to run in ${nextRunDate.getTime() - Date.now()} ms`);
 
             const { matchedCount } = await state.collection.updateOne(ownerFilter, {
@@ -620,8 +642,8 @@ export async function cronTask(taskId: TaskId, interval: Interval, task: TaskFun
         throw new Error(`The taskId '${taskId}' is already used.`);
     }
 
-    const intervalFunction = typeof interval === 'function' ? interval : createIntervalFunctionFromScalar(interval);
-    const nextRun = await getNextRunDate(intervalFunction);
+    const intervalFunction = typeof interval === 'function' ? interval : () => interval;
+    const nextRun = await getNextRunDate(taskId, intervalFunction);
 
     const document = new TaskDocument(taskId, nextRun);
     const { _id, ...documentWithoutId } = document;

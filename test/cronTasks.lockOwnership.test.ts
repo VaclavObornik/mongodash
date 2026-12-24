@@ -125,6 +125,25 @@ describe('cronTasks - lock ownership', () => {
         assert.deepStrictEqual(lostLocks, []);
     });
 
+    it('a run that was ordered is repeated by another instance when its process dies', async () => {
+        const deadRun = createGate();
+        const handler = sandbox.spy(async () => undefined);
+        await first.mongodash.cronTask(TASK_ID, distantFuture, deadRun.pass);
+        await second.mongodash.cronTask(TASK_ID, distantFuture, handler);
+        await first.mongodash.scheduleCronTaskImmediately(TASK_ID);
+        first.mongodash.startCronTasks();
+        await deadRun.reached;
+        await expireLock();
+
+        second.mongodash.startCronTasks();
+        await waitUntil(async () => (await getDocument()).lockedTill === null, { message: 'the second run has ended' });
+
+        assert(handler.calledOnce);
+        const { runSince, runLog } = await getDocument();
+        assert(runSince.getTime() > Date.now() + LOCK_TIME_MS, 'the next run comes at the usual time');
+        assert.strictEqual(runLog.length, 2);
+    });
+
     describe.each([
         ['ahead', TEN_MINUTES_MS],
         ['behind', -TEN_MINUTES_MS],

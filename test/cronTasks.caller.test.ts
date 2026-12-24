@@ -50,7 +50,22 @@ describe('cronTasks - a cronTaskCaller that rejects', () => {
         expect(infoCodes).not.toContain(CODE_CRON_TASK_SCHEDULED);
     });
 
-    it('before a scheduled task starts: the task runs again when the lock expires, not at the next interval', async () => {
+    it.each([
+        [
+            'a due',
+            async () => {
+                let intervals = 0;
+                await register(() => (intervals++ ? distantFuture() : new Date()));
+            },
+        ],
+        [
+            'an ordered',
+            async () => {
+                await register(distantFuture);
+                await mongodash.scheduleCronTaskImmediately('task');
+            },
+        ],
+    ])('before %s run starts: the task runs again when the lock expires, not at the next interval', async (_name, startRun) => {
         const setTimeout = globalThis.setTimeout;
         const fasterRenewals = (callback: () => void, ms?: number) => setTimeout(callback, ms === LOCK_RENEWAL_MS ? 10 : ms);
         sandbox.stub(globalThis, 'setTimeout').callsFake(fasterRenewals as typeof setTimeout);
@@ -61,13 +76,11 @@ describe('cronTasks - a cronTaskCaller that rejects', () => {
             startedAt = Date.now();
             await task();
         }, true);
-        let intervals = 0;
-        const dueAt = new Date();
-        await register(() => (intervals++ ? distantFuture() : dueAt));
+        await startRun();
         await waitUntil(() => errors.length > 0, { intervalMs: 5, message: 'the caller has failed' });
 
         const { runSince, lockedTill } = await readTask();
-        expect(runSince.getTime()).toBeLessThan(Date.now());
+        expect(runSince.getTime()).toBeLessThanOrEqual(Date.now());
         expect(lockedTill.getTime()).toBeGreaterThan(Date.now());
         const shortLock = new Date(Date.now() + 300);
         await mongodash.getCollection<any>('cronTasks').updateOne({ _id: 'task' }, { $set: { lockedTill: shortLock } });
@@ -81,6 +94,7 @@ describe('cronTasks - a cronTaskCaller that rejects', () => {
             { error: null, finishedAt: expect.any(Date) },
             { error: null, finishedAt: null },
         ]);
+        expect((await readTask()).runSince).toEqual(distantFuture());
     });
 
     it('while the task runs: runCronTask settles with the result of the task', async () => {
