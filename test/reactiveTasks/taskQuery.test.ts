@@ -115,8 +115,10 @@ describe('reactive task querying', () => {
         await expect(API.getReactiveTasks({ task: 'does-not-exist' })).rejects.toThrow(/not found in registry/);
     });
 
-    it('throws for a complex sourceDocFilter on getReactiveTasks (retry-only)', async () => {
-        await expect(API.getReactiveTasks({ task: taskName, sourceDocFilter: { isVip: true } as never })).rejects.toThrow(/does not support complex/);
+    it.each(['getReactiveTasks', 'countReactiveTasks'] as const)('%s() refuses fields of the source document that only a retry can use', async (name) => {
+        await expect(API[name]({ task: taskName, sourceDocFilter: { isVip: true } })).rejects.toThrow(
+            `${name}() can filter the source documents only by '_id'. Other fields of sourceDocFilter work only in retryReactiveTasks().`,
+        );
     });
 
     it('supports a scalar status and a mixed hex/non-hex _id array', async () => {

@@ -628,6 +628,33 @@ describe('cronTasks - behavior', () => {
         });
     });
 
+    it.each([
+        ['back', -60 * 60 * 1000, 'cronTaskFinished'],
+        ['forward', 60 * 60 * 1000, 'cronTaskFailed'],
+    ])('reports the real duration of a run when the clock is set %s meanwhile', async (_name, correction, expectedCode) => {
+        const instance = getNewInstance();
+        const durations: unknown[] = [];
+        await instance.initInstance({
+            runCronTasks: false,
+            onInfo: ({ code, duration }) => void (code === expectedCode && durations.push(duration)),
+        });
+        const { now } = Date;
+        try {
+            await instance.mongodash.cronTask('task', '30d', async () => {
+                Date.now = () => now() + correction;
+                if (expectedCode === 'cronTaskFailed') throw new Error('failed');
+            });
+            await instance.mongodash.runCronTask('task').catch(noop);
+
+            expect(durations).toEqual([expect.any(Number)]);
+            expect(durations[0]).toBeGreaterThanOrEqual(0);
+            expect(durations[0]).toBeLessThan(10_000);
+        } finally {
+            Date.now = now;
+            await instance.cleanUpInstance();
+        }
+    });
+
     it('reads the tasks only from the primary when the client prefers secondaries', async () => {
         const instance = getNewInstance();
         const modes: string[] = [];

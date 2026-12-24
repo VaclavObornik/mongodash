@@ -390,15 +390,5 @@ describe('Reactive Task Management', function () {
             expect(taskStats!.stats.success).toBe(1);
             expect(taskStats!.stats.error).toBe(2);
         });
-
-        it('should throw on complex sourceDocFilter for getTasks', async () => {
-            try {
-                // Testing API behavior (Manager) directly for this exception
-                await API.getReactiveTasks({ task: taskName, sourceDocFilter: { someField: 'val' } });
-                throw new Error('Should have thrown');
-            } catch (e: any) {
-                expect(e.message).toContain('not support complex');
-            }
-        });
     });
 });

@@ -6,6 +6,7 @@ import { ConcurrentRunner, PollContext } from './ConcurrentRunner';
 import { createClaim } from './createClaim';
 import { createContinuousLock } from './createContinuousLock';
 import { getOwnCollection } from './getCollection';
+import { getRealTime } from './getRealTime';
 import { initPromise } from './initPromise';
 import { isLockExpired, isWrittenByOldVersion, serverFieldOf } from './lockExpiration';
 import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult, replyWithin } from './mongoCompatibility';
@@ -19,6 +20,7 @@ import { RepeatedFailures } from './reactiveTasks/RepeatedFailures';
 import { waitForInFlight } from './reactiveTasks/waitForInFlight';
 import { repeatWrite } from './repeatWrite';
 import { toFailure } from './toFailure';
+import { refuseUnknownValues } from './unknownValues';
 
 export interface InitOptions {
     runCronTasks: boolean;
@@ -89,18 +91,23 @@ export type Interval = ScalarInterval | IntervalFunction;
 export type TaskId = string;
 export type CronTaskStatus = 'locked' | 'running' | 'idle' | 'failed' | 'scheduled';
 
+export interface CronTaskRun {
+    startedAt: Date;
+    /** `null` while the task runs, and also when the process ended before the run did. */
+    finishedAt: Date | null;
+    error: string | null;
+    durationMs?: number;
+}
+
 export interface CronTaskRecord {
     _id: TaskId;
     status: CronTaskStatus;
     nextRunAt: Date;
     runImmediately: boolean;
     lockedTill: Date | null;
-    lastRun: {
-        startedAt: Date;
-        finishedAt: Date | null;
-        error: string | null;
-        durationMs?: number;
-    } | null;
+    lastRun: CronTaskRun | null;
+    /** At most 5 runs, the newest one first. */
+    lastRuns: CronTaskRun[];
     isRegistered: boolean; // True if the task is registered in this instance
 }
 
@@ -108,7 +115,8 @@ export interface CronTaskQuery {
     filter?: string; // Search by task ID
     limit?: number;
     skip?: number;
-    sort?: { field: keyof CronTaskRecord; direction: 1 | -1 };
+    /** `lastRun` means the start of the last run. Tasks with equal values are sorted by `_id`. */
+    sort?: { field: '_id' | 'nextRunAt' | 'lastRun' | 'lockedTill' | 'runImmediately'; direction: 1 | -1 };
 }
 
 export interface CronPagedResult<T> {
@@ -519,15 +527,16 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
         let taskError: Error | null = null;
         let nextRunDate: Date | null = null;
 
-        const start = new Date();
+        const start = getRealTime();
+        const getDurationMs = () => Math.round(getRealTime() - start);
         try {
             onInfo({ message: `Cron task '${task.taskId}' started.`, taskId: task.taskId, code: CODE_CRON_TASK_STARTED });
             await runCronHandler<unknown>(() => task.task());
-            const duration = Date.now() - start.getTime();
+            const duration = getDurationMs();
             onInfo({ message: `Cron task '${task.taskId}' finished in ${duration} ms.`, taskId: task.taskId, code: CODE_CRON_TASK_FINISHED, duration });
         } catch (rejection) {
             const err = toFailure(rejection);
-            const duration = Date.now() - start.getTime();
+            const duration = getDurationMs();
             onInfo({
                 message: `Cron task '${task.taskId}' failed in ${duration} ms.`,
                 taskId: task.taskId,
@@ -805,6 +814,20 @@ export async function cronTask(taskId: TaskId, interval: Interval, task: TaskFun
     await ensureIndex().catch((err) => onError(err as Error));
 }
 
+const sortPaths: Record<NonNullable<CronTaskQuery['sort']>['field'], string> = {
+    _id: '_id',
+    nextRunAt: 'runSince',
+    lastRun: 'runLog.0.startedAt',
+    lockedTill: 'lockedTill',
+    runImmediately: 'runImmediately',
+};
+
+function toCronTaskRun({ startedAt, finishedAt, error }: RunLogEntry): CronTaskRun {
+    // The clock can be set back during a run.
+    const durationMs = finishedAt ? Math.max(finishedAt.getTime() - startedAt.getTime(), 0) : undefined;
+    return { startedAt, finishedAt, error, durationMs };
+}
+
 /**
  * Lists cron tasks with pagination and sorting.
  */
@@ -812,9 +835,10 @@ export async function getCronTasksList(query: CronTaskQuery = {}): Promise<CronP
     const limit = query.limit ?? 50;
     const skip = query.skip ?? 0;
 
-    let sortField = query.sort?.field || 'runSince';
-    if (sortField === 'nextRunAt') sortField = 'runSince';
-    const sort = { [sortField]: query.sort?.direction ?? 1 } as Record<string, 1 | -1>;
+    const { field = 'nextRunAt', direction = 1 } = query.sort ?? {};
+    refuseUnknownValues('sort field', [field], Object.keys(sortPaths));
+    // Pages need a fixed order, also of equal values. An index fits only when both directions are the same.
+    const sort = { [sortPaths[field]]: direction, _id: direction };
 
     let localTaskIds = Array.from(state.tasks.keys());
 
@@ -833,17 +857,8 @@ export async function getCronTasksList(query: CronTaskQuery = {}): Promise<CronP
     ]);
 
     const items: CronTaskRecord[] = docs.map((doc) => {
-        const lastRun = doc.runLog[0] || null;
-        let lastRunData = null;
-
-        if (lastRun) {
-            lastRunData = {
-                startedAt: lastRun.startedAt,
-                finishedAt: lastRun.finishedAt,
-                error: lastRun.error,
-                durationMs: lastRun.finishedAt ? lastRun.finishedAt.getTime() - lastRun.startedAt.getTime() : undefined,
-            };
-        }
+        const lastRuns = doc.runLog.map(toCronTaskRun);
+        const lastRun = lastRuns[0] ?? null;
 
         let status: CronTaskStatus = 'idle';
         if (doc.lockedTill && doc.lockedTill > new Date()) {
@@ -866,7 +881,8 @@ export async function getCronTasksList(query: CronTaskQuery = {}): Promise<CronP
             nextRunAt: doc.runSince,
             runImmediately: doc.runImmediately,
             lockedTill: doc.lockedTill,
-            lastRun: lastRunData,
+            lastRun,
+            lastRuns,
             isRegistered: state.tasks.has(doc._id),
         };
     });
