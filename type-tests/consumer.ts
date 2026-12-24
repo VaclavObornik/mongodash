@@ -5,6 +5,7 @@ import mongodash, {
     CODE_CRON_TASK_FAILED,
     CODE_MANUAL_TRIGGER,
     CODE_REACTIVE_TASK_FAILED,
+    CODE_REACTIVE_TASK_RUN_LOST,
     countReactiveTasks,
     CronPagedResult,
     cronTask,
@@ -65,7 +66,7 @@ interface User {
 }
 
 const onError: OnError = (error) => console.error(error.message);
-const onInfo: OnInfo = ({ code, message }) => console.log([CODE_CRON_TASK_FAILED, CODE_REACTIVE_TASK_FAILED, CODE_MANUAL_TRIGGER].includes(code), message);
+const onInfo: OnInfo = ({ code, message }) => console.log([CODE_CRON_TASK_FAILED, CODE_REACTIVE_TASK_FAILED, CODE_REACTIVE_TASK_RUN_LOST, CODE_MANUAL_TRIGGER].includes(code), message);
 
 expectType<typeof init, typeof mongodash.init>();
 

@@ -484,6 +484,8 @@ export const CODE_REACTIVE_TASK_STARTED = 'reactiveTaskStarted';
 export const CODE_REACTIVE_TASK_FINISHED = 'reactiveTaskFinished';
 export const CODE_REACTIVE_TASK_FAILED = 'reactiveTaskFailed';
 export const CODE_REACTIVE_TASK_LOCK_LOST = 'reactiveTaskLockLost';
+/** Emitted when a task runs again after a run that ended without an outcome. */
+export const CODE_REACTIVE_TASK_RUN_LOST = 'reactiveTaskRunLost';
 /** The task was left to an instance that has the same filter and watchProjection as the leader. */
 export const CODE_REACTIVE_TASK_YIELDED = 'reactiveTaskYielded';
 /** The handler threw after it had already durably completed the task via `markCompleted()`. */

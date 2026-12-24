@@ -99,8 +99,9 @@ type OnInfo = (event: { message: string; code: string; [key: string]: unknown })
 | `CODE_CRON_TASK_LOCK_LOST` | cron | A running task lost its lock, and another instance may run it at the same time. The result of this run is not stored. |
 | `CODE_REACTIVE_TASK_STARTED` | reactive | Handler about to be invoked. |
 | `CODE_REACTIVE_TASK_FINISHED` | reactive | Handler succeeded (or skipped via `TaskConditionFailedError`). |
-| `CODE_REACTIVE_TASK_FAILED` | reactive | Handler threw. The same error is also passed to `onError`. |
+| `CODE_REACTIVE_TASK_FAILED` | reactive | Handler threw, or the task was [abandoned](./reactive-tasks/policy-retry.md#runs-that-never-finish). The same error is also passed to `onError`. |
 | `CODE_REACTIVE_TASK_LOCK_LOST` | reactive | A long-running worker's lock was stolen by another; the worker is backing off. |
+| `CODE_REACTIVE_TASK_RUN_LOST` | reactive | A task runs again, because its last run [never finished](./reactive-tasks/policy-retry.md#runs-that-never-finish). |
 | `CODE_REACTIVE_TASK_YIELDED` | reactive | A task was left to an instance with the same `filter` and `watchProjection` as the leader. Normal during a [rolling deploy](./reactive-tasks/evolution.md#rolling-deploys). |
 | `CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION` | reactive | Handler threw after `markCompleted()`. The task stays completed. |
 | `CODE_REACTIVE_TASK_DEFER_IGNORED` | reactive | Handler called `deferCurrent()` after `markCompleted()`. The task stays completed. |
