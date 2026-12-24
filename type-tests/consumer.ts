@@ -1,7 +1,9 @@
 import { createServer } from 'node:http';
 import { ClientSession, Collection, MongoClient, ObjectId } from 'mongodb';
-import {
+import mongodash, {
+    CleanupPolicy,
     CODE_CRON_TASK_FAILED,
+    CODE_MANUAL_TRIGGER,
     CODE_REACTIVE_TASK_FAILED,
     countReactiveTasks,
     CronPagedResult,
@@ -18,6 +20,7 @@ import {
     isLockAlreadyAcquiredError,
     LockAlreadyAcquiredError,
     OnError,
+    OnInfo,
     PagedResult,
     PostCommitHook,
     processInBatches,
@@ -25,11 +28,13 @@ import {
     PrometheusRegistry,
     reactiveTask,
     ReactiveTask,
+    ReactiveTaskContext,
     ReactiveTaskHandler,
     ReactiveTaskQuery,
     ReactiveTaskRecord,
     ReactiveTaskStatus,
     registerPostCommitHook,
+    RetryPolicy,
     retryReactiveTasks,
     runCronTask,
     scheduleCronTaskImmediately,
@@ -60,6 +65,9 @@ interface User {
 }
 
 const onError: OnError = (error) => console.error(error.message);
+const onInfo: OnInfo = ({ code, message }) => console.log([CODE_CRON_TASK_FAILED, CODE_REACTIVE_TASK_FAILED, CODE_MANUAL_TRIGGER].includes(code), message);
+
+expectType<typeof init, typeof mongodash.init>();
 
 export async function initialize(client: MongoClient): Promise<void> {
     await init({ uri: 'mongodb://127.0.0.1/app' });
@@ -68,7 +76,7 @@ export async function initialize(client: MongoClient): Promise<void> {
     const options: InitOptions = {
         mongoClient: client,
         onError,
-        onInfo: ({ code, message }) => console.log(code === CODE_CRON_TASK_FAILED || code === CODE_REACTIVE_TASK_FAILED, message),
+        onInfo,
         globalsCollection: client.db().collection('globals'),
         taskCaller: (task) => task(),
         runCronTasks: true,
@@ -154,7 +162,9 @@ export async function cron(): Promise<void> {
 }
 
 export async function reactive(): Promise<void> {
-    const handler: ReactiveTaskHandler<User> = async (context) => {
+    const retryPolicy: RetryPolicy = { type: 'exponential', min: '1s', max: '1m', maxAttempts: 3 };
+    const cleanupPolicy: CleanupPolicy = { deleteWhen: 'sourceDocumentDeleted', keepFor: '7d' };
+    const handler: ReactiveTaskHandler<User> = async (context: ReactiveTaskContext<User>) => {
         const user = await context.getDocument();
         expectType<User, typeof user>();
         expectType<ObjectId, typeof context.docId>();
@@ -172,8 +182,8 @@ export async function reactive(): Promise<void> {
         filter: { active: true, 'address.city': 'Prague' },
         watchProjection: { email: 1 },
         debounce: '1s',
-        retryPolicy: { type: 'exponential', min: '1s', max: '1m', maxAttempts: 3 },
-        cleanupPolicy: { deleteWhen: 'sourceDocumentDeleted', keepFor: '7d' },
+        retryPolicy,
+        cleanupPolicy,
         evolution: { handlerVersion: 2, onHandlerVersionChange: 'reprocess_failed' },
         handler,
     };

@@ -361,7 +361,7 @@ Root `mongodash`:
   `getReactiveTasks`, `countReactiveTasks`, `retryReactiveTasks`,
   `getPrometheusMetrics`, plus types: `ReactiveTask`, `ReactiveTaskHandler`,
   `ReactiveTaskRecord`, `ReactiveTaskStatus`, `ReactiveTaskQuery`,
-  `PrometheusRegistry`, `PagedResult`, `PaginationOptions`,
+  `PrometheusClient`, `PrometheusRegistry`, `PagedResult`, `PaginationOptions`,
   `TaskConditionFailedError`,
   `ReactiveTaskContext`, `ReactiveTaskCaller`, `ReactiveTaskFilter`,
   `ReactiveTaskSchedulerOptions`, `RetryPolicy`, `EvolutionConfig`,
@@ -383,8 +383,12 @@ Root `mongodash`:
   `ProcessInBatchesOptions`, `ProcessInBatchesResult`.
 - Export every type that a public signature uses. Otherwise a consumer with
   `declaration: true` gets TS2742 as soon as TypeScript has to name it.
+- Default export: the module itself. `export default` and the assignment to
+  `module.exports` at the end of `src/index.ts` belong together: without the
+  second one attw reports a CJS default export problem.
 - Event codes: `CODE_REACTIVE_TASK_*` (many, the newest is
-  `CODE_REACTIVE_TASK_YIELDED`), `CODE_CRON_TASK_*` (5).
+  `CODE_REACTIVE_TASK_YIELDED`), `CODE_CRON_TASK_*` (4),
+  `CODE_MANUAL_TRIGGER` (dashboard actions).
   Every emitted code must be an exported constant - do not emit bare string
   literals (2.9.0 promoted `CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION` and
   `CODE_REACTIVE_TASK_DEFER_IGNORED` for exactly this reason).
