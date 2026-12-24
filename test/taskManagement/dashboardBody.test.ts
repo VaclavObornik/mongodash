@@ -101,10 +101,10 @@ describe('dashboard request body read before serveDashboard', () => {
         expect(onError).not.toHaveBeenCalled();
     });
 
-    it('is an empty filter for a retry when every field in req.body is undefined', async () => {
+    it('is refused for a retry when a field in req.body is undefined', async () => {
         middleware = async (req) => {
             await read(req);
-            Object.assign(req, { body: { status: undefined, all: undefined } });
+            Object.assign(req, { body: { task: 'charge', status: undefined } });
         };
         const response = await fetch(`${http.origin}/dashboard/api/reactive/retry`, {
             method: 'POST',
@@ -112,7 +112,7 @@ describe('dashboard request body read before serveDashboard', () => {
             body: '{}',
         });
         expect(response.status).toBe(400);
-        expect(((await response.json()) as { error: string }).error).toContain('The filter is empty.');
+        expect(((await response.json()) as { error: string }).error).toContain('Empty field: status.');
     });
 
     it('answers with an error when nothing is left in req.body', async () => {

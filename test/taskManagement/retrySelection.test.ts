@@ -62,7 +62,7 @@ describe('tasks selected by retryReactiveTasks, getReactiveTasks and countReacti
     };
 
     const expectRefused = async (query: any, message: string) => {
-        await expect(mongodash.retryReactiveTasks(query)).rejects.toThrow(message);
+        await expect(mongodash.retryReactiveTasks(query)).rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining(message) });
         expect(await allCompleted()).toBe(true);
         expect(runs).toEqual([]);
     };
@@ -92,8 +92,70 @@ describe('tasks selected by retryReactiveTasks, getReactiveTasks and countReacti
         await expectSelected({}, everything);
     });
 
+    it('uses a record id or a list of them as a filter', async () => {
+        const [first, second] = await mongodash.getCollection('orders_tasks').find({}, { limit: 2 }).toArray();
+        await expectSelected({ _id: first._id }, [`charge/${first.sourceDocId}`]);
+        runs = [];
+        await expectSelected({ _id: [first._id, String(second._id)] }, [`charge/${first.sourceDocId}`, `charge/${second.sourceDocId}`]);
+    });
+
+    it('uses a condition that is a getter of a class', async () => {
+        class FirstCharge {
+            task = 'charge';
+            get sourceDocFilter() {
+                return { _id: 0 };
+            }
+        }
+        await expectSelected(new FirstCharge(), ['charge/0']);
+    });
+
+    it('uses a condition with its own toBSON(), also when one of its properties is undefined', async () => {
+        class Region {
+            cache = undefined;
+            constructor(private readonly name: string) {}
+            toBSON() {
+                return this.name;
+            }
+        }
+        await expectRetried({ task: 'charge', sourceDocFilter: { _id: 0, region: new Region('EU') } }, ['charge/0']);
+    });
+
+    it.each<[unknown, string]>([
+        [undefined, 'The query must be an object'],
+        ['charge', 'The query must be an object'],
+        [['charge'], 'The query must be an object'],
+        [{ stauts: 'failed' }, "Unknown field: stauts (did you mean 'status'?). Use only: task, _id, status, sourceDocFilter, errorMessage, hasError"],
+        [{ task: 'charge', sourceDocId: 1 }, 'Unknown field: sourceDocId.'],
+        [{ collection: 'users' }, 'Unknown field: collection.'],
+        [{ _id: { $ne: 'x' } }, '_id must be an id or a list of ids'],
+        [{ _id: [{ $ne: 'x' }] }, '_id must be an id or a list of ids'],
+        [{ _id: ['x', undefined] }, 'Empty field: _id.1.'],
+        [{ status: ['completed', undefined] }, 'Empty field: status.1.'],
+        [{ sourceDocFilter: { customerId: undefined, region: 'EU' } }, 'Empty field: sourceDocFilter.customerId.'],
+        [{ sourceDocFilter: { $or: [{ region: 'US' }, { customerId: { $eq: undefined } }] } }, 'Empty field: sourceDocFilter.$or.1.customerId.$eq.'],
+    ])('refuses to retry by %j', async (query, message) => {
+        await expectRefused(query, message);
+    });
+
+    it('refuses an undefined condition also when it is a getter of a class', async () => {
+        class ChargeQuery {
+            task = 'charge';
+            get status() {
+                return undefined;
+            }
+        }
+        await expectRefused(new ChargeQuery(), 'Empty field: status.');
+    });
+
+    it.each(['false', 0])('refuses hasError = %j', async (hasError) => {
+        const error = { statusCode: 400, message: 'hasError must be true or false' };
+        await expect(mongodash.getReactiveTasks({ hasError } as any)).rejects.toMatchObject(error);
+        await expect(mongodash.countReactiveTasks({ hasError } as any)).rejects.toMatchObject(error);
+        await expectRefused({ hasError }, error.message);
+    });
+
     describe.each(['task', 'status', 'errorMessage', 'hasError', '_id', 'sourceDocFilter'])('with a blank %s', (field) => {
-        it.each(['', null])('lists and counts everything but refuses the retry (%j)', async (value) => {
+        it.each(['', null, undefined])('lists and counts everything but refuses the retry (%j)', async (value) => {
             await expectListed({ [field]: value }, everything);
             await expectRefused({ [field]: value }, `Empty field: ${field}.`);
             if (field !== 'task') {
@@ -107,7 +169,6 @@ describe('tasks selected by retryReactiveTasks, getReactiveTasks and countReacti
         ['unknown', '"unknown"'],
         ['completed,failed', '"completed,failed"'],
         [['completed', 'Failed', 'done'], '"Failed", "done"'],
-        [['completed', undefined], 'undefined'],
         [[''], '""'],
     ])('refuses the unknown status in %j', async (status, unknown) => {
         const query = { task: 'charge', status } as any;
@@ -121,34 +182,6 @@ describe('tasks selected by retryReactiveTasks, getReactiveTasks and countReacti
         await expectRefused({ status: { $ne: 'pending' } }, 'Unknown status: {"$ne":"pending"}.');
     });
 
-    describe('with an undefined field', () => {
-        const retryFromDashboard = (filter: object) => new mongodash.OperationalTaskController(mongodash._scheduler).retryReactiveTasks(filter);
-
-        it.each(['task', 'status', 'errorMessage', 'hasError', 'sourceDocFilter'])('selects as if %s was left out', async (field) => {
-            await expectSelected({ [field]: undefined }, everything);
-            runs = [];
-            if (field !== 'task') await expectSelected({ task: 'charge', [field]: undefined }, charges);
-        });
-
-        it.each(['task', 'collection', 'status', 'errorMessage', 'hasError'])('retries from the dashboard as if %s was left out', async (field) => {
-            const filter = field === 'task' ? { collection: 'orders' } : { task: 'charge' };
-            expect(await retryFromDashboard({ ...filter, [field]: undefined })).toEqual({ modifiedCount: charges.length });
-            await finished();
-            expect(runs.sort()).toEqual([...charges].sort());
-        });
-
-        it('lists and counts everything for an undefined record id but refuses the retry', async () => {
-            await expectListed({ task: 'charge', _id: undefined }, charges);
-            await expectRefused({ task: 'charge', _id: undefined }, 'Empty field: _id.');
-            await expectRefused({ _id: undefined }, 'Empty field: _id.');
-        });
-
-        it.each(['_id', 'sourceDocId'])('refuses the retry from the dashboard when %s is undefined', async (field) => {
-            await expect(retryFromDashboard({ task: 'charge', [field]: undefined })).rejects.toThrow(`Empty field: ${field}.`);
-            expect(await allCompleted()).toBe(true);
-        });
-    });
-
     it('lists and counts everything for a null source document id but refuses the retry', async () => {
         await expectListed({ task: 'charge', sourceDocFilter: { _id: null } }, charges);
         await expectRefused({ task: 'charge', sourceDocFilter: { _id: null } }, 'sourceDocFilter._id must not be null');
@@ -157,11 +190,9 @@ describe('tasks selected by retryReactiveTasks, getReactiveTasks and countReacti
     it('lists and counts everything for an undefined source document id but refuses the retry', async () => {
         await expectListed({ task: 'charge', sourceDocFilter: { _id: undefined } }, charges);
         await expectRefused({ task: 'charge', sourceDocFilter: { _id: undefined } }, 'Empty field: sourceDocFilter._id.');
-        await expectRefused({ sourceDocFilter: { _id: undefined } }, 'Empty field: sourceDocFilter._id.');
-        await expectRefused({ task: 'charge', sourceDocFilter: { _id: undefined, region: 'EU' } }, 'Empty field: sourceDocFilter._id.');
     });
 
-    it.each([0, false, 5, 'a', []])('refuses to retry by the source filter %j', async (sourceDocFilter) => {
+    it.each([0, false, 5, 'a', [], new Date(0)])('refuses to retry by the source filter %j', async (sourceDocFilter) => {
         await expectRefused({ task: 'charge', sourceDocFilter }, 'sourceDocFilter must be an object');
     });
 

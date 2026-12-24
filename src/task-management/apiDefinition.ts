@@ -167,7 +167,11 @@ export const reactiveTaskSchema = {
     properties: {
         _id: { type: 'string', description: 'The id of the task record.' },
         task: { type: 'string', description: 'The name of the task.' },
-        sourceDocId: { type: 'any', description: 'The id of the source document. An ObjectId is a string here, any other id keeps its JSON form.' },
+        sourceDocId: {
+            type: 'any',
+            description:
+                'The id of the source document. An ObjectId is a string here, and so is a whole number that is too large for a JSON number. Any other id keeps its JSON form.',
+        },
         status: { type: 'string', values: reactiveTaskStatuses },
         attempts: { type: 'integer', description: 'The number of attempts for the current version of the source document.' },
         nextRunAt: { type: 'date', nullable: true, description: 'When the task can run next. null when no run is planned.' },

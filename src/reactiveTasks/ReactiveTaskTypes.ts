@@ -541,7 +541,7 @@ export const PLANNER_STATE_DOC_ID = '_mongodash_planner_state';
 /**
  * Filter for querying tasks.
  * All fields are optional and operate as AND conditions.
- * A blank value (`''` or `null`) lists and counts everything, but a retry refuses it.
+ * A blank value (`''`, `null` or `undefined`) lists and counts everything, but a retry refuses it.
  */
 export interface ReactiveTaskQuery<T = unknown> {
     /** Filter by specific task name(s) */

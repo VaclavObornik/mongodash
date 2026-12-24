@@ -40,3 +40,11 @@ export function describeUnknownNames(names: readonly string[], known: readonly s
         return similar ? `${name} (did you mean '${similar}'?)` : name;
     });
 }
+
+/** An ignored field, such as a misspelled filter, would select more tasks than the caller wrote down. */
+export function refuseUnknownFields(input: object, known: readonly string[]): void {
+    const unknown = describeUnknownNames(Object.keys(input), known);
+    if (unknown.length > 0) {
+        throw clientError(400, `Unknown field: ${unknown.join(', ')}. Use only: ${known.join(', ')}`);
+    }
+}
