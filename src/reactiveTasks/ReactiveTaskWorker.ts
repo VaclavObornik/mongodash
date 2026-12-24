@@ -3,7 +3,7 @@ import { Document, Filter, FindOptions } from 'mongodb';
 import { inspect } from 'util';
 import { createContinuousLock, getRenewalDelay } from '../createContinuousLock';
 import { startStopwatch } from '../getRealTime';
-import { toClientValue } from '../mongoCompatibility';
+import { replyWithin, toClientValue } from '../mongoCompatibility';
 import { onError } from '../OnError';
 import { onInfo } from '../OnInfo';
 import { toFailure } from '../toFailure';
@@ -117,9 +117,10 @@ export class ReactiveTaskWorker {
     }
 
     public async tryRunATask(collectionName: string): Promise<void> {
-        const entry = this.registry.getEntry(collectionName);
+        const entry = this.registry.getEntryOfTasksCollection(collectionName);
 
-        let tasks = this.registry.getAllTasks();
+        // Not all registered tasks: a task that has moved to another collection can still have records here.
+        let tasks = [...entry.tasks.values()];
         if (this.taskFilter) {
             tasks = tasks.filter((t) => this.taskFilter!({ task: t.task }));
         }
@@ -271,7 +272,7 @@ export class ReactiveTaskWorker {
         const leader = await this.askForLeader(taskRecord.task);
         if (leader && this.hasConfigOfLeader(taskDef, leader)) return;
         // Every instance skips the task of a deleted document, so it would come back without end.
-        if (!(await taskDef.sourceCollection.findOne({ _id: taskRecord.sourceDocId }, { projection: { _id: 1 } }))) return;
+        if (!(await taskDef.sourceCollection.findOne({ _id: taskRecord.sourceDocId }, { projection: { _id: 1 }, ...replyWithin() }))) return;
 
         await taskDef.repository.updateTasks(
             {
@@ -347,7 +348,8 @@ export class ReactiveTaskWorker {
                 $lookup: {
                     from: tasksCollection.collectionName,
                     let: { currentValues: '$currentValues' },
-                    pipeline: [{ $match: { ...isSameVersion, $expr: hasSameValues } }, { $project: { _id: 1 } }],
+                    // MongoDB 7 cannot plan a single $match with the values of a large document.
+                    pipeline: [{ $match: isSameVersion }, BARRIER, { $match: { $expr: hasSameValues } }, { $project: { _id: 1 } }],
                     as: 'tasks',
                 },
             },
@@ -375,7 +377,7 @@ export class ReactiveTaskWorker {
     ): Promise<boolean> {
         const { _id, startedAt } = taskRecord;
         const status: Filter<ReactiveTaskRecord<Document>>['status'] = { $nin: ['processing', 'processing_dirty'] };
-        return (await tasksCollection.findOne({ _id, startedAt, status }, { session, readPreference: 'primary' })) !== null;
+        return (await tasksCollection.findOne({ _id, startedAt, status }, { session, readPreference: 'primary', ...replyWithin() })) !== null;
     }
 
     private async processTask(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>, run = { wasSkipped: false }): Promise<void> {
@@ -420,8 +422,7 @@ export class ReactiveTaskWorker {
                 this.metricsCollector?.recordTaskExecution(taskRecord.task, 'success', duration);
             }
 
-            const entry = this.registry.getEntry(tasksCollection.collectionName);
-            const finalized = await entry.repository.finalizeTask(
+            const finalized = await taskDef.repository.finalizeTask(
                 taskRecord,
                 taskDef.retryStrategy,
                 undefined,
@@ -599,8 +600,7 @@ export class ReactiveTaskWorker {
                 }
 
                 debug(`[Scheduler ${this.instanceId}] Deferring task '${taskRecord.task}' until ${deferredTo.toISOString()}`);
-                const entry = this.registry.getEntry(tasksCollection.collectionName);
-                const deferred = await entry.repository.deferTask(taskRecord, deferredTo);
+                const deferred = await taskDef.repository.deferTask(taskRecord, deferredTo);
                 if (!deferred) {
                     // Same silent lock loss the finalize path reports: the CAS
                     // refused because another worker owns the record now, so the
@@ -646,9 +646,7 @@ export class ReactiveTaskWorker {
                 this.metricsCollector?.recordTaskExecution(taskRecord.task, 'failed', duration);
             }
 
-            const entry = this.registry.getEntry(tasksCollection.collectionName);
-
-            const finalized = await entry.repository.finalizeTask(
+            const finalized = await taskDef.repository.finalizeTask(
                 taskRecord,
                 taskDef.retryStrategy,
                 error,

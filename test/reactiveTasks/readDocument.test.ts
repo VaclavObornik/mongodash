@@ -157,4 +157,24 @@ describe('getDocument', () => {
 
         expect(errors).toEqual([]);
     });
+
+    it('gives a document of 9 MB to a task without a watchProjection', async () => {
+        const { mongodash } = instance;
+        const read: number[] = [];
+        require('../../src/testing').configureForTesting();
+        await mongodash.reactiveTask({
+            task: 'reading',
+            collection: 'large',
+            debounce: 0,
+            handler: async ({ getDocument }) => void read.push((await getDocument()).text.length),
+        });
+        await mongodash.startReactiveTasks();
+        // MongoDB 7 reuses the plan of a smaller document, so this one has to be the first.
+        await mongodash.getCollection('large').insertOne({ text: 'x'.repeat(9_000_000) });
+
+        await waitUntil(() => read.length > 0 || errors.length > 0, { timeoutMs: 20_000 });
+
+        expect(errors).toEqual([]);
+        expect(read).toEqual([9_000_000]);
+    });
 });

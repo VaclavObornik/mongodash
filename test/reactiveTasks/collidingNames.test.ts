@@ -1,4 +1,6 @@
-import { getNewInstance } from '../testHelpers';
+import { ObjectId } from 'mongodb';
+import { getNewInstance, waitUntil } from '../testHelpers';
+import { createPlanningProbe } from '../testHelpersReactive';
 
 jest.setTimeout(20_000);
 
@@ -52,5 +54,71 @@ describe('Reactive tasks - names that would share their stored state', () => {
         await register('orders%2Esync of the same collection', 'orders.sync');
 
         expect(instance.mongodash._scheduler.getRegistry().getAllTasks()).toHaveLength(16);
+    });
+});
+
+describe('Reactive tasks - a task that watches the records of another task', () => {
+    let instance: ReturnType<typeof getNewInstance>;
+    let mongodash: typeof instance.mongodash;
+    let alerts: unknown[];
+
+    beforeEach(async () => {
+        alerts = [];
+        instance = getNewInstance();
+        mongodash = instance.mongodash;
+        await instance.initInstance({ runCronTasks: false, onInfo: () => {} });
+        mongodash._scheduler.updateInternalOptions({ minPollMs: 10, maxPollMs: 50, jitterMs: 1, minBatchIntervalMs: 10, batchIntervalMs: 20 });
+    });
+    afterEach(() => instance.cleanUpInstance());
+
+    const registrations = {
+        pay: () =>
+            mongodash.reactiveTask<{ _id: string }>({
+                task: 'pay',
+                collection: 'orders',
+                debounce: 0,
+                retryPolicy: { type: 'fixed', interval: '1ms', maxAttempts: 1 },
+                handler: async ({ docId }) => {
+                    if (docId === 'bad') throw new Error('refused');
+                },
+            }),
+        alert: () =>
+            mongodash.reactiveTask({
+                task: 'alert',
+                collection: 'orders_tasks',
+                debounce: 0,
+                filter: { status: 'failed' },
+                handler: async ({ getDocument }) => void alerts.push((await getDocument()).sourceDocId),
+            }),
+    };
+
+    it.each<(keyof typeof registrations)[]>([
+        ['pay', 'alert'],
+        ['alert', 'pay'],
+    ])('works when %s is registered before %s', async (first, second) => {
+        await registrations[first]();
+        await registrations[second]();
+        const { waitUntilPlanned } = await createPlanningProbe(mongodash);
+        const records = mongodash.getCollection('orders_tasks');
+        // An older version has planned the alert for the orders.
+        const oldRecord = {
+            _id: new ObjectId(),
+            task: 'alert',
+            sourceDocId: 'old',
+            status: 'pending',
+            attempts: 0,
+            nextRunAt: new Date(0),
+            dueAt: new Date(0),
+        };
+        await records.insertOne(oldRecord);
+        await mongodash.startReactiveTasks();
+
+        await mongodash.getCollection<{ _id: string; status?: string }>('orders').insertMany([{ _id: 'bad' }, { _id: 'good', status: 'failed' }]);
+
+        await waitUntil(() => alerts.length > 0);
+        await waitUntil(() => records.findOne({ sourceDocId: 'good', status: 'completed' }));
+        await waitUntilPlanned();
+        expect(alerts).toEqual(['bad']);
+        expect(await records.findOne({ sourceDocId: 'old' })).toEqual(oldRecord);
     });
 });

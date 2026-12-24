@@ -1,6 +1,7 @@
 import { noop } from 'lodash';
-import { Collection, Document, ObjectId } from 'mongodb';
+import { Collection, Document, MongoNetworkError, ObjectId } from 'mongodb';
 import { createSandbox } from 'sinon';
+import { calculateObjectSize } from '../../src/mongoCompatibility';
 import { ReactiveTaskRepository } from '../../src/reactiveTasks/ReactiveTaskRepository';
 import { ReactiveTaskRetryStrategy } from '../../src/reactiveTasks/ReactiveTaskRetryStrategy';
 import { ReactiveTaskInternal, ReactiveTaskRecord } from '../../src/reactiveTasks/ReactiveTaskTypes';
@@ -20,7 +21,7 @@ describe('ReactiveTaskRepository', () => {
         });
         tasksCollection = instance.mongodash.getCollection('repository_tasks');
         sourceCollection = instance.mongodash.getCollection('repository_source');
-        repository = new ReactiveTaskRepository(tasksCollection);
+        repository = new ReactiveTaskRepository(tasksCollection, noop, noop);
         await repository.initPromise;
     }, 10000);
 
@@ -29,6 +30,7 @@ describe('ReactiveTaskRepository', () => {
     });
 
     const sandbox = createSandbox();
+    beforeEach(() => sandbox.stub(console, 'error'));
     afterEach(() => sandbox.verifyAndRestore());
 
     function createTaskDef(overrides: Partial<ReactiveTaskInternal<Document>> = {}): ReactiveTaskInternal<Document> {
@@ -127,6 +129,198 @@ describe('ReactiveTaskRepository', () => {
             // Verify DB state
             const processingCount = await tasksCollection.countDocuments({ status: 'processing' });
             expect(processingCount).toBe(5);
+        });
+    });
+
+    it('removes the records of more deleted documents than the ids of fit into one command', async () => {
+        const ids = Array.from({ length: 4000 }, (_, i) => `${i}`.padEnd(5000, 'x'));
+        const old = new Date(0);
+        await tasksCollection.insertMany(
+            ids.map((sourceDocId) => ({ sourceDocId, task: 'test-task', status: 'completed', updatedAt: old, lastFinalizedAt: old }) as any),
+        );
+
+        const policy = { deleteWhen: 'sourceDocumentDeleted', keepForMs: 0 } as const;
+        await repository.deleteOrphanedTasks('test-task', sourceCollection, undefined, policy, () => false, ids);
+
+        expect(await tasksCollection.countDocuments()).toBe(0);
+    });
+
+    it('lets only one claim wait for a lost run whose record is held by a transaction', async () => {
+        const past = new Date('2020-01-01');
+        await tasksCollection.insertMany([
+            { sourceDocId: 'held', task: 'test-task', status: 'processing', attempts: 1, nextRunAt: past },
+            { sourceDocId: 'waiting', task: 'test-task', status: 'pending', attempts: 0, nextRunAt: new Date() },
+        ] as any[]);
+        const claim = () => repository.findAndLockNextTask([createTaskDef()], { visibilityTimeoutMs: 60_000 });
+        const session = instance.mongodash.getMongoClient().startSession();
+        session.startTransaction();
+        let claimOfLostRun: ReturnType<typeof claim>;
+        try {
+            await tasksCollection.updateOne({ sourceDocId: 'held' }, { $set: { status: 'completed' } }, { session });
+
+            claimOfLostRun = claim();
+            expect(await claim()).toMatchObject({ sourceDocId: 'waiting' });
+            expect(await claim()).toBeNull();
+        } finally {
+            await session.abortTransaction();
+            await session.endSession();
+        }
+
+        expect(await claimOfLostRun).toMatchObject({ sourceDocId: 'held', attempts: 2 });
+        await tasksCollection.updateOne({ sourceDocId: 'held' }, { $set: { nextRunAt: past } });
+        expect(await claim()).toMatchObject({ sourceDocId: 'held', attempts: 3 });
+    });
+
+    describe('a record that is almost too large', () => {
+        const insertFull = async (fields: Document, freeBytes: number) => {
+            const createRecord = (text: string) => ({ _id: new ObjectId(), sourceDocId: 'large', task: 'test-task', lastObservedValues: { text }, ...fields });
+            const textBytes = 16 * 1024 * 1024 - freeBytes - calculateObjectSize(createRecord(''));
+            await tasksCollection.insertOne(createRecord('x'.repeat(textBytes)) as any);
+        };
+
+        it('can be claimed, and does not stop the tasks behind it', async () => {
+            const errors: Error[] = [];
+            repository = new ReactiveTaskRepository(tasksCollection, noop, (error) => errors.push(error));
+            await insertFull({ status: 'pending', attempts: 0, nextRunAt: new Date(0) }, 20);
+            await tasksCollection.insertOne({ sourceDocId: 'small', task: 'test-task', status: 'pending', attempts: 0, nextRunAt: new Date(1) } as any);
+            const claim = () => repository.findAndLockNextTask([createTaskDef()], { visibilityTimeoutMs: 60_000 });
+
+            const claimed = await claim();
+
+            expect(claimed).toMatchObject({ sourceDocId: 'large', attempts: 1, lastObservedValues: null, executionHistory: [] });
+            expect(await tasksCollection.findOne({ sourceDocId: 'large' })).toMatchObject({ status: 'processing', startedAt: claimed!.startedAt });
+            expect(await claim()).toMatchObject({ sourceDocId: 'small' });
+            expect(errors).toEqual([]);
+        });
+
+        it('is not the reason when the validator of the collection refuses a claim', async () => {
+            const errors: Error[] = [];
+            repository = new ReactiveTaskRepository(tasksCollection, noop, (error) => errors.push(error));
+            await tasksCollection.insertOne({ sourceDocId: 'doc', task: 'test-task', status: 'pending', nextRunAt: new Date(0) } as any);
+            const validator = { status: { $ne: 'processing' } };
+            await instance.mongodash.getMongoClient().db().command({ collMod: tasksCollection.collectionName, validator });
+
+            expect(await repository.findAndLockNextTask([createTaskDef()], { visibilityTimeoutMs: 60_000 })).toBeNull();
+
+            expect(errors).toMatchObject([{ code: 121 }]);
+        });
+
+        it('has room for the outcome', async () => {
+            const startedAt = new Date();
+            await insertFull({ status: 'processing', attempts: 1, startedAt }, 20);
+            const record = (await tasksCollection.findOne({}, { projection: { lastObservedValues: 0 } }))!;
+
+            expect(await repository.finalizeTask(record, createTaskDef().retryStrategy)).toBe(true);
+
+            expect(await tasksCollection.findOne()).toMatchObject({ status: 'completed', lastObservedValues: null });
+        });
+    });
+
+    describe('a claim that is stored although it ends with an error', () => {
+        const PAST = new Date('2020-01-01');
+        const PENDING = { sourceDocId: 'doc', task: 'test-task', status: 'pending' as const, attempts: 2, nextRunAt: PAST, dueAt: PAST };
+        const LOST_RUN = { ...PENDING, status: 'processing' as const, startedAt: new Date('2019-12-31') };
+        const readRecord = () => tasksCollection.findOne({}, { projection: { _id: 0 } });
+        const claim = (isStopped = () => false) => repository.findAndLockNextTask([createTaskDef()], { visibilityTimeoutMs: 60_000, isStopped });
+        const loseReply = (afterClaim: () => Promise<unknown> = async () => undefined) => {
+            const findOneAndUpdate = tasksCollection.findOneAndUpdate.bind(tasksCollection) as any;
+            sandbox.stub(tasksCollection, 'findOneAndUpdate').callsFake((async (...args: any[]) => {
+                await findOneAndUpdate(...args);
+                await afterClaim();
+                throw new MongoNetworkError('the reply is lost');
+            }) as any);
+        };
+
+        it.each([
+            ['a waiting task', PENDING],
+            ['a lost run', LOST_RUN],
+            ['a lost run whose document has changed', { ...LOST_RUN, status: 'processing_dirty' as const }],
+            ['a yielded task', { ...PENDING, nextRunAt: toYieldedTime(PAST), yieldedSince: PAST }],
+        ])('leaves %s as it was', async (_, record) => {
+            await tasksCollection.insertOne({ ...record } as any);
+            loseReply();
+
+            expect(await claim()).toBeNull();
+
+            expect(await readRecord()).toEqual(record);
+        });
+
+        it.each([
+            ['a waiting task', PENDING, { status: 'pending', nextRunAt: new Date(9000) }],
+            ['a lost run', LOST_RUN, { status: 'processing_dirty', nextRunAt: PAST }],
+        ])('leaves %s with the new version of its document', async (_, record, expected) => {
+            await tasksCollection.insertOne({ ...record } as any);
+            const newVersion = { status: 'processing_dirty' as const, attempts: 0, dueAt: new Date(9000), lastObservedValues: { n: 2 } };
+            loseReply(() => tasksCollection.updateOne({}, { $set: newVersion }));
+
+            await claim();
+
+            expect(await readRecord()).toEqual({ ...record, ...newVersion, ...expected });
+        });
+
+        it('leaves the task alone that another worker has claimed in the meantime', async () => {
+            await tasksCollection.insertOne({ ...PENDING } as any);
+            const otherClaim = { startedAt: new Date(), nextRunAt: new Date(Date.now() + 90_000), attempts: 4 };
+            loseReply(() => tasksCollection.updateOne({}, { $set: otherClaim }));
+
+            await claim();
+
+            expect(await readRecord()).toMatchObject({ ...otherClaim, status: 'processing' });
+        });
+
+        it('tries again when the first attempt to give the task back fails, but not after a stop', async () => {
+            await tasksCollection.insertOne({ ...PENDING } as any);
+            loseReply();
+            const updateOne = sandbox.stub(tasksCollection, 'updateOne').callThrough();
+            updateOne.onFirstCall().rejects(new MongoNetworkError('no connection'));
+
+            await claim();
+            expect(await readRecord()).toEqual(PENDING);
+
+            updateOne.reset();
+            updateOne.rejects(new MongoNetworkError('no connection'));
+            await claim(() => true);
+            expect(updateOne.callCount).toBe(1);
+        });
+
+        it('is found through the polling index', async () => {
+            await tasksCollection.insertMany(
+                Array.from({ length: 200 }, (_, i) => ({ ...PENDING, sourceDocId: i, nextRunAt: new Date(PAST.getTime() + i) }) as any),
+            );
+            loseReply();
+            const updateOne = sandbox.spy(tasksCollection, 'updateOne');
+            await claim();
+            const [filter] = updateOne.firstCall.args;
+
+            const { executionStats } = await tasksCollection.find(filter as any).explain('executionStats');
+
+            expect(executionStats.totalDocsExamined).toBeLessThanOrEqual(1);
+        });
+    });
+
+    describe.each(['returnTask', 'yieldTask'] as const)('%s', (method) => {
+        const claim = async (visibilityTimeoutMs: number) => {
+            await tasksCollection.insertOne({ sourceDocId: 'doc', task: 'test-task', status: 'pending', attempts: 0, nextRunAt: new Date(0) } as any);
+            return (await repository.findAndLockNextTask([createTaskDef()], { visibilityTimeoutMs }))!;
+        };
+
+        it('tries again after a failure of the connection', async () => {
+            const claimed = await claim(60_000);
+            const updateOne = sandbox.stub(tasksCollection, 'updateOne').callThrough();
+            updateOne.onFirstCall().rejects(new MongoNetworkError('no connection'));
+
+            await repository[method](claimed);
+
+            expect(await tasksCollection.findOne()).toMatchObject({ status: 'pending', attempts: 0 });
+        });
+
+        it('gives up when the lock is over', async () => {
+            const claimed = await claim(300);
+            const updateOne = sandbox.stub(tasksCollection, 'updateOne').rejects(new MongoNetworkError('no connection'));
+
+            await expect(repository[method](claimed)).rejects.toThrow('no connection');
+
+            expect(updateOne.callCount).toBeGreaterThan(1);
         });
     });
 

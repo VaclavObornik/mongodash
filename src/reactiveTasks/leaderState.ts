@@ -1,5 +1,6 @@
 import { Document } from 'mongodb';
 import { GlobalsCollection } from '../globalsCollection';
+import { replyWithin } from '../mongoCompatibility';
 import { convertConfigOf2x } from './adoptStateOf2x';
 import { toMetaKey } from './metaDocumentKeys';
 import { isEmptyFilter } from './queryFilter';
@@ -28,13 +29,14 @@ function getSignature({ signature, filter, watchProjection }: SharedConfig): str
 export async function loadLeaderState(globalsCollection: GlobalsCollection, taskName: string): Promise<LeaderState> {
     const key = toMetaKey(taskName);
     const projection = { [`tasks.${key}.triggerConfig`]: 1, [`yieldedRuns.${key}`]: 1 };
-    const metaDoc = await readMetaDocument(globalsCollection, REACTIVE_TASK_META_DOC_ID, { projection, ...CONFIG_READ_OPTIONS });
+    const metaDoc = await readMetaDocument(globalsCollection, REACTIVE_TASK_META_DOC_ID, { projection, ...CONFIG_READ_OPTIONS, ...replyWithin() });
     const config: SharedConfig | undefined = metaDoc?.tasks?.[key]?.triggerConfig;
     return { signature: config && getSignature(config), yieldedRunAt: metaDoc?.yieldedRuns?.[key] };
 }
 
 export async function noteYieldedRun(globalsCollection: GlobalsCollection, taskName: string): Promise<void> {
-    await globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { [`yieldedRuns.${toMetaKey(taskName)}`]: new Date() } });
+    const update = { $set: { [`yieldedRuns.${toMetaKey(taskName)}`]: new Date() } };
+    await globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, update, replyWithin());
 }
 
 /** By the keys of the tasks. */
