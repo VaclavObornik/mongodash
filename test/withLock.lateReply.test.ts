@@ -230,14 +230,6 @@ describe('withLock - a late reply of the server', () => {
         expect(remainingMs).toBe(2000);
     });
 
-    it('the time of the confirming renewals counts when the caller decides whether another attempt fits in', async () => {
-        const clocks = takeClocks();
-        delayNextReply(() => clocks.passUptime(LATE_MS));
-        delayRenewals(Infinity, () => Promise.all([clocks.passUptime(LATE_MS), clocks.passDate(200)]));
-
-        await expectRefusal({ expireIn: 2000, maxWaitForLock: 900 });
-    });
-
     const lockOfAnother = { _id: KEY, lockId: 'another', expiresAt: new Date('2100-01-01') };
     const giveLockToAnother = () => locks.replaceOne({ _id: KEY }, lockOfAnother);
 

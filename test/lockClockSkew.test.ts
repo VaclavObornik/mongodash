@@ -26,6 +26,8 @@ interface LockUnderTest {
     take(): Promise<boolean>;
     /** Fields that a version without the server time writes with the expiration. */
     oldVersionFields: object;
+    /** What the first holder reports in the end when another one got the lock in the meantime. */
+    lossReports?: string[];
 }
 
 describe('locks and the clocks of the instances', () => {
@@ -44,10 +46,14 @@ describe('locks and the clocks of the instances', () => {
 
     afterEach(async () => {
         sandbox.restore();
-        finishTest();
-        await Promise.all(cleanUps.map((cleanUp) => cleanUp()));
+        await releaseLocks();
         await instance.cleanUpInstance();
     });
+
+    async function releaseLocks(): Promise<void> {
+        finishTest();
+        await Promise.all(cleanUps.splice(0).map((cleanUp) => cleanUp()));
+    }
 
     const getCollection = (name: string): Collection<any> => instance.mongodash.getCollection(name) as Collection<any>;
 
@@ -84,6 +90,7 @@ describe('locks and the clocks of the instances', () => {
             },
             take: () => hold((holder) => instance.mongodash.withLock('key', holder, { maxWaitForLock: 0 }), /already acquired/),
             oldVersionFields: { lockId: new ObjectId() },
+            lossReports: [`The lock 'key' was lost while its callback was running, so another callback may have run at the same time.`],
         },
         'cron task': {
             collection: 'cronTasks',
@@ -206,10 +213,15 @@ describe('locks and the clocks of the instances', () => {
         });
 
         it('expires when somebody moves the plain field to the past', async () => {
+            const errors: string[] = [];
+            instance.setOnError((error) => errors.push(error.message));
             expect(await lock.take()).toBe(true);
 
             await writeFields({ [lock.field]: PAST });
             expect(await lock.take()).toBe(true);
+
+            await releaseLocks();
+            expect(errors).toEqual(lock.lossReports ?? []);
         });
 
         it('stores the plain field by the clock of the instance, as older versions expect', async () => {

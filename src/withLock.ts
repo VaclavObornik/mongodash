@@ -27,6 +27,8 @@ export type WithLockOptions = {
 const lockAcquiredMessage = 'The lock is already acquired.';
 const expirationKey = 'expiresAt';
 const maxLateRenewals = 3;
+// Without it, a caller with a very long wait would sleep for hours next to a free lock.
+const maxPauseMs = 20 * 1000;
 
 let collectionPromise: Promise<Collection<LockDocument>> | null = null;
 async function getLockerCollection() {
@@ -82,30 +84,36 @@ function checkExpireIn(expireIn: unknown): void {
     }
 }
 
+function checkWaitingTime(name: string, value: unknown): void {
+    if (typeof value !== 'number' || Number.isNaN(value)) {
+        throw new TypeError(`${name} must be a number of milliseconds.`);
+    }
+}
+
 export async function withLock<T>(key: LockKey, callback: LockCallback<T>, options?: WithLockOptions): Promise<T> {
     const _options = options ?? {};
     const maxWaitForLock = _options.maxWaitForLock ?? 3 * 1000;
     const startingDelay = _options.startingDelay ?? 50;
     const expireIn = _options.expireIn ?? 15 * 1000;
     checkExpireIn(expireIn);
+    checkWaitingTime('maxWaitForLock', maxWaitForLock);
+    checkWaitingTime('startingDelay', startingDelay);
 
     const lockId = new ObjectId();
     const stringKey = getLockName(key);
-    const maxDate = new Date(Date.now() + maxWaitForLock);
+    const getWaitedMs = startStopwatch();
 
     const collection = await getLockerCollection();
 
-    const releaseLock = async () => {
-        await collection.deleteOne({ _id: stringKey, lockId });
-    };
+    const releaseLock = async () => collection.deleteOne({ _id: stringKey, lockId });
 
     const getExpirationFields = () => lockExpirationFields(expirationKey, expireIn, { ttlIndexed: true });
     // A renewal reaches the server one reply time and one renewal delay after the previous write, so both must fit in expireIn.
     const maxReplyMs = expireIn - getRenewalDelay(expireIn);
 
-    let lastAcquireDuration = 0;
+    let lastAttemptMs = 0;
     const acquireLock = async () => {
-        const start = Date.now();
+        const getAttemptMs = startStopwatch();
         let getReplyMs = startStopwatch();
         let isAcquired: boolean;
         try {
@@ -122,7 +130,7 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
             isAcquired = lockId.equals((result as unknown as CompatibleModifyResult<LockDocument>).value?.lockId as ObjectId);
 
             for (let n = 0; isAcquired && getReplyMs() >= maxReplyMs; n++) {
-                const isWaitOver = Date.now() >= maxDate.getTime();
+                const isWaitOver = getWaitedMs() >= maxWaitForLock;
                 if (isWaitOver || n === maxLateRenewals) {
                     await releaseLock().catch(onError);
                     isAcquired = false;
@@ -139,45 +147,43 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
             await releaseLock().catch(onError); // the lock could be possible acquired
             throw err;
         } finally {
-            lastAcquireDuration = Date.now() - start;
+            lastAttemptMs = getAttemptMs();
         }
         if (!isAcquired) {
             throw new LockAlreadyAcquiredError(key);
         }
     };
 
-    const maxDelay = Math.max(startingDelay, maxWaitForLock / 3);
+    const growthLimitMs = Math.max(startingDelay, maxWaitForLock / 3);
 
-    for (let n = 0; n < Number.MAX_SAFE_INTEGER; n++) {
+    for (let pauseMs = Math.max(startingDelay, 1); ; pauseMs *= 2) {
         try {
             await acquireLock();
             break;
         } catch (err) {
-            const randomMultiplier = Math.random() * (1.2 - 1) + 1; // replaces random(1, 1.2, true)
-            let waitTime = Math.min(2 ** n * randomMultiplier * startingDelay, maxDelay);
-            let nextTime = new Date(Date.now() + waitTime);
-
-            const ultimateAttemptStart = new Date(maxDate.getTime() - lastAcquireDuration);
-            const restTime = ultimateAttemptStart.getTime() - Date.now();
-            if (nextTime >= ultimateAttemptStart && restTime >= startingDelay) {
-                waitTime = restTime;
-                nextTime = ultimateAttemptStart;
-            }
-
-            if (isLockAlreadyAcquiredError(err, key) && nextTime <= ultimateAttemptStart) {
-                await new Promise((resolve) => setTimeout(resolve, waitTime));
-            } else {
+            // The last attempt starts early enough to end in time.
+            const restMs = maxWaitForLock - getWaitedMs() - lastAttemptMs;
+            if (!isLockAlreadyAcquiredError(err, key) || restMs <= 0) {
                 throw err;
             }
+            const randomMultiplier = 1 + Math.random() * 0.2;
+            await new Promise((resolve) => setTimeout(resolve, Math.min(pauseMs * randomMultiplier, growthLimitMs, maxPauseMs, restMs)));
         }
     }
 
     const stopContinuousLock = createContinuousLock(collection, stringKey, expirationKey, expireIn, { ownerFilter: { lockId }, ttlIndexed: true });
 
+    const endLock = async () => {
+        const [, { deletedCount }] = await Promise.all([stopContinuousLock(), releaseLock()]);
+        if (deletedCount === 0) {
+            throw new Error(`The lock '${stringKey}' was lost while its callback was running, so another callback may have run at the same time.`);
+        }
+    };
+
     try {
         return await callback();
     } finally {
         // The callback decides the outcome. A lock that could not be released expires on its own.
-        await Promise.all([stopContinuousLock(), releaseLock()]).catch(onError);
+        await endLock().catch(onError);
     }
 }
