@@ -21,6 +21,14 @@ type ReadyClientOptions = { mongoClient: MongoClient };
 type UriOptions = { uri: string; clientOptions?: MongoClientOptions };
 export type InitOptions = ReadyClientOptions | UriOptions;
 
+function refuseUnacknowledgedWrites(client: MongoClient): void {
+    if (client.options?.writeConcern?.w === 0) {
+        throw new Error(
+            "A MongoDB client with the write concern 'w: 0' is not supported: MongoDB does not answer its writes, and mongodash needs the answers for its locks and tasks.",
+        );
+    }
+}
+
 export async function init(options: InitOptions): Promise<void> {
     // init() is retryable, and a previous attempt may have connected before a
     // later step failed. Release the client we created then, so we never leak it.
@@ -41,9 +49,11 @@ export async function init(options: InitOptions): Promise<void> {
         if (uri !== undefined) {
             throw new Error('It is not possible use uri with ready mongoClient instance.');
         }
+        refuseUnacknowledgedWrites(mongoClient);
         mongoClientInstance = mongoClient;
     } else if (uri !== undefined) {
         const client = new MongoClient(uri, clientOptions);
+        refuseUnacknowledgedWrites(client);
         try {
             await client.connect();
         } catch (err) {
