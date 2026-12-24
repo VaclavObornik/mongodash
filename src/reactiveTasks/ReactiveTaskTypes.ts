@@ -341,6 +341,10 @@ export interface EvolutionConfig {
 export interface ReactiveTask<T extends Document> {
     collection: string | Collection<T>;
     task: string;
+    /**
+     * The task runs when one of these values changes: fields as `{ status: 1, 'address.city': 1 }`, or expressions.
+     * Default: the whole document.
+     */
     watchProjection?: NonNullable<Parameters<Collection<T>['find']>[1]>['projection'];
     /**
      * A query as in `find()`, e.g. `{ status: 'active' }`. An aggregation expression goes inside `$expr`,

@@ -12,7 +12,7 @@ import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 import { CODE_REACTIVE_TASK_INITIALIZED, EvolutionConfig, ReactiveTask, ReactiveTaskInternal, ReactiveTaskRecord, RetryPolicy } from './ReactiveTaskTypes';
 import { isRefusedByServer } from './serverErrors';
 import { createTriggerSignature, StoredTriggerConfig, toStoredConfig, TriggerConfig } from './triggerSignature';
-import { parseKeepFor, toHistoryLimit, validateTaskDefinition } from './validateTaskDefinition';
+import { parseKeepFor, readTaskDefinition, toHistoryLimit, validateTaskDefinition } from './validateTaskDefinition';
 const debug = _debug('mongodash:ReactiveTaskRegistry');
 
 const { Duration } = require('@sapphire/duration');
@@ -91,7 +91,8 @@ export class ReactiveTaskRegistry {
         return changes.includes(true);
     }
 
-    public async addTask(taskDef: ReactiveTask<Document>): Promise<void> {
+    public async addTask(definition: ReactiveTask<Document>): Promise<void> {
+        const taskDef = readTaskDefinition(definition);
         if (this.tasksByIdentifiers.has(taskDef.task)) {
             throw new Error(`Task with name '${taskDef.task}' already exists.`);
         }
@@ -228,7 +229,14 @@ export class ReactiveTaskRegistry {
             throw error;
         });
         this.expressionChecks.push(expressionCheck);
-        await Promise.all([expressionCheck, internalTask.initPromise]);
+        const indexFailure = internalTask.initPromise.then(
+            () => null,
+            (error: Error) => error,
+        );
+        await expressionCheck;
+        // Not a rejection, because the task stays registered: startReactiveTasks() creates the indexes again.
+        const indexError = await indexFailure;
+        if (indexError) this.onError(indexError);
 
         this.onInfo({
             message: `Initialized ${taskDef.task}`,

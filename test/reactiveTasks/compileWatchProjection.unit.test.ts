@@ -1,3 +1,4 @@
+import { Int32, Long, ObjectId } from 'mongodb';
 import { compileWatchProjection } from '../../src/reactiveTasks/compileWatchProjection';
 
 describe('compileWatchProjection', () => {
@@ -14,10 +15,76 @@ describe('compileWatchProjection', () => {
     });
 
     it('keeps computed (non-1) values as-is', () => {
-        expect(compileWatchProjection({ total: { $add: ['$a', '$b'] }, label: 'fixed' })).toEqual({
+        expect(compileWatchProjection({ total: { $add: ['$a', '$b'] }, label: { $literal: 'fixed' } })).toEqual({
             total: { $add: ['$a', '$b'] },
-            label: 'fixed',
+            label: { $literal: 'fixed' },
         });
+    });
+
+    it.each<[string, object]>([
+        ['a nested expression', { address: { city: '$city', street: { $toLower: '$street' } } }],
+        ['a list with a field in it', { pair: ['$a', 'x'] }],
+        ['an undefined value next to a field', { a: '$a', b: undefined, c: { d: undefined } }],
+        ['an expression in the place of the fields', { $dateToString: { date: '$createdAt', format: '%Y' } }],
+        ['only a constant on purpose', { version: { $literal: 2 } }],
+        ['a field whose name has a dot in it', { price: { $getField: 'price.net' } }],
+    ])('accepts %s and changes nothing in it', (_, projection) => {
+        expect(compileWatchProjection(projection)).toStrictEqual(projection);
+    });
+
+    it.each<[object, string, string]>([
+        [{ address: { city: 1 } }, 'address.city', '1'],
+        [{ address: { city: true } }, 'address.city', 'true'],
+        [{ address: { city: 0 } }, 'address.city', '0'],
+        [{ status: 1, address: { zip: '$zip', city: false } }, 'address.city', 'false'],
+        [{ 'address.city': 2 }, 'address.city', '2'],
+        [{ status: 1, version: 2 }, 'version', '2'],
+        [{ status: new Int32(1) }, 'status', 'new Int32(1)'],
+        [{ status: Long.fromNumber(1) }, 'status', 'new Long('],
+        [{ status: 'status' }, 'status', "'status'"],
+        [{ status: null }, 'status', 'null'],
+        [{ status: {} }, 'status', '{}'],
+        [{ status: ['a', 1] }, 'status', "[ 'a', 1 ]"],
+        [{ status: new ObjectId('0123456789abcdef01234567') }, 'status', 'new ObjectId('],
+        [{ status: { $toLower: 'status' } }, 'status', "{ '$toLower': 'status' }"],
+        [{ status: 1, total: { $add: [1, 2] } }, 'total', "{ '$add': [ 1, 2 ] }"],
+    ])('refuses the constant in %j', (projection, path, value) => {
+        const compile = () => compileWatchProjection(projection);
+        expect(compile).toThrow(`'${path}' in the watchProjection is the constant ${value}`);
+        expect(compile).toThrow(`To watch the field, write { '${path}': 1 }, or '$${path}' in an expression.`);
+    });
+
+    it.each([{ a: undefined }, { a: { b: undefined } }, { $toLower: 'status' }])('refuses %p, which watches no field', (projection) => {
+        expect(() => compileWatchProjection(projection)).toThrow(/ watches no field\. To watch the whole document, leave it out\./);
+    });
+
+    it.each([
+        [{ customer: 1, 'customer.email': 1 }, 'customer.email'],
+        [{ 'customer.email': 1, customer: 1 }, 'customer.email'],
+        [{ a: { b: '$x' }, 'a.c.d': 1 }, 'a.c.d'],
+    ])('refuses %j, because one field is a part of the other', (projection, innerKey) => {
+        expect(() => compileWatchProjection(projection)).toThrow(`'${innerKey}' in the watchProjection is a part of another field there`);
+    });
+
+    it.each<[string, object]>([
+        ['$$NOW', { 'invoice.isOverdue': { $gt: ['$$NOW', '$dueAt'] } }],
+        ['$$CLUSTER_TIME', { at: '$$CLUSTER_TIME' }],
+        ['$currentDate', { day: { $dateTrunc: { date: { $currentDate: {} }, unit: 'day' } } }],
+        ['$rand', { status: 1, sample: { $rand: {} } }],
+        ['$createObjectId', { list: ['$a', { $createObjectId: {} }] }],
+        ['$createUUID', { id: { $createUUID: {} } }],
+        ['$$USER_ROLES', { roles: '$$USER_ROLES.role' }],
+    ])('refuses %s, which changes without the document', (name, projection) => {
+        expect(() => compileWatchProjection(projection)).toThrow(`'${name}' cannot be used in the watchProjection of a task. It `);
+    });
+
+    it('accepts the same names as a text', () => {
+        const projection = { note: { $literal: '$$NOW' }, hint: { $concat: ['$a', { $literal: '$$USER_ROLES' }] } };
+        expect(compileWatchProjection(projection)).toEqual(projection);
+    });
+
+    it('accepts fields whose names only start in the same way', () => {
+        expect(compileWatchProjection({ a: 1, ab: 1, 'ac.d': 1 })).toEqual({ a: '$a', ab: '$ab', ac: { d: '$ac.d' } });
     });
 
     it('unflattens dotted keys', () => {

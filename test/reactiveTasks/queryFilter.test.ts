@@ -40,6 +40,11 @@ describe('assertQueryFilter', () => {
         [{ $and: [{ place: { $nearSphere: [1, 1] } }] }, "'$nearSphere' cannot be used in the filter of a task. Use $geoWithin instead."],
         [{ $sampleRate: 0.5 }, "'$sampleRate' cannot be used in the filter of a task. It gives another result every time."],
         [{ $or: [{ $expr: { $lt: [{ $rand: {} }, 0.5] } }] }, "'$rand' cannot be used in the filter of a task. It gives another result every time."],
+        [
+            { $expr: { $ne: ['$ref', { $createObjectId: {} }] } },
+            "'$createObjectId' cannot be used in the filter of a task. It gives another result every time.",
+        ],
+        [{ $expr: { $ne: ['$ref', { $createUUID: {} }] } }, "'$createUUID' cannot be used in the filter of a task. It gives another result every time."],
         [{ $expr: { $eq: ['$$USER_ROLES', []] } }, "'$$USER_ROLES' cannot be used in the filter of a task. It describes the connection, not the document."],
         [
             { $expr: { $in: ['admin', '$$USER_ROLES.role'] } },
@@ -137,6 +142,7 @@ describe('dependsOnTime', () => {
         [{ $expr: { $eq: ['$a', { $literal: '$$NOW' }] } }, false],
         [{ $expr: { $lte: ['$dueAt', '$$NOW'] } }, true],
         [{ $nor: [{ a: 1 }, { $and: [{ $expr: { $lte: ['$dueAt', '$$CLUSTER_TIME'] } }] }] }, true],
+        [{ $expr: { $lte: ['$dueAt', { $currentDate: {} }] } }, true],
     ])('%j: %j', (filter, expected) => {
         expect(dependsOnTime(filter)).toBe(expected);
     });

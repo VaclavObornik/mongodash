@@ -1,4 +1,6 @@
 import { Document } from 'mongodb';
+import { inspect } from 'util';
+import { assertStableExpression, isContainer, isLiteral } from './queryFilter';
 
 const projectionCache = new WeakMap<object, Document | string>();
 
@@ -30,6 +32,12 @@ export function compileWatchProjection(projection?: Document): Document | string
         return result;
     }
 
+    const keys = Object.keys(projection);
+    const innerKey = keys.find((key) => keys.some((other) => key.startsWith(`${other}.`)));
+    if (innerKey !== undefined) {
+        throw new Error(`'${innerKey}' in the watchProjection is a part of another field there. Keep only one of them.`);
+    }
+
     const expression: Document = {};
     for (const [key, value] of Object.entries(projection)) {
         let targetValue: unknown;
@@ -54,7 +62,7 @@ export function compileWatchProjection(projection?: Document): Document | string
             if (i === parts.length - 1) {
                 current[part] = targetValue;
             } else {
-                if (!Object.prototype.hasOwnProperty.call(current, part) || typeof current[part] !== 'object' || current[part] === null) {
+                if (!Object.prototype.hasOwnProperty.call(current, part)) {
                     current[part] = {};
                 }
                 current = current[part];
@@ -62,8 +70,32 @@ export function compileWatchProjection(projection?: Document): Document | string
         }
     }
 
+    assertStableExpression(expression);
+    assertWatched(expression);
+    if (!canChange(expression)) {
+        throw new Error(`The watchProjection ${inspect(projection)} watches no field. To watch the whole document, leave it out.`);
+    }
+
     projectionCache.set(projection, expression);
     return expression;
+}
+
+/** In an expression, a number or a text is a constant, also where `find()` reads it as a field. Only `$getField` takes a plain name. */
+function canChange(value: unknown): boolean {
+    if (typeof value === 'string') return value.startsWith('$');
+    if (Array.isArray(value)) return value.some(canChange);
+    return isContainer(value) && Object.entries(value).some(([key, part]) => isLiteral(key) || key === '$getField' || canChange(part));
+}
+
+function assertWatched(value: unknown, path = ''): void {
+    if (hasFields(value)) {
+        Object.entries(value).forEach(([key, part]) => assertWatched(part, path ? `${path}.${key}` : key));
+    } else if (path && value !== undefined && !canChange(value)) {
+        throw new Error(
+            `'${path}' in the watchProjection is the constant ${inspect(value)}, so it never changes with the document. ` +
+                `To watch the field, write { '${path}': 1 }, or '$${path}' in an expression. For a constant, write { $literal: ... }.`,
+        );
+    }
 }
 
 const isPlainObject = (value: unknown): value is Document => !!value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
