@@ -19,6 +19,16 @@ export function getErrorText(reason: unknown): string {
     }
 }
 
+/** The same, but the message of an error follows its name. */
+export function getNamedErrorText(reason: unknown): string {
+    try {
+        if (isError(reason) && typeof reason.message === 'string' && reason.message) return cutText(String(reason), MAX_LENGTH);
+    } catch {
+        // Then the other one has a text for it.
+    }
+    return getErrorText(reason);
+}
+
 export function cutText(text: string, maxLength: number): string {
     if (text.length <= maxLength) return text;
     const kept = text.slice(0, Math.max(0, maxLength - CUT_MARK.length));
@@ -29,9 +39,20 @@ function describe(reason: unknown): string {
     if (typeof reason === 'string') return reason;
 
     const message = (reason as { message?: unknown } | null | undefined)?.message;
-    if (typeof message === 'string') return message || 'Unknown error';
+    if (typeof message === 'string') return message || describeWithoutMessage(reason as Partial<ErrorWithCode>);
 
     return inspect(withoutStacks(message ?? reason, 0, { copies: new Map(), valuesLeft: MAX_VALUES }), ONE_LINE);
+}
+
+const isError = (value: unknown): value is Error => types.isNativeError(value) || value instanceof Error;
+
+type ErrorWithCode = Error & { code: unknown };
+
+/** The refused connection to a host with several addresses is such an error. */
+function describeWithoutMessage({ name, constructor, code }: Partial<ErrorWithCode>): string {
+    const ownName = [name, constructor?.name].find((text) => text && typeof text === 'string' && !['Error', 'Object'].includes(text));
+    const hasCode = typeof code === 'number' || (typeof code === 'string' && code !== '');
+    return hasCode ? `${ownName ?? 'Error'} (${code})` : (ownName ?? 'Unknown error');
 }
 
 const printedAs = (text: string) => ({ [inspect.custom]: () => text });
@@ -43,8 +64,8 @@ interface CopyState {
 
 /** `inspect` prints an error with its stack, which shows file paths and source lines of the server. Returns a copy without errors. */
 function withoutStacks(value: unknown, depth: number, state: CopyState): unknown {
-    if (types.isNativeError(value) || value instanceof Error) {
-        const { name, message } = value as Error;
+    if (isError(value)) {
+        const { name, message } = value;
         return printedAs(typeof message === 'string' && message ? `[${name}: ${cutText(message, MAX_LENGTH)}]` : `[${name}]`);
     }
     if ((typeof value !== 'object' && typeof value !== 'function') || value === null) return value;

@@ -1,5 +1,6 @@
 import { CronExpressionOptions } from 'cron-parser';
 import { Collection, Document, Filter, UpdateFilter } from 'mongodb';
+import { callTask } from './callTask';
 import { clientError } from './clientError';
 import { ConcurrentRunner, PollContext } from './ConcurrentRunner';
 import { createContinuousLock } from './createContinuousLock';
@@ -11,7 +12,7 @@ import { isCalledByCronHandler, runCronHandler, runOutsideOfCronHandler } from '
 import { onError } from './OnError';
 import { onInfo } from './OnInfo';
 import { createIntervalFunction, isCronExpression } from './parseInterval';
-import { getErrorText } from './reactiveTasks/getErrorText';
+import { getErrorText, getNamedErrorText } from './reactiveTasks/getErrorText';
 import { isClientClosedError } from './reactiveTasks/ReactiveTaskTypes';
 import { RepeatedFailures } from './reactiveTasks/RepeatedFailures';
 import { waitForInFlight } from './reactiveTasks/waitForInFlight';
@@ -480,8 +481,13 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
         } catch (rejection) {
             const err = toFailure(rejection);
             const duration = Date.now() - start.getTime();
-            const reason = err instanceof Error ? err.message : `${err} `;
-            onInfo({ message: `Cron task '${task.taskId}' failed in ${duration} ms.`, taskId: task.taskId, code: CODE_CRON_TASK_FAILED, reason, duration });
+            onInfo({
+                message: `Cron task '${task.taskId}' failed in ${duration} ms.`,
+                taskId: task.taskId,
+                code: CODE_CRON_TASK_FAILED,
+                reason: getErrorText(err),
+                duration,
+            });
             taskError = err;
         }
 
@@ -499,7 +505,7 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
                     $set: {
                         ...nextRun,
                         lockedTill: null,
-                        'runLog.0.error': taskError ? `${taskError} ` : null,
+                        'runLog.0.error': taskError ? getNamedErrorText(taskError) : null,
                         'runLog.0.finishedAt': finishedAt,
                     },
                     $unset: { [serverFieldOf('lockedTill')]: '' },
@@ -508,6 +514,9 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
 
             if (matchedCount === 0) onLockLost();
             else if (!nextRun.intervalRetry) nextRunDate = nextRun.runSince;
+        } catch (error) {
+            // Reported here, because a caller that has rejected does not wait for the end.
+            onError(error as Error);
         } finally {
             if (enforcedTask) {
                 if (taskError) {
@@ -524,7 +533,7 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
     };
 
     try {
-        await runCronHandler<unknown>(() => state.cronTaskCaller!(() => runOutsideOfCronHandler(processTheTask)));
+        await runCronHandler(() => callTask(state.cronTaskCaller!, () => runOutsideOfCronHandler(processTheTask), task.taskId));
     } catch (err) {
         // A task that has not started keeps its due time, so it runs again once this lock expires.
         await stopContinuousLock();

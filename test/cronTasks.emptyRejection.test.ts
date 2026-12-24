@@ -86,6 +86,33 @@ describe('cronTasks - handlers that reject with something else than an error', (
         });
     });
 
+    const unreadable = Object.defineProperty(new Error(), 'message', {
+        get: () => {
+            throw new Error('cannot be read');
+        },
+    });
+
+    it.each<[string, unknown, string | RegExp]>([
+        ['an error', new TypeError('boom'), 'TypeError: boom'],
+        ['a text', 'boom', 'boom'],
+        ['an object', { code: 5 }, '{ code: 5 }'],
+        ['an object without a prototype', Object.create(null), '[Object: null prototype] {}'],
+        ['a symbol', Symbol('boom'), 'Symbol(boom)'],
+        ['an error with a message that cannot be read', unreadable, 'Unknown error'],
+        ['an error that is larger than a document', new Error('x'.repeat(17 * 1024 * 1024)), /^Error: x{9000,}/],
+    ])('stores a short text and the next time after a rejection with %s', async (_name, value, text) => {
+        await init();
+        await mongodash.cronTask('task', distantFuture, () => Promise.reject(value));
+
+        await expect(mongodash.runCronTask('task')).rejects.toBe(value);
+
+        const { runSince, lockedTill, runLog } = (await mongodash.getCollection<any>('cronTasks').findOne({ _id: 'task' }))!;
+        expect({ runSince, lockedTill }).toEqual({ runSince: distantFuture(), lockedTill: null });
+        expect(runLog[0].finishedAt).toEqual(expect.any(Date));
+        expect(runLog[0].error).toEqual(typeof text === 'string' ? text : expect.stringMatching(text));
+        expect(runLog[0].error.length).toBeLessThanOrEqual(10_000);
+    });
+
     it('reports a cronTaskCaller that rejects with undefined', async () => {
         await init({ runCronTasks: true, cronTaskCaller: () => Promise.reject(undefined) });
         await mongodash.cronTask(
