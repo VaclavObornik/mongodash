@@ -57,6 +57,10 @@ describe('reactiveTasks - validation of the task options', () => {
             ['an ISO keepFor', { cleanupPolicy: { keepFor: 'P3D' } }, /'cleanupPolicy.keepFor'/],
             ['a negative text as keepFor', { cleanupPolicy: { keepFor: '-1h' } }, /'cleanupPolicy.keepFor'/],
             ['an empty keepFor', { cleanupPolicy: { keepFor: '' } }, /'cleanupPolicy.keepFor'/],
+            ['a watchProjection that is a list', { watchProjection: ['status'] }, /'watchProjection' must be an object .*, got \[ 'status' \]/],
+            ['a watchProjection that is a text', { watchProjection: 'status' }, /'watchProjection' must be an object .*, got 'status'/],
+            ['a nested watchProjection', { watchProjection: { address: { city: 1 } } }, /^Task 'validated-\d+': 'address.city' in the watchProjection is .* 1/],
+            ['a watchProjection with the time', { watchProjection: { at: '$$NOW' } }, /^Task 'validated-\d+': '\$\$NOW' cannot be used in the watchProjection/],
             ['a handler version of NaN', { evolution: { handlerVersion: NaN } }, /'evolution.handlerVersion' must be .* got NaN/],
         ])('refuses %s', async (_name, options, message) => {
             await expect(register(options)).rejects.toThrow(message);
@@ -90,6 +94,8 @@ describe('reactiveTasks - validation of the task options', () => {
             ['the longest history', { executionHistoryLimit: 2 ** 31 }],
             ['a debounce of zero', { debounce: 0 }],
             ['the default cleanup policy written as undefined', { cleanupPolicy: { deleteWhen: undefined, keepFor: undefined } }],
+            ['a watchProjection of null', { watchProjection: null }],
+            ['a watchProjection of false', { watchProjection: false }],
             ['keeping the records forever', { cleanupPolicy: { keepFor: Infinity } }],
         ])('accepts %s', async (_name, options) => {
             await register(options);

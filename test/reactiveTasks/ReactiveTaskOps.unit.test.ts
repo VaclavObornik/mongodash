@@ -257,7 +257,7 @@ describe('ReactiveTaskOps.executePlanningPipeline with many tasks', () => {
     ])('gives $merge the same update for one task and for many with %s, because the server parses it for every record', async (_, filters) => {
         const getUpdates = async (usedFilters: Document[]) => {
             const entry = makeEntry(() => ({ toArray: async () => [] }), usedFilters);
-            for (const task of entry.tasks.values()) Object.assign(task, { watchProjection: { a: 1, b: { c: 1, d: 1 } } });
+            for (const task of entry.tasks.values()) Object.assign(task, { watchProjection: { a: 1, 'b.c': 1, 'b.d': 1 } });
             await new ReactiveTaskOps({ getEntry: () => entry } as never, jest.fn()).executePlanningPipeline('src', [1]);
             return entry.sourceCollection.aggregate.mock.calls.map(([pipeline]) => pipeline[pipeline.length - 1].$merge.whenMatched);
         };

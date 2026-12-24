@@ -1,5 +1,6 @@
 import { Document } from 'mongodb';
 import { inspect } from 'util';
+import { isContainer } from './queryFilter';
 import { CleanupDeleteWhen, CleanupPolicy, ReactiveTask, RetryPolicy } from './ReactiveTaskTypes';
 
 const { Duration } = require('@sapphire/duration');
@@ -42,9 +43,26 @@ export function toHistoryLimit(limit: number | undefined | null): number {
     return Number.isNaN(integer) ? DEFAULT_HISTORY_LIMIT : Math.max(1 - 2 ** 31, Math.min(integer, 2 ** 31));
 }
 
+/** Keeps the values themselves: a copy of an ObjectId or of an object with its own `toBSON()` would mean something else. */
+function copyContainers<T>(value: T): T {
+    if (Array.isArray(value)) return value.map(copyContainers) as T;
+    if (!isContainer(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return value;
+    return Object.fromEntries(Object.entries(value).map(([key, part]) => [key, copyContainers(part)])) as T;
+}
+
+/** The app can change its objects after the registration, and an option can be a getter of a class. */
+export function readTaskDefinition(definition: ReactiveTask<Document>): ReactiveTask<Document> {
+    const names = Object.keys(TASK_OPTIONS) as (keyof ReactiveTask<Document>)[];
+    const known = Object.fromEntries(names.map((name) => [name, copyContainers(definition[name])]));
+    // With the unknown options, which the validation refuses.
+    const options = { ...definition, ...known } as ReactiveTask<Document>;
+    if (typeof options.handler === 'function') options.handler = options.handler.bind(definition);
+    return options;
+}
+
 /** Refuses values that can never work. The values come from untyped code too. */
 export function validateTaskDefinition(taskDef: ReactiveTask<Document>): void {
-    const { task, collection, handler, debounce, executionHistoryLimit, cleanupPolicy, evolution } = taskDef;
+    const { task, collection, handler, debounce, executionHistoryLimit, cleanupPolicy, evolution, watchProjection } = taskDef;
 
     if (typeof task !== 'string' || task.includes('\0')) {
         throw new Error(`Reactive task: invalid 'task' name: ${inspect(task)}. It must be a string without null characters.`);
@@ -58,6 +76,9 @@ export function validateTaskDefinition(taskDef: ReactiveTask<Document>): void {
     }
     if (typeof handler !== 'function') {
         refuse(`'handler' must be a function, got ${inspect(handler)}.`);
+    }
+    if (watchProjection && !isContainer(watchProjection)) {
+        refuse(`'watchProjection' must be an object such as { status: 1 }, got ${inspect(watchProjection)}.`);
     }
     if (debounce !== undefined && typeof debounce !== 'string' && !(Number.isFinite(debounce) && debounce >= 0)) {
         refuse(`'debounce' must be a non-negative number or a duration such as '5s'.`);

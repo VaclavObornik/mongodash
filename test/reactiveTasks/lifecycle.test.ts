@@ -384,8 +384,8 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             const tasks = instance.mongodash.getCollection('lifecycleOther_tasks');
             const createIndex = sandbox.stub(tasks, 'createIndex').rejects(new Error('no primary'));
             const other = createReusableWaitableStub();
-            const registration = instance.mongodash.reactiveTask({ collection: 'lifecycleOther', task: 'otherTask', debounce: 0, handler: other.stub });
-            await expect(registration).rejects.toThrow('no primary');
+            await instance.mongodash.reactiveTask({ collection: 'lifecycleOther', task: 'otherTask', debounce: 0, handler: other.stub });
+            expect(errors.map(({ message }) => message)).toEqual(['no primary']);
             await expect(instance.mongodash.startReactiveTasks()).rejects.toThrow('no primary');
             expect(await getState()).toEqual(IDLE);
 
@@ -399,12 +399,23 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             expect(indexes.map(({ name }) => name)).toEqual(expect.arrayContaining(['polling_idx', 'sourceDocId_1_task_1']));
         });
 
+        it('still refuses a wrong task when its indexes cannot be created', async () => {
+            const tasks = instance.mongodash.getCollection('lifecycleOther_tasks');
+            sandbox.stub(tasks, 'createIndex').rejects(new Error('no primary'));
+            const definition = { collection: 'lifecycleOther', task: 'otherTask', filter: { a: { $unknown: 1 } }, handler: async () => undefined };
+
+            await expect(instance.mongodash.reactiveTask(definition as any)).rejects.toThrow('unknown operator: $unknown');
+
+            expect(scheduler.getRegistry().getTask('otherTask')).toBeUndefined();
+            expect(errors).toEqual([]);
+        });
+
         it('creates no indexes when the replica set check ends after stop', async () => {
             const tasks = instance.mongodash.getCollection('lifecycleOther_tasks');
             const failing = sandbox.stub(tasks, 'createIndex').rejects(new Error('no primary'));
-            const registration = instance.mongodash.reactiveTask({ collection: 'lifecycleOther', task: 'otherTask', handler: async () => undefined });
-            await expect(registration).rejects.toThrow('no primary');
+            await instance.mongodash.reactiveTask({ collection: 'lifecycleOther', task: 'otherTask', handler: async () => undefined });
             failing.restore();
+            errors.length = 0;
             const retried = sandbox.spy(tasks, 'createIndex');
             const { command } = dbPrototype();
             const gate = createGate();

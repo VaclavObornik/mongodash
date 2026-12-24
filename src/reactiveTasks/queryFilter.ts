@@ -21,8 +21,11 @@ const UNSUPPORTED_OPERATORS: Record<string, string> = {
     $nearSphere: 'Use $geoWithin instead.',
     $sampleRate: 'It gives another result every time.',
     $rand: 'It gives another result every time.',
+    $createObjectId: 'It gives another result every time.',
+    $createUUID: 'It gives another result every time.',
     $$USER_ROLES: 'It describes the connection, not the document.',
 };
+const CURRENT_TIME = ['$$NOW', '$$CLUSTER_TIME', '$currentDate'];
 const EVENT_DOCUMENT = 'fullDocument';
 
 /** Text is compared byte by byte in every place, because the change stream cannot use the default collation of a collection. */
@@ -35,7 +38,7 @@ export function isContainer(value: unknown): value is Document {
     return Object.prototype.toString.call(value) === '[object Object]' && !(value as Document)._bsontype;
 }
 
-function isLiteral(operator: string): boolean {
+export function isLiteral(operator: string): boolean {
     return operator === '$literal' || operator === '$const';
 }
 
@@ -47,9 +50,9 @@ function getOperatorsAndVariables(expression: unknown): string[] {
     return Object.entries(expression).flatMap(([key, value]) => [key, ...(isLiteral(key) ? [] : getOperatorsAndVariables(value))]);
 }
 
-function assertSupported(operator: string): void {
+function assertSupported(operator: string, place: 'filter' | 'watchProjection' = 'filter'): void {
     if (Object.prototype.hasOwnProperty.call(UNSUPPORTED_OPERATORS, operator)) {
-        throw new Error(`'${operator}' cannot be used in the filter of a task. ${UNSUPPORTED_OPERATORS[operator]}`);
+        throw new Error(`'${operator}' cannot be used in the ${place} of a task. ${UNSUPPORTED_OPERATORS[operator]}`);
     }
 }
 
@@ -112,7 +115,7 @@ function assertQuery(query: unknown): void {
             if (!Array.isArray(value)) throw new Error(`'${key}' needs a list of queries, not ${inspect(value)}.`);
             value.forEach(assertQuery);
         } else if (key === '$expr') {
-            getOperatorsAndVariables(value).forEach(assertSupported);
+            getOperatorsAndVariables(value).forEach((name) => assertSupported(name));
         } else if (!key.startsWith('$')) {
             assertOperand(value, key);
         }
@@ -131,6 +134,19 @@ export function assertQueryFilter(filter: Document | undefined, taskName: string
 
 export function isEmptyFilter(filter: Document | undefined): boolean {
     return !filter || Object.keys(filter).length === 0;
+}
+
+/** The worker computes the watched values again. When they differ, it leaves the document to the run for a newer version, which must exist. */
+export function assertStableExpression(expression: unknown): void {
+    for (const name of getOperatorsAndVariables(expression)) {
+        if (CURRENT_TIME.includes(name)) {
+            throw new Error(
+                `'${name}' cannot be used in the watchProjection of a task. It changes without a change of the document. ` +
+                    `Watch the stored date, and compare it with the time in the handler or in a cron task.`,
+            );
+        }
+        assertSupported(name, 'watchProjection');
+    }
 }
 
 type ConditionTest = (key: string, value: unknown) => boolean;
@@ -162,7 +178,7 @@ export function getPlainConditions(filter: Document | undefined): Document {
 
 /** With such a condition, a document can start to match without a change. */
 export function dependsOnTime(filter: Document | undefined): boolean {
-    const isTime = (name: string) => name === '$$NOW' || name === '$$CLUSTER_TIME';
+    const isTime = (name: string) => CURRENT_TIME.includes(name);
     return hasCondition(filter ?? {}, (key, value) => key === '$expr' && getOperatorsAndVariables(value).some(isTime));
 }
 
