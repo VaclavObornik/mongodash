@@ -14,7 +14,7 @@ cleanupPolicy?: {
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
 | `deleteWhen` | `string` | `'sourceDocumentDeleted'` | When to trigger task deletion |
-| `keepFor` | `string \| number` | `'24h'` | Grace period before deletion (e.g., `'1h'`, `'7d'`, or `86400000` ms) |
+| `keepFor` | `string \| number` | `'24h'` | Grace period before deletion (e.g., `'1h'`, `'7d'`, `'3mo'` for 3 months, or `86400000` ms) |
 
 ### Deletion Strategies (`deleteWhen`)
 

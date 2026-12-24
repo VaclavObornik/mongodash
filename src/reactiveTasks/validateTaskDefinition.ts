@@ -2,6 +2,8 @@ import { Document } from 'mongodb';
 import { inspect } from 'util';
 import { CleanupDeleteWhen, CleanupPolicy, ReactiveTask, RetryPolicy } from './ReactiveTaskTypes';
 
+const { Duration } = require('@sapphire/duration');
+
 type KeyOfUnion<T> = T extends unknown ? keyof T : never;
 
 // Records, so that a new option does not compile until it is listed here.
@@ -64,13 +66,25 @@ export function validateTaskDefinition(taskDef: ReactiveTask<Document>): void {
         refuse(`'executionHistoryLimit' must be an integer, got ${inspect(executionHistoryLimit)}.`);
     }
     if (cleanupPolicy !== undefined && cleanupPolicy !== null) {
-        const { deleteWhen } = cleanupPolicy;
-        if (typeof cleanupPolicy !== 'object') {
+        const { deleteWhen, keepFor } = cleanupPolicy;
+        if (typeof cleanupPolicy !== 'object' || Array.isArray(cleanupPolicy)) {
             refuse(`'cleanupPolicy' must be an object, got ${inspect(cleanupPolicy)}.`);
         }
         if (deleteWhen !== undefined && deleteWhen !== null && !Object.keys(DELETE_WHEN).includes(deleteWhen)) {
             refuse(`'cleanupPolicy.deleteWhen' must be one of ${Object.keys(DELETE_WHEN).join(', ')}, got ${inspect(deleteWhen)}.`);
         }
+        if (typeof keepFor === 'number' && !(keepFor >= 0)) {
+            refuse(`'cleanupPolicy.keepFor' must be a non-negative number or a duration such as '24h', got ${keepFor}.`);
+        }
+    }
+    // Ignored, a mistyped filter would run the task for every document, and a mistyped policy would delete records.
+    const unknownOptions = [
+        ...findUnknownOptions(taskDef, TASK_OPTIONS),
+        ...findUnknownOptions(taskDef.retryPolicy, RETRY_POLICY_OPTIONS, 'retryPolicy.'),
+        ...findUnknownOptions(cleanupPolicy, CLEANUP_POLICY_OPTIONS, 'cleanupPolicy.'),
+    ];
+    if (unknownOptions.length > 0) {
+        refuse(`unknown options: ${unknownOptions.join(', ')}.`);
     }
     if (Number.isNaN(evolution?.handlerVersion)) {
         refuse(`'evolution.handlerVersion' must be a non-negative integer, got NaN.`);
@@ -97,22 +111,21 @@ function findSimilarKey(key: string, known: object): string | undefined {
     return closest.edits <= Math.min(2, key.length / 3) ? closest.name : undefined;
 }
 
-export interface UnknownOption {
-    name: string;
-    /** The known option that the name is most likely a typo of. */
-    similar?: string;
+/** With the known option that each of them is most likely a typo of. */
+function findUnknownOptions(options: object | null | undefined, known: object, prefix = ''): string[] {
+    const describe = (key: string, similar = findSimilarKey(key, known)) => `${prefix}${key}` + (similar ? ` (did you mean '${similar}'?)` : '');
+    return Object.entries(typeof options === 'object' ? (options ?? {}) : {})
+        .filter(([key, value]) => value !== undefined && !Object.prototype.hasOwnProperty.call(known, key))
+        .map(([key]) => describe(key));
 }
 
-const findUnknownKeys = (options: object | undefined, known: object, prefix = ''): UnknownOption[] =>
-    Object.entries(typeof options === 'object' ? (options ?? {}) : {})
-        .filter(([key, value]) => value !== undefined && !Object.prototype.hasOwnProperty.call(known, key))
-        .map(([key]) => ({ name: `${prefix}${key}`, similar: findSimilarKey(key, known) }));
-
-/** The options that nothing reads: typos, or fields that the app keeps there for itself. */
-export function findUnknownOptions(taskDef: ReactiveTask<Document>): UnknownOption[] {
-    return [
-        ...findUnknownKeys(taskDef, TASK_OPTIONS),
-        ...findUnknownKeys(taskDef.retryPolicy, RETRY_POLICY_OPTIONS, 'retryPolicy.'),
-        ...findUnknownKeys(taskDef.cleanupPolicy, CLEANUP_POLICY_OPTIONS, 'cleanupPolicy.'),
-    ];
+/**
+ * Strict, because the cleanup deletes records for good: `Duration` alone reads '3M' as 3 minutes and leaves out what it does not know.
+ *
+ * @returns NaN when the text is not a list of numbers with their units.
+ */
+export function parseKeepFor(text: string): number {
+    const parts = /^(\s*(\d+|\d*\.\d+)\s*[a-zµμ]+)+\s*$/i.test(text) ? text.match(/[\d.]+\s*[a-zµμ]+/gi)! : [];
+    const isKnown = (part: string) => !/\dM$/.test(part.replace(/\s/g, '')) && new Duration(part.replace(/[\d.]+/, '1')).offset > 0;
+    return parts.length > 0 && parts.every(isKnown) ? new Duration(text).offset : NaN;
 }

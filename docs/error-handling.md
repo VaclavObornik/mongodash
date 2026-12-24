@@ -108,7 +108,6 @@ type OnInfo = (event: { message: string; code: string; [key: string]: unknown })
 | `CODE_REACTIVE_TASK_LEGACY_MIGRATION` | reactive | Task records from a version older than 2.3.1 were converted. |
 | `CODE_REACTIVE_TASK_CLEANUP` | reactive | Orphaned task records were deleted by the cleanup policy. |
 | `CODE_REACTIVE_TASK_INITIALIZED` | reactive | A reactive task was registered. |
-| `CODE_REACTIVE_TASK_UNKNOWN_OPTIONS` | reactive | A reactive task was registered with options that mongodash does not know, such as a mistyped `fliter`. They are ignored. |
 | `CODE_REACTIVE_TASK_PLANNER_STARTED` | reactive | Planner started (leader elected or restarted after an error). |
 | `CODE_REACTIVE_TASK_PLANNER_STOPPED` | reactive | Planner stopped (leader lost or shutdown). |
 | `CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR` | reactive | The change stream was interrupted. A single interruption heals on its own; a stream that keeps failing is also reported through `onError`, once per cause. |

@@ -27,7 +27,7 @@ you can use the following options:
 | `executionHistoryLimit` | `number` | An integer. Number of past execution entries to keep in `_tasks` doc. Default: `5`. |
 | `evolution` | `EvolutionConfig` | Configuration for handling task logic updates (versioning, reconciliation policies). See [Task Evolution](./evolution.md). |
 
-`reactiveTask` throws when an option has a value that cannot work, for example a mistyped operator in the `filter` or an unknown `cleanupPolicy.deleteWhen`. See also [the filters that are refused](./guides.md#filters-that-are-refused). An unknown option is ignored. [`onInfo`](../error-handling.md#oninfo) reports it once for each task, with the code `CODE_REACTIVE_TASK_UNKNOWN_OPTIONS`.
+`reactiveTask` throws when an option has a value that cannot work, for example a mistyped operator in the `filter` or an option with an unknown name. See also [the filters that are refused](./guides.md#filters-that-are-refused).
 
 MongoDB checks the `filter` and the `watchProjection` during the registration. If the database is not reachable at that moment, `startReactiveTasks()` runs the check. A task that fails it there is left out, the error goes to `onError`, and the other tasks start. If the check is not possible at the start either, the tasks start without it, and mongodash repeats it in the background until it has run; a task that fails it then is taken out in the same way.
 
