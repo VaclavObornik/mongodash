@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
+import NoticeArea from './NoticeArea.vue'
 
 defineProps<{ title: string }>()
 const emit = defineEmits<{ close: [] }>()
@@ -32,5 +33,7 @@ onBeforeUnmount(() => dialog.value?.close())
     <div class="modal-body">
       <slot />
     </div>
+    <!-- The page behind an open dialog cannot be used, and neither can its notices -->
+    <NoticeArea />
   </dialog>
 </template>

@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onDeactivated } from 'vue'
 import { api } from '../api'
-import { refreshState, refreshAll, formatDateTime, formatId } from '../store'
+import { refreshState, refreshAfterAction, formatDateTime, formatId } from '../store'
 import { statusGroups, statusOptions, toShownStatus, toShownStatuses, toStoredStatuses } from '../statuses'
 import { queryText, useList, withoutBlanks, type UrlFilters } from '../useList'
 import { useDetail } from '../useDetail'
 import { showError, showSuccess } from '../notices'
 import type { FacetStats, GetReactiveTasksResponse, ReactiveTaskRecord } from '@shared/types'
+import ActionButton from '../components/ActionButton.vue'
 import CopyButton from '../components/CopyButton.vue'
 import DetailDialog from '../components/DetailDialog.vue'
 import LiveTimeAgo from '../components/LiveTimeAgo.vue'
@@ -131,16 +132,19 @@ async function confirmRetryTasks() {
   try {
     const res = await api.reactive.retry(retryAll ? { all: true } : filter)
     showSuccess(`Retry triggered for ${res.modifiedCount} ${res.modifiedCount === 1 ? 'task' : 'tasks'}`)
-    refreshAll()
+    refreshAfterAction()
   } catch (err) {
     showError('Failed to trigger retry', err)
   }
 }
 
-async function retrySingle(task: string, id: string) {
+async function retrySingle({ task, _id, sourceDocId }: ReactiveTaskRecord) {
+    const name = `${task} (${formatId(sourceDocId)})`
     try {
-        await api.reactive.retry({ task, _id: id })
-        refreshAll()
+        const { modifiedCount } = await api.reactive.retry({ task, _id: String(_id) })
+        if (modifiedCount === 0) showError('Failed to trigger retry', new Error(`The task ${name} does not exist any more.`))
+        else showSuccess(`Retry triggered for ${name}`)
+        refreshAfterAction()
     } catch (err) {
         showError('Failed to trigger retry', err)
     }
@@ -270,7 +274,7 @@ function getStatusCount(status: string) {
               </div>
             </td>
             <td class="actions-cell">
-              <button class="btn btn-secondary btn-action" style="white-space: nowrap;" @click="retrySingle(item.task, String(item._id))" :disabled="isStale">Retry now</button>
+              <ActionButton class="btn-action" :action="() => retrySingle(item)" :disabled="isStale">Retry now</ActionButton>
             </td>
           </tr>
         </tbody>

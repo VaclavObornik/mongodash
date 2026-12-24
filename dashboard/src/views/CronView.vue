@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue'
 import { api } from '../api'
-import { refreshState, refreshAll, formatDateTime } from '../store'
+import { refreshState, refreshAfterAction, formatDateTime } from '../store'
 import { queryText, useList } from '../useList'
 import { useDetail } from '../useDetail'
-import { showError } from '../notices'
+import { showError, showSuccess } from '../notices'
 import type { CronTaskRecord, GetCronTasksResponse } from '@shared/types'
+import ActionButton from '../components/ActionButton.vue'
 import CronTaskDetail from '../components/CronTaskDetail.vue'
 import DetailDialog from '../components/DetailDialog.vue'
 import LiveTimeAgo from '../components/LiveTimeAgo.vue'
@@ -40,7 +41,8 @@ const { detail, detailLoading, detailError, reloadDetail, openFromRow } = useDet
 async function triggerTask(id: string) {
   try {
     await api.cron.trigger({ taskId: id })
-    refreshAll()
+    showSuccess(`Triggered the task ${id}`)
+    refreshAfterAction()
   } catch (err) {
     showError(`Failed to trigger the task ${id}`, err)
   }
@@ -143,7 +145,7 @@ onUnmounted(() => {
               <span v-else class="text-secondary">Never run</span>
             </td>
             <td class="actions-cell">
-              <button class="btn btn-secondary" style="white-space: nowrap;" @click="triggerTask(item._id)" :disabled="isRunning(item) || isStale">Run Now</button>
+              <ActionButton :action="() => triggerTask(item._id)" :disabled="isRunning(item) || isStale">Run Now</ActionButton>
             </td>
           </tr>
         </tbody>

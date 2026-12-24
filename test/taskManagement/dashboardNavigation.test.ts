@@ -7,15 +7,17 @@ describe('Dashboard navigation', () => {
         return;
     }
 
+    let requests: string[];
     let startedRequests: number;
     let finishedRequests: number;
     let views: Record<string, any>;
-    let refreshTrigger: { value: number };
+    let refreshState: Record<string, { value: number }>;
     let router: any;
     let unmount: () => void;
 
-    const respond = async () => {
+    const respond = async (address: string) => {
         startedRequests++;
+        requests.push(new URL(address, 'http://localhost').pathname);
         await new Promise((resolve) => setImmediate(resolve));
         finishedRequests++;
         return new Response(JSON.stringify({ items: [], total: 0, stats: { statuses: [], errorCount: 0 } }));
@@ -37,11 +39,12 @@ describe('Dashboard navigation', () => {
     const reactiveFilters = () => views['ReactiveView.vue'].filters;
 
     beforeEach(async () => {
+        requests = [];
         startedRequests = 0;
         finishedRequests = 0;
         const dashboard = await mountDashboard({ url: '/', globals: { fetch: respond } });
         ({ router, views, unmount } = dashboard);
-        refreshTrigger = dashboard.store.refreshState.trigger;
+        refreshState = dashboard.store.refreshState;
         await settled('/reactive');
     });
 
@@ -70,9 +73,21 @@ describe('Dashboard navigation', () => {
     it('keeps the cron filter during an auto refresh', async () => {
         await open('/cron?filter=cleanup');
         const requestsBefore = startedRequests;
-        refreshTrigger.value++;
+        refreshState.trigger.value++;
         await waitUntil(() => startedRequests > requestsBefore);
         await settled('/cron?filter=cleanup');
+    });
+
+    it.each(['trigger', 'backgroundTrigger'])('loads only the list of the open view (%s of the refresh)', async (trigger) => {
+        await open('/cron');
+        requests = [];
+        refreshState[trigger].value++;
+        await waitUntil(() => requests.length > 0);
+        await settled('/cron');
+        expect(requests).toEqual(['/dashboard/api/cron/list']);
+        requests = [];
+        await open('/reactive');
+        expect(requests).toEqual(['/dashboard/api/reactive/list', '/dashboard/api/info']);
     });
 
     it('keeps the reactive filter when a cron search was still pending', async () => {

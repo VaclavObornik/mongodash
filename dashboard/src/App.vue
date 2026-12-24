@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, computed } from 'vue'
 import { useRoute } from 'vue-router'
-import { refreshState, setAutoRefresh, setTimezone, setLocale, fetchInfo } from './store'
+import { refreshState, refreshAll, setAutoRefresh, setTimezone, setLocale, fetchInfo, infoError } from './store'
 import LiveTimeAgo from './components/LiveTimeAgo.vue'
 import ModalDialog from './components/ModalDialog.vue'
 import NoticeArea from './components/NoticeArea.vue'
@@ -20,9 +20,8 @@ function updateProgress() {
     progressPercent.value = 0
     return
   }
-  const lastRefreshTime = refreshState.lastRefresh.value.getTime()
   const intervalMs = refreshState.intervalSeconds.value * 1000
-  const elapsed = Date.now() - lastRefreshTime
+  const elapsed = Date.now() - refreshState.lastTick.value.getTime()
   progressPercent.value = Math.min(100, (elapsed / intervalMs) * 100)
 }
 
@@ -109,6 +108,7 @@ const isReactiveTaskSelected = computed(() =>
           </h1>
         </div>
         <div class="header-controls">
+           <button type="button" class="btn btn-secondary refresh-btn" @click="refreshAll()">Refresh</button>
            <div class="auto-refresh-wrapper">
               <select :value="autoRefreshValue" @change="handleAutoRefreshChange" class="auto-refresh-select">
                  <option :value="0">Auto Refresh: Off</option>
@@ -136,6 +136,7 @@ const isReactiveTaskSelected = computed(() =>
         {{ isSidebarOpen ? 'Hide the tasks' : 'Show the tasks' }}
       </button>
       <aside id="sidebar" class="sidebar" :class="{ open: isSidebarOpen }">
+        <div v-if="infoError" class="load-error sidebar-error" role="alert"><strong>Failed to load the overview. These numbers can be old.</strong> {{ infoError }}</div>
         <div class="sidebar-section">
           <router-link
             to="/cron"
@@ -409,6 +410,8 @@ h1 {
     cursor: pointer;
 }
 
+button.refresh-btn { padding: 6px 12px; }
+
 .refresh-progress {
     height: 2px;
     background: transparent;
@@ -672,8 +675,8 @@ button.btn {
   transition: background 0.2s;
 }
 
-button.btn:hover:not(:disabled) { background-color: var(--primary-hover); }
-button.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+button.btn:hover:not(:disabled, [aria-disabled='true']) { background-color: var(--primary-hover); }
+button.btn:is(:disabled, [aria-disabled='true']) { opacity: 0.5; cursor: not-allowed; }
 
 button.btn-secondary {
   background-color: white;
@@ -681,7 +684,7 @@ button.btn-secondary {
   border: 1px solid var(--border-color);
 }
 
-button.btn-secondary:hover:not(:disabled) { background-color: #f1f5f9; }
+button.btn-secondary:hover:not(:disabled, [aria-disabled='true']) { background-color: #f1f5f9; }
 
 button.btn-danger { background-color: var(--danger-color); }
 button.btn-danger:hover:not(:disabled) { background-color: #dc2626; }
@@ -841,6 +844,13 @@ td.actions-cell { background-color: var(--card-bg); }
   color: #b91c1c;
   border-bottom: 1px solid #fee2e2;
   font-size: 14px;
+}
+
+.sidebar-error {
+  margin-bottom: 16px;
+  padding: 8px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .status-badge {

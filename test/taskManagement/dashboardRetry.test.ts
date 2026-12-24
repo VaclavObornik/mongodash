@@ -399,17 +399,23 @@ describe('retry of reactive tasks from the dashboard', () => {
 
         it('retries one task and shows why the server refused it', async () => {
             await open('/reactive?task=charge&status=failed');
-            const [{ task, _id }] = view.items.value;
-            await view.retrySingle(task, _id);
+            const [item] = view.items.value;
+            const { task, _id } = item;
+            await view.retrySingle(item);
             await settled();
             expect(retryBodies).toEqual([{ task, _id }]);
             expect(await retried()).toEqual(['charge/p1']);
             expect(sidebarCount('pending')).toBe(1);
             expect(sidebarCount('failed')).toBe(2);
-            expect(shownNotices()).toEqual([]);
+            expect(shownNotices()).toEqual([['success', 'Retry triggered for charge (p1)']]);
 
-            await view.retrySingle('unregistered', _id);
-            expect(shownNotices()).toEqual([['error', "Failed to trigger retry: Task 'unregistered' not found in registry."]]);
+            await view.retrySingle({ ...item, _id: 'f'.repeat(24) });
+            await settled();
+            await view.retrySingle({ ...item, task: 'unregistered' });
+            expect(shownNotices().slice(1)).toEqual([
+                ['error', 'Failed to trigger retry: The task charge (p1) does not exist any more.'],
+                ['error', "Failed to trigger retry: Task 'unregistered' not found in registry."],
+            ]);
         });
 
         it('shows why a retry was refused', async () => {

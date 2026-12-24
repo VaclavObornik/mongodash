@@ -57,7 +57,7 @@ export const refreshState = {
     backgroundTrigger: ref(0),
     autoRefresh: ref(initialAutoRefresh > 0),
     intervalSeconds: ref(initialAutoRefresh > 0 ? initialAutoRefresh : 10),
-    lastRefresh: ref(new Date()),
+    lastTick: ref(new Date()),
     databaseName: ref(''),
     reactiveTasks: ref<
         {
@@ -72,19 +72,31 @@ export const refreshState = {
     timezoneSuffix,
 };
 
-const { load: loadInfo } = useLoader(api.info, (info) => {
+const { load: loadInfo, loadError: infoError } = useLoader(api.info, (info) => {
     refreshState.databaseName.value = info.databaseName;
     refreshState.reactiveTasks.value = info.reactiveTasks || [];
     refreshState.cronTasks.value = info.cronTasks || [];
 });
 
-export const fetchInfo = () => loadInfo('refresh');
+export { infoError };
+
+/** Goes with every new load of a table, so that the counts next to it are not older. */
+export const fetchInfo = () => loadInfo('background');
 
 /** Reloads the counts in the sidebar and the tables of the open views. `background` is for the timer: what is still loading is left alone. */
 export async function refreshAll({ background = false } = {}) {
     (background ? refreshState.backgroundTrigger : refreshState.trigger).value++;
-    refreshState.lastRefresh.value = new Date();
     await loadInfo(background ? 'background' : 'refresh');
+}
+
+const FOLLOW_UP_DELAYS_MS = [1000, 3000, 10_000, 30_000];
+let followUps: ReturnType<typeof setTimeout>[] = [];
+
+/** The first reload usually finds the task still waiting or running, so a few more follow. */
+export function refreshAfterAction() {
+    followUps.forEach(clearTimeout);
+    followUps = FOLLOW_UP_DELAYS_MS.map((delay) => setTimeout(() => refreshAll({ background: true }), delay));
+    refreshAll();
 }
 
 let intervalId: ReturnType<typeof setInterval> | null = null;
@@ -96,7 +108,6 @@ export function setAutoRefresh(seconds: number) {
     } else {
         refreshState.autoRefresh.value = true;
         refreshState.intervalSeconds.value = seconds;
-        refreshState.lastRefresh.value = new Date();
         startTimer();
     }
     savePrefs();
@@ -150,7 +161,11 @@ export const formatId = (id: unknown): string => (typeof id === 'string' ? id : 
 
 function startTimer() {
     stopTimer();
-    intervalId = setInterval(() => refreshAll({ background: true }), refreshState.intervalSeconds.value * 1000);
+    refreshState.lastTick.value = new Date();
+    intervalId = setInterval(() => {
+        refreshState.lastTick.value = new Date();
+        refreshAll({ background: true });
+    }, refreshState.intervalSeconds.value * 1000);
 }
 
 function stopTimer() {

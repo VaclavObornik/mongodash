@@ -10,8 +10,10 @@ interface SentRequest {
 
 (canMountDashboard ? describe : describe.skip)('Dashboard pages (in a light DOM, with stubbed API answers)', () => {
     let requests: SentRequest[];
+    let addresses: string[];
     let pendingRequests: number;
     let answer: (request: SentRequest) => unknown;
+    let timeLimits: Array<{ delay: number; expire: () => void }>;
     let timers: Map<number, { callback: () => void; delay: number }>;
     let intervals: Array<{ callback: () => void; delay: number }>;
     let dashboard: Awaited<ReturnType<typeof mountDashboard>>;
@@ -20,6 +22,7 @@ interface SentRequest {
     const cron = () => dashboard.views['CronView.vue'];
     const sent = (method: string, path: string) => requests.filter((request) => request.method === method && request.path === path);
     const lastSent = (method: string, path: string) => sent(method, path).pop()!;
+    const listRequests = () => requests.filter(({ path }) => path.endsWith('/list'));
 
     const settled = () =>
         waitUntil(() => pendingRequests === 0 && Object.values(dashboard.views).every((view: any) => !view.loading.value), { pollIntervalMs: 5 });
@@ -40,6 +43,7 @@ interface SentRequest {
     const shownRows = () => all('tbody tr').map(textOf);
     const nameOf = (element: any): string => element.getAttribute('aria-label') ?? (textOf(element) || element.title);
     const button = (name: string, parent?: any) => all('button', parent).find((element) => nameOf(element) === name);
+    const isDisabled = (element: any): boolean => element.getAttribute('aria-disabled') === 'true';
     const click = (name: string, parent?: any) => act(() => button(name, parent).click());
     const dialog = () => all('dialog')[0];
     const type = (placeholder: string, text: string) => {
@@ -48,8 +52,13 @@ interface SentRequest {
         input.dispatchEvent(new browserPage.Event('input'));
     };
     const runTimers = () => act(() => timers.forEach(({ callback }) => callback()));
+    // The other timers remove the success notices
+    const followUps = () => [...timers.values()].map(({ delay }) => delay).filter((delay) => delay !== 6000);
 
     const emptyInfo = { databaseName: 'db', reactiveTasks: [], cronTasks: [] };
+    const answerLists = (answerList: (request: SentRequest) => unknown) => {
+        answer = (request) => (request.path === '/info' ? emptyInfo : answerList(request));
+    };
     const row = { task: 't', sourceDocId: 'a', status: 'completed', attempts: 1, nextRunAt: '2100-01-01T00:00:00.000Z', isRegistered: true };
     const page = (total: number, { limit = '20', skip = '0' }: Record<string, string>, statuses: unknown[] = []) => ({
         items: Array.from({ length: Math.max(0, Math.min(Number(limit), total - Number(skip))) }, (_, i) => ({ ...row, _id: `${Number(skip) + i}` })),
@@ -59,18 +68,24 @@ interface SentRequest {
 
     const open = async (url: string) => {
         requests = [];
+        addresses = [];
         pendingRequests = 0;
+        timeLimits = [];
         timers = new Map();
         let lastTimer = 0;
         intervals = [];
-        const fetch = async (target: string, { method = 'GET', body }: { method?: string; body?: string }) => {
-            const { pathname, searchParams } = new URL(target, 'http://localhost');
+        const fetch = async (target: string, { method = 'GET', body, signal }: { method?: string; body?: string; signal?: AbortSignal }) => {
+            const isAborted = new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(signal.reason)));
+            const { origin, pathname, searchParams } = new URL(target, browserPage.location.href);
+            addresses.push(origin + pathname);
             const request = { method, path: pathname.replace('/dashboard/api', ''), query: Object.fromEntries(searchParams), body: body && JSON.parse(body) };
             requests.push(request);
             pendingRequests++;
             try {
-                return new Response(JSON.stringify(await answer(request)));
+                const answered = await Promise.race([answer(request), isAborted]);
+                return answered instanceof Response ? answered : new Response(JSON.stringify(answered));
             } catch (error) {
+                if (signal?.aborted) throw error;
                 return new Response((error as Error).message, { status: 503, statusText: 'Service Unavailable' });
             } finally {
                 pendingRequests--;
@@ -80,6 +95,13 @@ interface SentRequest {
             url,
             globals: {
                 fetch,
+                AbortSignal: {
+                    timeout: (delay: number) => {
+                        const controller = new AbortController();
+                        timeLimits.push({ delay, expire: () => controller.abort(new DOMException('signal timed out', 'TimeoutError')) });
+                        return controller.signal;
+                    },
+                },
                 console: { ...console, error: jest.fn() },
                 setTimeout: (callback: () => void, delay: number) => {
                     timers.set(++lastTimer, { callback, delay });
@@ -94,12 +116,28 @@ interface SentRequest {
     };
 
     beforeEach(() => {
-        answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(3, query));
+        answer = ({ method, path, query }) => (method === 'POST' ? { modifiedCount: 1 } : path === '/info' ? emptyInfo : page(3, query));
     });
 
     afterEach(() => {
         dashboard.unmount();
         expect(dashboard.warnings).toEqual([]);
+    });
+
+    describe('the address of the page', () => {
+        const usualAddress = browserPage.location.href;
+        afterEach(() => browserPage.happyDOM.setURL(usualAddress));
+
+        it.each([
+            ['http://localhost/', 'http://localhost/api'],
+            ['http://localhost/dashboard', 'http://localhost/dashboard/api'],
+            ['http://localhost/dashboard/', 'http://localhost/dashboard/api'],
+            ['http://localhost//evil.example/dashboard/', 'http://localhost/evil.example/dashboard/api'],
+        ])('%s sends the requests below it, never to another host', async (pageAddress, api) => {
+            browserPage.happyDOM.setURL(pageAddress);
+            await open('/reactive');
+            expect(addresses.sort()).toEqual([`${api}/info`, `${api}/reactive/list`]);
+        });
     });
 
     describe('tasks that run now and have to run again', () => {
@@ -150,7 +188,24 @@ interface SentRequest {
         expect(lastSent('POST', '/cron/trigger').body).toEqual({ taskId: 'nightly' });
         expect(cron().items.value).toMatchObject([{ status: 'scheduled' }]);
         expect(dashboard.store.refreshState.cronTasks.value).toMatchObject([{ status: 'scheduled' }]);
-        expect(shownNotices()).toEqual([]);
+    });
+
+    it('keeps the old counts in the sidebar and says so when they cannot be loaded, until the next success', async () => {
+        const withPending = (pending: number) => ({ ...emptyInfo, reactiveTasks: [{ name: 'ship', collection: 'orders', stats: { pending } }] });
+        const sidebar = () => ({ alerts: all('.sidebar [role=alert]').map(textOf), counts: all('.stat-badge').map(textOf) });
+        answer = ({ path, query }) => (path === '/info' ? withPending(7) : page(3, query));
+        await open('/reactive');
+        expect(sidebar()).toEqual({ alerts: [], counts: ['7'] });
+
+        answer = ({ path, query }) => (path === '/info' ? Promise.reject(new Error('down')) : page(3, query));
+        await click('Refresh');
+        const alert = 'Failed to load the overview. These numbers can be old. API Error 503: down';
+        expect(sidebar()).toEqual({ alerts: [alert], counts: ['7'] });
+        expect(all('.main-content [role=alert]')).toEqual([]);
+
+        answer = ({ path, query }) => (path === '/info' ? withPending(8) : page(3, query));
+        await click('Refresh');
+        expect(sidebar()).toEqual({ alerts: [], counts: ['8'] });
     });
 
     it('has one request for the sidebar at a time, and one more after an action', async () => {
@@ -187,8 +242,8 @@ interface SentRequest {
         expect(shownNotices()).toEqual([['success', 'Retry triggered for 1 task']]);
 
         answer = () => Promise.reject(new Error('down'));
-        await reactive().retrySingle('ship', '1');
-        await reactive().retrySingle('ship', '1');
+        await reactive().retrySingle({ task: 'ship', _id: '1' });
+        await reactive().retrySingle({ task: 'ship', _id: '1' });
         const error = ['error', 'Failed to trigger retry: API Error 503: down'];
         expect(shownNotices()).toEqual([['success', 'Retry triggered for 1 task'], error]);
 
@@ -200,11 +255,11 @@ interface SentRequest {
         await open('/reactive');
         answer = ({ body }) => Promise.reject(new Error((body as { _id: string })._id));
         const shown = () => all('.notice-text').map((notice) => textOf(notice).split(': ').pop());
-        await reactive().retrySingle('t', '1');
+        await reactive().retrySingle({ task: 't', _id: '1' });
         await act(() => undefined);
         expect(button('Dismiss all')).toBeUndefined();
 
-        for (const id of ['2', '3', '4']) await reactive().retrySingle('t', id);
+        for (const id of ['2', '3', '4']) await reactive().retrySingle({ task: 't', _id: id });
         await act(() => undefined);
         expect(shown()).toEqual(['2', '3', '4']);
         await act(() => all('.notice-dismiss')[1].click());
@@ -225,6 +280,28 @@ interface SentRequest {
             expect(sent('GET', listPath)).toHaveLength(1);
         });
 
+        it.each<[string, () => unknown]>([
+            [
+                'another filter',
+                () => {
+                    type('Search ID...', 'night');
+                    return act(() => view().applyFilters());
+                },
+            ],
+            ['another page', () => click('Next')],
+        ])('loads the counts in the sidebar together with the table for %s', async (_name, change) => {
+            answerLists(({ query }) => page(41, query));
+            await open(url);
+            expect(sent('GET', '/info')).toHaveLength(1);
+
+            const reactiveTasks = [{ name: 'ship', collection: 'orders', stats: { pending: 7 } }];
+            answer = ({ path, query }) => (path === '/info' ? { ...emptyInfo, reactiveTasks } : page(41, query));
+            requests = [];
+            await change();
+            expect(requests.map(({ path }) => path).sort()).toEqual(['/info', listPath].sort());
+            expect(all('.stat-badge').map(textOf)).toEqual(['7']);
+        });
+
         it('keeps the data and shows an error when a refresh fails, until the next success', async () => {
             await open(url);
             const working = answer;
@@ -237,6 +314,33 @@ interface SentRequest {
             answer = working;
             await refresh();
             expect(view().loadError.value).toBe('');
+        });
+
+        it('gives up every request without an answer after two minutes, so that the next refresh loads the table', async () => {
+            await open(url);
+            const working = answer;
+            answer = () => new Promise(() => undefined);
+            timeLimits = [];
+            const refreshed = act(() => dashboard.store.refreshAll());
+            await waitUntil(() => pendingRequests === 2, { pollIntervalMs: 5 });
+            expect(timeLimits.map(({ delay }) => delay)).toEqual([120_000, 120_000]);
+            timeLimits.forEach(({ expire }) => expire());
+            await refreshed;
+            expect(view().loadError.value).toBe('The server did not answer in 2 minutes.');
+
+            answer = working;
+            await refresh();
+            expect(view().loadError.value).toBe('');
+        });
+
+        it('waits for the answer to an action without a time limit', async () => {
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(1, query));
+            await open(url);
+            answer = () => new Promise(() => undefined);
+            timeLimits = [];
+            button(url === '/cron' ? 'Run Now' : 'Retry now').click();
+            await waitUntil(() => pendingRequests === 1, { pollIntervalMs: 5 });
+            expect(timeLimits).toEqual([]);
         });
 
         it('never replaces a newer answer with an older one', async () => {
@@ -320,6 +424,23 @@ interface SentRequest {
             expect(view().loadError.value).toBe('The database is down');
         });
 
+        it('says that the login may have expired when a login page answers', async () => {
+            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(1, query));
+            await open(url);
+            answer = () => new Response('<!DOCTYPE html>\n<h1>Login</h1>');
+            await click(url === '/cron' ? 'Run Now' : 'Retry now');
+            await refresh();
+            expect(view().loadError.value).toBe('The server did not answer with JSON. Your login may have expired: reload the page.');
+            expect(shownNotices()).toEqual([['error', expect.stringMatching(/^Failed to trigger .*: The server did not answer with JSON/)]]);
+        });
+
+        it('gives the reason of a connection that breaks during the answer', async () => {
+            await open(url);
+            answer = () => new Response(new ReadableStream({ start: (body) => body.error(new TypeError('network error')) }));
+            await refresh();
+            expect(view().loadError.value).toBe('network error');
+        });
+
         it.each([
             ['a proxy page', '<html>\n<h1>502 Bad Gateway</h1>', 'API Error 503: Service Unavailable'],
             ['an error that is not a text', '{"error":{"code":5}}', 'API Error 503: Service Unavailable'],
@@ -336,7 +457,7 @@ interface SentRequest {
             answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
             await open(`${url}?page=2`);
             const answers: Array<(total: number) => void> = [];
-            answer = ({ query }) => new Promise((resolve) => answers.push((total) => resolve(page(total, query))));
+            answerLists(({ query }) => new Promise((resolve) => answers.push((total) => resolve(page(total, query)))));
             const refreshed = view().list.load('refresh');
             view().goToPage(2);
             await waitUntil(() => answers.length === 2, { pollIntervalMs: 5 });
@@ -352,7 +473,7 @@ interface SentRequest {
             answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
             await open(`${url}?page=2`);
             const answers: Array<(total: number) => void> = [];
-            answer = ({ query }) => new Promise((resolve) => answers.push((total) => resolve(page(total, query))));
+            answerLists(({ query }) => new Promise((resolve) => answers.push((total) => resolve(page(total, query)))));
             const refreshed = view().list.load('refresh');
             answers[0](40);
             view().goToPage(2);
@@ -367,7 +488,7 @@ interface SentRequest {
             answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(0, query));
             await open(url);
             const answers: Array<() => void> = [];
-            answer = ({ query }) => new Promise((resolve) => answers.push(() => resolve(page(60, query))));
+            answerLists(({ query }) => new Promise((resolve) => answers.push(() => resolve(page(60, query)))));
             await dashboard.router.push(`${url}?page=3`);
             await waitUntil(() => answers.length === 1, { pollIntervalMs: 5 });
             view().goToPage(1);
@@ -434,7 +555,7 @@ interface SentRequest {
             requests = [];
             await act(() => view().goToPage(99));
             await act(() => view().goToPage(-1));
-            expect(requests.map(({ query }) => query.skip)).toEqual(['40', '0']);
+            expect(listRequests().map(({ query }) => query.skip)).toEqual(['40', '0']);
         });
 
         it('keeps the old rows until the last page arrives', async () => {
@@ -494,7 +615,7 @@ interface SentRequest {
             await runTimers();
             expect(currentUrl()).toBe(url + query);
             expect(all('input[placeholder="Search ID..."]')[0].value).toBe('');
-            expect(requests.map(({ query }) => query)).toEqual([{ limit: '20', skip: query === '?page=3' ? '40' : '20' }]);
+            expect(listRequests().map(({ query }) => query)).toEqual([{ limit: '20', skip: query === '?page=3' ? '40' : '20' }]);
         });
 
         it('starts a new filter at its first page, also when the user goes on before it is applied', async () => {
@@ -505,7 +626,7 @@ interface SentRequest {
             await click('Next');
             await runTimers();
             expect(currentUrl()).toBe(`${url}?${url === '/cron' ? 'filter' : 'sourceDocId'}=night`);
-            expect(requests.map(({ query }) => query.skip)).toEqual(['0']);
+            expect(listRequests().map(({ query }) => query.skip)).toEqual(['0']);
         });
 
         it('filters by a typed text once, after the last key', async () => {
@@ -514,7 +635,7 @@ interface SentRequest {
             for (const text of ['a', 'ab', 'abc']) type('Search ID...', text);
             expect(timers.size).toBe(1);
             await runTimers();
-            expect(requests.map(({ query }) => query.sourceDocId ?? query.filter)).toEqual(['abc']);
+            expect(listRequests().map(({ query }) => query.sourceDocId ?? query.filter)).toEqual(['abc']);
         });
 
         it('has buttons for the next and the previous page', async () => {
@@ -531,12 +652,28 @@ interface SentRequest {
         });
     });
 
-    it('reloads the sidebar and the table by the auto refresh', async () => {
+    it.each<[string, () => unknown]>([
+        ['auto refresh', () => act(() => intervals.find(({ delay }) => delay === 7000)!.callback())],
+        ['button Refresh', () => click('Refresh')],
+    ])('reloads the sidebar and the table by the %s', async (_name, reload) => {
         await open('/reactive');
-        requests = [];
         dashboard.store.setAutoRefresh(7);
-        await act(() => intervals.find(({ delay }) => delay === 7000)!.callback());
+        requests = [];
+        await reload();
         expect(requests.map(({ path }) => path).sort()).toEqual(['/info', '/reactive/list']);
+    });
+
+    it('counts the time to the next auto refresh from the last one, not from an action', async () => {
+        await open('/reactive');
+        const { lastTick } = dashboard.store.refreshState;
+        const opened = lastTick.value;
+        dashboard.store.setAutoRefresh(7);
+        const start = lastTick.value;
+        expect(start).not.toBe(opened);
+        await act(() => dashboard.store.refreshAfterAction());
+        expect(lastTick.value).toBe(start);
+        await act(() => intervals.find(({ delay }) => delay === 7000)!.callback());
+        expect(lastTick.value).not.toBe(start);
     });
 
     it('applies a filter that was typed while the timer found a request in flight', async () => {
@@ -577,7 +714,7 @@ interface SentRequest {
             ],
         ])('by %s loads the first page once', async (_name, change, url, filter) => {
             await act(change);
-            expect(requests).toEqual([{ method: 'GET', path: '/reactive/list', query: { limit: '20', skip: '0', ...filter }, body: undefined }]);
+            expect(listRequests()).toEqual([{ method: 'GET', path: '/reactive/list', query: { limit: '20', skip: '0', ...filter }, body: undefined }]);
             expect(currentUrl()).toBe(url);
         });
 
@@ -634,6 +771,7 @@ interface SentRequest {
             expect(dialog()).toBeUndefined();
             expect(sent('POST', '/reactive/retry').map((request) => request.body)).toEqual([body]);
             expect(all('[role=status]').map(textOf)).toEqual(['Retry triggered for 2 tasks×']);
+            expect(followUps()).toEqual([1000, 3000, 10_000, 30_000]);
         });
 
         it.each<[string, () => unknown]>([
@@ -711,10 +849,70 @@ interface SentRequest {
         expect(all('.sidebar-link').map((link) => textOf(link).includes('runs now'))).toEqual([true, false]);
     });
 
-    it('retries the task of the clicked row', async () => {
-        await open('/reactive');
-        await click('Retry now', all('tbody tr')[1]);
-        expect(sent('POST', '/reactive/retry').map(({ body }) => body)).toEqual([{ task: 't', _id: '1' }]);
+    describe.each([
+        ['/reactive', 'Retry now', '/reactive/retry', { task: 't', _id: '1' }, 'Retry triggered for t (a)', 'processing'],
+        ['/cron', 'Run Now', '/cron/trigger', { taskId: '1' }, 'Triggered the task 1', 'running'],
+    ])('the button of a row (%s)', (url, label, path, body, notice, runningStatus) => {
+        const rowButton = (index: number) => button(label, all('tbody tr')[index]);
+        const clickRow = (index: number, detail: number) => rowButton(index).dispatchEvent(new browserPage.MouseEvent('click', { bubbles: true, detail }));
+
+        it('acts on the task of its row and names it', async () => {
+            await open(url);
+            await act(() => clickRow(1, 1));
+            expect(sent('POST', path).map((request) => request.body)).toEqual([body]);
+            expect(shownNotices()).toEqual([['success', notice]]);
+        });
+
+        it('is followed by a few more reloads, which show the end of the run', async () => {
+            await open(url);
+            const afterRun = answer;
+            answer = (request) => {
+                const answered: any = afterRun(request);
+                answered.items?.forEach((item: any) => (item.status = runningStatus));
+                return answered;
+            };
+            await act(() => clickRow(1, 1));
+            expect(shownRows()[1]).toContain('Running now');
+            answer = afterRun;
+            await runTimers();
+            expect(shownRows()[1]).not.toContain('Running now');
+        });
+
+        it('starts the reloads after an action again when another action follows', async () => {
+            await open(url);
+            await act(() => clickRow(1, 1));
+            expect(followUps()).toEqual([1000, 3000, 10_000, 30_000]);
+            await act(() => clickRow(2, 1));
+            expect(followUps()).toEqual([1000, 3000, 10_000, 30_000]);
+        });
+
+        it('ignores the second click of a double click, which can hit another row', async () => {
+            await open(url);
+            await act(() => clickRow(1, 1));
+            await act(() => clickRow(2, 2));
+            expect(sent('POST', path).map((request) => request.body)).toEqual([body]);
+        });
+
+        it('ignores a click before the answer to the last one', async () => {
+            await open(url);
+            await act(() => {
+                clickRow(1, 1);
+                clickRow(1, 1);
+            });
+            expect(sent('POST', path)).toHaveLength(1);
+            await act(() => clickRow(1, 1));
+            expect(sent('POST', path)).toHaveLength(2);
+        });
+
+        it.each([
+            [true, 'ignores a held'],
+            [false, 'accepts a pressed'],
+        ])('(repeat: %s) %s Enter key', async (repeat) => {
+            await open(url);
+            const keydown = new browserPage.KeyboardEvent('keydown', { key: 'Enter', repeat, bubbles: true, cancelable: true });
+            rowButton(1).dispatchEvent(keydown);
+            expect(keydown.defaultPrevented).toBe(repeat);
+        });
     });
 
     it.each([
@@ -722,7 +920,7 @@ interface SentRequest {
         ['/cron', 'Run Now', '/cron?filter=other'],
     ])('has no row button for rows of another filter (%s)', async (url, label, filtered) => {
         await open(url);
-        const rowButtons = () => all('tbody tr').map((tableRow) => button(label, tableRow).disabled);
+        const rowButtons = () => all('tbody tr').map((tableRow) => isDisabled(button(label, tableRow)));
         const working = answer;
         const answers: Array<() => void> = [];
         answer = (request) => (request.path === '/info' ? emptyInfo : new Promise((resolve) => answers.push(() => resolve(working(request)))));
@@ -730,6 +928,8 @@ interface SentRequest {
         void dashboard.router.push(filtered);
         await waitUntil(() => answers.length === 1, { pollIntervalMs: 5 });
         expect(rowButtons()).toEqual([true, true, true]);
+        button(label).click();
+        expect(requests.filter(({ method }) => method === 'POST')).toEqual([]);
         await act(() => answers[0]());
         expect(rowButtons()).toEqual([false, false, false]);
 
@@ -740,14 +940,27 @@ interface SentRequest {
         expect(rowButtons()).toEqual([true, true, true]);
     });
 
+    it.each([
+        [1, 'success', 'Retry triggered for t ({"shop":7})'],
+        [0, 'error', 'Failed to trigger retry: The task t ({"shop":7}) does not exist any more.'],
+    ])('says whether the task still existed when it was retried (%i), and loads the list again', async (modifiedCount, kind, text) => {
+        const items = [{ ...row, _id: '1', sourceDocId: { shop: 7 } }];
+        answer = ({ method, path }) => (method === 'POST' ? { modifiedCount } : path === '/info' ? emptyInfo : { ...page(1, {}), items });
+        await open('/reactive');
+        await click('Retry now');
+        expect(shownNotices()).toEqual([[kind, text]]);
+        expect(sent('GET', '/reactive/list')).toHaveLength(2);
+    });
+
     it('triggers the cron task of the clicked row, unless it runs', async () => {
         const items = ['idle', 'failed', 'running', 'locked', 'scheduled'].map((status) => ({ ...row, _id: `${status}-task`, status }));
         answer = ({ path }) => (path === '/info' ? emptyInfo : { items, total: items.length });
         await open('/cron');
         const buttons = all('tbody tr').map((tableRow) => button('Run Now', tableRow));
-        expect(buttons.map(({ disabled }) => disabled)).toEqual([false, false, true, true, false]);
-        await act(() => buttons[1].click());
-        expect(sent('POST', '/cron/trigger').map(({ body }) => body)).toEqual([{ taskId: 'failed-task' }]);
+        expect(buttons.map(isDisabled)).toEqual([false, false, true, true, false]);
+        await act(() => buttons.forEach((element) => element.click()));
+        const triggered = ['idle-task', 'failed-task', 'scheduled-task'].map((taskId) => ({ taskId }));
+        expect(sent('POST', '/cron/trigger').map(({ body }) => body)).toEqual(triggered);
     });
 
     it.each([
@@ -833,7 +1046,11 @@ interface SentRequest {
             await act(() => all('.detail-link')[0].click());
             await runTimers();
             expect(currentUrl()).toBe('/reactive?sourceDocId=doc&detail=1');
-            expect(requests.map(({ query }) => query._id ?? query.skip).sort()).toEqual(['0', '1']);
+            expect(
+                listRequests()
+                    .map(({ query }) => query._id ?? query.skip)
+                    .sort(),
+            ).toEqual(['0', '1']);
         });
 
         it('has links that open it in another tab', async () => {
@@ -912,6 +1129,16 @@ interface SentRequest {
             await open('/reactive?detail=1');
             await click('Copy ID', dialog());
             expect(await browserPage.navigator.clipboard.readText()).toBe(copied);
+        });
+
+        it('shows a failed copy in the dialog, because the page behind it cannot be used', async () => {
+            await open('/reactive?detail=1');
+            jest.spyOn(browserPage.navigator.clipboard, 'writeText').mockRejectedValueOnce(new Error('denied'));
+            await click('Copy ID', dialog());
+            expect(all('.notice', dialog()).map(textOf)).toEqual(['Failed to copy the id: denied×']);
+            await click('Dismiss', dialog());
+            expect(shownNotices()).toEqual([]);
+            expect(dialog().open).toBe(true);
         });
 
         it.each([
@@ -1000,7 +1227,7 @@ interface SentRequest {
             const isDetail = request.query._id || request.query.limit === '500';
             return isDetail ? Promise.reject(new Error(JSON.stringify({ error: 'Internal server error' }))) : working(request);
         };
-        const alerts = () => all('[role=alert]', dialog()).map(textOf);
+        const alerts = () => all('[role=alert]', dialog()).map(textOf).filter(Boolean);
 
         beforeEach(() => (answer = failing));
 
