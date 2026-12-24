@@ -1,4 +1,4 @@
-## [3.0.0](https://github.com/VaclavObornik/mongodash/compare/v2.12.1...v3.0.0) (2026-12-23)
+## [3.0.0](https://github.com/VaclavObornik/mongodash/compare/v2.12.1...v3.0.0) (2026-12-25)
 
 Read the [upgrade guide](https://vaclavobornik.github.io/mongodash/upgrade-3)
 first. It has the steps, and says for each breaking change who is affected and
