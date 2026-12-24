@@ -369,8 +369,8 @@ Root `mongodash`:
   `UntypedDocumentFilter`, `AnyIdDocumentFilter`, `_scheduler` (@internal).
 - Cron: `cronTask`, `startCronTasks`, `stopCronTasks` (resolves when running tasks finished),
   `runCronTask` (awaits completion, test helper),
-  `scheduleCronTaskImmediately`, `triggerCronTask` (**@deprecated** alias),
-  `getCronTasksList`, `getRegisteredCronTaskIds`, plus types: `Interval`,
+  `scheduleCronTaskImmediately`, `getCronTasksList`,
+  `getRegisteredCronTaskIds`, plus types: `Interval`,
   `IntervalFunction`, `ScalarInterval`, `StaticInterval`, `TaskFunction`,
   `TaskId`, `CronTaskCaller`, `CronTaskFilter`, `CronTaskRecord`,
   `CronTaskStatus`, `CronTaskQuery`, `CronPagedResult`.
