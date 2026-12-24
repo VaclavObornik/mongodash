@@ -20,7 +20,6 @@ describe('Reactive Tasks - Stress Test', () => {
 
     it('should handle high load of 500 tasks', async () => {
         await instance.initInstance({
-            onError: (err) => console.error('Stress Test Error:', err),
             onInfo: () => {},
         });
         const collection = instance.mongodash.getCollection('stressTasks');

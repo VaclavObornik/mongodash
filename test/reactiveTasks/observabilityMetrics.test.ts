@@ -47,7 +47,6 @@ describe('Reactive Task Observability Metrics', () => {
     it('leader_elections_total increments when this instance becomes leader', async () => {
         await instance.initInstance({
             globalsCollection: GLOBAL_COLLECTION_NAME,
-            onError: noop,
             onInfo: noop,
             monitoring: { enabled: true, scrapeMode: 'local' },
         });
@@ -72,7 +71,6 @@ describe('Reactive Task Observability Metrics', () => {
     it('stream_errors_total increments when the change stream closes unexpectedly', async () => {
         await instance.initInstance({
             globalsCollection: GLOBAL_COLLECTION_NAME,
-            onError: noop,
             onInfo: noop,
             monitoring: { enabled: true, scrapeMode: 'local' },
         });
@@ -104,9 +102,9 @@ describe('Reactive Task Observability Metrics', () => {
     }, 15000);
 
     it('flush_failures_total increments when executePlanningPipeline throws during a batch flush', async () => {
+        instance.setOnError(noop);
         await instance.initInstance({
             globalsCollection: GLOBAL_COLLECTION_NAME,
-            onError: noop,
             onInfo: noop,
             monitoring: { enabled: true, scrapeMode: 'local' },
         });
@@ -150,12 +148,12 @@ describe('Reactive Task Observability Metrics', () => {
     }, 15000);
 
     it('queue-gauge refresh is scoped per collection - one collection cannot erase another collection series', async () => {
+        instance.setOnError(noop);
         // collectQueueMetrics clears a collection's series only AFTER its stats
         // query succeeded. A global clear (the bug this pins) would erase the
         // series of a collection whose refresh failed or did not run.
         await instance.initInstance({
             globalsCollection: GLOBAL_COLLECTION_NAME,
-            onError: noop,
             onInfo: noop,
             monitoring: { enabled: true, scrapeMode: 'local' },
         });
@@ -217,7 +215,6 @@ describe('Reactive Task Observability Metrics', () => {
     it('lock_lost_total{task_name} increments when CAS renewal detects the visibility lock was stolen', async () => {
         await instance.initInstance({
             globalsCollection: GLOBAL_COLLECTION_NAME,
-            onError: noop,
             onInfo: noop,
             monitoring: { enabled: true, scrapeMode: 'local' },
             // Renewal fires every visibilityTimeoutMs / 5.

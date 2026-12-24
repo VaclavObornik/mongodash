@@ -24,7 +24,6 @@ describe('reactiveTasks filtering', () => {
     it('should only process tasks allowed by the filter', async () => {
         // Initialize with filter that only allows 'allowedTask'
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
             reactiveTaskFilter: ({ task }: { task: string }) => task === 'allowedTask',
         } as any);
@@ -32,13 +31,13 @@ describe('reactiveTasks filtering', () => {
         const collection = instance.mongodash.getCollection('filterTestTasks');
 
         // Handler for allowed task
-        const { stub: allowedHandler, waitForNextCall: waitForAllowed } = createReusableWaitableStub(async (doc: any) => {
-            debug('Processing allowed task', doc._id);
+        const { stub: allowedHandler, waitForNextCall: waitForAllowed } = createReusableWaitableStub(async (context: any) => {
+            debug('Processing allowed task', context.docId);
         });
 
         // Handler for ignored task
-        const { stub: ignoredHandler } = createReusableWaitableStub(async (doc: any) => {
-            debug('Processing ignored task', doc._id);
+        const { stub: ignoredHandler } = createReusableWaitableStub(async (context: any) => {
+            debug('Processing ignored task', context.docId);
         });
 
         // Register allowed task
@@ -99,15 +98,14 @@ describe('reactiveTasks filtering', () => {
         // Initialize with filter that rejects everything
         const reactiveTaskFilter = sinon.spy(() => false);
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
             reactiveTaskFilter,
         } as any);
 
         const collection = instance.mongodash.getCollection('filterRejectAllTasks');
 
-        const { stub: handler } = createReusableWaitableStub(async (doc: any) => {
-            debug('Processing task', doc._id);
+        const { stub: handler } = createReusableWaitableStub(async (context: any) => {
+            debug('Processing task', context.docId);
         });
 
         await instance.mongodash.reactiveTask({

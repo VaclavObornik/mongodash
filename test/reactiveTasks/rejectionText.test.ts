@@ -1,3 +1,4 @@
+import { noop } from 'lodash';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 jest.setTimeout(20_000);
@@ -7,6 +8,7 @@ describe('Reactive tasks - lastError of unusual rejections', () => {
 
     beforeEach(async () => {
         instance = getNewInstance();
+        instance.setOnError(noop);
         await instance.initInstance({ runCronTasks: false, onInfo: () => {} });
         instance.mongodash._scheduler.updateInternalOptions({ minPollMs: 10, maxPollMs: 50, jitterMs: 1 });
     });

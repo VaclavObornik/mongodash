@@ -11,7 +11,6 @@ describe('Reactive Tasks Clearing', () => {
     beforeEach(async () => {
         instance = getNewInstance();
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
         });
         sourceCollection = instance.mongodash.getCollection('clearing_source');

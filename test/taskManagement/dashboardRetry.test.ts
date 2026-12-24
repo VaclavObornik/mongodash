@@ -1,7 +1,6 @@
-import { createServer, Server } from 'http';
-import { AddressInfo } from 'net';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
 import { canMountDashboard, mountDashboard } from '../testHelpersDashboard';
+import { HttpServer, startHttpServer } from '../testHelpersHttp';
 
 const all = ['charge/p1', 'charge/p2', 'charge/p3', 'charge/p4', 'crm/o1', 'crm/o2', 'crm/o3', 'email/o1', 'email/o2', 'email/o3'];
 const failed = ['charge/p1', 'crm/o1', 'email/o1'];
@@ -20,8 +19,7 @@ const record = (task: string, sourceDocId: unknown, lastError: string | null = n
 describe('retry of reactive tasks from the dashboard', () => {
     let instance: Instance;
     let mongodash: Instance['mongodash'];
-    let server: Server;
-    let origin: string;
+    let http: HttpServer;
     let onError: jest.Mock;
 
     beforeEach(async () => {
@@ -52,14 +50,11 @@ describe('retry of reactive tasks from the dashboard', () => {
                 record('crm', 'o3'),
             ]);
 
-        server = createServer((req, res) => mongodash.serveDashboard(req, res));
-        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-        origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+        http = await startHttpServer((req, res) => mongodash.serveDashboard(req, res));
     });
 
     afterEach(async () => {
-        server.closeAllConnections();
-        await new Promise((resolve) => server.close(resolve));
+        await http.stop();
         await instance.cleanUpInstance();
         expect(onError).not.toHaveBeenCalled();
     });
@@ -78,7 +73,7 @@ describe('retry of reactive tasks from the dashboard', () => {
 
     async function call(path: string, body?: unknown): Promise<{ status: number; body: any }> {
         const response = await fetch(
-            `${origin}/dashboard/api${path}`,
+            `${http.origin}/dashboard/api${path}`,
             body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
         );
         return { status: response.status, body: await response.json() };
@@ -275,7 +270,7 @@ describe('retry of reactive tasks from the dashboard', () => {
                 if (init.method === 'POST') retryBodies.push(JSON.parse(init.body as string));
                 pendingRequests++;
                 try {
-                    return (init.method === 'POST' && retryResponse) || (await fetch(origin + path, init));
+                    return (init.method === 'POST' && retryResponse) || (await fetch(http.origin + path, init));
                 } finally {
                     pendingRequests--;
                 }

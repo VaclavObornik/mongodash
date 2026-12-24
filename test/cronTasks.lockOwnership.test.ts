@@ -3,7 +3,7 @@ import { Collection } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { CODE_CRON_TASK_FINISHED, CODE_CRON_TASK_LOCK_LOST, CODE_CRON_TASK_SCHEDULED } from '../src';
 import { createContinuousLock } from '../src/createContinuousLock';
-import { getNewInstance, Instance, waitUntil } from './testHelpers';
+import { createGate, getNewInstance, Instance, waitUntil } from './testHelpers';
 import { shiftClientClock } from './testHelpersClock';
 
 interface TaskDocument {
@@ -21,18 +21,6 @@ const LOCK_TIME_MS = 5 * 60 * 1000;
 const LOCK_RENEWAL_MS = LOCK_TIME_MS / 5;
 const TEN_MINUTES_MS = 10 * 60 * 1000;
 const distantFuture = () => new Date(Date.now() + 24 * 60 * 60 * 1000);
-
-function createGate() {
-    let markReached!: () => void;
-    let open!: () => void;
-    const reached = new Promise<void>((resolve) => (markReached = resolve));
-    const opened = new Promise<void>((resolve) => (open = resolve));
-    const pass = async () => {
-        markReached();
-        await opened;
-    };
-    return { reached, open, pass };
-}
 
 describe('cronTasks - lock ownership', () => {
     const sandbox = createSandbox();

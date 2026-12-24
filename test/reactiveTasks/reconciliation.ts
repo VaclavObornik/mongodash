@@ -9,7 +9,6 @@ describe('Reactive Tasks Reconciliation', () => {
         instance = getNewInstance();
         await instance.initInstance({
             globalsCollection: '_mongodash_globals',
-            onError: noop,
             onInfo: noop,
         });
     });
@@ -118,6 +117,7 @@ describe('Reactive Tasks Reconciliation', () => {
     });
 
     it('should create checkpoints during execution', async () => {
+        instance.setOnError(noop);
         const collection = instance.mongodash.getCollection('recon_ckpt');
         const tasksCollection = instance.mongodash.getCollection('recon_ckpt_tasks');
         const globalsCollection = instance.mongodash.getCollection('_mongodash_globals');
@@ -217,6 +217,7 @@ describe('Reactive Tasks Reconciliation', () => {
     });
 
     it('should trigger reconciliation on Error 280 (History Lost)', async () => {
+        instance.setOnError(noop);
         const collection = instance.mongodash.getCollection('recon_error280');
         const tasksCollection = instance.mongodash.getCollection('recon_error280_tasks');
 

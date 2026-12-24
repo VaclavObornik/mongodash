@@ -1,3 +1,4 @@
+import { noop } from 'lodash';
 import { ClientSession } from 'mongodb';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
@@ -65,6 +66,7 @@ describe('reactiveTasks - completion inside a transaction', () => {
     });
 
     it('does not commit a repeated transaction when another worker has taken the task meanwhile', async () => {
+        instance.setOnError(noop);
         const { MongoError } = require('mongodb');
         let attempts = 0;
         await startTask(
@@ -90,6 +92,7 @@ describe('reactiveTasks - completion inside a transaction', () => {
     });
 
     it('does not commit a repeated transaction when another worker has taken and completed the task meanwhile', async () => {
+        instance.setOnError(noop);
         const { MongoError } = require('mongodb');
         let attempts = 0;
         await startTask(
@@ -130,6 +133,7 @@ describe('reactiveTasks - completion inside a transaction', () => {
     });
 
     it('does not commit the transaction of a run that lost its lock', async () => {
+        instance.setOnError(noop);
         let isStolen = false;
         await startTask(async (_session, complete) => {
             if (!isStolen) {

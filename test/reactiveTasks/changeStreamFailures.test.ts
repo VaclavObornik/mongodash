@@ -2,29 +2,13 @@ import { times } from 'lodash';
 import { ChangeStream, Collection, Int32 } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
-import { getNewInstance, waitUntil } from '../testHelpers';
+import { createGate, getNewInstance, waitUntil } from '../testHelpers';
 import { FaultyProxy } from '../testHelpersProxy';
 
 jest.setTimeout(30_000);
 
 const SOURCE = 'streamFailures';
 const FAST = { lockHeartbeatMs: 200, minPollMs: 10, maxPollMs: 50, jitterMs: 1, minBatchIntervalMs: 10, batchIntervalMs: 20 };
-
-function createGate() {
-    let markReached!: () => void;
-    let open!: () => void;
-    let fail!: (error: Error) => void;
-    const reached = new Promise<void>((resolve) => (markReached = resolve));
-    const opened = new Promise<void>((resolve, reject) => {
-        open = resolve;
-        fail = reject;
-    });
-    const pass = async () => {
-        markReached();
-        await opened;
-    };
-    return { reached, open, fail, pass };
-}
 
 describe('Reactive Tasks - failures of the change stream', () => {
     const sandbox = createSandbox();

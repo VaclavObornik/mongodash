@@ -22,13 +22,12 @@ describe('reactiveTasks - watchedFields', () => {
 
     it('should only schedule task if watched fields change', async () => {
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
         });
         const collection = instance.mongodash.getCollection('watchedFieldsTasks');
 
-        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (doc: any) => {
-            debug('Processing task ', JSON.stringify(doc, null, 2));
+        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (context: any) => {
+            debug('Processing task ', JSON.stringify(context, null, 2));
         });
 
         await instance.mongodash.reactiveTask({
@@ -92,13 +91,12 @@ describe('reactiveTasks - watchedFields', () => {
 
     it('should handle edge cases for watched fields', async () => {
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
         });
         const collection = instance.mongodash.getCollection('watchedFieldsEdgeCases');
 
-        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (doc: any) => {
-            debug('Processing task ', JSON.stringify(doc, null, 2));
+        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (context: any) => {
+            debug('Processing task ', JSON.stringify(context, null, 2));
         });
 
         await instance.mongodash.reactiveTask({
@@ -175,7 +173,6 @@ describe('reactiveTasks - watchedFields', () => {
 
     it('should handle deeply nested and mixed fields with typed interface', async () => {
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
         });
 
@@ -196,8 +193,8 @@ describe('reactiveTasks - watchedFields', () => {
 
         const collection = instance.mongodash.getCollection<ComplexDoc>('deepNestedTasks');
 
-        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (doc: any) => {
-            debug('Processing task ', JSON.stringify(doc, null, 2));
+        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (context: any) => {
+            debug('Processing task ', JSON.stringify(context, null, 2));
         });
 
         // This also verifies the typing support for nested keys
@@ -257,13 +254,12 @@ describe('reactiveTasks - watchedFields', () => {
 
     it('should NOT run task if document is updated but _id (the only watched field) did not change', async () => {
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
         });
         const collection = instance.mongodash.getCollection('watchedFieldsId');
 
-        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (doc: any) => {
-            debug('Processing task ', JSON.stringify(doc, null, 2));
+        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (context: any) => {
+            debug('Processing task ', JSON.stringify(context, null, 2));
         });
 
         await instance.mongodash.reactiveTask({
@@ -310,7 +306,6 @@ describe('reactiveTasks - watchedFields', () => {
 
     it('should trigger task based on COMPUTED fields in watchProjection', async () => {
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
         });
 
@@ -354,7 +349,6 @@ describe('reactiveTasks - watchedFields', () => {
 
     it('should THROW error if exclusion projection (0/false) is used', async () => {
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
         });
         const collection = instance.mongodash.getCollection('exclusionErrorTasks');
@@ -373,7 +367,6 @@ describe('reactiveTasks - watchedFields', () => {
 
     it('should trigger task based on COMPLEX nested and array projections ($filter, $reduce)', async () => {
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
         });
 

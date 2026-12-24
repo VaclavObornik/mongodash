@@ -12,12 +12,38 @@ type MongodashWithPromClient = Omit<typeof Mongodash, 'getPrometheusMetrics'> & 
     getPrometheusMetrics<TRegistry extends PrometheusRegistry = Registry>(): Promise<TRegistry | null>;
 };
 
+const gates = new Set<{ open: () => void }>();
+
+/**
+ * Holds code at `await gate.pass()` until the test calls `open()` or `fail()`. `reached` resolves when the code gets there.
+ * `cleanUpInstance()` opens every gate, because the stop waits for what a failed test still holds.
+ */
+export function createGate() {
+    let markReached!: () => void;
+    let open!: () => void;
+    let fail!: (error: Error) => void;
+    const reached = new Promise<void>((resolve) => (markReached = resolve));
+    const opened = new Promise<void>((resolve, reject) => {
+        open = resolve;
+        fail = reject;
+    });
+    opened.catch(noop);
+    const pass = async () => {
+        markReached();
+        await opened;
+    };
+    const gate = { reached, open, fail, pass };
+    gates.add(gate);
+    return gate;
+}
+
 export function getNewInstance() {
     debug('getNewInstance');
     jest.resetModules();
     const mongodash = require('../src');
 
-    let _onError: OnError = noop;
+    const unexpectedErrors: Error[] = [];
+    let _onError: OnError = (error) => unexpectedErrors.push(error);
 
     function setOnError(onError: OnError): void {
         _onError = onError;
@@ -57,15 +83,26 @@ export function getNewInstance() {
             throw e;
         }
     };
+    /** Rejects with the first error that reached the default onError. A test that expects errors calls `setOnError()`. */
     const cleanUpInstance = async () => {
         debug('cleanUpInstance');
+        gates.forEach((gate) => gate.open());
+        gates.clear();
+
+        let client;
         try {
-            mongodash.stopCronTasks();
+            client = mongodash.getMongoClient();
+        } catch {
+            return; // init() was not called
+        }
+        try {
+            await mongodash.stopCronTasks();
             await mongodash.stopReactiveTasks();
-            await mongodash.getMongoClient().close();
-        } catch (e) {
-            // Ignore errors if instance wasn't initialized
-            debug('cleanUpInstance warning:', e);
+        } finally {
+            await client.close();
+        }
+        if (unexpectedErrors.length > 0) {
+            throw unexpectedErrors[0];
         }
     };
 
@@ -122,92 +159,39 @@ export async function waitUntil<T>(
 
 export type Instance = ReturnType<typeof getNewInstance>;
 
-/**
- * Creates a stub that can be waited for REPEATEDLY
- * and which also calls the original function.
- *
- * @param {Function} [originalFunction] - Original function to call.
- * @param {number} [defaultTimeoutMs=5000] - Default timeout.
- * @returns {{
- * stub: sinon.SinonStub,
- * waitForNextCall: (timeoutMs?: number) => Promise<any[]>
- * }}
- */
+/** A stub that also calls `originalFunction`. A call that nobody waits for yet is kept for the next `waitForNextCall()`. */
 export function createReusableWaitableStub(originalFunction = noop, defaultTimeoutMs = 5000) {
-    // Queue for calls that happened but no one was waiting for them.
-    const callArgsBuffer: any[][] = [];
+    const keptCalls: any[][] = [];
+    const waiters: ((args: any[]) => void)[] = [];
 
-    // Queue for "waiters" (await) waiting for future calls.
-    // We store the { resolve, reject } object for each Promise.
-    const waiterPromiseResolvers: Array<{ resolve: (value: any[]) => void; reject: (reason?: any) => void }> = [];
-
-    // 1. STUB (Producent)
     const stub = require('sinon').stub();
     stub.callsFake(function (this: any, ...args: any[]) {
-        // Je někdo ve frontě čekatelů?
-        if (waiterPromiseResolvers.length > 0) {
-            // Ano. Vezmeme prvního čekatele z fronty
-            const waiter = waiterPromiseResolvers.shift();
-            // a splníme jeho Promise s aktuálními argumenty.
-            if (waiter) {
-                waiter.resolve(args);
-            }
+        const waiter = waiters.shift();
+        if (waiter) {
+            waiter(args);
         } else {
-            // No. No one is waiting. Store arguments in buffer for later use.
-            console.log('Stub called, buffering args:', args);
-            callArgsBuffer.push(args);
+            keptCalls.push(args);
         }
-
-        // And of course call the original function
         return originalFunction.apply(this, args);
     });
 
-    // Helper to wait for call or timeout
-    const waitForCallOrTimeout = (timeoutMs: number): Promise<{ type: 'call'; args: any[] } | { type: 'timeout' }> => {
-        return new Promise((resolve) => {
-            let waiter: { resolve: (value: any[]) => void; reject: (reason?: any) => void };
-
-            // Wait for potential future call
-            const waitPromise = new Promise<any[]>((res) => {
-                waiter = { resolve: res, reject: noop }; // reject is not used here
-                waiterPromiseResolvers.push(waiter);
-            });
-
-            // Wait for timeout
-            const timeoutPromise = new Promise<void>((res) => {
-                setTimeout(() => {
-                    // Remove waiter
-                    const index = waiterPromiseResolvers.indexOf(waiter);
-                    if (index > -1) {
-                        waiterPromiseResolvers.splice(index, 1);
-                    }
-                    res();
-                }, timeoutMs);
-            });
-
-            // Race them
-            waitPromise.then((args) => resolve({ type: 'call', args }));
-            timeoutPromise.then(() => resolve({ type: 'timeout' }));
+    const waitForNextCall = async (timeoutMs = defaultTimeoutMs): Promise<any[]> => {
+        const keptCall = keptCalls.shift();
+        if (keptCall) {
+            return keptCall;
+        }
+        return new Promise((resolve, reject) => {
+            const waiter = (args: any[]) => {
+                clearTimeout(timer);
+                resolve(args);
+            };
+            const timer = setTimeout(() => {
+                waiters.splice(waiters.indexOf(waiter), 1);
+                reject(new Error(`Timeout ${timeoutMs}ms expired while waiting for next call.`));
+            }, timeoutMs);
+            waiters.push(waiter);
         });
     };
 
-    // 2. WAIT FUNCTION (Consumer)
-    const waitForNextCall = async (timeoutMs = defaultTimeoutMs) => {
-        // Is there anything in the call buffer?
-        if (callArgsBuffer.length > 0) {
-            return callArgsBuffer.shift() || [];
-        }
-
-        const result = await waitForCallOrTimeout(timeoutMs);
-        if (result.type === 'call') {
-            return result.args;
-        } else {
-            throw new Error(`Timeout ${timeoutMs}ms expired while waiting for next call.`);
-        }
-    };
-
-    return {
-        stub,
-        waitForNextCall,
-    };
+    return { stub, waitForNextCall };
 }

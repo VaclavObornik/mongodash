@@ -1,19 +1,17 @@
 import * as assert from 'assert';
 import { noop } from 'lodash';
-import { ClientSession } from 'mongodb';
+import { ClientSession, Collection } from 'mongodb';
 import { createSandbox, SinonStub } from 'sinon';
 import { getNewInstance } from './testHelpers';
 
 describe('withTransaction', () => {
-    if ('MONGODB_VERSION' in process.env && (process.env.MONGODB_VERSION as string) < '4.0') {
-        it.skip('NOT SUITABLE MONGODB_VERSION', noop);
-        return;
-    }
-
     let instance: ReturnType<typeof getNewInstance>;
+    let collection: Collection;
+
     beforeEach(async () => {
         instance = getNewInstance();
         await instance.initInstance();
+        collection = instance.mongodash.getCollection('transactionTests');
     });
     afterEach(() => instance.cleanUpInstance());
 
@@ -21,11 +19,9 @@ describe('withTransaction', () => {
     afterEach(() => sandbox.verifyAndRestore());
 
     it('should be possible to perform a transaction and get returned value', async () => {
-        const { withTransaction, getMongoClient } = instance.mongodash;
+        const { withTransaction } = instance.mongodash;
         const expectedReturnValue = 1000;
 
-        // because collections cannot be created in transactions
-        const collection = await getMongoClient().db().createCollection('transactionTests');
         let _session: ClientSession;
 
         let abortTransaction: SinonStub;
@@ -50,12 +46,8 @@ describe('withTransaction', () => {
     });
 
     it('should abort transaction and throw the error in case of failure', async () => {
-        const { withTransaction, getMongoClient } = instance.mongodash;
-
-        // because collections cannot be created in transactions
-        const collection = await getMongoClient().db().createCollection('transactionTests');
+        const { withTransaction } = instance.mongodash;
         let _session: ClientSession;
-
         let abortTransaction: SinonStub;
         let endSession: SinonStub;
 
@@ -85,9 +77,7 @@ describe('withTransaction', () => {
 
     describe('Post-commit hooks', () => {
         it('should execute a single post-commit hook after transaction commits', async () => {
-            const { withTransaction, registerPostCommitHook, getMongoClient } = instance.mongodash;
-
-            const collection = await getMongoClient().db().createCollection('transactionTests');
+            const { withTransaction, registerPostCommitHook } = instance.mongodash;
             const hookSpy = sandbox.spy();
 
             await withTransaction(async (session: ClientSession) => {
@@ -100,9 +90,7 @@ describe('withTransaction', () => {
         });
 
         it('should execute multiple post-commit hooks in order', async () => {
-            const { withTransaction, registerPostCommitHook, getMongoClient } = instance.mongodash;
-
-            const collection = await getMongoClient().db().createCollection('transactionTests');
+            const { withTransaction, registerPostCommitHook } = instance.mongodash;
             const executionOrder: number[] = [];
 
             const hook1 = sandbox.spy(async () => {
@@ -129,9 +117,7 @@ describe('withTransaction', () => {
         });
 
         it('should execute async post-commit hooks', async () => {
-            const { withTransaction, registerPostCommitHook, getMongoClient } = instance.mongodash;
-
-            const collection = await getMongoClient().db().createCollection('transactionTests');
+            const { withTransaction, registerPostCommitHook } = instance.mongodash;
             let hookExecuted = false;
 
             await withTransaction(async (session: ClientSession) => {
@@ -147,9 +133,7 @@ describe('withTransaction', () => {
         });
 
         it('should not execute post-commit hooks if transaction is aborted', async () => {
-            const { withTransaction, registerPostCommitHook, getMongoClient } = instance.mongodash;
-
-            const collection = await getMongoClient().db().createCollection('transactionTests');
+            const { withTransaction, registerPostCommitHook } = instance.mongodash;
             const hookSpy = sandbox.spy();
 
             await assert.rejects(
@@ -167,10 +151,11 @@ describe('withTransaction', () => {
         });
 
         it('should handle errors in post-commit hooks without affecting transaction result', async () => {
-            const { withTransaction, registerPostCommitHook, getMongoClient } = instance.mongodash;
-
-            const collection = await getMongoClient().db().createCollection('transactionTests');
+            const { withTransaction, registerPostCommitHook } = instance.mongodash;
             const successHookSpy = sandbox.spy();
+
+            const reported: Error[] = [];
+            instance.setOnError((error) => reported.push(error));
 
             const expectedReturnValue = 'success';
             const hookError = new Error('Hook failed');
@@ -187,6 +172,7 @@ describe('withTransaction', () => {
             assert.strictEqual(result, expectedReturnValue, 'Transaction should return expected value despite hook error');
             assert.strictEqual(await collection.countDocuments(), 1, 'Transaction should be committed');
             assert.strictEqual(successHookSpy.callCount, 1, 'Other hooks should still execute');
+            assert.deepStrictEqual(reported, [hookError]);
         });
 
         it('should throw error when registering hook on non-mongodash session', async () => {
@@ -207,7 +193,6 @@ describe('withTransaction', () => {
 
         it('should throw error when registering hook outside of active transaction', async () => {
             const { registerPostCommitHook, getMongoClient } = instance.mongodash;
-            const collection = await getMongoClient().db().createCollection('transactionTests');
             const session = getMongoClient().startSession();
 
             try {
@@ -222,8 +207,7 @@ describe('withTransaction', () => {
         });
 
         it('should execute hooks only once even with multiple documents', async () => {
-            const { withTransaction, registerPostCommitHook, getMongoClient } = instance.mongodash;
-            const collection = await getMongoClient().db().createCollection('transactionTests');
+            const { withTransaction, registerPostCommitHook } = instance.mongodash;
             const hookSpy = sandbox.spy();
 
             await withTransaction(async (session: ClientSession) => {
@@ -241,7 +225,7 @@ describe('withTransaction', () => {
             // The driver re-invokes the whole callback on a
             // TransientTransactionError. Hooks registered by the aborted first
             // attempt must not fire in addition to the successful attempt's.
-            const { withTransaction, registerPostCommitHook, getMongoClient } = instance.mongodash;
+            const { withTransaction, registerPostCommitHook } = instance.mongodash;
 
             // getNewInstance resets the module registry, so the instance uses a
             // different copy of the driver than a top-level import here would.
@@ -250,7 +234,6 @@ describe('withTransaction', () => {
 
             const { MongoError } = require('mongodb');
 
-            const collection = await getMongoClient().db().createCollection('transactionTests');
             const hookSpy = sandbox.spy();
             let attempts = 0;
 
@@ -275,9 +258,7 @@ describe('withTransaction', () => {
         });
 
         it('should handle synchronous post-commit hooks', async () => {
-            const { withTransaction, registerPostCommitHook, getMongoClient } = instance.mongodash;
-
-            const collection = await getMongoClient().db().createCollection('transactionTests');
+            const { withTransaction, registerPostCommitHook } = instance.mongodash;
             let hookExecuted = false;
 
             await withTransaction(async (session: ClientSession) => {

@@ -6,7 +6,7 @@ import { GlobalsCollection } from '../../src/globalsCollection';
 import { LeaderElector } from '../../src/reactiveTasks/LeaderElector';
 import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { waitUntil } from '../../src/testing';
-import { createReusableWaitableStub, getNewInstance } from '../testHelpers';
+import { createGate, createReusableWaitableStub, getNewInstance } from '../testHelpers';
 
 jest.setTimeout(30_000);
 
@@ -19,7 +19,6 @@ describe('LeaderElector', () => {
     beforeEach(async () => {
         instance = getNewInstance();
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
         });
         globalsCollection = instance.mongodash.getCollection('_mongodash_globals');
@@ -48,18 +47,6 @@ describe('LeaderElector', () => {
 
         return new LeaderElector(globalsCollection, instanceId, { ...defaultOptions, ...options }, { ...defaultCallbacks, ...callbacks }, noop, noop);
     };
-
-    function createGate() {
-        let markReached!: () => void;
-        let open!: () => void;
-        const reached = new Promise<void>((resolve) => (markReached = resolve));
-        const opened = new Promise<void>((resolve) => (open = resolve));
-        const pass = async () => {
-            markReached();
-            await opened;
-        };
-        return { reached, open, pass };
-    }
 
     it('should acquire lock when free', async () => {
         const callbacks = {

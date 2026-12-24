@@ -12,7 +12,6 @@ describe('Reactive Tasks SpeedUp', () => {
     beforeEach(async () => {
         instance = getNewInstance();
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
         });
         sourceCollection = instance.mongodash.getCollection('speedup_source');

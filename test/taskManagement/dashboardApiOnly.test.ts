@@ -1,14 +1,12 @@
 import * as fs from 'fs';
-import { createServer, Server } from 'http';
-import { AddressInfo } from 'net';
 import * as path from 'path';
 import { getNewInstance, Instance } from '../testHelpers';
+import { HttpServer, startHttpServer } from '../testHelpersHttp';
 
 describe('serveDashboard without the UI', () => {
     let instance: Instance;
     let mongodash: Instance['mongodash'];
-    let server: Server;
-    let origin: string;
+    let http: HttpServer;
     let onError: jest.Mock;
     let options: Parameters<Instance['mongodash']['serveDashboard']>[2];
     let results: boolean[];
@@ -24,7 +22,7 @@ describe('serveDashboard without the UI', () => {
         await mongodash.getCollection('orders_tasks').insertOne({ task: 'ship', sourceDocId: 'a', status: 'failed', lastError: 'x', nextRunAt: null });
         await mongodash.cronTask('nightly', '1h', async () => undefined);
 
-        server = createServer(async (req, res) => {
+        http = await startHttpServer(async (req, res) => {
             const handled = await mongodash.serveDashboard(req, res, options);
             results.push(handled);
             if (!handled) {
@@ -32,8 +30,6 @@ describe('serveDashboard without the UI', () => {
                 res.end('next handler');
             }
         });
-        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-        origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     });
 
     beforeEach(() => {
@@ -45,13 +41,12 @@ describe('serveDashboard without the UI', () => {
     afterEach(() => jest.restoreAllMocks());
 
     afterAll(async () => {
-        server.closeAllConnections();
-        await new Promise((resolve) => server.close(resolve));
+        await http.stop();
         await instance.cleanUpInstance();
     });
 
     const call = async (method: string, target: string, body?: string, headers?: Record<string, string>) => {
-        const response = await fetch(`${origin}${target}`, { method, body, headers });
+        const response = await fetch(`${http.origin}${target}`, { method, body, headers });
         const { date: _date, ...responseHeaders } = Object.fromEntries(response.headers);
         return { status: response.status, headers: responseHeaders, body: await response.text() };
     };

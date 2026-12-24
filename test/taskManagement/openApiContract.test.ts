@@ -1,11 +1,11 @@
 import Ajv2020 from 'ajv/dist/2020';
 import * as fs from 'fs';
-import { createServer, Server } from 'http';
-import { AddressInfo } from 'net';
+import { noop } from 'lodash';
 import * as path from 'path';
 import { apiRoutes, Route, RouteName } from '../../src/task-management/apiDefinition';
 import { createOpenApiDocument } from '../../tools/generate-openapi';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
+import { HttpServer, startHttpServer } from '../testHelpersHttp';
 
 const routes = Object.entries<Route>(apiRoutes) as [RouteName, Route][];
 const spec = createOpenApiDocument('1.2.3') as any;
@@ -47,8 +47,7 @@ describe('OpenAPI document of the dashboard API', () => {
 
     let instance: Instance;
     let mongodash: Instance['mongodash'];
-    let server: Server;
-    let origin: string;
+    let http: HttpServer;
     let releaseBusyTask: () => void;
     let busyRun: Promise<void>;
     const seen = new Set<string>();
@@ -57,6 +56,7 @@ describe('OpenAPI document of the dashboard API', () => {
 
     beforeAll(async () => {
         instance = getNewInstance();
+        instance.setOnError(noop);
         mongodash = instance.mongodash;
         await instance.initInstance({ runCronTasks: false, onInfo: () => undefined });
         mongodash._scheduler.updateInternalOptions({ minPollMs: 10, maxPollMs: 50, jitterMs: 1, minBatchIntervalMs: 10 });
@@ -86,14 +86,12 @@ describe('OpenAPI document of the dashboard API', () => {
         busyRun = mongodash.runCronTask('busy');
         releaseBusyTask = () => release();
 
-        server = createServer(async (req, res) => {
+        http = await startHttpServer(async (req, res) => {
             if (!(await mongodash.serveDashboard(req, res, { ui: false }))) {
                 res.statusCode = 404;
                 res.end('not handled');
             }
         });
-        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-        origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
         await waitUntil(async () => (await call(apiRoutes.listCronTasks, '?filter=busy')).body.items[0].status === 'running');
     });
 
@@ -102,14 +100,13 @@ describe('OpenAPI document of the dashboard API', () => {
     afterAll(async () => {
         releaseBusyTask();
         await busyRun;
-        server.closeAllConnections();
-        await new Promise((resolve) => server.close(resolve));
+        await http.stop();
         await instance.cleanUpInstance();
     });
 
     /** Sends the request and checks the answer against the document. */
     async function call(route: Route, query = '', body?: unknown, headers: Record<string, string> = { 'Content-Type': 'application/json' }) {
-        const response = await fetch(`${origin}/dashboard${route.path}${query}`, {
+        const response = await fetch(`${http.origin}/dashboard${route.path}${query}`, {
             method: route.method,
             ...(route.method === 'POST' && { headers, body: typeof body === 'string' ? body : JSON.stringify(body) }),
         });
@@ -136,7 +133,7 @@ describe('OpenAPI document of the dashboard API', () => {
 
             for (const routePath of Object.keys(paths)) {
                 for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']) {
-                    const response = await fetch(`${origin}/dashboard${routePath}`, { method });
+                    const response = await fetch(`${http.origin}/dashboard${routePath}`, { method });
                     const isHandled = (await response.text()) !== 'not handled';
                     expect([method, routePath, isHandled]).toEqual([method, routePath, method.toLowerCase() in paths[routePath]]);
                 }

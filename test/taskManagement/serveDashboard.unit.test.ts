@@ -1,4 +1,5 @@
 import { IncomingMessage, ServerResponse } from 'http';
+import { noop } from 'lodash';
 import { getNewInstance } from '../testHelpers';
 
 // Mock fs only
@@ -167,6 +168,7 @@ describe('serveDashboard Integration Tests', () => {
         });
 
         it('should handle unknown API route', async () => {
+            instance.setOnError(noop); // no dashboard files
             const scheduler = (API as any)._scheduler;
             req.url = '/api/unknown';
             const handled = await serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });

@@ -1,3 +1,4 @@
+import { noop } from 'lodash';
 import { Collection, Document } from 'mongodb';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
@@ -16,6 +17,7 @@ describe('Reactive tasks - retryPolicy.resetRetriesOnDataChange', () => {
     async function start(resetRetriesOnDataChange?: boolean) {
         runs = [];
         instance = getNewInstance();
+        instance.setOnError(noop);
         const { mongodash } = instance;
         await instance.initInstance({ runCronTasks: false, onInfo: () => {} });
         mongodash._scheduler.updateInternalOptions({ minPollMs: 10, maxPollMs: 50, jitterMs: 1, minBatchIntervalMs: 10, batchIntervalMs: 20 });

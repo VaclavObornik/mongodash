@@ -47,11 +47,11 @@ describe('Reactive Task Monitoring', () => {
     }
 
     it('should collect execution metrics', async () => {
+        instance.setOnError(noop);
         // ... (setup code unchanged)
         // Enable monitoring with fast push interval
         await instance.initInstance({
             globalsCollection: GLOBAL_COLLECTION_NAME,
-            onError: noop,
             onInfo: noop,
             monitoring: {
                 enabled: true,
@@ -106,7 +106,6 @@ describe('Reactive Task Monitoring', () => {
     it('should report queue depth and global lag', async () => {
         await instance.initInstance({
             globalsCollection: GLOBAL_COLLECTION_NAME,
-            onError: noop,
             onInfo: noop,
             monitoring: {
                 enabled: true,
@@ -375,6 +374,7 @@ describe('Reactive Task Monitoring', () => {
     });
 
     it('should handle mixed task statuses correctly', async () => {
+        instance.setOnError(noop);
         await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, pushIntervalMs: 100, scrapeMode: 'local' } });
         const collection = instance.mongodash.getCollection('mixedTask');
 
@@ -552,6 +552,7 @@ describe('Reactive Task Monitoring', () => {
     // --- Metric Accuracy Tests ---
 
     it('should report exact metric values for retries', async () => {
+        instance.setOnError(noop);
         await instance.initInstance({
             globalsCollection: GLOBAL_COLLECTION_NAME,
             monitoring: { enabled: true, scrapeMode: 'local' },
@@ -767,7 +768,6 @@ describe('Reactive Task Monitoring', () => {
                 scrapeMode: 'cluster',
                 readPreference: 'primary',
             },
-            onError: noop,
         });
 
         await instance.mongodash.reactiveTask({

@@ -15,7 +15,6 @@ describe('ReactiveTask History', () => {
     beforeEach(async () => {
         instance = getNewInstance();
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
         });
         tasksCollection = instance.mongodash.getCollection('history_tasks');
