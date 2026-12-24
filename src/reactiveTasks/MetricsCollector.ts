@@ -488,7 +488,7 @@ export class MetricsCollector {
         const update: Document = { $inc: increments, $push: { saves: { $each: [id], $slice: -REMEMBERED_SAVES } } };
         await this.globalsCollection.bulkWrite(
             [
-                { updateOne: { filter: { _id: REGISTRY_DOC_ID }, update: { $setOnInsert: { saves: [] } }, upsert: true } },
+                { updateOne: { filter: { _id: REGISTRY_DOC_ID }, update: { $setOnInsert: { saves: [] } } as Document, upsert: true } },
                 { updateOne: { filter: { _id: REGISTRY_DOC_ID, saves: { $ne: id } }, update } },
             ],
             { maxTimeMS: this.maxWriteMs, ...replyWithin() },
