@@ -10,7 +10,7 @@ describe('reactiveTasks - a filter that reads the whole document', () => {
         const infoCodes: string[] = [];
         await instance.initInstance({ runCronTasks: false, onInfo: ({ code }) => infoCodes.push(code) });
         const { mongodash } = instance;
-        mongodash.configureForTesting();
+        require('../../src/testing').configureForTesting();
         const processed: unknown[] = [];
         await mongodash.reactiveTask({
             task: 'large',

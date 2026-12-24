@@ -1,10 +1,13 @@
+import type { configureForTesting as ConfigureForTesting } from '../../src/testing';
 import { getNewInstance } from '../testHelpers';
 
 describe('configureForTesting', () => {
     let testInstance: ReturnType<typeof getNewInstance>;
+    let configureForTesting: typeof ConfigureForTesting;
 
     beforeEach(async () => {
         testInstance = getNewInstance();
+        ({ configureForTesting } = require('../../src/testing'));
         await testInstance.initInstance();
     });
 
@@ -14,16 +17,14 @@ describe('configureForTesting', () => {
 
     it('updates scheduler internal options', () => {
         const { mongodash } = testInstance;
-        // @ts-ignore
-        mongodash.configureForTesting({ minPollMs: 123 });
+        configureForTesting({ minPollMs: 123 });
         // @ts-ignore - accessing private
         expect(mongodash._scheduler.internalOptions.minPollMs).toBe(123);
     });
 
     it('overrides persistence forceDebounce', () => {
         const { mongodash } = testInstance;
-        // @ts-ignore
-        mongodash.configureForTesting({ debounce: 456 });
+        configureForTesting({ debounce: 456 });
         expect(mongodash._scheduler.forceDebounce).toBe(456);
     });
 
@@ -36,8 +37,7 @@ describe('configureForTesting', () => {
         // We assume default configuration
 
         // Update
-        // @ts-ignore
-        mongodash.configureForTesting({ minPollMs: 50, minBatchIntervalMs: 50 });
+        configureForTesting({ minPollMs: 50, minBatchIntervalMs: 50 });
 
         // Verify propagation
         // @ts-ignore
@@ -66,7 +66,7 @@ describe('configureForTesting', () => {
         const { mongodash } = testInstance;
 
         // 1. Configure for testing
-        mongodash.configureForTesting({ debounce: 10 });
+        configureForTesting({ debounce: 10 });
 
         const taskName = 'test_new_task_forced_' + Date.now();
 
@@ -110,7 +110,7 @@ describe('configureForTesting', () => {
         expect(registry.getTask(taskName)?.debounce).toBe(5000);
 
         // 2. Configure for testing
-        mongodash.configureForTesting({ debounce: 20 });
+        configureForTesting({ debounce: 20 });
 
         // 3. Verify it was updated in planner but NOT in registry
         expect(registry.getTask(taskName)?.debounce).toBe(5000);
@@ -128,7 +128,7 @@ describe('configureForTesting', () => {
         const { mongodash } = testInstance;
 
         // 1. Configure for testing
-        mongodash.configureForTesting({ debounce: 10 });
+        configureForTesting({ debounce: 10 });
 
         const taskName = 'test_new_task_explicit_' + Date.now();
 
