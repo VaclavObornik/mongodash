@@ -1,6 +1,6 @@
 import { blankToUndefined, refuseBlankFields } from '../blankFilter';
 import { clientError } from '../clientError';
-import { refuseUnknownValues } from '../unknownValues';
+import { describeUnknownNames, refuseUnknownValues } from '../unknownValues';
 import type { Field, Fields, FlagField, Route, Rule, TextField } from './apiDefinition';
 
 type ValueOf<F extends Field> = F extends { readonly commaSeparated: true }
@@ -83,7 +83,7 @@ export function applyBlankRule(route: Route, input: object): object {
 export function checkUnknownFields(route: Route, input: object): void {
     if (route.unknownFields === 'ignored') return;
     const known = Object.keys(route.fields);
-    const unknown = Object.keys(input).filter((field) => !known.includes(field));
+    const unknown = describeUnknownNames(Object.keys(input), known);
     if (unknown.length > 0) {
         throw clientError(400, `Unknown field: ${unknown.join(', ')}. Use only: ${known.join(', ')}`);
     }

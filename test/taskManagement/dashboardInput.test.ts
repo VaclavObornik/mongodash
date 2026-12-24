@@ -1,3 +1,4 @@
+import { Agent, request } from 'http';
 import { connect } from 'net';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
 import { HttpServer, startHttpServer } from '../testHelpersHttp';
@@ -153,6 +154,24 @@ describe('dashboard API input', () => {
             expect(await pendingIds()).toEqual(['a']);
         });
 
+        it.each([
+            ['a', 16_384],
+            ['(', 8_192],
+            ['€', 5_461],
+        ])('refuses an error message of %j when it is longer than %d characters', async (character, limit) => {
+            const retry = (length: number) => call('/reactive/retry', { errorMessage: character.repeat(length) });
+            expect(await retry(limit)).toEqual({ status: 200, body: { modifiedCount: 0 } });
+            expect(await retry(limit + 1)).toEqual({ status: 400, body: { error: 'errorMessage is too long' } });
+            expect(onError).not.toHaveBeenCalled();
+        });
+
+        it('finds an error message with a null character', async () => {
+            await records().insertOne({ task: 'ship', sourceDocId: 'd', status: 'failed', lastError: 'Unexpected \0 in the text', nextRunAt: null });
+            const { status, body } = await call(`/reactive/list${query({ errorMessage: 'unexpected \0' })}`);
+            expect({ status, ids: body.items?.map((item: { sourceDocId: string }) => item.sourceDocId) }).toEqual({ status: 200, ids: ['d'] });
+            expect(onError).not.toHaveBeenCalled();
+        });
+
         it('keeps the regular expression filter in getReactiveTasks', async () => {
             const { items } = await mongodash.getReactiveTasks({ errorMessage: '^timeout .?5s' });
             expect(items.map(({ sourceDocId }) => sourceDocId).sort()).toEqual(['a', 'b']);
@@ -225,6 +244,24 @@ describe('dashboard API input', () => {
         it.each(['{bad', 'null'])('answers 400 for the body %s', async (body) => {
             expect(await call('/reactive/retry', body)).toEqual({ status: 400, body: { error: 'Invalid JSON body' } });
             expect(onError).not.toHaveBeenCalled();
+        });
+
+        it('keeps the connection usable after a body that is too large', async () => {
+            const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+            const post = (errorMessage: string) =>
+                new Promise<number | undefined>((resolve, reject) => {
+                    const url = `http://127.0.0.1:${http.port}/dashboard/api/reactive/retry`;
+                    const headers = { 'Content-Type': 'application/json' };
+                    const req = request(url, { agent, method: 'POST', headers, signal: AbortSignal.timeout(3000) }, (res) => {
+                        res.resume().on('end', () => resolve(res.statusCode));
+                    });
+                    req.on('error', reject);
+                    req.end(JSON.stringify({ errorMessage }));
+                });
+
+            expect(await post('x'.repeat(1_200_000))).toBe(413);
+            expect(await post('x')).toBe(200);
+            agent.destroy();
         });
 
         it('does not report a client that disconnects mid-body', async () => {

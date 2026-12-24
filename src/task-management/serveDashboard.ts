@@ -38,7 +38,7 @@ export interface ServeDashboardOptions {
 /**
  * Serve the mongodash dashboard.
  * Framework-agnostic: Works with Express, Koa, or native Node.js http.
- * Returns true if the request was handled.
+ * Returns true if the request was handled, also when your application has already answered it.
  */
 export async function serveDashboard(req: IncomingMessage, res: ServerResponse, options: ServeDashboardOptions = {}): Promise<boolean> {
     const scheduler = options.scheduler || defaultScheduler;
@@ -221,11 +221,6 @@ async function getBody(req: IncomingMessage): Promise<Record<string, unknown>> {
             if (size > maxBodyBytes) {
                 settled = true;
                 chunks.length = 0; // release what we buffered
-                // Pause rather than destroy: destroying here would tear down the
-                // socket before the caller can write the 413 response. Node
-                // closes the connection itself once we reply without having
-                // consumed the request.
-                req.pause();
                 reject(clientError(413, 'Request body too large'));
                 return;
             }
@@ -303,6 +298,8 @@ function setCommonHeaders(res: ServerResponse, frameRule: FrameRule | undefined,
 const isHeadRequest = (res: ServerResponse): boolean => res.req?.method === 'HEAD';
 
 function sendJson(res: ServerResponse, frameRule: FrameRule | undefined, data: unknown, statusCode = 200): boolean {
+    // The application can answer a slow request by itself, for example in a timeout middleware.
+    if (res.headersSent) return true;
     const body = JSON.stringify(data);
     res.statusCode = statusCode;
     setCommonHeaders(res, frameRule, 'application/json');
@@ -321,6 +318,7 @@ function sendError(res: ServerResponse, frameRule: FrameRule | undefined, err: u
 }
 
 function pipeFile(res: ServerResponse, frameRule: FrameRule | undefined, filePath: string): boolean {
+    if (res.headersSent) return true;
     res.statusCode = 200;
     setCommonHeaders(res, frameRule, mimeTypes[path.extname(filePath).toLowerCase()] || 'application/octet-stream');
     if (!res.hasHeader('Cache-Control')) res.setHeader('Cache-Control', 'no-cache');

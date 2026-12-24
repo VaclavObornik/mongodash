@@ -6,7 +6,7 @@ const WAITING_PER_TASK = 5;
 describe('paging of getReactiveTasks', () => {
     let instance: Instance;
     let mongodash: Instance['mongodash'];
-    let returnedRecords: number;
+    let returnedRecords: object[];
 
     beforeAll(async () => {
         instance = getNewInstance();
@@ -23,17 +23,20 @@ describe('paging of getReactiveTasks', () => {
                         sourceDocId: `${name}${i}`,
                         status: waiting ? 'pending' : 'completed',
                         nextRunAt: waiting ? new Date(i * 1000) : null,
+                        lastObservedValues: { text: 'a watched value' },
+                        ...(waiting ? {} : { skippedValues: { text: 'a watched value' } }),
                     };
                 }),
             );
         }
         mongodash.getMongoClient().on('commandSucceeded', ({ reply }: any) => {
-            returnedRecords += [...(reply?.cursor?.firstBatch ?? []), ...(reply?.cursor?.nextBatch ?? [])].filter((doc) => doc.sourceDocId).length;
+            const documents = [...(reply?.cursor?.firstBatch ?? []), ...(reply?.cursor?.nextBatch ?? [])];
+            returnedRecords.push(...documents.filter((doc) => doc.sourceDocId));
         });
     });
 
     beforeEach(() => {
-        returnedRecords = 0;
+        returnedRecords = [];
     });
 
     afterAll(() => instance.cleanUpInstance());
@@ -66,7 +69,17 @@ describe('paging of getReactiveTasks', () => {
             const { items, total } = await list({ limit: 10, skip });
             expect(total).toBe(count);
             expect(items).toHaveLength(Math.max(0, Math.min(10, count - skip)));
-            expect(returnedRecords).toBe(items.length);
+            expect(returnedRecords).toHaveLength(items.length);
+        });
+
+        it('does not load the watched values for the list of the dashboard', async () => {
+            const { items } = await new mongodash.OperationalTaskController(mongodash._scheduler).getReactiveTasks({ ...query, limit: 10 });
+            expect(items).toHaveLength(10);
+            expect(returnedRecords).toHaveLength(10);
+            for (const record of returnedRecords) {
+                expect(record).not.toHaveProperty('lastObservedValues');
+                expect(record).not.toHaveProperty('skippedValues');
+            }
         });
 
         it.each<[string, any, number]>([
@@ -91,6 +104,18 @@ describe('paging of getReactiveTasks', () => {
             expect(total).toBe(count);
         });
 
+        it('reads a value that is a getter of a class', async () => {
+            class SecondPage {
+                limit = 5;
+                get skip() {
+                    return this.limit;
+                }
+            }
+            const { items, offset } = await list(new SecondPage());
+            expect(offset).toBe(5);
+            expect(items).toEqual((await list({ limit: 5, skip: 5 })).items);
+        });
+
         it.each([
             [1, 1],
             ['1', 1],
@@ -111,6 +136,31 @@ describe('paging of getReactiveTasks', () => {
             expect(ids(items)).toEqual(expected === 1 ? ascending : ascending.reverse());
         });
 
+        it.each([1, -1] as const)('puts the records without a next run last (direction %d)', async (direction) => {
+            const { items } = await list({ limit: 0, sort: { field: 'nextRunAt', direction } });
+            const times = items.map(({ nextRunAt }) => nextRunAt?.getTime() ?? null);
+            const waiting = times.slice(0, (count / RECORDS_PER_TASK) * WAITING_PER_TASK);
+            expect(waiting).toEqual([...waiting].sort((x, y) => direction * (x! - y!)));
+            expect(waiting).not.toContain(null);
+            expect(new Set(times.slice(waiting.length))).toEqual(new Set([null]));
+        });
+
+        it.each([1, -1] as const)('sorts by _id (direction %d)', async (direction) => {
+            const { items } = await list({ limit: 0, sort: { field: '_id', direction } });
+            const ascending = items.map(({ _id }) => String(_id)).sort();
+            expect(items.map(({ _id }) => String(_id))).toEqual(direction === 1 ? ascending : ascending.reverse());
+        });
+
+        it('sorts by _id right after the filter, where MongoDB can use the index', async () => {
+            const stagesAfterFilter: object[][] = [];
+            const client = mongodash.getMongoClient();
+            const listener = ({ command }: any) => void stagesAfterFilter.push((command.pipeline ?? []).slice(1, 3));
+            client.on('commandStarted', listener);
+            await list({ limit: 5, sort: { field: '_id', direction: 1 } });
+            client.off('commandStarted', listener);
+            expect(stagesAfterFilter).toContainEqual([{ $sort: { _id: 1 } }, { $limit: 5 }]);
+        });
+
         it.each(['down', 0, 2, true, {}])('refuses the sort direction %p', async (direction: any) => {
             await expect(list({ sort: { field: 'sourceDocId', direction } })).rejects.toThrow(/invalid sort direction/i);
         });
@@ -118,15 +168,6 @@ describe('paging of getReactiveTasks', () => {
         it.each([{ skip: -1 }, { limit: 5, skip: -5 }, { skip: -0.5 }, { skip: -Infinity }])('refuses %p', async (pagination) => {
             await expect(list(pagination)).rejects.toThrow('skip must not be negative');
         });
-    });
-
-    it.each([1, -1] as const)('puts the records without a next run last when it merges several collections (direction %d)', async (direction) => {
-        const { items } = await mongodash.getReactiveTasks({}, { limit: 0, sort: { field: 'nextRunAt', direction } });
-        const times = items.map(({ nextRunAt }) => nextRunAt?.getTime() ?? null);
-        const waiting = times.slice(0, 3 * WAITING_PER_TASK);
-        expect(waiting).toEqual([...waiting].sort((x, y) => direction * (x! - y!)));
-        expect(waiting).not.toContain(null);
-        expect(new Set(times.slice(waiting.length))).toEqual(new Set([null]));
     });
 
     it('returns the records as they are stored', async () => {

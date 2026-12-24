@@ -69,6 +69,7 @@ describe('OperationalTaskController', () => {
                     limit: 10,
                     skip: 5,
                     sort: { field: 'nextRunAt', direction: 1 },
+                    omittedFields: ['lastObservedValues', 'skippedValues'],
                 },
             );
         });
@@ -81,6 +82,7 @@ describe('OperationalTaskController', () => {
                     limit: 50,
                     skip: 0,
                     sort: { field: 'nextRunAt', direction: 1 },
+                    omittedFields: ['lastObservedValues', 'skippedValues'],
                 },
             );
         });

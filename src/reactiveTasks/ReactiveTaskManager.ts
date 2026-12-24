@@ -19,7 +19,8 @@ import { toRealTime } from './yieldedTime';
 const BLANK_MARK = '__mongodashBlank';
 
 type TaskGroup = { collection: ReturnType<ReactiveTaskRegistry['getEntry']>; mongoQuery: Filter<ReactiveTaskRecord<Document>> };
-type Page = { limit: number; skip: number; sortField: keyof ReactiveTaskRecord; sort: Record<string, 1 | -1> };
+type RecordField = keyof ReactiveTaskRecord;
+type Page = { limit: number; skip: number; sortField: RecordField; sort: Record<string, 1 | -1>; omittedFields: readonly RecordField[] };
 
 /** `NaN` means 0, because `find()` reads it so and callers rely on it for a missing query parameter. */
 const toPageNumber = (value: number): number => Math.trunc(Math.min(Number(value), Number.MAX_SAFE_INTEGER)) || 0;
@@ -42,7 +43,10 @@ export function refuseUnknownStatus(status: ReactiveTaskQuery<Document>['status'
 export class ReactiveTaskManager {
     constructor(private registry: ReactiveTaskRegistry) {}
 
-    public async getTasks(query: ReactiveTaskQuery<Document>, pagination: PaginationOptions = {}): Promise<PagedResult<ReactiveTaskRecord<Document>>> {
+    public async getTasks(
+        query: ReactiveTaskQuery<Document>,
+        pagination: PaginationOptions & { omittedFields?: readonly RecordField[] } = {},
+    ): Promise<PagedResult<ReactiveTaskRecord<Document>>> {
         // In MongoDB, a negative limit means the same number of records.
         const limit = toPageNumber(Math.abs(pagination.limit ?? 50));
         if (Number(pagination.skip) < 0) throw clientError(400, 'skip must not be negative');
@@ -52,7 +56,7 @@ export class ReactiveTaskManager {
 
         const groups = await this.resolveCollectionsAndQueries(query, 'getTasks');
         const [items, ...totals] = await Promise.all([
-            this.findPage(groups, { limit, skip: offset, sortField, sort }),
+            this.findPage(groups, { limit, skip: offset, sortField, sort, omittedFields: pagination.omittedFields ?? [] }),
             ...groups.map(({ collection, mongoQuery }) => collection.repository.countTasks(mongoQuery)),
         ]);
 
@@ -65,19 +69,20 @@ export class ReactiveTaskManager {
         return { items, total: totals.reduce((sum, total) => sum + total, 0), limit, offset };
     }
 
-    private async findPage(groups: TaskGroup[], { limit, skip, sortField, sort }: Page): Promise<ReactiveTaskRecord<Document>[]> {
+    private async findPage(groups: TaskGroup[], { limit, skip, sortField, sort, omittedFields }: Page): Promise<ReactiveTaskRecord<Document>[]> {
         const [first, ...others] = groups;
         if (!first) return [];
-        const numberOptions = getNumberOptions(first.collection.sourceCollection);
-        if (others.length === 0) {
-            return first.collection.repository.findTasks(first.mongoQuery, { limit, skip, sort, ...numberOptions });
-        }
 
-        const blanksLast = { [BLANK_MARK]: 1, ...sort };
+        const omit = omittedFields.length > 0 ? [{ $unset: omittedFields }] : [];
+        // An `_id` is never blank, and without the mark MongoDB can sort by its index.
+        const canBeBlank = sortField !== '_id';
+        const order = canBeBlank ? { [BLANK_MARK]: 1, ...sort } : sort;
+        const markBlanks = canBeBlank ? [{ $set: { [BLANK_MARK]: { $eq: [{ $ifNull: ['$' + sortField, null] }, null] } } }] : [];
         const select = (mongoQuery: TaskGroup['mongoQuery']): Document[] => [
             { $match: mongoQuery },
-            { $set: { [BLANK_MARK]: { $eq: [{ $ifNull: ['$' + sortField, null] }, null] } } },
-            ...(limit ? [{ $sort: blanksLast }, { $limit: skip + limit }] : []),
+            ...omit,
+            ...markBlanks,
+            ...(limit ? [{ $sort: order }, { $limit: skip + limit }] : []),
         ];
 
         return first.collection.tasksCollection
@@ -87,12 +92,12 @@ export class ReactiveTaskManager {
                     ...others.map(({ collection, mongoQuery }) => ({
                         $unionWith: { coll: collection.tasksCollection.collectionName, pipeline: select(mongoQuery) },
                     })),
-                    { $sort: blanksLast },
+                    { $sort: order },
                     { $skip: skip },
                     ...(limit ? [{ $limit: limit }] : []),
                     { $unset: BLANK_MARK },
                 ],
-                numberOptions,
+                getNumberOptions(first.collection.sourceCollection),
             )
             .toArray();
     }

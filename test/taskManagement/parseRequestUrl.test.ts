@@ -56,6 +56,13 @@ describe('parseRequestUrl', () => {
         expect(parseRequestUrl(`http://host/dash${search}`).query).toEqual(query);
     });
 
+    it('reads a parameter once, however often it is repeated', () => {
+        const getAll = jest.spyOn(URLSearchParams.prototype, 'getAll');
+        expect(parseRequestUrl(`/dash?${'a=1&'.repeat(1000)}`).query).toEqual({ a: Array(1000).fill('1') });
+        expect(getAll).not.toHaveBeenCalled();
+        getAll.mockRestore();
+    });
+
     it.each(['http://[malformed/x', '//user@[malformed/x', '//%@host%/x'])('does not make the dashboard reject on %j', async (url) => {
         const handled = await serveDashboard({ url, method: 'GET' } as IncomingMessage, {} as ServerResponse, { dashboardPath: '/not-existing' });
         expect(handled).toBe(false);

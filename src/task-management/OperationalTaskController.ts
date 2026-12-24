@@ -1,5 +1,7 @@
-import { Document, ObjectId } from 'mongodb';
+import { Binary, Decimal128, Document, ObjectId } from 'mongodb';
+import { clientError } from '../clientError';
 import { CronTaskQuery, getCronTasksList, scheduleCronTaskImmediately } from '../cronTasks';
+import { escapeRegExp } from '../escapeRegExp';
 import { getMongoClient } from '../getMongoClient';
 import { onInfo } from '../OnInfo';
 import { ReactiveTaskScheduler } from '../reactiveTasks/index';
@@ -8,25 +10,42 @@ import { apiRoutes, pageFields, reactiveTaskSchema, Route, taskFilterFields } fr
 import { applyBlankRule, readFields } from './apiInput';
 import { ReactiveTaskRecordFilter } from './types';
 
+/** MongoDB 7 refuses a longer regular expression. */
+const MAX_PATTERN_BYTES = 16_384;
+
 /** Search boxes are plain text. The programmatic API reads the same values as regular expressions. */
-const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function toErrorPattern(errorMessage: string): string {
+    const pattern = escapeRegExp(errorMessage);
+    if (Buffer.byteLength(pattern) > MAX_PATTERN_BYTES) throw clientError(400, 'errorMessage is too long');
+    return pattern;
+}
 
+const OBJECT_ID = /^[\da-f]{24}$/i;
+const UUID = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i;
+const WHOLE_NUMBER = /^[+-]?\d+$/;
+const MAX_DECIMAL128_LENGTH = 34;
+
+function toNumericIds(text: string): unknown[] {
+    const number = Number(text);
+    if (text === '' || isNaN(number)) return [];
+    if (!WHOLE_NUMBER.test(text) || Number.isSafeInteger(number)) return [number];
+
+    // The rounded number can be the id of another document. Only the text that the list shows for a large double means that number.
+    const ids: unknown[] = String(number) === text ? [number] : [];
+    // MongoDB compares a Decimal128 with an int64 by the exact value.
+    if (text.length <= MAX_DECIMAL128_LENGTH) ids.push(Decimal128.fromString(text));
+    return ids;
+}
+
+/** Finds an id by the text that the list shows for it. */
 function createSmartIdFilter(sourceDocId: string) {
-    const input = sourceDocId.trim();
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const candidates: any[] = [input];
-
-    // Smart ID Matching:
-    // 1. Exact String (already added)
-    // 2. ObjectId (if valid hex)
-    if (/^[0-9a-fA-F]{24}$/.test(input)) {
-        candidates.push(new ObjectId(input));
-    }
-    // 3. Number (if valid number)
-    if (!isNaN(Number(input)) && input !== '') {
-        candidates.push(Number(input));
-    }
-
+    const text = sourceDocId.trim();
+    const candidates: unknown[] = [text, ...toNumericIds(text)];
+    if (OBJECT_ID.test(text)) candidates.push(new ObjectId(text));
+    // The drivers before version 6 do not export the class `UUID`.
+    if (UUID.test(text)) candidates.push(new Binary(Buffer.from(text.replace(/-/g, ''), 'hex'), 4));
+    const date = new Date(text);
+    if (date.toJSON() === text) candidates.push(date);
     return { _id: { $in: candidates } };
 }
 
@@ -34,6 +53,9 @@ const publicFields = Object.keys(reactiveTaskSchema.properties);
 
 /** A stored record also has internal fields, and `lastObservedValues` can contain sensitive data. */
 const toPublicRecord = <T extends object>(record: T): T => Object.fromEntries(Object.entries(record).filter(([name]) => publicFields.includes(name))) as T;
+
+/** They can hold whole source documents, so the list does not even load them. */
+const snapshotFields = ['lastObservedValues', 'skippedValues'] as const;
 
 /** Shared by the list and the retry, so that both select the same records. */
 function buildReactiveTaskQuery(scheduler: ReactiveTaskScheduler, route: Route, filter: object): ReactiveTaskQuery<Document> {
@@ -47,7 +69,7 @@ function buildReactiveTaskQuery(scheduler: ReactiveTaskScheduler, route: Route, 
         query.task = candidates.filter((task) => !inOtherCollections.has(task));
     }
     if (status !== undefined) query.status = status as ReactiveTaskStatus[];
-    if (errorMessage !== undefined) query.errorMessage = escapeRegExp(errorMessage);
+    if (errorMessage !== undefined) query.errorMessage = toErrorPattern(errorMessage);
     if (sourceDocId !== undefined) query.sourceDocFilter = createSmartIdFilter(sourceDocId);
 
     return query;
@@ -84,6 +106,7 @@ export class OperationalTaskController {
                 limit,
                 skip,
                 sort: { field: 'nextRunAt', direction: 1 },
+                omittedFields: snapshotFields,
             }),
             this.scheduler.getTaskManager().getTaskStats(statsQuery),
         ]);
