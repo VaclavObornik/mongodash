@@ -45,7 +45,7 @@ describe('Planner state', () => {
     }
 
     const readState = () => globals.findOne({ _id: PLANNER_STATE_DOC_ID });
-    const readStateOf2x = async () => ({ ...(await globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID })), lock: undefined });
+    const readStateOf2x = () => globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID });
     const getPlannedIds = async () => (await tasks.find().toArray()).map(({ sourceDocId }) => sourceDocId).sort();
 
     async function getCurrentPosition() {
@@ -68,29 +68,39 @@ describe('Planner state', () => {
         });
     }
 
-    it('adopts the state of 2.x, and only reads it', async () => {
-        await writeStateOf2x({ $eq: [{ $ifNull: ['$status', null] }, 'paid'] });
+    it('adopts the state of 2.x, and leaves it to 2.x except for the config of the leader', async () => {
+        const filter = { $eq: [{ $ifNull: ['$status', null] }, 'paid'] };
+        await writeStateOf2x(filter);
         const stateOf2x = await readStateOf2x();
-        const { mongodash } = instance;
-        await mongodash.reactiveTask({ task: 'other', collection: 'items', handler: async () => {} });
-        await mongodash.startReactiveTasks();
 
-        const state = await waitUntil(async () => {
-            const current = await readState();
-            return current?.reconciliation?.other && current;
-        });
+        expect(await deploy({ filter: { status: 'paid' }, evolution: { handlerVersion: 3 } })).toBe(0);
+        expect(await deploy({ filter: { status: 'paid' }, task: 'other' })).toBe(1);
+
+        const state = (await readState())!;
         expect(state).toMatchObject({
-            reconciliation: { [TASK]: true },
-            tasks: {
-                [TASK]: { triggerConfig: { filter: { $expr: { $eq: [{ $ifNull: ['$status', null] }, 'paid'] } }, watchProjection: {} }, handlerVersion: 3 },
-            },
+            reconciliation: { [TASK]: true, other: true },
+            tasks: { [TASK]: { handlerVersion: 3 } },
             lastCleanupAt: LAST_CLEANUP,
             legacyMigratedCollections: ['items_tasks'],
         });
         expect(state).not.toHaveProperty('lock');
         await instance.cleanUpInstance();
         await init(true);
-        expect(await readStateOf2x()).toEqual(stateOf2x);
+        const { signature } = (await readStateOf2x())!.tasks[TASK].triggerConfig;
+        const configOf = (sign: string) => ({ triggerConfig: { filter: sign, watchProjection: {}, signature: sign } });
+        expect(await readStateOf2x()).toEqual({
+            ...stateOf2x,
+            leaderRunCounter: expect.anything(),
+            tasks: { [TASK]: { ...configOf(signature), handlerVersion: 3 }, other: configOf(expect.any(String) as any) },
+        });
+    });
+
+    it('leaves the config of the leader untouched for a task without a filter', async () => {
+        await writeStateOf2x({}, { watchProjection: { a: 1, b: 1 } });
+
+        expect(await deploy({ watchProjection: { b: 1, a: 1 } })).toBe(0);
+
+        expect((await readStateOf2x())!.tasks[TASK].triggerConfig).toEqual({ filter: {}, watchProjection: { a: 1, b: 1 } });
     });
 
     it('plans the changes made since 2.x stopped, without a scan', async () => {
@@ -127,6 +137,38 @@ describe('Planner state', () => {
         expect(errors).toEqual([]);
     });
 
+    describe('after a leader of 2.x in between', () => {
+        const OPTIONS: Options = { filter: { tags: 'a' } };
+        const setConfigOf2x = (filter: Document) =>
+            globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { [`tasks.${TASK}.triggerConfig`]: { filter, watchProjection: {} } } });
+
+        beforeEach(async () => {
+            await source.insertMany([
+                { _id: 1, tags: 'a' },
+                { _id: 2, tags: ['b', 'a'] },
+                { _id: 3, tags: ['a'] },
+            ]);
+            expect(await deploy(OPTIONS)).toBe(1);
+            await tasks.updateMany({}, { $set: { status: 'completed', nextRunAt: null } });
+        });
+
+        it('plans again what 2.x has finished without a run or removed', async () => {
+            await setConfigOf2x({ $eq: ['$tags', 'a'] });
+            await tasks.updateOne({ sourceDocId: 2 }, { $set: { lastObservedValues: null } });
+            await tasks.deleteOne({ sourceDocId: 3 });
+
+            expect(await deploy(OPTIONS)).toBe(1);
+            expect((await tasks.find({ status: 'pending' }).toArray()).map(({ sourceDocId }) => sourceDocId).sort()).toEqual([2, 3]);
+            expect(await deploy(OPTIONS)).toBe(0);
+            expect(errors).toEqual([]);
+        });
+
+        it('does not scan when 2.x has selected the same documents', async () => {
+            await setConfigOf2x({ $gt: ['$tags', null] });
+            expect(await deploy(OPTIONS)).toBe(0);
+        });
+    });
+
     describe('scans after a change of the filter', () => {
         const DOCUMENTS = [
             { _id: 1, status: 'paid', tags: 'a', n: 1 },
@@ -143,6 +185,9 @@ describe('Planner state', () => {
             ['no filter any more', { $eq: ['$status', 'paid'] }, {}, 1],
             ['an expression that fails on a document', { $in: ['a', '$tags'] }, { filter: { status: 'paid' } }, 1],
             ['another watchProjection too', { $eq: ['$status', 'paid'] }, { filter: { status: 'paid' }, watchProjection: { n: 1 } }, 1],
+            ['a config with a pattern that the driver cannot write', { $regexMatch: { input: '$status', regex: /^p/g } }, { filter: { status: /^p/g } }, 0],
+            ['a time, because a document can start to match without a change', { $lt: ['$n', '$$NOW'] }, { filter: { status: 'paid' } }, 1],
+            ['a time in the new filter', { $eq: ['$status', 'paid'] }, { filter: { status: 'paid', $expr: { $lt: ['$n', '$$NOW'] } } }, 1],
             ['reconcileOnTriggerChange: false', { $eq: ['$tags', 'a'] }, { filter: { tags: 'a' }, evolution: { reconcileOnTriggerChange: false } }, 0],
         ])('%s', async (_, expression, options, expectedScans) => {
             await source.insertMany(DOCUMENTS);

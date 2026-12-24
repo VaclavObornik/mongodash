@@ -1,3 +1,4 @@
+import { range } from 'lodash';
 import { Collection, Document } from 'mongodb';
 import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
@@ -88,6 +89,26 @@ describe('Reactive Tasks - a collection with a default collation', () => {
         expect(records).toEqual(['is new small', 'is old small', 'isNot changing', 'isNot new big', 'isNot old big']);
         expect(handled.sort()).toEqual(records);
         expect(errors).toEqual([]);
+    });
+
+    it('removes the records of the exact ids in a few queries that use the index of the collection', async () => {
+        const ids = range(2500).map((index) => `Person ${index}`);
+        await source.insertMany(ids.slice(0, 1200).map((_id) => ({ _id })));
+        await source.insertOne({ _id: 'PERSON 2000' });
+        const { ReactiveTaskRepository } = require('../../src/reactiveTasks/ReactiveTaskRepository');
+        const repository = new ReactiveTaskRepository(tasks);
+        const old = new Date(0);
+        await tasks.insertMany([...ids, 'PERSON 2000'].map((sourceDocId) => ({ task: 'is', sourceDocId, createdAt: old, updatedAt: old })));
+        const aggregate = jest.spyOn(source, 'aggregate');
+
+        await repository.deleteOrphanedTasks('is', source, {}, { deleteWhen: 'sourceDocumentDeleted', keepForMs: 0 }, () => false);
+
+        expect((await tasks.distinct('sourceDocId')).sort()).toEqual([...ids.slice(0, 1200), 'PERSON 2000'].sort());
+        expect(aggregate).toHaveBeenCalledTimes(3);
+        const [pipeline, options] = aggregate.mock.calls[0];
+        const explanation = JSON.stringify(await source.aggregate(pipeline, options).explain('queryPlanner'));
+        expect(explanation).toContain('IXSCAN');
+        expect(explanation).not.toContain('COLLSCAN');
     });
 
     it('scans after a change of the filter that matters only byte by byte', async () => {

@@ -1,3 +1,4 @@
+import { range } from 'lodash';
 import { Collection, Document } from 'mongodb';
 import { createSandbox, SinonSpy } from 'sinon';
 import { ReactiveTask } from '../../src';
@@ -63,60 +64,145 @@ describe('Reactive Tasks - an expression that fails on a document', () => {
     const waitForRun = (...runs: string[]) =>
         waitUntil(() => runs.every((run) => handled.includes(run)), { timeoutMs: 20000, message: `${runs} were handled, not only ${handled}` });
     const readState = async () => (await globals.findOne({ _id: PLANNER_STATE_DOC_ID }))!;
+    const tasks = () => instance.mongodash.getCollection('items_tasks');
 
-    it('does not touch the change stream and the other tasks, and plans the missing documents when it is repaired', async () => {
+    const createBadDocuments = () => range(15).map((n): Source => ({ _id: `bad ${n}`, n }));
+    const getScanCount = () => infos.filter((message) => message === 'Reconciliation started.').length;
+    /** Lets writes of the planner state fail as long as the test says so. */
+    function failWrites(isFailing: (update: Document) => boolean) {
+        const prototype = Object.getPrototypeOf(globals);
+        const { updateOne } = prototype;
+        const failures: Document[] = [];
+        sandbox.stub(prototype, 'updateOne').callsFake(async function (this: unknown, ...args: any[]) {
+            if (args[0]._id === PLANNER_STATE_DOC_ID && isFailing(args[1])) {
+                failures.push(args[1]);
+                throw new Error('write failed');
+            }
+            return updateOne.apply(this, args);
+        });
+        return failures;
+    }
+
+    it('leaves out only this document, until it changes', async () => {
         await register('failing', { filter: NEEDS_TAGS });
         await register('neighbour', { filter: { n: 1 } });
         await register('elsewhere', { collection: 'others' });
         await start();
-        await source.insertOne({ _id: 'before', ...GOOD, n: 1 });
-        await waitForRun('failing before', 'neighbour before');
         const { resumeToken } = (await readState()).streamState;
 
         await source.insertMany([
             { _id: 'good', ...GOOD, n: 1 },
             { _id: 'bad', n: 1 },
+            { _id: 'good too', ...GOOD },
         ]);
-        await waitForRun('neighbour good', 'neighbour bad');
+        await waitForRun('failing good', 'failing good too', 'neighbour good', 'neighbour bad');
         await other.insertOne({ _id: 'other' });
         await waitForRun('elsewhere other');
 
         await waitUntil(async () => (await readState()).streamState.resumeToken._data > resumeToken._data, { message: 'the position moves on' });
-        expect((await readState()).reconciliation).toEqual({ neighbour: true, elsewhere: true });
-        expect(errors).toEqual([expect.stringMatching(/^MongoDB fails on these reactive tasks: 'failing' \(\$in requires an array[^)]*\)\. /)]);
-        expect(watch.callCount).toBe(1);
-        expect(handled).not.toContain('failing good');
+        expect((await readState()).reconciliation).toEqual({ failing: true, neighbour: true, elsewhere: true });
+        expect(errors).toEqual([
+            expect.stringMatching(/^MongoDB refuses some documents for these reactive tasks: 'failing' \(document 'bad': \$in requires an array[^)]*\)\. /),
+        ]);
 
         await source.updateOne({ _id: 'bad' }, { $set: GOOD });
-        await waitForRun('failing good', 'failing bad');
-        await waitUntil(async () => (await readState()).reconciliation.failing, { message: 'the scan of the failing task is complete' });
+        await waitForRun('failing bad');
 
-        expect(handled.filter((run) => run.startsWith('failing')).sort()).toEqual(['failing bad', 'failing before', 'failing good']);
         expect(errors).toHaveLength(1);
         expect(watch.callCount).toBe(1);
+        expect(getScanCount()).toBe(1);
     });
 
-    it('plans the missing documents also when the next leader finds them repaired', async () => {
+    it('scans after a later change of the filter also when the previous one selects the same documents', async () => {
+        const watchProjection = { first: { $divide: [1, '$divisor'] } };
+        await register('failing', { filter: { n: { $gte: 0 } }, watchProjection });
+        await start();
+        await source.insertOne({ _id: 'bad', n: 1, divisor: 0 });
+        await waitUntil(async () => (await readState()).tasks.failing.hasRefusedDocuments, { timeoutMs: 20000, message: 'the document was left out' });
+        const getScansAfterChange = async (filter: Document) => {
+            await instance.cleanUpInstance();
+            sandbox.restore();
+            await init(true);
+            const aggregate = sandbox.spy(source, 'aggregate');
+            await register('failing', { filter, watchProjection });
+            await start();
+            return aggregate.args.filter(([pipeline]) => pipeline!.some((stage) => stage.$sort)).length;
+        };
+
+        expect(await getScansAfterChange({ n: { $gte: 1 } })).toBe(1);
+        expect((await readState()).tasks.failing.hasRefusedDocuments).toBe(true);
+        await source.deleteOne({ _id: 'bad' });
+        expect(await getScansAfterChange({ n: { $gte: 2 } })).toBe(1);
+        expect((await readState()).tasks.failing).not.toHaveProperty('hasRefusedDocuments');
+        expect(await getScansAfterChange({ n: { $gte: 3 } })).toBe(0);
+    });
+
+    it('plans the good documents of a startup scan, and does not repeat it', async () => {
+        await source.insertMany([...createBadDocuments().slice(0, 3), ...range(30).map((n) => ({ _id: `good ${n}`, ...GOOD })), { _id: 'zzz' }]);
+        instance.mongodash._scheduler.updateInternalOptions({ batchSize: 7 } as any);
+        await register('failing', { filter: NEEDS_TAGS });
+        await register('sameFilter', { filter: NEEDS_TAGS, watchProjection: { n: 1 } });
+        await start();
+
+        await waitForRun(...range(30).flatMap((n) => [`failing good ${n}`, `sameFilter good ${n}`]));
+        expect((await readState()).reconciliation).toEqual({ failing: true, sameFilter: true });
+        expect(errors).toEqual([expect.stringContaining("'failing' (document 'bad 0': $in requires an array")]);
+        expect(getScanCount()).toBe(1);
+    });
+
+    it('leaves a batch with many of them to a scan, which plans all the good documents', async () => {
+        await register('failing', { filter: NEEDS_TAGS });
+        await register('neighbour', { filter: { n: 1 } });
+        await start();
+
+        await source.insertMany([{ _id: 'good', ...GOOD, n: 1 }, ...createBadDocuments(), { _id: 'good too', ...GOOD }]);
+        await waitForRun('neighbour good', 'neighbour bad 1', 'failing good', 'failing good too');
+        await waitUntil(async () => (await readState()).reconciliation.failing, { timeoutMs: 20000, message: 'the scan is complete' });
+
+        expect(errors).toEqual([expect.stringMatching(/^MongoDB refuses many documents for these reactive tasks: 'failing' \(\$in requires an array/)]);
+        expect(watch.callCount).toBe(1);
+
+        await source.updateOne({ _id: 'bad 7' }, { $set: GOOD });
+        await waitForRun('failing bad 7');
+    });
+
+    it('plans the good documents of such a batch also when the next leader has to scan', async () => {
+        instance.mongodash._scheduler.updateInternalOptions({ lockHeartbeatMs: 20000 });
         await register('failing', { filter: NEEDS_TAGS });
         await start();
-        await source.insertMany([
-            { _id: 'good', ...GOOD },
-            { _id: 'bad', n: 1 },
-        ]);
-        await waitUntil(() => errors.length > 0, { timeoutMs: 20000, message: 'the failure was reported' });
-        await waitUntil(async () => !(await readState()).reconciliation?.failing);
+        await source.insertMany([...createBadDocuments(), { _id: 'good', ...GOOD }]);
+        await waitUntil(async () => !(await readState()).reconciliation?.failing, { timeoutMs: 20000, message: 'the task waits for a scan' });
         await instance.cleanUpInstance();
         sandbox.restore();
         await init(true);
-        // The position is past both documents, so only a scan can find them.
+        // The position is past the documents, so only a scan can find them.
         await globals.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $set: { 'streamState.startOperationTime': await getServerTime() } });
-        await source.deleteOne({ _id: 'bad' });
 
         await register('failing', { filter: NEEDS_TAGS });
-        await start();
+        await instance.mongodash.startReactiveTasks();
 
         await waitForRun('failing good');
-        expect(errors).toEqual([]);
+    });
+
+    it.each<[string, () => Source[], (update: Document) => boolean]>([
+        ['the scan is missing', createBadDocuments, ({ $unset }) => !!$unset && 'reconciliation.failing' in $unset],
+        ['a document was left out', () => [{ _id: 'bad' }], ({ $set }) => !!$set && 'tasks.failing.hasRefusedDocuments' in $set],
+    ])('does not move the position before it is stored that %s', async (_, createDocuments, isThisWrite) => {
+        await register('failing', { filter: NEEDS_TAGS });
+        await start();
+        await waitUntil(async () => (await readState()).streamState.resumeToken, { message: 'the position is stored' });
+        let isBroken = true;
+        const failures = failWrites((update) => isBroken && isThisWrite(update));
+
+        await source.insertMany([{ _id: 'good', ...GOOD }, ...createDocuments()]);
+        await waitUntil(() => failures.length > 0, { timeoutMs: 20000, message: 'the write failed' });
+        await instance.mongodash.stopReactiveTasks();
+        await tasks().deleteMany({});
+        handled = [];
+
+        isBroken = false;
+        await instance.mongodash.startReactiveTasks();
+        await waitForRun('failing good');
     });
 
     async function getServerTime() {
@@ -124,45 +210,24 @@ describe('Reactive Tasks - an expression that fails on a document', () => {
         return operationTime;
     }
 
-    it('plans the other tasks with the same filter when a watchProjection fails', async () => {
+    it('leaves out the document of a watchProjection that fails, and plans it for the other tasks with the same filter', async () => {
         await register('failing', { filter: { n: 1 }, watchProjection: { first: { $divide: [1, '$divisor'] } } });
         await register('sameFilter', { filter: { n: 1 } });
         await start();
 
-        await source.insertMany([{ _id: 'bad', n: 1, divisor: 0 }]);
-        await waitForRun('sameFilter bad');
+        await source.insertMany([
+            { _id: 'bad', n: 1, divisor: 0 },
+            { _id: 'good', n: 1, divisor: 1 },
+        ]);
+        await waitForRun('sameFilter bad', 'sameFilter good', 'failing good');
         await waitUntil(() => errors.length > 0, { message: 'the failure was reported' });
-        expect(errors).toEqual([expect.stringContaining("'failing' (can't $divide by zero)")]);
+        expect(errors).toEqual([expect.stringContaining("'failing' (document 'bad': can't $divide by zero)")]);
 
         await source.updateOne({ _id: 'bad' }, { $set: { divisor: 2 } });
         await waitForRun('failing bad');
     });
 
-    it('completes the startup scan of the other tasks, and repeats its own until it succeeds', async () => {
-        await source.insertMany([
-            { _id: 'bad', n: 1 },
-            { _id: 'good', ...GOOD, n: 1 },
-        ]);
-        await register('failing', { filter: NEEDS_TAGS });
-        await register('sameFilter', { filter: { n: 1 } });
-        await instance.mongodash.startReactiveTasks();
-
-        await waitForRun('sameFilter bad', 'sameFilter good');
-        await waitUntil(() => infos.filter((message) => message === 'Reconciliation started.').length > 2, {
-            timeoutMs: 20000,
-            message: 'the scan is repeated',
-        });
-        expect(infos).not.toContain('Reconciliation complete.');
-        expect((await readState()).reconciliation).toEqual({ sameFilter: true });
-        expect(errors).toEqual([expect.stringContaining("'failing' ($in requires an array")]);
-
-        await source.deleteOne({ _id: 'bad' });
-        await waitForRun('failing good');
-        await waitUntil(() => infos.includes('Reconciliation complete.'), { timeoutMs: 20000, message: 'the reconciliation is complete' });
-        expect(errors).toHaveLength(1);
-    });
-
-    it('scans again when a document fails after a running scan has passed it', async () => {
+    it('scans again when documents fail after a running scan has passed them', async () => {
         await source.insertOne({ _id: 'scanned', ...GOOD });
         await register('failing', { filter: NEEDS_TAGS, watchProjection: { n: 1 } });
         const { ReactiveTaskOps } = require('../../src/reactiveTasks/ReactiveTaskOps');
@@ -180,10 +245,9 @@ describe('Reactive Tasks - an expression that fails on a document', () => {
         const starting = instance.mongodash.startReactiveTasks();
         await waitUntil(() => isScanWaiting, { message: 'the scan has read the documents' });
 
-        await source.insertMany([{ _id: 'good', ...GOOD }, { _id: 'bad' }]);
+        await source.insertMany([...createBadDocuments(), { _id: 'good', ...GOOD }]);
         await waitUntil(() => errors.length > 0, { timeoutMs: 20000, message: 'the failure was reported' });
         planning.restore();
-        await source.deleteOne({ _id: 'bad' });
         letScanGoOn();
         await starting;
 
@@ -193,7 +257,14 @@ describe('Reactive Tasks - an expression that fails on a document', () => {
     });
 
     describe('a condition next to the expression', () => {
-        const GUARDED = [{ ...NEEDS_TAGS, tags: { $type: 'array' } }, { $and: [NEEDS_TAGS, { tags: { $type: 'array' } }] }];
+        const GUARDED: Document[] = [
+            { ...NEEDS_TAGS, tags: { $type: 'array' } },
+            { $and: [NEEDS_TAGS, { tags: { $type: 'array' } }] },
+            { $and: [NEEDS_TAGS, { tags: { $type: 'array', $not: { $size: 0 } } }] },
+            { $or: [{ ...NEEDS_TAGS, tags: { $type: 'array' } }, { admin: true }] },
+            { $nor: [{ $nor: [{ ...NEEDS_TAGS, tags: { $type: 'array' } }] }] },
+            { ...NEEDS_TAGS, $jsonSchema: { required: ['tags'], properties: { tags: { bsonType: 'array' } } } },
+        ];
 
         it.each(GUARDED)('protects %j in every place', async (filter) => {
             await source.insertMany([{ _id: 'old good', ...GOOD }, { _id: 'old bad' }]);
@@ -225,16 +296,39 @@ describe('Reactive Tasks - an expression that fails on a document', () => {
             await waitUntil(() => failures.length > 0, { message: 'the changed document was refused' });
             expect(failures).toEqual(['changing TaskConditionFailedError']);
 
-            const tasks = instance.mongodash.getCollection('items_tasks');
-            await waitUntil(() => tasks.findOne({ sourceDocId: 'changing', status: 'completed' }), { message: 'the run was skipped' });
+            await waitUntil(() => tasks().findOne({ sourceDocId: 'changing', status: 'completed' }), { message: 'the run was skipped' });
             await instance.mongodash.stopReactiveTasks();
             await globals.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $set: { lastCleanupAt: new Date(0) } });
             await instance.mongodash.startReactiveTasks();
-            await waitUntil(async () => !(await tasks.findOne({ sourceDocId: 'changing' })), { timeoutMs: 20000, message: 'the cleanup removed the record' });
+            await waitUntil(async () => !(await tasks().findOne({ sourceDocId: 'changing' })), { timeoutMs: 20000, message: 'the cleanup removed the record' });
 
-            expect(await tasks.distinct('sourceDocId')).toEqual(['new good', 'old good']);
+            expect(await tasks().distinct('sourceDocId')).toEqual(['new good', 'old good']);
             expect(errors).toEqual([]);
         });
+    });
+
+    it('skips a run whose document no longer meets the filter that the watchProjection relies on', async () => {
+        let changeBeforeRun = async () => {};
+        await register('guarded', {
+            filter: { tags: { $type: 'array', $not: { $size: 5 } } },
+            watchProjection: { count: { $size: '$tags' } },
+            handler: async ({ docId, getDocument }) => {
+                await changeBeforeRun();
+                await getDocument();
+                handled.push(`guarded ${docId}`);
+            },
+        });
+        await start();
+        await source.insertOne({ _id: 'good', ...GOOD });
+        await waitForRun('guarded good');
+
+        changeBeforeRun = async () => {
+            await source.updateOne({ _id: 'changing' }, { $unset: { tags: '' } });
+        };
+        await source.insertOne({ _id: 'changing', ...GOOD });
+
+        await waitUntil(() => tasks().findOne({ sourceDocId: 'changing', status: 'completed', lastObservedValues: null }), { message: 'the run was skipped' });
+        expect(errors).toEqual([]);
     });
 
     it('goes on after a deletion when the document exists again and makes the cleanup fail', async () => {
@@ -252,20 +346,22 @@ describe('Reactive Tasks - an expression that fails on a document', () => {
         await instance.mongodash.startReactiveTasks();
 
         await waitForRun('neighbour doc');
-        await waitUntil(async () => !(await readState()).reconciliation?.failing, { message: 'the task waits for a scan' });
-        expect(errors).toEqual([expect.stringContaining("'failing' ($in requires an array")]);
+        await waitUntil(() => errors.length > 0, { message: 'the failure was reported' });
+        expect(errors).toEqual([expect.stringContaining("'failing' (document 'doc': $in requires an array")]);
+        expect(await tasks().countDocuments({ task: 'failing' })).toBe(1);
         expect(watch.callCount).toBe(1);
     });
 
-    it('does not keep the periodic cleanup from the other tasks', async () => {
+    it('does not keep the periodic cleanup from the other documents and tasks', async () => {
         const cleanupPolicy = { deleteWhen: 'sourceDocumentDeletedOrNoLongerMatching', keepFor: 0 } as const;
         await register('failing', { filter: NEEDS_TAGS, cleanupPolicy });
         await register('other', { filter: { n: 1 }, cleanupPolicy });
-        await source.insertOne({ _id: 'doc', ...GOOD, n: 1 });
+        await source.insertMany(['bad', 'gone', 'good'].map((_id) => ({ _id, ...GOOD, n: 1 })));
         await start();
-        await waitForRun('failing doc', 'other doc');
+        await waitForRun(...['bad', 'gone', 'good'].flatMap((id) => [`failing ${id}`, `other ${id}`]));
         await instance.mongodash.stopReactiveTasks();
-        await source.replaceOne({ _id: 'doc' }, { n: 2 });
+        await source.replaceOne({ _id: 'bad' }, { n: 2 });
+        await source.replaceOne({ _id: 'gone' }, { tags: [] });
         await globals.updateOne(
             { _id: PLANNER_STATE_DOC_ID },
             { $set: { lastCleanupAt: new Date(0), 'streamState.startOperationTime': await getServerTime(), reconciliation: { failing: true, other: true } } },
@@ -273,10 +369,8 @@ describe('Reactive Tasks - an expression that fails on a document', () => {
 
         await instance.mongodash.startReactiveTasks();
 
-        const tasks = instance.mongodash.getCollection('items_tasks');
-        await waitUntil(async () => !(await tasks.findOne({ task: 'other' })), { timeoutMs: 20000, message: 'the other record was removed' });
-        await waitUntil(async () => (await readState()).lastCleanupAt.getTime() > 0, { message: 'the cleanup is complete' });
-        expect(await tasks.distinct('task')).toEqual(['failing']);
-        expect(errors).toEqual([expect.stringContaining("'failing' ($in requires an array")]);
+        await waitUntil(async () => (await readState()).lastCleanupAt.getTime() > 0, { timeoutMs: 20000, message: 'the cleanup is complete' });
+        const records = (await tasks().find().toArray()).map(({ task, sourceDocId }) => `${task} ${sourceDocId}`);
+        expect(records.sort()).toEqual(['failing bad', 'failing good', 'other good']);
     });
 });

@@ -5,7 +5,8 @@ import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { processInBatches } from '../processInBatches';
 import { cutText, getErrorText } from './getErrorText';
-import { BARRIER, toMatchStages } from './queryFilter';
+import { findRefusedIds, MAX_REFUSED_DOCUMENTS, RefusedId, splitIds } from './idBatches';
+import { FILTER_COLLATION, isEmptyFilter, selectByIds } from './queryFilter';
 import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 import {
     CleanupDeleteWhen,
@@ -16,6 +17,7 @@ import {
     ReactiveTaskStatsOptions,
     ReactiveTaskStatsResult,
 } from './ReactiveTaskTypes';
+import { isRefusedByServer } from './serverErrors';
 import { getEndOfYieldedTimes, toYieldedTime } from './yieldedTime';
 
 /** Characters of all errors in one execution history. Together with the other fields it stays far below the 16 MB of a document. */
@@ -487,95 +489,75 @@ export class ReactiveTaskRepository<T extends Document> {
     }
 
     /**
-     * Periodically cleans up orphaned tasks that match the cleanupPolicy.
-     * This runs on a schedule (e.g. hourly) in the Leader instance.
+     * Removes the records whose source document is gone, or no longer matches when the policy says so.
+     *
+     * @returns The documents that the server cannot check. Their records stay.
      */
     public async deleteOrphanedTasks(
         taskName: string,
-        sourceCollectionName: string,
-        taskFilter: Filter<Document>,
+        sourceCollection: Collection<Document>,
+        taskFilter: Document | undefined,
         cleanupPolicy: { deleteWhen: CleanupDeleteWhen; keepForMs: number },
         shouldStop: () => boolean,
         limitToSourceIds?: unknown[],
-    ): Promise<void> {
+    ): Promise<RefusedId[]> {
         const { deleteWhen, keepForMs } = cleanupPolicy;
 
         if (deleteWhen === 'never') {
-            return;
+            return [];
         }
-        const cutoffDate = new Date(Date.now() - keepForMs);
-
-        const matchStage: Document = {
+        const isOldRecord = {
             task: taskName,
             $expr: {
-                $lt: [
-                    {
-                        $max: ['$updatedAt', { $ifNull: ['$lastFinalizedAt', '$createdAt'] }],
-                    },
-                    cutoffDate,
-                ],
+                $lt: [{ $max: ['$updatedAt', { $ifNull: ['$lastFinalizedAt', '$createdAt'] }] }, new Date(Date.now() - keepForMs)],
             },
         };
+        const requiredFilter = deleteWhen === 'sourceDocumentDeletedOrNoLongerMatching' && !isEmptyFilter(taskFilter) ? taskFilter : undefined;
+        // Only the default collation of the collection can use the index on a text `_id`. The exact comparison follows below.
+        const collation = requiredFilter ? FILTER_COLLATION : undefined;
 
-        if (limitToSourceIds && limitToSourceIds.length > 0) {
-            matchStage.sourceDocId = { $in: limitToSourceIds };
-        }
+        const refused: RefusedId[] = [];
+        const deleteOrphans = async (ids: unknown[]): Promise<void> => {
+            const keptIds: unknown[] = [];
+            const keepMatching = async (part: unknown[]): Promise<void> => {
+                const pipeline = [...selectByIds(part, requiredFilter), { $project: { _id: 1 } }];
+                const documents = await sourceCollection.aggregate(pipeline, { collation, promoteValues: false }).toArray();
+                keptIds.push(...documents.map(({ _id }) => _id));
+            };
+            try {
+                await keepMatching(ids);
+            } catch (error) {
+                if (!isRefusedByServer(error)) throw error;
+                const refusedIds = await findRefusedIds(ids, keepMatching, MAX_REFUSED_DOCUMENTS, shouldStop);
+                // The next cleanup tries it again.
+                if (!refusedIds) return;
+                refused.push(...refusedIds);
+                keptIds.push(...refusedIds.map(({ id }) => id));
+            }
 
-        const pipeline: Document[] = [
-            {
-                $match: matchStage,
-            },
-        ];
-
-        // We need to determine if the source document is "gone" or "no longer matching".
-        // Strategy:
-        // 1. If deleteWhen === 'sourceDocumentDeleted', we just check if document exists by ID.
-        // 2. If deleteWhen === 'sourceDocumentDeletedOrNoLongerMatching', we check if document exists AND matches filter.
-
-        const lookupPipeline: Document[] = [{ $match: { $expr: { $eq: ['$_id', '$$sId'] } } }];
-
-        if (deleteWhen === 'sourceDocumentDeletedOrNoLongerMatching') {
-            // MongoDB 7 can crash when it plans the filter together with the condition above, e.g. with `maxProperties` inside `$nor`.
-            lookupPipeline.push(BARRIER, ...toMatchStages(taskFilter));
-        }
-
-        pipeline.push(
-            {
-                $lookup: {
-                    from: sourceCollectionName,
-                    let: { sId: '$sourceDocId' },
-                    pipeline: lookupPipeline,
-                    as: 'orphanCheck',
-                },
-            },
-            {
-                $match: {
-                    'orphanCheck.0': { $exists: false }, // If empty, it means it was deleted OR didn't match filter
-                },
-            },
-            {
-                $project: {
-                    _id: 1,
-                    orphanCheck: 1,
-                },
-            },
-        );
+            const orphans = { ...isOldRecord, sourceDocId: { $in: ids, $nin: keptIds } } as Filter<ReactiveTaskRecord<T>>;
+            const { deletedCount } = await this.tasksCollection.deleteMany(orphans);
+            if (deletedCount === 0) return;
+            this.onInfo({
+                message: `Cleaned up ${deletedCount} orphaned tasks for '${taskName}'`,
+                code: CODE_REACTIVE_TASK_CLEANUP,
+                meta: { count: deletedCount },
+            });
+        };
 
         await processInBatches(
             this.tasksCollection,
-            pipeline,
-            (task) => task._id,
-            async (batch) => {
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                await this.tasksCollection.deleteMany({ _id: { $in: batch as any } });
-                this.onInfo({
-                    message: `Cleaned up ${batch.length} orphaned tasks for '${taskName}'`,
-                    code: CODE_REACTIVE_TASK_CLEANUP,
-                    meta: { count: batch.length },
-                });
+            [{ $match: { ...isOldRecord, ...(limitToSourceIds ? { sourceDocId: { $in: limitToSourceIds } } : {}) } }, { $project: { _id: 0, sourceDocId: 1 } }],
+            ({ sourceDocId }) => sourceDocId,
+            async (ids) => {
+                for (const part of splitIds(ids)) {
+                    if (shouldStop()) return;
+                    await deleteOrphans(part);
+                }
             },
             { batchSize: 1000, shouldStop },
         );
+        return refused;
     }
 
     public async getStatistics(filter: Filter<ReactiveTaskRecord<T>>, options: ReactiveTaskStatsOptions): Promise<ReactiveTaskStatsResult> {

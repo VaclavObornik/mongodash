@@ -90,17 +90,16 @@ describe('ReactiveTaskOps.executePlanningPipeline duplicate-key handling', () =>
         ['a collision', Object.assign(new Error('E11000 duplicate key'), { code: 11000, keyPattern: PLANNING_KEY_PATTERN }), 0],
         ['a missing index', Object.assign(new Error('Cannot find index to verify that join fields will be unique'), { code: 51183 }), 1],
     ])('does not try again after %s when the planner was given up meanwhile', async (_, error, recreations) => {
-        let isGivenUp = recreations === 0;
-        const recreateIndexes = jest.fn(async () => {
+        let isGivenUp = false;
+        const recreateIndexes = jest.fn().mockResolvedValue(undefined);
+        const toArray = async () => {
             isGivenUp = true;
-        });
-        const entry = { ...makeEntry(() => ({ toArray: () => Promise.reject(error) })), repository: { recreateIndexes } };
+            throw error;
+        };
+        const entry = { ...makeEntry(() => ({ toArray })), repository: { recreateIndexes } };
         const ops = new ReactiveTaskOps({ getEntry: () => entry } as never, jest.fn());
 
-        const outcome = await ops.executePlanningPipeline('src', [1], undefined, () => isGivenUp).catch((reason) => reason);
-
-        // A collision is harmless, so nobody has to know about it.
-        expect(outcome).toBe(recreations > 0 ? error : undefined);
+        await ops.executePlanningPipeline('src', [1], { shouldStop: () => isGivenUp });
 
         expect(entry.sourceCollection.aggregate).toHaveBeenCalledTimes(1);
         expect(recreateIndexes).toHaveBeenCalledTimes(recreations);
@@ -141,29 +140,90 @@ describe('ReactiveTaskOps.executePlanningPipeline duplicate-key handling', () =>
     it('is a no-op when the collection has no registered entry', async () => {
         const onTaskPlanned = jest.fn();
         const ops = new ReactiveTaskOps({ getEntry: () => undefined } as never, onTaskPlanned);
-        await expect(ops.executePlanningPipeline('missing', [1])).resolves.toEqual([]);
+        await expect(ops.executePlanningPipeline('missing', [1])).resolves.toEqual({ refusedDocuments: [], unfinishedTasks: [] });
         expect(onTaskPlanned).not.toHaveBeenCalled();
     });
 });
 
 describe('ReactiveTaskOps.executePlanningPipeline with an error of the server', () => {
     const FILTERS = [{ n: 1 }, { n: 2 }, { n: 3 }];
-    const run = (error: object) => {
-        const fails = (pipeline: Document[]) => JSON.stringify(pipeline).includes('"n":2');
+
+    function run(ids: unknown[], getError: (filter: string, ids: unknown[], call: number) => object | undefined, isPatient = false) {
+        let call = 0;
+        const planned: Record<string, unknown[]> = {};
         const toArray = async (pipeline: Document[]) => {
-            if (fails(pipeline)) throw Object.assign(new Error('the server failed'), error);
+            call += 1;
+            const unions = pipeline.filter((stage) => stage.$unionWith).map((stage) => stage.$unionWith.pipeline);
+            const branches = [pipeline, ...unions].map((branch) => ({ ids: branch[0].$match._id.$in as unknown[], filter: JSON.stringify(branch[2].$match) }));
+            for (const branch of branches) {
+                const error = getError(branch.filter, branch.ids, call);
+                if (error) throw Object.assign(new Error('the server failed'), error);
+            }
+            branches.forEach((branch) => (planned[branch.filter] ??= []).push(...branch.ids));
             return [];
         };
         const entry = makeEntry((pipeline) => ({ toArray: () => toArray(pipeline) }), FILTERS);
-        const onTaskPlanned = jest.fn();
-        const planning = new ReactiveTaskOps({ getEntry: () => entry } as never, onTaskPlanned).executePlanningPipeline('src', [1]);
-        return { planning, onTaskPlanned, aggregate: entry.sourceCollection.aggregate };
-    };
+        const planning = new ReactiveTaskOps({ getEntry: () => entry } as never, jest.fn()).executePlanningPipeline('src', ids, { isPatient });
+        return { planning, planned, aggregate: entry.sourceCollection.aggregate };
+    }
+    const failsFor = (badIds: unknown[]) => (filter: string, ids: unknown[]) =>
+        filter === '{"n":2}' && ids.some((id) => badIds.includes(id)) ? { code: 2 } : undefined;
 
-    it('returns the task that the server refuses, and plans the others', async () => {
-        const { planning, onTaskPlanned } = run({ code: 2 });
-        expect(await planning).toEqual([{ task: 't2', error: expect.objectContaining({ message: 'the server failed' }) }]);
-        expect(onTaskPlanned).toHaveBeenCalledTimes(2);
+    it.each([
+        [1, [0]],
+        [1000, [0, 499, 500, 999]],
+        [1000, range(10)],
+    ])('leaves out only the documents that the server refuses: %i documents, %j refused', async (count, badIds) => {
+        const { planning, planned } = run(range(count), failsFor(badIds));
+
+        const { refusedDocuments, unfinishedTasks } = await planning;
+
+        expect(refusedDocuments.map(({ task, docId }) => [task, docId])).toEqual(badIds.map((id) => ['t2', id]));
+        expect(refusedDocuments[0].error.message).toBe('the server failed');
+        expect(unfinishedTasks).toEqual([]);
+        expect(new Set(planned['{"n":2}'] ?? [])).toEqual(new Set(range(count).filter((id) => !badIds.includes(id))));
+        expect(planned['{"n":1}']).toEqual(range(count));
+        expect(planned['{"n":3}']).toEqual(range(count));
+    });
+
+    it('does not search long for the documents of a task that fails on many of them', async () => {
+        const { planning, planned, aggregate } = run(range(1000), failsFor(range(0, 1000, 2)));
+
+        expect(await planning).toEqual({ refusedDocuments: [], unfinishedTasks: [{ task: 't2', error: expect.any(Error) }] });
+        expect(planned['{"n":1}']).toEqual(range(1000));
+        expect(aggregate.mock.calls.length).toBeLessThan(60);
+    });
+
+    it('finds all of them when it may take its time', async () => {
+        const { planning, planned } = run(range(200), failsFor(range(0, 200, 2)), true);
+
+        const { refusedDocuments, unfinishedTasks } = await planning;
+
+        expect(refusedDocuments).toHaveLength(100);
+        expect(unfinishedTasks).toEqual([]);
+        expect(new Set(planned['{"n":2}'])).toEqual(new Set(range(1, 200, 2)));
+    });
+
+    it.each<[string, (filter: string, ids: unknown[], call: number) => object | undefined]>([
+        ['refuses the task also without a document', (filter) => (filter === '{"n":2}' ? { code: 13 } : undefined)],
+        ['refuses everything for a while', (_, __, call) => (call < 8 ? { code: 99999 } : undefined)],
+    ])('leaves out no document when the server %s', async (_, getError) => {
+        const { planning } = run([1], getError);
+
+        const { refusedDocuments, unfinishedTasks } = await planning;
+
+        expect(refusedDocuments).toEqual([]);
+        expect(unfinishedTasks.length).toBeGreaterThan(0);
+    });
+
+    it('plans a document that the server refused only for a moment', async () => {
+        let refusals = 0;
+        const { planning, planned } = run([1], (filter, ids) => (filter === '{"n":2}' && ids.length > 0 && ++refusals <= 3 ? { code: 99999 } : undefined));
+
+        const { refusedDocuments, unfinishedTasks } = await planning;
+
+        expect([refusedDocuments, planned]).toEqual([[], { '{"n":1}': [1], '{"n":2}': [1], '{"n":3}': [1] }]);
+        expect(unfinishedTasks).toEqual([]);
     });
 
     it.each([
@@ -174,10 +234,15 @@ describe('ReactiveTaskOps.executePlanningPipeline with an error of the server', 
         ['no code', {}],
         ['a code that is a text', { code: 'ECONNRESET' }],
     ] as [string, object][])('rejects after a temporary error with %s, without other tries', async (_, error) => {
-        const { planning, onTaskPlanned, aggregate } = run(error);
+        const { planning, aggregate } = run([1], () => error);
+
         await expect(planning).rejects.toThrow('the server failed');
-        expect(onTaskPlanned).not.toHaveBeenCalled();
         expect(aggregate).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects when a temporary error interrupts the search for a document', async () => {
+        const { planning } = run(range(100), (_, __, call) => ({ code: call < 6 ? 2 : 11601 }));
+        await expect(planning).rejects.toMatchObject({ code: 11601 });
     });
 });
 

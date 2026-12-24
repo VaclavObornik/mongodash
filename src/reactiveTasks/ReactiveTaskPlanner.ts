@@ -19,9 +19,10 @@ import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { adoptStateOf2x } from './adoptStateOf2x';
 import { getTokenTime } from './getTokenTime';
+import { getConfigOf2x, loadSharedConfigs, shareSignatures } from './leaderState';
 import { buildUnescapedStateMigration, toMetaKey } from './metaDocumentKeys';
-import { BARRIER, FILTER_COLLATION, toChangeStreamFilter, toMatchStages } from './queryFilter';
-import { ReactiveTaskOps, TaskFailure } from './ReactiveTaskOps';
+import { BARRIER, dependsOnTime, FILTER_COLLATION, selectAll, toChangeStreamFilter } from './queryFilter';
+import { PlanningResult, ReactiveTaskOps } from './ReactiveTaskOps';
 import { ReactiveTaskReconciler } from './ReactiveTaskReconciler';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import {
@@ -643,14 +644,13 @@ export class ReactiveTaskPlanner {
         try {
             const { idsByCollection, deletedIdsByTask } = this.groupEventsByCollection(events);
 
-            const failures = await this.processDeletions(deletedIdsByTask);
-            this.flushReplies.noteReply();
+            await this.processDeletions(deletedIdsByTask);
             if (this.isAbandoned) return;
-            failures.push(...(await this.executeUpsertOperations(idsByCollection)));
-            this.flushReplies.noteReply();
+            const results = await this.executeUpsertOperations(idsByCollection);
             if (this.isAbandoned) return;
-            // Before the token moves past the batch: from now on, a scan has to plan what the server refuses now.
-            await this.reconciler.requireScan(failures);
+            // Before the token moves past the batch: from now on, only a scan can plan what is not planned yet.
+            await this.reconciler.noteRefusedDocuments(results.flatMap(({ refusedDocuments }) => refusedDocuments));
+            await this.reconciler.requireScan(results.flatMap(({ unfinishedTasks }) => unfinishedTasks));
 
             if (lastToken && !progress.flushFailed && !this.isAbandoned) {
                 await this.saveResumeToken(lastToken, lastClusterTime);
@@ -707,52 +707,48 @@ export class ReactiveTaskPlanner {
         return { idsByCollection, deletedIdsByTask };
     }
 
-    private async processDeletions(deletedIdsByTask: Map<string, Set<unknown>>): Promise<TaskFailure[]> {
-        if (deletedIdsByTask.size === 0) return [];
+    /** Asked after every reply of the server. The last flush goes on after a stop, but not when nobody waits for it any more. */
+    private shouldAbandonFlush = (): boolean => {
+        this.flushReplies.noteReply();
+        return this.isAbandoned;
+    };
+
+    private async processDeletions(deletedIdsByTask: Map<string, Set<unknown>>): Promise<void> {
+        if (deletedIdsByTask.size === 0) return;
 
         const entries = Array.from(deletedIdsByTask.entries());
         const labels = entries.map(([taskName]) => `task=${taskName}`);
 
         const results = await Promise.allSettled(
-            entries.map(async ([taskName, ids]): Promise<TaskFailure[]> => {
+            entries.map(async ([taskName, ids]) => {
                 const taskDef = this.registry.getTask(taskName);
-                if (ids.size === 0 || !taskDef) return [];
+                if (ids.size === 0 || !taskDef) return;
 
-                try {
-                    // We use deleteOrphanedTasks but limit it to the source IDs we just saw deleted.
-                    // This reuses the EXACT same logic (including keepFor checks) as the background cleaner.
-                    await taskDef.repository.deleteOrphanedTasks(
-                        taskName,
-                        taskDef.sourceCollection.collectionName,
-                        taskDef.filter || {},
-                        taskDef.cleanupPolicyParsed,
-                        () => this.isAbandoned,
-                        Array.from(ids),
-                    );
-                    return [];
-                } catch (error) {
-                    if (!isRefusedByServer(error)) throw error;
-                    return [{ task: taskName, error: error as Error }];
-                }
+                // We use deleteOrphanedTasks but limit it to the source IDs we just saw deleted.
+                // This reuses the EXACT same logic (including keepFor checks) as the background cleaner.
+                await taskDef.repository.deleteOrphanedTasks(
+                    taskName,
+                    taskDef.sourceCollection,
+                    taskDef.filter as Document | undefined,
+                    taskDef.cleanupPolicyParsed,
+                    this.shouldAbandonFlush,
+                    Array.from(ids),
+                );
             }),
         );
 
-        return this.getValues(results, 'processDeletions', labels).flat();
+        this.getValues(results, 'processDeletions', labels);
     }
 
-    private async executeUpsertOperations(idsByCollection: Map<string, Set<unknown>>): Promise<TaskFailure[]> {
-        if (idsByCollection.size === 0) return [];
-
-        const entries = Array.from(idsByCollection.entries());
+    private async executeUpsertOperations(idsByCollection: Map<string, Set<unknown>>): Promise<PlanningResult[]> {
+        const entries = Array.from(idsByCollection.entries()).filter(([, ids]) => ids.size > 0);
         const labels = entries.map(([collectionName]) => `collection=${collectionName}`);
 
         const results = await Promise.allSettled(
-            entries.map(async ([collectionName, ids]) =>
-                ids.size === 0 ? [] : this.ops.executePlanningPipeline(collectionName, Array.from(ids), undefined, () => this.isAbandoned),
-            ),
+            entries.map(([collectionName, ids]) => this.ops.executePlanningPipeline(collectionName, Array.from(ids), { shouldStop: this.shouldAbandonFlush })),
         );
 
-        return this.getValues(results, 'executeUpsertOperations', labels).flat();
+        return this.getValues(results, 'executeUpsertOperations', labels);
     }
 
     /** @throws When any operation was rejected. */
@@ -950,6 +946,7 @@ export class ReactiveTaskPlanner {
         const update: Document = {};
         const tasksToReconcile: string[] = [];
         let needsUpdate = false;
+        const sharedConfigs = await loadSharedConfigs(this.globalsCollection);
 
         const allTasks = this.registry.getAllTasks();
 
@@ -965,7 +962,8 @@ export class ReactiveTaskPlanner {
 
             const storedState = storedTasks[toMetaKey(taskName)];
 
-            const triggerChanged = await this.checkTriggerEvolution(taskName, taskDef, evolution, storedState, update, tasksToReconcile);
+            const configOf2x = getConfigOf2x(sharedConfigs.get(toMetaKey(taskName)));
+            const triggerChanged = await this.checkTriggerEvolution(taskName, taskDef, evolution, storedState, configOf2x, update, tasksToReconcile);
             if (triggerChanged) needsUpdate = true;
 
             const logicChanged = await this.checkLogicEvolution(taskName, taskDef, evolution, storedState, update);
@@ -993,50 +991,59 @@ export class ReactiveTaskPlanner {
         } else {
             debug(`[DEBUG] No updates needed for meta doc.`);
         }
+
+        if (run.stopped) return;
+        const isLeader = await shareSignatures(this.globalsCollection, run.leader, allTasks, sharedConfigs);
+        if (!isLeader && !run.stopped) this.callbacks.onRequestRestart?.();
     }
 
     private async checkTriggerEvolution(
         taskName: string,
         taskDef: ReactiveTaskInternal<Document>,
         evolution: EvolutionConfig,
-        storedState: { triggerConfig?: StoredTriggerConfig | null; handlerVersion?: number },
+        storedState: { triggerConfig?: StoredTriggerConfig | null; hasRefusedDocuments?: boolean } | undefined,
+        configOf2x: StoredTriggerConfig | null | undefined,
         update: Document,
         tasksToReconcile: string[],
     ): Promise<boolean> {
         const currentConfig = taskDef.storedConfig;
         const storedConfig = storedState?.triggerConfig;
-        const isWatchProjectionSame = storedConfig?.watchProjection === currentConfig.watchProjection;
+        const isSame = (config: StoredTriggerConfig | null | undefined): boolean =>
+            config?.filter === currentConfig.filter && config.watchProjection === currentConfig.watchProjection;
+        const needsScan = async (previous: StoredTriggerConfig | null | undefined): Promise<boolean> =>
+            !previous ||
+            previous.watchProjection !== currentConfig.watchProjection ||
+            !!storedState?.hasRefusedDocuments ||
+            (await this.selectsUnplannedDocuments(taskDef, readStoredFilter(previous)));
 
-        if (!storedConfig || !isWatchProjectionSame || storedConfig.filter !== currentConfig.filter) {
-            const shouldReconcile =
-                evolution.reconcileOnTriggerChange !== false &&
-                (!storedConfig || !isWatchProjectionSame || (await this.selectsMoreDocuments(taskDef, storedConfig)));
-            const msg = !storedConfig ? `Initial trigger config captured for [${taskName}].` : `Trigger config changed for [${taskName}].`;
+        const hasChanged = !isSame(storedConfig);
+        // Workers of 2.x finish the tasks that only this version selects, and its cleanup removes them, while a leader of 2.x is at work.
+        const hasLed2x = configOf2x !== undefined && !isSame(configOf2x);
+        if (!hasChanged && !hasLed2x) return false;
 
-            if (shouldReconcile) {
-                debug(`${msg} Queueing reconciliation.`);
-                tasksToReconcile.push(taskName);
-            } else {
-                debug(`[mongodash] ${msg} No reconciliation.`);
-            }
+        const shouldReconcile =
+            evolution.reconcileOnTriggerChange !== false && ((hasChanged && (await needsScan(storedConfig))) || (hasLed2x && (await needsScan(configOf2x))));
+        const msg = !storedConfig ? `Initial trigger config captured for [${taskName}].` : `Trigger config changed for [${taskName}].`;
 
-            if (!update.$set) update.$set = {};
-            update.$set[`tasks.${toMetaKey(taskName)}.triggerConfig`] = currentConfig;
-            return true;
+        if (shouldReconcile) {
+            debug(`${msg} Queueing reconciliation.`);
+            tasksToReconcile.push(taskName);
+        } else {
+            debug(`[mongodash] ${msg} No reconciliation.`);
         }
-        return false;
+        if (!hasChanged) return false;
+
+        const path = `tasks.${toMetaKey(taskName)}`;
+        update.$set = { ...update.$set, [`${path}.triggerConfig`]: currentConfig };
+        update.$unset = { ...update.$unset, [`${path}.hasRefusedDocuments`]: '' };
+        return true;
     }
 
-    /** What the previous filter selects too is already planned. */
-    private async selectsMoreDocuments({ sourceCollection, filter }: ReactiveTaskInternal<Document>, previousConfig: StoredTriggerConfig): Promise<boolean> {
+    /** What the previous filter selects too was planned at its last change, unless it has started to match without a change. */
+    private async selectsUnplannedDocuments({ sourceCollection, filter }: ReactiveTaskInternal<Document>, previousFilter: Document): Promise<boolean> {
+        if (dependsOnTime(filter as Document | undefined) || dependsOnTime(previousFilter)) return true;
         try {
-            const pipeline = [
-                ...toMatchStages(filter),
-                BARRIER,
-                { $match: { $nor: [readStoredFilter(previousConfig)] } },
-                { $limit: 1 },
-                { $project: { _id: 1 } },
-            ];
+            const pipeline = [...selectAll(filter).flat(), BARRIER, { $match: { $nor: [previousFilter] } }, { $limit: 1 }, { $project: { _id: 1 } }];
             return (await sourceCollection.aggregate(pipeline, { collation: FILTER_COLLATION }).toArray()).length > 0;
         } catch {
             // The previous filter can fail on some documents. The scan does not need it.
@@ -1048,7 +1055,7 @@ export class ReactiveTaskPlanner {
         taskName: string,
         taskDef: ReactiveTaskInternal<Document>,
         evolution: EvolutionConfig,
-        storedState: { triggerConfig?: unknown; handlerVersion?: number },
+        storedState: { handlerVersion?: number } | undefined,
         update: Document,
     ): Promise<boolean> {
         const currentVersion = evolution.handlerVersion ?? 1;

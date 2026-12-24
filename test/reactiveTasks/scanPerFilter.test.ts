@@ -11,7 +11,9 @@ const FILTERS: Record<string, Document | undefined> = {
     everything: undefined,
     fewFields: { $jsonSchema: { maxProperties: 3 } },
     manyFields: { $nor: [{ $jsonSchema: { maxProperties: 3 } }] },
-    manyFieldsAndIndex: { $nor: [{ $jsonSchema: { maxProperties: 3 } }], $expr: { $gte: ['$n', 0] } },
+    manyFieldsAndIndex: { $nor: [{ $jsonSchema: { maxProperties: 3 } }], n: { $gte: 0 } },
+    expression: { n: { $gt: 0 }, $expr: { $gt: [{ $divide: [10, '$n'] }, 1] } },
+    onlyExpression: { $expr: { $eq: ['$n', 3] } },
 };
 const DOCUMENTS = range(40).map((n) => ({ _id: n, n, even: n % 2 === 0, ...(n % 5 ? {} : { more: 1 }) }));
 
@@ -78,9 +80,11 @@ describe('Reconciliation of tasks with different filters on one collection', () 
             [FILTERS.small],
             [FILTERS.even],
             [],
-            [FILTERS.fewFields],
-            [FILTERS.manyFields],
-            [FILTERS.manyFields, FILTERS.manyFieldsAndIndex],
+            [{}, FILTERS.fewFields],
+            [{}, FILTERS.manyFields],
+            [{ n: { $gte: 0 } }, FILTERS.manyFieldsAndIndex],
+            [{ n: { $gt: 0 } }, { $and: [{ $nor: [{ $nor: [{ $and: [{ n: { $gt: 0 } }] }] }] }, { $expr: FILTERS.expression!.$expr }] }],
+            [FILTERS.onlyExpression],
         ]);
         expect(errors).toEqual([]);
     });
@@ -91,9 +95,9 @@ describe('Reconciliation of tasks with different filters on one collection', () 
         let batchesOfEven = 0;
         const interruption = new Promise<void>((resolve) => {
             sandbox.stub(ReactiveTaskOps.prototype, 'executePlanningPipeline').callsFake(async function (this: unknown, ...args: any[]) {
-                if (args[2].has('even') && ++batchesOfEven === 3) {
+                if (args[2].allowedTaskNames.has('even') && ++batchesOfEven === 3) {
                     resolve(instance.mongodash.stopReactiveTasks());
-                    return [];
+                    return { refusedDocuments: [], unfinishedTasks: [] };
                 }
                 return plan.apply(this, args);
             });
@@ -111,15 +115,40 @@ describe('Reconciliation of tasks with different filters on one collection', () 
         await expectEverythingPlanned();
         const [firstScan, ...otherScans] = getScans();
         expect(firstScan.slice(0, 2)).toEqual([{ $match: { $expr: { $gt: ['$_id', { $literal: 18 }] } } }, { $match: FILTERS.even }]);
-        expect(otherScans).toHaveLength(4);
+        expect(otherScans).toHaveLength(6);
         expect(errors).toEqual([]);
+    });
+
+    it('starts from the beginning for a task that was added after the interruption', async () => {
+        await instance.mongodash.startReactiveTasks();
+        await waitUntilComplete();
+        await instance.cleanUpInstance();
+        sandbox.restore();
+        await init(true);
+        const globals = instance.mongodash.getCollection<Document & { _id: string }>('_mongodash_globals');
+        await tasks.deleteMany({ task: { $in: ['even', 'evenToo'] } });
+        await globals.updateOne(
+            { _id: PLANNER_STATE_DOC_ID },
+            {
+                $unset: { 'reconciliation.even': '', 'reconciliation.evenToo': '' },
+                $set: { 'reconciliationState.even': { lastId: 18, updatedAt: new Date() } },
+            },
+        );
+
+        await instance.mongodash.startReactiveTasks();
+        await waitUntilComplete();
+
+        await expectEverythingPlanned();
     });
 
     it('goes on with the other filters when the scan of one fails', async () => {
         const original = source.aggregate.bind(source);
         aggregate.restore();
+        // After the first failure, the scan reads all the ids instead.
+        let isSecondTry = false;
         aggregate = sandbox.stub(source, 'aggregate').callsFake(((pipeline: Document[], ...rest: []) => {
-            const isFailing = !infos.includes('repaired') && pipeline.some((stage) => stage.$sort) && pipeline[0].$match?.even;
+            const isFailing = !infos.includes('repaired') && pipeline.some((stage) => stage.$sort) && (isSecondTry || pipeline[0].$match?.even);
+            isSecondTry = isFailing && !isSecondTry;
             if (isFailing) throw new Error('scan failed');
             return original(pipeline, ...rest);
         }) as any);

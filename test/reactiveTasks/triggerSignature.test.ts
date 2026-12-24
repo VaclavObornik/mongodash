@@ -1,4 +1,20 @@
-import { Binary, BSONRegExp, Code, Collection, DBRef, Decimal128, Double, Int32, Long, MaxKey, MinKey, MongoClient, ObjectId, Timestamp } from 'mongodb';
+import {
+    Binary,
+    BSONRegExp,
+    Code,
+    Collection,
+    DBRef,
+    Decimal128,
+    Document,
+    Double,
+    Int32,
+    Long,
+    MaxKey,
+    MinKey,
+    MongoClient,
+    ObjectId,
+    Timestamp,
+} from 'mongodb';
 import { isDeepStrictEqual } from 'util';
 import { loadLeaderState } from '../../src/reactiveTasks/leaderState';
 import { CONFIG_READ_OPTIONS, createTriggerSignature, readStoredFilter, toStoredConfig } from '../../src/reactiveTasks/triggerSignature';
@@ -124,10 +140,14 @@ describe('Signature of a trigger config', () => {
         expect(createTriggerSignature({ watchProjection: { a: 1 } })).not.toBe(createTriggerSignature({ filter: { a: 1 } }));
     });
 
-    it('is read from the primary, because a secondary could still know the previous leader', async () => {
-        const findOne = jest.fn().mockResolvedValue({ tasks: { task: { triggerConfig: { filter: { a: 1 }, watchProjection: {} } } } });
+    it.each<[string, Document, string]>([
+        ['3.x', { filter: 'abc', watchProjection: {}, signature: 'abc' }, 'abc'],
+        ['2.x without a filter', { filter: {}, watchProjection: { a: 1 } }, createTriggerSignature({ watchProjection: { a: 1 } })],
+        ['2.x with a filter', { filter: { $eq: ['$a', 1] }, watchProjection: {} }, '2.x'],
+    ])('of a leader of %s is read from the primary, because a secondary could still know the previous one', async (_, triggerConfig, signature) => {
+        const findOne = jest.fn().mockResolvedValue({ tasks: { task: { triggerConfig } } });
 
-        expect(await loadLeaderState({ findOne } as any, 'task')).toEqual({ signature: createTriggerSignature({ filter: { a: 1 } }) });
+        expect(await loadLeaderState({ findOne } as any, 'task')).toEqual({ signature });
         expect(findOne).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ readPreference: 'primary', ...CONFIG_READ_OPTIONS }));
     });
 });

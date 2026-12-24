@@ -7,7 +7,7 @@ import { onInfo } from '../OnInfo';
 import { compileWatchProjection, orderFields } from './compileWatchProjection';
 import { getErrorText } from './getErrorText';
 import { LeaderState } from './leaderState';
-import { FILTER_COLLATION, getPrecondition } from './queryFilter';
+import { BARRIER, selectByIds } from './queryFilter';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import {
     CODE_REACTIVE_TASK_DEFER_IGNORED,
@@ -25,6 +25,7 @@ import {
     ReactiveTaskRecord,
     TaskConditionFailedError,
 } from './ReactiveTaskTypes';
+import { readDocument } from './readDocument';
 
 import { MetricsCollector } from './MetricsCollector';
 
@@ -228,9 +229,8 @@ export class ReactiveTaskWorker {
 
     private async matchesOnlyElsewhere(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<boolean> {
         try {
-            const isFound = async (conditions: Document[]) =>
-                (await taskDef.sourceCollection.findOne({ $and: [{ _id: taskRecord.sourceDocId }, ...conditions] }, { projection: { _id: 1 } })) !== null;
-            return !(await isFound(this.createConditions(taskRecord, taskDef))) && (await isFound([]));
+            const isFound = async (stages: Document[]) => (await readDocument(taskDef.sourceCollection, stages, { projection: { _id: 1 } })) !== undefined;
+            return !(await isFound(this.createDocumentStages(taskRecord, taskDef))) && (await isFound(selectByIds([taskRecord.sourceDocId], undefined)));
         } catch {
             // The run of the handler meets the same error and counts it as a failure.
             return false;
@@ -259,20 +259,19 @@ export class ReactiveTaskWorker {
         await this.callbacks.noteYieldedRun(taskName).catch((error) => this.reportFailedQuestion(error));
     }
 
-    private createConditions(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Document[] {
-        const conditions: Document[] = [];
-        if (taskDef.filter) {
-            conditions.push(taskDef.filter);
-        }
+    private createDocumentStages(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Document[] {
+        const stages = selectByIds([taskRecord.sourceDocId], taskDef.filter as Document | undefined);
 
         if (taskRecord.lastObservedValues && Object.keys(taskRecord.lastObservedValues).length > 0) {
             // Optimistic Locking: Ensure watched values match what triggered the task
             // We use the same projection logic as the planner to compare current DB state vs snapshot
             const projectionExpr = compileWatchProjection(taskDef.watchProjection);
-            conditions.push({ $expr: { $eq: [projectionExpr, { $literal: orderFields(taskRecord.lastObservedValues, projectionExpr) }] } });
+            const observedValues = { $literal: orderFields(taskRecord.lastObservedValues, projectionExpr) };
+            // The projection can rely on the filter, like in the planning.
+            stages.push(BARRIER, { $match: { $expr: { $eq: [projectionExpr, observedValues] } } });
         }
 
-        return conditions;
+        return stages;
     }
 
     /**
@@ -398,20 +397,12 @@ export class ReactiveTaskWorker {
             docId: taskRecord.sourceDocId,
             watchedValues: taskRecord.lastObservedValues || null,
             getDocument: async (options?: FindOptions) => {
-                const findOne = (query: Filter<Document>, findOptions?: FindOptions) =>
-                    taskDef.sourceCollection.findOne(query, { collation: FILTER_COLLATION, ...findOptions });
-
-                // On its own, because an expression of the filter can fail on a document that does not meet it.
-                const precondition = getPrecondition(taskDef.filter as Document | undefined);
-                const isCandidate =
-                    !precondition || (await findOne({ $and: [{ _id: taskRecord.sourceDocId }, precondition] }, { ...options, projection: { _id: 1 } }));
-                const find = (conditions: Document[], findOptions = options) =>
-                    findOne({ $and: [{ _id: taskRecord.sourceDocId }, ...conditions] }, findOptions);
-                let sourceDoc = isCandidate ? await find(this.createConditions(taskRecord, taskDef)) : null;
-                if (isCandidate && !sourceDoc) {
+                const read = (stages: Document[], readOptions = options) => readDocument(taskDef.sourceCollection, stages, readOptions);
+                let sourceDoc = await read(this.createDocumentStages(taskRecord, taskDef));
+                if (!sourceDoc) {
                     // Checked after the read and on the same view of the data, so that no other version gets through.
                     const sameView: FindOptions = { readPreference: 'primary', readConcern: undefined };
-                    const candidate = await find(taskDef.filter ? [taskDef.filter as Document] : [], { ...options, ...sameView });
+                    const candidate = await read(selectByIds([taskRecord.sourceDocId], taskDef.filter as Document | undefined), { ...options, ...sameView });
                     if (candidate && (await this.hasObservedValuesOnServer(taskRecord, taskDef, options?.session))) sourceDoc = candidate;
                 }
 

@@ -56,6 +56,21 @@ describe('ReactiveTaskRepository', () => {
         };
     }
 
+    it('keeps the record of a document that was planned again during the cleanup', async () => {
+        const old = new Date(0);
+        await tasksCollection.insertMany(['gone', 'back'].map((sourceDocId) => ({ task: 'test-task', sourceDocId, createdAt: old, updatedAt: old }) as any));
+        const aggregate = sourceCollection.aggregate.bind(sourceCollection);
+        sandbox.stub(sourceCollection, 'aggregate').callsFake((...args: any[]) => {
+            const cursor = (aggregate as any)(...args);
+            const plan = () => tasksCollection.updateOne({ sourceDocId: 'back' }, { $set: { updatedAt: new Date() } });
+            return { toArray: async () => cursor.toArray().finally(plan) } as any;
+        });
+
+        await repository.deleteOrphanedTasks('test-task', sourceCollection, undefined, { deleteWhen: 'sourceDocumentDeleted', keepForMs: 1000 }, () => false);
+
+        expect(await tasksCollection.distinct('sourceDocId')).toEqual(['back']);
+    });
+
     describe('findAndLockNextTask', () => {
         it('should lock tasks exclusively among concurrent workers', async () => {
             const taskDef = createTaskDef();
