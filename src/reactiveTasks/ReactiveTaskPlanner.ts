@@ -6,11 +6,13 @@ import {
     ChangeStreamReplaceDocument,
     ChangeStreamUpdateDocument,
     Db,
+    DbOptions,
     Document,
     MongoError,
     ResumeToken,
     Timestamp,
 } from 'mongodb';
+import { inspect } from 'util';
 import { getMongoClient } from '../getMongoClient';
 import { GlobalsCollection } from '../globalsCollection';
 import { EJSON, EXACT_IDS, getTimestampSeconds } from '../mongoCompatibility';
@@ -33,15 +35,15 @@ import {
     CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
     EvolutionConfig,
     isClientClosedError,
-    MetaDocument,
     PLANNER_STATE_DOC_ID,
     PlannerLeader,
+    PlannerState,
     ReactiveTaskInternal,
 } from './ReactiveTaskTypes';
 import { readMetaDocument } from './readMetaDocument';
 import { getCause, RepeatedFailures } from './RepeatedFailures';
 import { ReplyWatch } from './ReplyWatch';
-import { getRefusalCode, isRefusedByServer } from './serverErrors';
+import { getErrorCode, getRefusalCode, isRefusedByServer } from './serverErrors';
 import { readStoredFilter, StoredTriggerConfig } from './triggerSignature';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
@@ -65,8 +67,10 @@ export interface PlannerCallbacks {
 }
 
 /** The server cannot continue from the saved resume token: ChangeStreamFatalError (token not found) and ChangeStreamHistoryLost. */
-const RESUME_POINT_LOST_CODES: unknown[] = [280, 286];
+const RESUME_POINT_LOST_CODES = [280, 286];
 const POSITION_LOST = 'position lost';
+/** Whatever the client is set to: the server accepts no other read concern. */
+const STREAM_OPTIONS = { ...EXACT_IDS, fullDocument: 'updateLookup', readConcern: { level: 'majority' } } as const;
 const STREAM_ENDED = 'ended by the server';
 
 /**
@@ -91,6 +95,8 @@ interface StreamProgress {
     lastToken: ResumeToken | null;
     /** Some events were not planned. Only a new stream replays them, so the saved token must not move past them. */
     flushFailed: boolean;
+    /** An event was read and is not in a batch yet, or can never be. The token of the stream is already past it. */
+    holdsEvent: boolean;
     /** The saved position from which the stream was opened. */
     savedPosition: Document | null;
     /** The stream has delivered something, or the server has answered to a read. */
@@ -101,6 +107,7 @@ interface StreamProgress {
 const createStreamProgress = (savedPosition: Document | null): StreamProgress => ({
     lastToken: null,
     flushFailed: false,
+    holdsEvent: false,
     savedPosition,
     hasWorked: false,
     replies: new ReplyWatch(),
@@ -130,6 +137,8 @@ export class ReactiveTaskPlanner {
     private lastFailureCause: string | null = null;
     /** A single failure usually ends with the restart, so only a repeated one is an error. */
     private streamFailures = new RepeatedFailures(1);
+    /** An event that cannot be processed fails every time, however well the stream works in between. */
+    private eventFailures = new RepeatedFailures();
     private lostPositions = new RepeatedFailures();
     private lastClusterTime: number | null = null;
 
@@ -327,9 +336,10 @@ export class ReactiveTaskPlanner {
     }
 
     private async saveIdlePosition(): Promise<void> {
-        // After a failed flush, the token would move past events that are not planned. It is missing before the first reply of the server.
+        // It is missing before the first reply of the server.
         const token = this.changeStream?.resumeToken;
-        if (token && this.isEmpty && !this.streamProgress.flushFailed) {
+        const { flushFailed, holdsEvent } = this.streamProgress;
+        if (token && this.isEmpty && !flushFailed && !holdsEvent) {
             await this.saveResumeToken(token, this.lastClusterTime ? new Date(this.lastClusterTime * 1000) : undefined);
         }
     }
@@ -346,9 +356,7 @@ export class ReactiveTaskPlanner {
             if (!position) return;
 
             const pipeline = this.getChangeStreamPipeline();
-            if (debug.enabled) {
-                debug(`[Scheduler ${this.instanceId}] Change Stream Pipeline: `, JSON.stringify(pipeline, null, 2));
-            }
+            if (debug.enabled) debug(`[Scheduler ${this.instanceId}] Change Stream Pipeline: %s`, inspect(pipeline, { depth: null }));
 
             const dbToWatch = this.getWatchedDatabase();
             debug(`[ReactiveTaskPlanner] Watching database: ${dbToWatch.databaseName}`);
@@ -356,7 +364,7 @@ export class ReactiveTaskPlanner {
             // stop() does not wait for a slow start, and by now the client may be closed.
             if (this.isStopped(run)) return;
 
-            const stream = dbToWatch.watch(pipeline, { ...position.options, fullDocument: 'updateLookup', ...EXACT_IDS });
+            const stream = dbToWatch.watch(pipeline, { ...position.options, ...STREAM_OPTIONS });
             this.changeStream = stream;
             this.streamProgress = createStreamProgress(position.isSaved ? position.options : null);
             this.readChangeStream(stream).catch((error) => this.onError(error as Error));
@@ -421,8 +429,10 @@ export class ReactiveTaskPlanner {
                 replies.noteReply();
                 const change = (await stream.next()) as FilteredChangeStreamDocument;
                 if (this.changeStream !== stream) return;
-                onWorking();
+                this.streamProgress.holdsEvent = true;
                 this.enqueueTaskChange(change);
+                this.streamProgress.holdsEvent = false;
+                onWorking();
                 if (this.taskBatch.size >= MAX_WAITING_BATCHES * this.internalOptions.batchSize) {
                     replies.end();
                     await this.runningFlush;
@@ -449,7 +459,8 @@ export class ReactiveTaskPlanner {
 
     private reportRepeatedFailure(error: Error & { code?: unknown }): void {
         this.lastFailureCause = getCause(error);
-        if (!this.streamFailures.shouldReport(error)) return;
+        const failures = this.streamProgress.holdsEvent ? this.eventFailures : this.streamFailures;
+        if (!failures.shouldReport(error)) return;
         this.onError(
             Object.assign(new Error(`The change stream keeps failing, so reactive tasks do not see new changes. Original error: ${error.message}`), {
                 cause: error,
@@ -474,10 +485,13 @@ export class ReactiveTaskPlanner {
         replies.end();
     }
 
-    /** We assume all monitored collections are in the same database for now. */
+    /**
+     * We assume all monitored collections are in the same database for now. A `timeoutMS` of the client would end the wait for
+     * the next change, and with any value, also 0, some drivers repeat a failed start of the stream without a pause or an end.
+     */
     private getWatchedDatabase(): Db {
         const [task] = this.registry.getAllTasks();
-        return getMongoClient().db(task?.sourceCollection.dbName);
+        return getMongoClient().db(task?.sourceCollection.dbName, { timeoutMS: undefined } as DbOptions);
     }
 
     private getChangeStreamPipeline(): Document[] {
@@ -561,9 +575,7 @@ export class ReactiveTaskPlanner {
     }
 
     private enqueueTaskChange(change: FilteredChangeStreamDocument): void {
-        if (debug.enabled) {
-            debug(`[Scheduler ${this.instanceId}] Change detected: `, JSON.stringify(change, null, 2));
-        }
+        debug(`[Scheduler ${this.instanceId}] Change detected: %O`, change);
 
         if (change.clusterTime) {
             this.lastClusterTime = getTimestampSeconds(change.clusterTime);
@@ -764,7 +776,7 @@ export class ReactiveTaskPlanner {
 
     private async isPositionRefused(error: MongoError, run: PlannerRun): Promise<boolean> {
         const { savedPosition, hasWorked } = this.streamProgress;
-        if (RESUME_POINT_LOST_CODES.includes(error.code)) return hasWorked || savedPosition !== null;
+        if (RESUME_POINT_LOST_CODES.includes(getErrorCode(error))) return hasWorked || savedPosition !== null;
 
         // Any other error counts only when it comes back.
         if (hasWorked || !savedPosition || this.lastFailureCause !== getCause(error)) return false;
@@ -828,7 +840,7 @@ export class ReactiveTaskPlanner {
             return;
         }
 
-        const isHistoryLost = RESUME_POINT_LOST_CODES.includes(error.code);
+        const isHistoryLost = RESUME_POINT_LOST_CODES.includes(getErrorCode(error));
         if (!startTime && this.lostPositions.shouldReport({ message: POSITION_LOST })) {
             const reason = isHistoryLost ? 'Oplog history lost (ChangeStreamHistoryLost)' : 'The change stream cannot continue from the saved position';
             this.onError(new Error(`Critical error: ${reason}. Resetting Resume Token. Original error: ${error.message}`));
@@ -900,7 +912,7 @@ export class ReactiveTaskPlanner {
     }
 
     /** Every task is moved in its own update: paths of names like `a.b` and `a.b.c` would conflict in one. */
-    private async loadMetaDocumentWithEscapedKeys(run: PlannerRun): Promise<MetaDocument | null> {
+    private async loadMetaDocumentWithEscapedKeys(run: PlannerRun): Promise<PlannerState | null> {
         const load = () => readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
         const metaDoc = await load();
         const migrations = this.registry.getAllTasks().flatMap(({ task }) => buildUnescapedStateMigration(metaDoc, task) ?? []);
@@ -921,7 +933,8 @@ export class ReactiveTaskPlanner {
         const run = this.currentRun;
         const claim = { 'leader.instanceId': run.leader.instanceId, 'leader.runId': run.leader.runId };
         const { matchedCount } = await this.globalsCollection.updateOne({ _id: PLANNER_STATE_DOC_ID, ...claim }, update);
-        if (matchedCount === 0 && !run.stopped) this.callbacks.onRequestRestart?.();
+        // An app can pass its own globalsCollection, and one with promoteValues: false gives the count as an object.
+        if (Number(matchedCount) === 0 && !run.stopped) this.callbacks.onRequestRestart?.();
     }
 
     private async checkEvolutionStrategies(run: PlannerRun): Promise<void> {
@@ -975,7 +988,7 @@ export class ReactiveTaskPlanner {
 
         if (this.isStopped(run)) return;
         if (needsUpdate) {
-            debug.enabled && debug(`[DEBUG] Updating meta doc with: `, JSON.stringify(update, null, 2));
+            debug(`[DEBUG] Updating meta doc with: %O`, update);
             await this.updateState(update);
         } else {
             debug(`[DEBUG] No updates needed for meta doc.`);

@@ -5,7 +5,7 @@ import { isLockExpired, lockExpirationFields } from '../lockExpiration';
 import { CompatibleFindOneAndUpdateOptions } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
-import { CODE_REACTIVE_TASK_LEADER_LOCK_LOST, isClientClosedError, MetaDocument, REACTIVE_TASK_META_DOC_ID } from './ReactiveTaskTypes';
+import { CODE_REACTIVE_TASK_LEADER_LOCK_LOST, isClientClosedError, REACTIVE_TASK_META_DOC_ID, SharedDocument } from './ReactiveTaskTypes';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 const debug = _debug('mongodash:reactiveTasks:leader');
@@ -80,7 +80,7 @@ export class LeaderElector {
             upsert: true,
             returnDocument: 'after',
             includeResultMetadata: true,
-        } as CompatibleFindOneAndUpdateOptions)) as unknown as ModifyResult<MetaDocument>;
+        } as CompatibleFindOneAndUpdateOptions)) as unknown as ModifyResult<SharedDocument>;
         return Number(result.value!.leaderRunCounter);
     }
 
@@ -194,7 +194,7 @@ export class LeaderElector {
                 upsert: true,
                 returnDocument: 'after',
                 includeResultMetadata: true,
-            } as CompatibleFindOneAndUpdateOptions)) as unknown as ModifyResult<MetaDocument>;
+            } as CompatibleFindOneAndUpdateOptions)) as unknown as ModifyResult<SharedDocument>;
 
             const lock = result.value?.lock;
             // A client with promoteValues: false returns numbers as objects.

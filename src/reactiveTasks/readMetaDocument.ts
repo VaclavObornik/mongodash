@@ -1,13 +1,16 @@
 import { FindOptions } from 'mongodb';
+import { OWN_COLLECTION_OPTIONS } from '../getCollection';
 import { GlobalsCollection } from '../globalsCollection';
 import { EXACT_IDS } from '../mongoCompatibility';
-import { MetaDocument, PLANNER_STATE_DOC_ID, REACTIVE_TASK_META_DOC_ID } from './ReactiveTaskTypes';
+import type { PLANNER_STATE_DOC_ID, PlannerState, REACTIVE_TASK_META_DOC_ID, SharedDocument } from './ReactiveTaskTypes';
 
-/** An app can pass a `globalsCollection` that reads from secondaries, and an old state would name the wrong scans or leader. */
-export async function readMetaDocument(
+type MetaDocuments = { [PLANNER_STATE_DOC_ID]: PlannerState; [REACTIVE_TASK_META_DOC_ID]: SharedDocument };
+
+/** With all options, because an app can pass its own `globalsCollection`. An old state would name the wrong scans or leader. */
+export async function readMetaDocument<TId extends keyof MetaDocuments>(
     globalsCollection: GlobalsCollection,
-    id: typeof PLANNER_STATE_DOC_ID | typeof REACTIVE_TASK_META_DOC_ID,
+    id: TId,
     options?: FindOptions,
-): Promise<MetaDocument | null> {
-    return (await globalsCollection.findOne({ _id: id }, { ...EXACT_IDS, ...options, readPreference: 'primary' })) as MetaDocument | null;
+): Promise<MetaDocuments[TId] | null> {
+    return (await globalsCollection.findOne({ _id: id }, { ...OWN_COLLECTION_OPTIONS, ...EXACT_IDS, ...options })) as MetaDocuments[TId] | null;
 }

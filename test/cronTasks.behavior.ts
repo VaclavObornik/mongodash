@@ -627,4 +627,24 @@ describe('cronTasks - behavior', () => {
             }
         });
     });
+
+    it('reads the tasks only from the primary when the client prefers secondaries', async () => {
+        const instance = getNewInstance();
+        const modes: string[] = [];
+        try {
+            const clientOptions = { readPreference: 'secondaryPreferred', monitorCommands: true } as const;
+            await instance.initInstance({ clientOptions, collectionFactory: null }, true);
+            instance.mongodash.getMongoClient().on('commandStarted', ({ command }) => {
+                if ([command.find, command.aggregate].includes('cronTasks')) modes.push(command.$readPreference?.mode ?? 'primary');
+            });
+
+            await instance.mongodash.cronTask(nextTaskId(), distantFuture, noop);
+            await waitUntil(() => modes.length > 0, { message: 'the scheduler looked for the next task' });
+            await instance.mongodash.getCronTasksList();
+
+            assert.deepStrictEqual([...new Set(modes)], ['primary']);
+        } finally {
+            await instance.cleanUpInstance();
+        }
+    });
 });

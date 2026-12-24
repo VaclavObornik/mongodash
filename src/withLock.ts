@@ -2,7 +2,7 @@
 
 import { Collection, MongoError, ObjectId } from 'mongodb';
 import { createContinuousLock, getRenewalDelay } from './createContinuousLock';
-import { getCollection } from './getCollection';
+import { getOwnCollection } from './getCollection';
 import { startStopwatch } from './getRealTime';
 import { isLockExpired, lockExpirationFields } from './lockExpiration';
 import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult } from './mongoCompatibility';
@@ -32,7 +32,7 @@ let collectionPromise: Promise<Collection<LockDocument>> | null = null;
 async function getLockerCollection() {
     if (!collectionPromise) {
         const setup = (async () => {
-            const collection = getCollection<LockDocument>('locks');
+            const collection = getOwnCollection<LockDocument>('locks');
             await collection.createIndex({ [expirationKey]: 1 }, { name: 'expiresAtIndex', expireAfterSeconds: 0 });
             return collection;
         })().catch((err) => {

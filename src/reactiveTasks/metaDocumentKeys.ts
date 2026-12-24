@@ -1,7 +1,7 @@
 import { Document } from 'mongodb';
-import { MetaDocument } from './ReactiveTaskTypes';
+import { PlannerState } from './ReactiveTaskTypes';
 
-type StoredTaskState = Partial<NonNullable<MetaDocument['tasks']>[string]>;
+type StoredTaskState = Partial<NonNullable<PlannerState['tasks']>[string]>;
 
 /**
  * Field name for a task or collection name in the meta document. A dot would create a nested
@@ -28,7 +28,7 @@ function readPath(map: unknown, path: string): unknown {
  * Versions up to 2.10.5 store such names unescaped and never read them back. Returns the update that
  * moves what they stored about the task to its escaped key, or null when there is nothing to move.
  */
-export function buildUnescapedStateMigration(metaDoc: MetaDocument | null, taskName: string): Document | null {
+export function buildUnescapedStateMigration(metaDoc: PlannerState | null, taskName: string): Document | null {
     const key = toMetaKey(taskName);
     if (!metaDoc || key === String(taskName)) return null;
 

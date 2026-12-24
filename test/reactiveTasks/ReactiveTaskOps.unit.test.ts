@@ -1,5 +1,5 @@
 import { range } from 'lodash';
-import { Document } from 'mongodb';
+import { Document, Int32 } from 'mongodb';
 import { calculateObjectSize } from '../../src/mongoCompatibility';
 import { isDuplicateKeyError, ReactiveTaskOps } from '../../src/reactiveTasks/ReactiveTaskOps';
 import { toStoredConfig } from '../../src/reactiveTasks/triggerSignature';
@@ -13,6 +13,10 @@ describe('isDuplicateKeyError', () => {
     it('detects the planning-index duplicate-key race', () => {
         expect(isDuplicateKeyError({ code: 11000, keyPattern: PLANNING_KEY_PATTERN })).toBe(true);
         expect(isDuplicateKeyError({ code: 11001, keyPattern: PLANNING_KEY_PATTERN })).toBe(true);
+    });
+
+    it('detects it when the client reads numbers as objects', () => {
+        expect(isDuplicateKeyError({ code: new Int32(11000), keyPattern: PLANNING_KEY_PATTERN })).toBe(true);
     });
 
     it('detects it when wrapped in writeErrors', () => {
