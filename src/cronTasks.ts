@@ -19,6 +19,7 @@ import { isClientClosedError } from './reactiveTasks/ReactiveTaskTypes';
 import { RepeatedFailures } from './reactiveTasks/RepeatedFailures';
 import { waitForInFlight } from './reactiveTasks/waitForInFlight';
 import { repeatWrite } from './repeatWrite';
+import { TaskFilter } from './taskFilter';
 import { toFailure } from './toFailure';
 import { refuseUnknownValues } from './unknownValues';
 
@@ -58,7 +59,7 @@ export function init(options: InitOptions): void {
     state.runCronTasks = state.runCronTasks && options.runCronTasks;
     state.cronExpressionParserOptions = options.cronExpressionParserOptions;
     state.cronTaskCaller = options.cronTaskCaller;
-    state.cronTaskFilter = options.cronTaskFilter;
+    state.taskFilter = new TaskFilter('cronTaskFilter', (taskId) => options.cronTaskFilter({ taskId }));
     state.runner = new ConcurrentRunner({ concurrency: options.cronTaskConcurrency }, (error) => onError(error));
 
     if (state.runCronTasks) {
@@ -216,7 +217,7 @@ const state = {
     runCronTasks: false,
     cronExpressionParserOptions: <CronExpressionOptions>{},
     cronTaskCaller: <CronTaskCaller | null>null,
-    cronTaskFilter: <CronTaskFilter | null>null,
+    taskFilter: <TaskFilter | null>null,
 };
 
 const CRON_SOURCE_NAME = '_cron_tasks';
@@ -229,6 +230,10 @@ export interface CronTaskCaller {
     <T>(task: () => Promise<T>): Promise<T> | T;
 }
 
+/**
+ * Called in every poll, so it must return true or false at once. When it throws, this instance does not run the task, and `onError` gets
+ * a report.
+ */
 export interface CronTaskFilter {
     ({ taskId }: { taskId: TaskId }): boolean;
 }
@@ -367,7 +372,7 @@ function getOwnRunFilter({ task, startedAt }: LockedRun) {
 
 function getTasksToProcessFilter() {
     return {
-        $and: [{ _id: { $in: Array.from(state.tasks.keys()).filter((taskId) => state.cronTaskFilter!({ taskId })) } }, getUnlockedFilter()],
+        $and: [{ _id: { $in: Array.from(state.tasks.keys()).filter((taskId) => state.taskFilter!.allows(taskId)) } }, getUnlockedFilter()],
     };
 }
 
@@ -777,6 +782,7 @@ export async function cronTask(taskId: TaskId, interval: Interval, task: TaskFun
         throw new TypeError(`The cron task '${taskId}' must be a function, not a value of the type ${typeof task}.`);
     }
     await initPromise;
+    state.taskFilter!.refusePromise(taskId);
 
     if (state.tasks.has(taskId) || state.idsInRegistration.has(taskId)) {
         throw new Error(`The taskId '${taskId}' is already used.`);

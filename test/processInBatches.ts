@@ -61,7 +61,10 @@ describe('processInBatches', () => {
         expect(result.operationsPerformed).toBe(3);
     });
 
-    it('should respect shouldStop callback', async () => {
+    it.each([
+        ['', (isDone: boolean) => isDone],
+        [' that answers with a promise', async (isDone: boolean) => isDone],
+    ])('should respect shouldStop callback%s', async (_name, answer) => {
         const docs = Array.from({ length: 10 }, (_, i) => ({ _id: i as any }));
         await collection.insertMany(docs);
 
@@ -76,7 +79,7 @@ describe('processInBatches', () => {
             async () => {},
             {
                 batchSize: 1,
-                shouldStop: () => processedCount >= 5,
+                shouldStop: () => answer(processedCount >= 5),
             },
         );
 
