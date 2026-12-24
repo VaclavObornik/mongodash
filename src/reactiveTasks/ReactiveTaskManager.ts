@@ -1,9 +1,10 @@
 import { Document, Filter, ObjectId } from 'mongodb';
-import { blankToUndefined, refuseBlankFields } from '../blankFilter';
+import { blankToUndefined, refuseBlankFields, refuseUndefinedParts } from '../blankFilter';
 import { clientError } from '../clientError';
 import { getNumberOptions } from '../mongoCompatibility';
 import { processIdsInBatches } from '../processInBatches';
-import { refuseUnknownValues } from '../unknownValues';
+import { refuseUnknownFields, refuseUnknownValues } from '../unknownValues';
+import { isContainer } from './queryFilter';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import {
     PagedResult,
@@ -15,6 +16,17 @@ import {
     reactiveTaskStatuses,
 } from './ReactiveTaskTypes';
 import { toRealTime } from './yieldedTime';
+
+// A record, so that a new field does not compile until it is listed here.
+const queryFields: Record<keyof ReactiveTaskQuery, true> = {
+    task: true,
+    _id: true,
+    status: true,
+    sourceDocFilter: true,
+    errorMessage: true,
+    hasError: true,
+};
+const queryFieldNames = Object.keys(queryFields) as (keyof ReactiveTaskQuery)[];
 
 const BLANK_MARK = '__mongodashBlank';
 
@@ -38,6 +50,10 @@ const withTieBreaker = (field: string, direction: 1 | -1): Record<string, 1 | -1
 
 export function refuseUnknownStatus(status: ReactiveTaskQuery<Document>['status']): void {
     refuseUnknownValues('status', [status].flat(), reactiveTaskStatuses);
+}
+
+function refuseUnclearHasError(hasError: unknown): void {
+    if (hasError !== undefined && typeof hasError !== 'boolean') throw clientError(400, 'hasError must be true or false');
 }
 
 export class ReactiveTaskManager {
@@ -120,7 +136,8 @@ export class ReactiveTaskManager {
             ),
         );
 
-        const taskStats: Record<string, ReactiveTaskStatsResult> = {};
+        // In a plain object, a task with the name 'constructor' would find a built-in property.
+        const taskStats: Record<string, ReactiveTaskStatsResult> = Object.create(null);
 
         for (const res of results) {
             for (const s of res.statuses) {
@@ -174,8 +191,8 @@ export class ReactiveTaskManager {
         return { statuses, errorCount };
     }
 
-    public async retryTasks(query: ReactiveTaskQuery<Document>): Promise<{ modifiedCount: number }> {
-        this.validateRetryQuery(query);
+    public async retryTasks(requested: ReactiveTaskQuery<Document>): Promise<{ modifiedCount: number }> {
+        const query = this.readRetryQuery(requested);
         const taskNames = this.resolveTaskNames(query.task);
 
         let totalModified = 0;
@@ -214,20 +231,29 @@ export class ReactiveTaskManager {
         return { modifiedCount: totalModified };
     }
 
-    private validateRetryQuery(query: ReactiveTaskQuery<Document>): void {
+    /** Returns a plain copy, because a spread of the original would lose a condition that is a getter of a class. */
+    private readRetryQuery(requested: ReactiveTaskQuery<Document>): ReactiveTaskQuery<Document> {
+        if (!isContainer(requested)) {
+            throw clientError(400, 'The query must be an object, such as { task: "send-email" }');
+        }
+        refuseUnknownFields(requested, queryFieldNames);
+        const givenNames = queryFieldNames.filter((name) => name in requested);
+        const query: ReactiveTaskQuery<Document> = Object.fromEntries(givenNames.map((name) => [name, requested[name]]));
         refuseBlankFields(query);
-        const { status, sourceDocFilter } = query;
+        refuseUndefinedParts(query);
+        const { _id, status, sourceDocFilter, hasError } = query;
         if (status !== undefined) refuseUnknownStatus(status);
-        if (sourceDocFilter === undefined) return;
-        if (typeof sourceDocFilter !== 'object' || Array.isArray(sourceDocFilter)) {
+        refuseUnclearHasError(hasError);
+        if ([_id].flat().some(isContainer)) {
+            throw clientError(400, '_id must be an id or a list of ids, not an operator');
+        }
+        if (sourceDocFilter !== undefined && !isContainer(sourceDocFilter)) {
             throw clientError(400, 'sourceDocFilter must be an object');
         }
-        if (sourceDocFilter._id === null) {
+        if (sourceDocFilter?._id === null) {
             throw clientError(400, 'sourceDocFilter._id must not be null');
         }
-        if ('_id' in sourceDocFilter && sourceDocFilter._id === undefined) {
-            throw clientError(400, 'Empty field: sourceDocFilter._id. Give it a value or leave it out');
-        }
+        return query;
     }
 
     private resolveTaskNames(taskInput?: string | string[]): string[] {
@@ -248,13 +274,14 @@ export class ReactiveTaskManager {
     /** For reading only: values from an empty form field mean "no filter" here. */
     private async resolveCollectionsAndQueries(requested: ReactiveTaskQuery<Document>, operation: string): Promise<TaskGroup[]> {
         const query: ReactiveTaskQuery<Document> = {
-            ...requested,
             task: requested.task || undefined,
             status: requested.status || undefined,
             errorMessage: requested.errorMessage || undefined,
             hasError: blankToUndefined(requested.hasError),
             _id: blankToUndefined(requested._id),
+            sourceDocFilter: requested.sourceDocFilter,
         };
+        refuseUnclearHasError(query.hasError);
 
         // Listing/Counting does NOT support complex sourceDocFilter currently
         if (this.isComplexSourceFilter(query.sourceDocFilter)) {

@@ -1,7 +1,10 @@
 import { Agent, request } from 'http';
+import { Long, MongoClientOptions } from 'mongodb';
 import { connect } from 'net';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
 import { HttpServer, startHttpServer } from '../testHelpersHttp';
+
+const { version: driverVersion } = require('mongodb/package.json');
 
 describe('dashboard API input', () => {
     let instance: Instance;
@@ -10,12 +13,16 @@ describe('dashboard API input', () => {
     let onError: jest.Mock;
     let handledRequests: number;
 
-    beforeEach(async () => {
+    async function initMongodash(clientOptions: MongoClientOptions = {}) {
         instance = getNewInstance();
         mongodash = instance.mongodash;
         onError = jest.fn();
         instance.setOnError(onError);
-        await instance.initInstance({ runCronTasks: false, onInfo: () => undefined });
+        await instance.initInstance({ runCronTasks: false, onInfo: () => undefined, clientOptions });
+    }
+
+    beforeEach(async () => {
+        await initMongodash();
 
         handledRequests = 0;
         http = await startHttpServer(async (req, res) => {
@@ -208,6 +215,51 @@ describe('dashboard API input', () => {
             const expected = { status: 400, body: { error: "Task 'nope' not found in registry." } };
             expect(await call('/reactive/list?task=nope')).toEqual(expected);
             expect(await call('/reactive/retry', { task: 'nope' })).toEqual(expected);
+        });
+    });
+
+    it.each(['constructor', '__proto__'])('counts the records of a task with the name %s', async (task) => {
+        await mongodash.reactiveTask({ task, collection: 'users', filter: {}, handler: async () => undefined });
+        const none = { success: 0, failed: 0, processing: 0, pending: 0, error: 0 };
+        const getInfo = async () => {
+            const { status, body } = await call('/info');
+            return { status, tasks: body.reactiveTasks };
+        };
+        expect(await getInfo()).toEqual({ status: 200, tasks: [{ name: task, collection: 'users', stats: none }] });
+
+        await mongodash.getCollection('users_tasks').insertMany([
+            { task, sourceDocId: 1, status: 'completed', lastError: null, nextRunAt: null },
+            { task, sourceDocId: 2, status: 'failed', lastError: 'Rejected', nextRunAt: null },
+        ]);
+        const stats = { ...none, success: 1, failed: 1, error: 1 };
+        expect(await getInfo()).toEqual({ status: 200, tasks: [{ name: task, collection: 'users', stats }] });
+    });
+
+    describe('int64 values', () => {
+        it.each<[MongoClientOptions]>([
+            [{}],
+            [{ promoteLongs: false }],
+            // Older drivers do not know it.
+            ...(parseInt(driverVersion) >= 6 ? [[{ useBigInt64: true }] as [MongoClientOptions]] : []),
+        ])('are a number, or a text when a number would round them, with the client options %j', async (clientOptions) => {
+            await instance.cleanUpInstance();
+            await initMongodash(clientOptions);
+            await mongodash.reactiveTask({ task: 'ship', collection: 'orders', filter: {}, handler: async () => undefined });
+            const [small, large] = ['42', '9007199254740993'].map((text) => Long.fromString(text));
+            await mongodash.getCollection('orders_tasks').insertMany(
+                [small, large, { shop: small, no: large }].map((sourceDocId) => ({
+                    task: 'ship',
+                    sourceDocId,
+                    status: 'completed',
+                    nextRunAt: null,
+                    lastSuccess: { durationMs: small },
+                })),
+            );
+
+            const { status, body } = await call('/reactive/list');
+            expect({ status, onError: onError.mock.calls }).toEqual({ status: 200, onError: [] });
+            expect(body.items.map(({ sourceDocId }: any) => sourceDocId)).toEqual([42, '9007199254740993', { shop: 42, no: '9007199254740993' }]);
+            expect(body.items[0].lastSuccess).toEqual({ durationMs: 42 });
         });
     });
 

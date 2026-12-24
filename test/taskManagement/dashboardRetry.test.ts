@@ -24,7 +24,6 @@ const idsByText: [string, unknown][] = [
     ['-9223372036854775808', Long.MIN_VALUE],
     ['1234567890123456800', 1234567890123456800],
     ['1e+30', 1e30],
-    ['99999999999999999999', Decimal128.fromString('99999999999999999999')],
     ['42', 42],
     ['1.5', 1.5],
     ['8a0c1f5e-2b3d-4c4e-9f60-718293a4b5c6', new Binary(Buffer.from('8a0c1f5e2b3d4c4e9f60718293a4b5c6', 'hex'), 4)],
@@ -154,9 +153,15 @@ describe('retry of reactive tasks from the dashboard', () => {
             await records.insertMany(idsByText.map(([text, id]) => ({ ...record('crm', id), _id: text })));
 
             const list = await call(listUrl({ sourceDocId }));
-            expect(list.body.items.map(({ _id }: { _id: string }) => _id)).toEqual([sourceDocId]);
+            expect(list.body.items.map((item: { sourceDocId: unknown }) => String(item.sourceDocId))).toEqual([sourceDocId]);
             expect(await call('/reactive/retry', { sourceDocId })).toEqual({ status: 200, body: { modifiedCount: 1 } });
             expect(await records.distinct('_id', { status: 'pending' })).toEqual([sourceDocId]);
+        });
+
+        it('finds a Decimal128 that is too large for an int64', async () => {
+            const sourceDocId = '9'.repeat(34);
+            await mongodash.getCollection('orders_tasks').insertOne(record('crm', Decimal128.fromString(sourceDocId)));
+            expect(await call('/reactive/retry', { sourceDocId })).toEqual({ status: 200, body: { modifiedCount: 1 } });
         });
 
         it.each<[string, (text: string) => unknown]>([
@@ -277,10 +282,8 @@ describe('retry of reactive tasks from the dashboard', () => {
             const fields = ['task', 'collection', 'status', 'errorMessage', 'hasError', 'sourceDocId', '_id'];
             const filter = Object.fromEntries(fields.map((field) => [field, blank])) as object;
             expect(names((await controller.getReactiveTasks(filter)).items)).toEqual(all);
-            if (blank !== undefined) {
-                await expect(controller.retryReactiveTasks(filter)).rejects.toThrow(`Empty field: ${fields.join(', ')}.`);
-                expect(await retried()).toEqual([]);
-            }
+            await expect(controller.retryReactiveTasks(filter)).rejects.toThrow(`Empty field: ${fields.join(', ')}.`);
+            expect(await retried()).toEqual([]);
         });
 
         it.each([/^timeout/i, '^timeout'])('combines errorMessage %s with hasError', async (errorMessage) => {

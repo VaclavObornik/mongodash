@@ -4,8 +4,10 @@ import * as path from 'path';
 import { clientError } from '../clientError';
 import { onError } from '../OnError';
 import { _scheduler as defaultScheduler, ReactiveTaskScheduler } from '../reactiveTasks/index';
+import { toJson } from '../toJson';
+import { refuseUnknownFields } from '../unknownValues';
 import { apiRoutes, findRoute, Route, RouteName } from './apiDefinition';
-import { checkUnknownFields, readFields } from './apiInput';
+import { readFields } from './apiInput';
 import { buildRetryQuery, OperationalTaskController } from './OperationalTaskController';
 import { parseRequestUrl } from './parseRequestUrl';
 import { RetryReactiveTasksRequest } from './types';
@@ -94,7 +96,7 @@ export const apiHandlers: Record<RouteName, (context: ApiContext, input: any) =>
 async function readCommand(req: IncomingMessage, res: ServerResponse, route: Route): Promise<object> {
     refuseForgedRequest(req, res);
     const body = await getBody(req);
-    checkUnknownFields(route, body);
+    if (route.unknownFields === 'refused') refuseUnknownFields(body, Object.keys(route.fields));
     return body;
 }
 
@@ -300,7 +302,7 @@ const isHeadRequest = (res: ServerResponse): boolean => res.req?.method === 'HEA
 function sendJson(res: ServerResponse, frameRule: FrameRule | undefined, data: unknown, statusCode = 200): boolean {
     // The application can answer a slow request by itself, for example in a timeout middleware.
     if (res.headersSent) return true;
-    const body = JSON.stringify(data);
+    const body = toJson(data);
     res.statusCode = statusCode;
     setCommonHeaders(res, frameRule, 'application/json');
     res.setHeader('Cache-Control', 'no-store');

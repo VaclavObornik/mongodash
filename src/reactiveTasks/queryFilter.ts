@@ -58,7 +58,7 @@ function assertSupported(operator: string, place: 'filter' | 'watchProjection' =
 const isOperator = (key: string): boolean => key.startsWith('$') && !REFERENCE_FIELDS.includes(key);
 
 /** The keys of an object with its own `toBSON()` are never sent. */
-const hasSentKeys = (value: unknown): value is Document => isContainer(value) && typeof value.toBSON !== 'function';
+export const hasSentKeys = (value: unknown): value is Document => isContainer(value) && typeof value.toBSON !== 'function';
 
 /** Undefined for a plain value. Like MongoDB, it looks only at the first key. */
 function getFirstOperator(operand: unknown): string | undefined {
