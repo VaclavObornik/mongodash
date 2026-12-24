@@ -33,7 +33,7 @@ export async function insertInvalidText(source: Collection<any>, document: Docum
     const bytes = command.map((byte) => (byte === '#'.charCodeAt(0) ? 0xc8 : byte));
     const header = Buffer.alloc(21);
     [21 + bytes.length, 1, 0, 2013].forEach((value, index) => header.writeInt32LE(value, 4 * index));
-    const socket = connect(Number(port), hostname);
+    const socket = connect(Number(port || 27017), hostname);
     socket.write(Buffer.concat([header, bytes]));
     const reply = await new Promise<Buffer>((resolve, reject) => socket.once('data', resolve).once('error', reject));
     socket.destroy();

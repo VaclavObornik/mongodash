@@ -205,7 +205,11 @@ describe('Reactive Tasks - failures of the change stream', () => {
             });
             expect(streams.length).toBeGreaterThan(1);
             const interruptions = infos.filter(({ code }) => code === CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR).map(({ message }) => message);
-            expect(interruptions.slice(0, 2)).toEqual(Array(2).fill('The change stream is interrupted every time it is resumed.'));
+            // Driver 4.x gives up the first attempt to resume by itself.
+            const report = expect.stringMatching(
+                /^The change stream is interrupted every time it is resumed\.$|^Change Stream error: connection \d+ to .* closed$/,
+            );
+            expect(interruptions.slice(0, 2)).toEqual([report, report]);
             // The newest stream may still try to resume.
             expect([streams.length - 1, streams.length]).toContain(interruptions.length);
             expect(proxy.cuts).toBeLessThanOrEqual(12 * streams.length);

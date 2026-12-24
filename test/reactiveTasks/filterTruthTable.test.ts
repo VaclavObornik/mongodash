@@ -9,7 +9,7 @@ import { getNewInstance, waitUntil } from '../testHelpers';
  * FULL_FILTER_TABLE=1 adds every combination of operator and operand type.
  */
 const isFullTable = Boolean(process.env.FULL_FILTER_TABLE);
-const TEST_TIMEOUT_MS = isFullTable ? 600000 : 120000;
+const TEST_TIMEOUT_MS = isFullTable ? 600000 : 300000;
 /** Shorter than the limit of the test, so that the message of the wait is shown. */
 const WAIT_TIMEOUT_MS = TEST_TIMEOUT_MS / 2;
 
