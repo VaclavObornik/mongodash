@@ -1,7 +1,8 @@
 # CLAUDE.md — mongodash
 
-Working notes for future Claude sessions. Written from the 2.7.0 refactor
-(PR #460).
+Notes for everybody who changes this library, people and coding agents. The
+code and the tests say what happens. This file says which rules are easy to
+break, and why they exist.
 
 ## Quick start for a fresh session
 
@@ -17,390 +18,507 @@ MONGODB_URI="mongodb://127.0.0.1:27017/mongodashTesting?replicaSet=rs0" \
     npm run test:simple -- --runInBand test/<path>
 ```
 
-Tests fail with `TransactionError` or stream errors without a replica set.
+Without a replica set, transactions fail and reactive tasks refuse to start.
 Plain `npx jest` hangs with driver >= 7.6: the driver's dynamic `import('os')`
-needs `--experimental-vm-modules`, which the npm scripts pass.
-`npm test` runs lint + coverage + publint/attw and is slow; use `test:simple`
-during iteration. `npm run test:types` checks the emitted typings from an app's
-point of view; run it after any change of a public type.
+needs `--experimental-vm-modules`, which the npm scripts pass. `npm test` also
+runs lint, coverage and the export checks and is slow. After a change of a
+public type, run `npm run test:types`.
 
 ## Architecture at a glance
 
-Two task subsystems, both share `ConcurrentRunner` as the worker pool:
+Both kinds of tasks use `ConcurrentRunner` as their pool of workers:
 
-- **Cron tasks** (`src/cronTasks.ts`) — scheduled jobs keyed by `taskId`.
-  - Single scheduler: `ConcurrentRunner` for all concurrencies. The
-    default `cronTaskConcurrency=1` spawns one worker; higher values
-    spawn more. Per-task serialisation is enforced via the DB
-    `lockedTill` lock, so concurrency never causes a single task to
-    double-run.
-  - `runnerStopPromise` prevents rapid stop+start from leaving the runner
-    wedged (runnerStarted=true but no live workers). ensureStarted chains
-    on a pending stop before firing a new start.
-  - `runCronTask()` inside a cron handler is rejected: it needs another
-    worker and could block all of them. `src/nestedCronCalls.ts` finds such
-    calls with `AsyncLocalStorage`, also after an `await`, until the handler
-    ends.
-  - `ConcurrentRunner.start()` resets each source's nextRunAt +
-    currentBackoff, and the poll-scoped `poll.setNextRunAt()` can only
-    move the next poll earlier if the schedule changed since that poll
-    started (preserves a concurrent speedUp or a newer poll). `runATask`
-    therefore does not need caller-side race workarounds; see the
-    "refactor(concurrent-runner): close three scheduler races" commit.
+- **Cron tasks** (`src/cronTasks.ts`): jobs with a schedule, stored in the
+  collection `cronTasks`. `cronTaskConcurrency` (default 1) is the number of
+  workers. The lock `lockedTill` keeps two runs of one task apart.
+- **Reactive tasks** (`src/reactiveTasks/`): jobs for changed documents.
+  - One instance leads (`LeaderElector`). Its `ReactiveTaskPlanner` reads the
+    change stream. `ReactiveTaskOps` plans in batches: it writes the records
+    into `<collection>_tasks` with `$merge`. `ReactiveTaskReconciler` scans the
+    collections and removes old records.
+  - In every instance, `ReactiveTaskWorker` polls the records and calls the
+    handlers. `ReactiveTaskRepository` claims, finishes and deletes records.
+  - `index.ts` starts and stops all of it. Its instance `_scheduler` is
+    `@internal`, but the dashboard and the testing helpers use it. Keep it.
+- **The globals collection** has three documents: `_mongodash_planner_meta`
+  (the leader lock and what 2.x and 3.x share), `_mongodash_planner_state`
+  (invariant 9) and `reactive_tasks_metrics_registry` (invariant 37).
 
-- **Reactive tasks** (`src/reactiveTasks/`) — change-stream driven.
-  - `LeaderElector` → `Planner` (change stream + batching + reconciliation)
-    → `Worker` (polls via `ConcurrentRunner`) → `Repository` (DB).
-  - `_scheduler` module export is `@internal` (dashboard uses it) — keep it.
-  - `REACTIVE_TASK_META_DOC_ID` is `@internal` too.
+One place for each thing. Use these instead of new code:
 
-### Key invariants that are easy to break
+- **A request**: `replyWithin()` for its time limit, `repeatWrite()` for a write
+  that must not get lost, `isRefusedByServer()` to tell a refusal from an error
+  that can go away.
+- **A task record**: `createClaim.ts`, `lockExpiration.ts`.
+- **Durations and CRON texts**: `parseInterval.ts`. `Duration` of the package
+  `@sapphire/duration` alone reads `1M` as one minute and skips what it does
+  not know.
+- **Options**: `readInitOptions.ts` for `init()`, `validateTaskDefinition.ts`
+  for a task, `unknownValues.ts` for "did you mean". A new option does not
+  compile until it is listed there, except in `evolution`, which has its own
+  list (`validateEvolutionConfig`). Unknown names and impossible values are
+  refused: without a mistyped `filter`, a task would run for every document. A
+  task can be an instance of a class with an injected service, so there only a
+  likely typo of an option is refused.
+- **Errors**: only `onError()` turns other values into an `Error`. `toFailure()`
+  only replaces an empty value, because empty means "no error" in the code.
+  `RepeatedFailures` reports each cause once, then every hour.
 
-1. **`stopCronTasks` stops synchronously and returns the drain promise** —
-   many callers do not await it, so `runCronTasks` and `runnerStarted` must
-   flip before it returns, and the promise must never reject. It is the same
-   `runnerStopPromise` that `ensureStarted` chains on, so a repeated call
-   during the drain waits too. It also cancels a start requested meanwhile
-   (`restartAfterStop`): nothing may run after the promise has resolved,
-   the same as after `stopReactiveTasks()`.
-   It waits without a limit only for running tasks (`runningTasks`), and 2 s
-   for polls that the database does not answer. Such a poll is given up
-   (`polling.isGivenUp`): its late answer gives the claimed task back.
-   Inside a cron task (`isCalledByCronHandler`) the call returns a resolved
-   promise, because the task would wait for itself.
+## Invariants that are easy to break
 
-2. **A poll's `setNextRunAt()` never pushes a fresher schedule later.**
-   The runner hands each `tryRunATask` call a `PollContext`; its
-   `setNextRunAt(now + waitMs)` fully applies only if the source's
-   `scheduleVersion` is unchanged since that poll started. Otherwise it
-   may only move `nextRunAt` earlier. `speedUp()`, `start()`, every poll
-   start and every fully applied write bump the version, so a stale
-   result can delay neither a concurrent `speedUp()` nor the schedule of
-   a newer poll by another worker (that second case only happens with
-   `cronTaskConcurrency > 1`). Combined with the source
-   reset in `start()`, the runner absorbs the races that previously
-   forced caller workarounds (see the "close three scheduler races"
-   commit).
+`LeaderElector.ts` refers to number 6.
 
-3. **`createContinuousLock` CAS mode** uses `expectedInitialValue` +
-   `onLockLost`. Worker passes `taskRecord.nextRunAt`; CAS detects
-   another worker stealing the visibility lock. Cron (invariant 8) and
-   withLock (`lockId`) pass `ownerFilter` instead. **Without these options
-   the default behavior is unchanged**: legacy unconditional-update
-   semantics. Every mode also writes the server time (invariant 10); CAS
-   still compares the plain field. A failed renewal may have been written,
-   so CAS accepts its value too.
+### Locks, time and lost replies
 
-4. **`finalizeTask` CAS on `startedAt`** — returns `boolean` (`matchedCount > 0`).
-   The worker treats `false` as a silent lock loss: bumps
-   `reactive_tasks_lock_lost_total`, emits `CODE_REACTIVE_TASK_LOCK_LOST`,
-   skips further writes. Metrics are still recorded eagerly **before**
-   the finalize write (so scrapes between handler return and CAS are
-   consistent). `markCompleted({ session })` can be called again after the
-   driver repeated the transaction: the record then tells whether the first
-   completion was rolled back.
+1. **A lock expires only when two clocks say so**: the server and the asking
+   instance. Write and compare a lock expiration only with `lockExpiration.ts`,
+   never with `new Date()`: `locks.expiresAt`, `lock.expiresAt`, `lockedTill`,
+   and `nextRunAt` of a task that is being processed.
+   The plain field holds the client time, the only one that old versions know.
+   `<field>ByServer: { value, serverTime }` holds the server time. It counts
+   only while `value` equals the plain field, because an old instance changes
+   only that one. `$$NOW` alone is not enough: a request that waited out a stall
+   of the database would take the lock before its holder can renew it.
+   The collection `locks` has a TTL index, which knows only the clock of the
+   server. So there the plain field gets the later one of both times
+   (`ttlIndexed`), or MongoDB deletes a lock that is still held.
 
-5. **Planner `streamProgress`** — each change stream has its own object, and
-   `flushFailed` is never reset. A later successful flush must not advance
-   the resume token past events from a still-unreplayed failed batch, also
-   when that flush ends after the next stream was opened.
+2. **Give a limit to every short request that a loop, a lock or a stop waits
+   for.** Otherwise the driver waits for ever on a connection that was cut
+   without a word. With `replyWithin()` in the options of the operation, the
+   driver closes the connection and repeats the operation once. The server does
+   not carry out a repeated write twice. An own timer around the request can do
+   neither. `Db.command()` needs `commandReplyWithin()`. An index needs
+   `createIndexes([...], options)`: with driver 8, `createIndex()` sends the
+   option to the server, which refuses it. Without a limit: the work of the
+   planner (invariant 8), and the indexes of the `_tasks` collections, which can
+   take minutes to build.
 
-6. **Leader re-election counter inflation** — `forceLoseLeader` flips
-   `_isLeader` to false + fires `onLoseLeader`, but does NOT release the
-   DB lock. The next heartbeat re-acquires, fires `onBecomeLeader`, which
-   bumps `reactive_tasks_leader_elections_total`. Counted as a design
-   tradeoff: cross-correlate with `stream_errors` / `flush_failures`
-   counters to tell "real flapping" from restart-driven transitions.
+3. **A claim that ended with an error counts as never made.** Its reply can get
+   lost or wait for the replication, and the claim is stored all the same. So
+   every claim keeps an own id and the replaced values in
+   `nextRunAtByServer.claim` or `lockedTillByServer.claim`. After any error,
+   `undoClaim()` (reactive) and `giveBack()` (cron) find the task by this id and
+   put the values back. Otherwise the claim uses up an attempt without a run.
+   A lower write concern or a second read would help only against one of these
+   errors.
+   - A claim has two limits, and the one of the server (`maxTimeMS`) is the
+     shorter one. Otherwise the server can carry out a waiting claim after
+     `undoClaim()` has looked for it. Nobody works on that task then, and it has
+     lost an attempt.
+   - The id stays after a renewal, because `$set` in a pipeline merges objects.
+     So the filter also asks for the expiration that the claim has written.
 
-7. **Reactive `stop()` can arrive at any point of `start()`.** `launch()`
-   (`reactiveTasks/index.ts`) checks `run.stopped` after its awaits, so a new
-   await there needs the check too. `start()` waits for a stop in progress,
-   and concurrent `stop()` calls all wait for the same shutdown. `stop()`
-   waits for in-flight database work only for a bounded time
-   (`waitForInFlight`, 2 s for all steps together, see `StopLimit`): anything
-   that can resume later must check for the stop itself and must not touch the
-   components of a newer run. A failed `start()` stops itself, so that the next
-   `start()` begins again.
-   A filter check that the database could not run is repeated by
-   `scheduleSkippedChecks`. It can take a task out of the registry while the
-   workers run, but the entry of its collection must stay.
-   A stopped `start()` resolves, even if its abandoned work fails later.
-   The metrics collector stops after the workers: running handlers still
-   record metrics.
+4. **A renewal never takes a lost lock back.** Pass `ownerFilter` to
+   `createContinuousLock` (cron, `withLock`), or `expectedInitialValue`
+   (worker), which compares the last written value. The value of a failed
+   renewal counts too, because it may be stored. `withLock()` reports a lost
+   lock only by the `deletedCount` of its release: a renewal that arrives after
+   the release finds nothing either.
 
-8. **A cron run owns its task only while its entry is the first one in
-   `runLog`.** Every claim puts its entry first, so the renewal, the finish
-   and the revert filter by `runLog.0.startedAt` (`getOwnRunFilter`) and
-   change nothing once another instance took the task over. Older versions
-   sort the entries by time, so after a clock correction theirs can come
-   second; the filter knows them by the server time, which they never write.
+5. **Do not measure time with `Date`.** Somebody can set it back, and the wait
+   gets longer by that time. Use `getRealTime()` for a duration and
+   `startStopwatch()` for a limit. A date that is stored, or compared with a
+   stored one, stays on `Date`: due times, expirations, `keepFor`.
+   The schedule of `ConcurrentRunner` uses `Date.now()` too, so that tests of
+   apps with fake timers work. When the clock goes back, it plans all its
+   sources for now. A poll may delay the next one only when nobody has changed
+   the schedule since it began (`setNextRunAt`), or it would undo a `speedUp()`.
 
-9. **The leader lock belongs to one run of an instance** (`lock.runId`), not
-   to the instance. The first election round after a start takes the number of
-   the run (a failure is a failed round, not a failed start). A newer run has
-   a higher number and takes the lock of an older run of the same instance at
-   once, never the other way round. The election write of a stopped run may
-   therefore land at any time without harm to a newer run. The number is the
-   highest of `leaderRunCounter`, `lock.runId` and the server time, plus one:
-   the counter covers a server time that goes back, the other two a counter
-   that got lost (dropped document, rolled back write). The counter must not
-   move into `lock`, which every release removes.
+### The leader and its state
 
-10. **A lock expires only when two clocks say so**: the server and the
-    asking instance. Use `src/lockExpiration.ts` to write or compare a lock
-    expiration (`locks.expiresAt`, `lock.expiresAt`, `lockedTill`,
-    `nextRunAt` of a task that is being processed), never `new Date()`.
-    The plain field holds the client time, the only one that older versions
-    know. `<field>ByServer: { value, serverTime }` next to it holds the
-    server time. It counts only while `value` equals the plain field, so any
-    pair with an old instance behaves like two old ones. The client time is
-    the time of the request: with `$$NOW` alone, a request that waited out a
-    database stall would take the lock before its holder can renew it.
-    `expiresAt` of `withLock` is also never in the past of the server,
-    because its TTL index would delete a held lock. The index knows only the
-    server clock, so a jump of that clock by more than 4/5 of `expireIn` can
-    still do it. Due times (`runSince`, `nextRunAt` of a waiting task) stay
-    on the client clock: a wrong clock there only shifts the start.
+6. **There are two ways to give up the lead.** `forceLoseLeader()` is a restart
+   on the spot, for the first failure in a row: the planner stops, the lock
+   stays, and the next heartbeat usually takes it again. `resign()` is for a
+   failure that comes back, a failed start and a planner without replies,
+   because the problem can be in this instance alone. It also releases the lock
+   and waits a whole heartbeat, so that every other instance is first in line.
+   Failed flushes are counted on their own (`failedFlushesInARow`), because a
+   working stream resets the counter of the stream.
+   A round waits until the last planner has stopped (`losing`) before it starts
+   a new one, so there are never two at work. `loseLeadership()` returns this
+   same promise and must not become `async`: `resign()` has to go on before a
+   round that waits for the same stop.
+   A restart counts in `reactive_tasks_leader_elections_total` too. The counters
+   of stream errors and flush failures tell it from a real change.
 
-11. **The planner reads the change stream with `next()`**, never with the
-   `change`/`error` events. With events the driver drops the error of a
-   stream that is closed while it fails (lost oplog history was never
-   noticed), and some 4.x drivers throw it as an uncaught exception.
-   A `close` event does not mean the end: the driver may be resuming the
-   stream. Only a rejected `next()` does.
+7. **The leader lock belongs to one run of an instance** (`lock.runId`), not to
+   the instance. A newer run has a higher number and takes the lock of an older
+   run **of the same instance** at once, never the other way round. So an
+   election write of a stopped run may land at any time. All instances share one
+   counter, so without the check of `lock.instanceId`, every new process would
+   take the lead from a leader that works.
+   The number comes from `leaderRunCounter`, `lock.runId` and the server time
+   together, because each of them can go back or get lost.
+   The counter must not move into `lock`, which every release removes.
+   An instance without tasks does not run for the lead. The leader writes its
+   task names into `lock.tasks`, and the followers report a task that nobody has
+   planned for 15 minutes (`UnplannedTasks.ts`).
 
-12. **The planner's memory is bounded by its reader.** One flush runs at a
-   time; at most `MAX_WAITING_BATCHES` × `batchSize` documents wait for it.
-   Then `readChangeStream` stops calling `next()` until the running flush
-   ends. Do not read the stream anywhere else and do not queue flushes per
-   event: a backlog after a bulk write is otherwise loaded into memory.
+8. **Long work of the planner runs outside the election round**, because the
+   lock is not renewed during a round. The start and the cleanup go through
+   `runInBackground`, one piece at a time.
+   - Every step asks `isStopped()` or `shouldStop()` after each reply. This also
+     notes the progress for `silentMs`, so a new await needs the question. All
+     other code reads `run.stopped`: the question starts a clock that only the
+     background work ends.
+   - After 5 minutes without a reply (`hangLimitMs`) the instance resigns, and
+     the next lead gets a new `ReactiveTaskPlanner`. Nothing waits for the old
+     one. The limit doubles, so a slow operation gets the time it needs. Do not
+     ask `$currentOp` whether it is only slow: a wrong guess stops all planning.
+     After an ordinary restart, the new run does wait for the old operation, or
+     slow queries would pile up.
+   - Each request of a round has a limit of (TTL - heartbeat) / 2. The driver
+     sends it twice, so a leader without replies stops planning when another
+     instance can take the lock.
 
-13. **Long work of the planner runs outside the election round.** The leader
-   lock is not renewed while a round runs. So the whole start (legacy
-   migration, handler version updates, opening the stream, reconciliation)
-   and the periodic cleanup go through `ReactiveTaskPlanner.runInBackground`.
-   Every step checks `run.stopped` after each await, a scan `shouldStop()`.
-   One piece runs at a time, `stop()` waits for it (bounded), and the
-   scheduler's `start()` waits for the first one, because users rely on it.
-   A failed start must release the lock (`LeaderElector.resign`): an
-   instance that cannot start its planner must not keep the leadership. After
-   that, the next election round gets a new `runId`. So a round that began
-   before ignores its own result, a release that lands late removes nothing,
-   and no round has to wait for a release that can hang.
-   A round also waits for the last `onLoseLeader()` before it starts the
-   planner, so there are never two planners at once.
-   The lock is renewed whatever this work does, so every heartbeat asks
-   how long some work has been without a reply (`silentMs`). Each step that
-   asks `isStopped()` after a reply counts as progress, so a new await needs
-   that question. After `hangLimitMs` (5 minutes) the planner is abandoned:
-   the instance resigns, the next leadership gets a new `ReactiveTaskPlanner`,
-   and nothing waits for the old one. The limit doubles with every such end,
-   so an operation that is only slow gets the time it needs. Do not try to
-   recognize slow operations by `$currentOp` instead: the first read of a
-   change stream and the writes of a `$merge` look different there, and a
-   wrong guess stops all planning. After an ordinary restart, the new run
-   waits for the operation of the old one, or slow queries would pile up.
+9. **2.x and 3.x do not share the state of the planner.** They select other
+   documents with the same filter, so with one resume token each would skip what
+   only the other one leaves out. `adoptStateOf2x` copies the state once. They
+   share only the leader lock and what a worker has to know about the leader
+   (invariant 28). The same path, such as `tasks.<key>.triggerConfig`, means
+   something else in each document. A write of the state cannot require the
+   lock, which is in the other one. So each run of the planner claims the state
+   before it reads anything that it decides with (`claimState`), and every later
+   write goes through `updateState`, which requires that claim.
 
-14. **A finished scan is worth nothing without a stream position.** The first
-   stream stores `streamState.startOperationTime` before it opens and before
-   the scan; the first saved token removes it. When both exist, the start
-   time wins: older versions do not know it and saved their token without
-   reading from it. Without any position, the reconciliation marks and
-   checkpoints are cleared, so everything is scanned again. A lost position
-   and the marks go in one update: older versions scan only without the marks.
-   A saved position is dropped only when the server itself refuses it: codes
-   280 and 286, or a failure that comes twice in a row and that plain
-   commands without any filter pin on the position (`isPositionRefused`). Never
-   trust the driver's text alone: it reports a stream that the server has ended
-   only as "ChangeStream is closed". A wrong filter, a missing privilege or a
-   temporary error must never cost the position.
-   A refused token is not a lost position yet: the server also refuses it when
-   a narrower filter or a removed task no longer selects its event, and on an
-   idle database only when the next change comes. Then the stream goes on from
-   the time in the token (`getTokenTime`). Do not use
-   `streamState.lastClusterTime` for that: for an idle stream it is the clock
-   of the instance and can be later than the token. Only a refused time means
-   that the history is lost.
+### The change stream
 
-15. **`stop()` waits without a limit only for running tasks**: the handler
-   and the write of its outcome, because a task without a stored outcome runs
-   again. Every other database call in the stop path is bounded by
-   `waitForInFlight` with the one `StopLimit` of that stop, which starts again
-   when the last task ends (the last metrics push follows). A poll can answer
-   after the stop: then the worker gives the claimed task back
-   (`refuseNewTasks`), and a late `ConcurrentRunner` worker belongs to its own
-   run, so it cannot join the next one. The questions about the config of the
-   leader (invariant 18) belong to the poll, so `runTask` checks for the stop
-   once more; a skip that is taken back belongs to the outcome.
+10. **Only `readChangeStream` reads the stream, and only with `next()`.** With
+    the `change` and `error` events, the driver drops the error of a stream that
+    is closed while it fails, so nobody would notice a lost oplog history. A
+    `close` event does not mean the end: the driver may be resuming the stream.
+    One flush runs at a time. When 10 full batches wait for it, the reader stops
+    until it ends. Do not queue a flush per event, or a bulk write fills the
+    memory.
 
-16. **A task finished without a run is not done.** When `getDocument` finds no
-   matching document, the completion stores `lastObservedValues: null`, so the
-   next planning that selects the document sees a change (an event, a scan, or
-   a leader with another config; older versions too). This is the safety net
-   for every task that is finished in the wrong place.
-   The values of a document never go from the worker back to the server, neither
-   in a query nor in an update: JavaScript changes the order of keys such as
-   '105' and '23', so the document would not match any more. `getDocument`
-   compares the document with the record in one pipeline
-   (`createObservedValuesStages`), and a skipped task keeps its values in the
-   record (`skippedValues`) as long as `takeBackSkip` can need them.
-   Ids do go back, so read them with `EXACT_IDS`: with the client option
-   `promoteBuffers`, a UUID comes back as plain bytes and finds nothing.
+11. **The saved position never moves past an open event.** An event is done when
+    it is planned, noted as refused, or left to a scan (invariant 17). Each
+    stream has its own `streamProgress`. Its `flushFailed` is never reset: only
+    a new stream replays a failed batch, so no later flush of the old one may
+    save a token. `holdsEvent` is set while an event was read but is not in a
+    batch: the token of the stream is already past it, so no idle save may use
+    that token. An event that cannot be processed holds the position for good
+    and is reported every hour. To skip it would lose a change without a word.
 
-17. **The trigger config is stored only as text** (`triggerSignature.ts`): the
-    filter as BSON in base64, the `watchProjection` in a canonical form. The
-    driver cannot read back every regular expression that it can send, and one
-    of them in the state would stop all the tasks. The order of the fields has
-    a meaning in a filter and in an expression. Only the fields that a
-    `watchProjection` lists have none, so the worker lets the server compare the
-    watched values in the order of its own projection (`orderFields`). The
-    planner compares them as they are: `$merge` parses `whenMatched` for every
-    record, so nothing in it may grow with the number of tasks or fields. For a
-    task without a filter, the signature must stay the one of 2.12.
+12. **A finished scan is worth nothing without a stream position.** The first
+    stream stores `streamState.startOperationTime` before the scan, and the
+    first saved token removes it. When both exist, the start time wins: the
+    token comes from a version that has not read from there. Without a position,
+    everything is scanned again. So a lost position and the marks of the scans
+    go in one update.
+    A scan that was interrupted goes on after its last `_id`, with `$gt` inside
+    `$expr`. A plain `{ _id: { $gt: lastId } }` compares only ids of one type.
+    It would silently leave out all documents with other ids. The cleanup does
+    the same.
 
-18. **The config of the leader decides who may finish a task without a run.**
-    A worker with another config than the record (`triggerSignature`) and the
-    leader leaves a task whose document it does not select (`yieldTask`). In a
-    one-way deploy no later scan would find such a task. After every skip the
-    worker looks at the leader again (`takeBackSkip`). The wait ends when no
-    instance has started such a task for an hour; those that start one note it
-    in the meta document (`yieldedRuns`), at most once a minute.
-    The config of the leader is in the 2.x document, which 2.12 reads too: a
-    leader of 3.x stores its signature there (`leaderState.ts`), and any 2.x
-    leader replaces it. That is how the next leader of 3.x sees that 2.x was at
-    work: its workers finish what only 3.x selects, and its cleanup removes
-    the records. So its filter counts as one more previous filter (invariant 24).
-    The write needs the leader lock, which is in the same document.
+13. **Only the server decides that a position is lost.** Codes 280 and 286 say
+    so. Any other failure counts only when it comes twice in a row and plain
+    commands without a filter pin it on the position (`isPositionRefused`). The
+    text of the driver is no proof. A wrong filter, a missing privilege or a
+    temporary error must never cost the position.
+    - The server also refuses a token when a changed filter no longer selects
+      its event. Then the stream goes on from the time in the token
+      (`getTokenTime`). Never take `streamState.lastClusterTime` for that. It is
+      for the metrics and can be later than the token.
+    - An accepted position is no proof either: a new replica set accepts every
+      older time, and every server a time from the future. So
+      `isPositionOfAnotherHistory` compares it with the time of the primary and
+      with the first write to the globals.
 
-19. **A yield looks as if the record had never been claimed**: no attempt, no
-    history, a CAS on `startedAt`, and a document changed in the meantime
-    wins. A yielded record gets a `nextRunAt` 50 years in the past
-    (`yieldedTime.ts`), so it has its own range of the polling index. An
-    instance that yielded lately claims behind that range and reads no yielded
-    record, however many there are; all others take it first. Every 10 s, one
-    claim of such an instance starts at the beginning again to notice another
-    leader. The claim query of a healthy instance does not change.
-    Such a record is `pending`, so it does not show any more that its last run
-    was lost (invariant 26). The worker settles that first, before it can yield
-    or return the task.
+14. **The planning that has seen the newer version wins, also when it writes
+    first.** `$merge` reads at once and can write much later: a transaction
+    holds the record, or its leader is gone. So every planning stores a stamp in
+    `planning`, and one with an older stamp changes nothing.
+    The stamp is a cluster time that was known **before** the command was sent.
+    A flush uses the `clusterTime` of its last event. Every other planning asks
+    `hello` and reads after that time (`operationTime.ts`), because the primary
+    commits in any order. Do not stamp with `$$CLUSTER_TIME`: the server sets it
+    after it has begun to read. `updatedAt` and `$$NOW` can go back.
+    An unchanged record gets a new stamp only while an older planning can still
+    write, because a write for every event would cost too much.
+    Records that were copied from a cluster with a fast clock have stamps from
+    the future, and no planning could change them. So a start without a position
+    removes these stamps before the scan (`forgetPlanningsAfter`), and a stamp
+    more than a day ahead counts as none.
+    2.12.2 writes the same field, so it must stay a plain `Timestamp`.
 
-20. **Reactive tasks read documents and state from the primary**
-    (`getPrimaryCollection`), whatever the client says. With
-    `readPreference=secondaryPreferred`, even the planning `$merge` runs on a
-    secondary (MongoDB 5+). One that is behind does not have the change yet, so
-    the task was not planned, or its document did not match. The queries behind
-    the metrics have their own option, and the change stream may read from a
-    secondary, because it delivers only changes that the primary has.
+15. **The answer to an event must be as durable as the event.** The stream
+    delivers only what a majority has, and nobody reads an event twice. So the
+    planning, and what is stored before the position moves on (refused
+    documents, a required scan, a lost position), use `surviveFailover()`.
+    Nothing else asks for a majority. A set with an arbiter has the default
+    `w: 1`, and there every claim, lock and heartbeat would fail while one data
+    member is down.
 
-21. **No condition that can fail or be misread goes into the change stream.**
+16. **No condition that can fail or be misread goes into the change stream.**
     All tasks share one stream, so `toChangeStreamFilter` leaves out:
-    - every `$expr`. It can fail on a document, and the event keeps the
-      document as it was, so a repair would not help. `$$NOW` also stands
-      still there: it is the time when the stream was opened.
+    - every `$expr`. It can fail on a document, and the event keeps the document
+      as it was, so a repair would not help. `$$NOW` also stands still there.
     - every `$elemMatch` on plain values. The stream writes the query out and
       parses it again; that refuses `$all` there, and on servers 8 and 9
       `{ $elemMatch: { $nin: [] } }` silently selects nothing.
-    A plain query never fails on a document. Planning evaluates the whole
-    filter, so the stream may let more through, never less.
-    When nothing remains of a filter, every change of its collection counts.
-    All such collections share one list of names in the pipeline. A condition
-    for each, even one that is always true, makes the stream of an app with
-    200 collections about five times slower.
 
-22. **Planning uses several pipelines per batch**, each with its own `$merge`
-    (`ReactiveTaskOps`). What happens after a failure depends on
-    `isRefusedByServer`:
-    - A temporary error rejects. The flush fails as a whole and invariant 5
-      replays it. A replay is safe: a record whose watched values did not
-      change stays as it is.
-    - A refusal (usually an expression that fails on a document) is split per
-      filter, per task, and then by halving the ids (`findRefusedIds`), until
-      only the refused documents remain. They are left out. No scan owes them:
-      the change that repairs such a document plans it. But the state remembers
-      it (`hasRefusedDocuments`), so that a new config always scans. A document
-      is left out only after a proof: the server accepts the same pipeline
-      without ids, and refuses the document again. That is why an unknown error
-      code can count as a refusal.
-    - With more than 10 of them in a batch, the search ends and a scan owes the
-      rest of the batch for this task. `requireScan` removes the mark of the
-      task before the token moves on: from that moment also the next leader
-      scans after a crash. So the token never passes a document that is neither
-      planned, refused nor owed. A scan that runs at that moment may have
-      passed the document already, so it must not store its progress for such
-      a task (`tasksToScanAgain`).
-    - That scan searches without the limit, after all the other scans and never
-      within a start. After it the task rests ten times as long, at most 10
-      minutes. When the expression ends the cursor of any scan, the scan goes
-      on with the plain conditions only, and planning evaluates the filter.
-      When a scan fails before its first batch, it reads all the ids: a
-      selective filter without an index gives no reply until the end, which can
-      take longer than the `socketTimeoutMS` of the client.
+    Planning evaluates the whole filter, so the stream may let more through,
+    never less.
+    `findFilterRefusal()` asks the server at the registration about the filter
+    in every form and at every depth that the stream, the planning and the scans
+    use. When you change one of these pipelines, change the question too: one
+    filter that the server refuses in the stream stops all tasks.
 
-    **Only `_id` or plain conditions may choose an index; the whole filter is
-    checked behind a barrier** (`selectByIds`, `selectAll`). This one rule holds
-    for planning, scan, probe, cleanup, `getDocument` and the check at
-    registration. Without it the server tries an expression on documents of
-    another index, where it can fail, and MongoDB 7 crashes on some
-    `$jsonSchema` filters. The barrier is a `$limit`: neighbouring `$match`
-    stages are merged. Behind it the server keeps the written order, except that
-    it moves nested conditions to the end. So `withExpressionsLast` wraps the
-    conditions next to an `$expr` in a double `$nor`, which stays in its place.
+### Planning, scans and the cleanup
 
-    **Never join the filters of two tasks (or an old and a new filter) in one
-    query.** MongoDB 7.0.28 crashes on `$or` of a `$jsonSchema` filter and its
-    `$nor`. Only the change stream has to join them, and there it is safe (1051
-    joins tested).
+17. **A failed planning is either temporary or refused** (`isRefusedByServer`):
+    - After a temporary error the flush fails as a whole, and a new stream
+      replays it. That is safe: a record without a change stays as it is.
+    - A refusal, usually an expression that fails on a document, is split per
+      filter, per task and by halving the ids, until only the refused documents
+      remain. They are left out: the change that repairs one of them plans it.
+      The state remembers them (`hasRefusedDocuments`), so a new config scans.
+      An unknown error code can count as a refusal, because there is a proof:
+      the server accepts the same pipeline without ids.
+    - With more than 10 of them in a batch, a scan owes the rest. `requireScan`
+      removes the mark of the task before the token moves on, so also the next
+      leader scans. A scan that runs at that moment stores no progress for the
+      task (`tasksToScanAgain`): it may have passed the document already.
 
-23. **2.x and 3.x do not share the planner state.** 3.x keeps it in
-    `_mongodash_planner_state`; `adoptStateOf2x` copies the 2.x state
-    (`_mongodash_planner_meta`) once. It leaves out the
-    checkpoint of an interrupted scan: 2.x stores one per collection, 3.x one
-    per task (`reconciliationState.<task>`). Both versions select
-    other documents with the same filter, so with a shared resume token each
-    would skip what only the other one leaves out. Only the leader lock and
-    the config of the leader (invariant 18) are shared: they stay in
-    `_mongodash_planner_meta`.
-    So a write of the state cannot require the lock in its own filter. Instead,
-    each run of the planner claims the state before it reads anything
-    (`leader: { instanceId, runId }`, `claimState`), and every later write goes
-    through `updateState`, which requires that claim. A mismatch starts a new
-    election round, but never from a run that has ended. Two claims need no
-    order: a late one of an old leader makes the next write of the new one fail,
-    and the new round claims again.
+18. **Only `_id` or plain conditions may choose an index; the whole filter is
+    checked behind a barrier** (`selectByIds`, `selectAll`). This holds for
+    planning, scans, cleanup, `getDocument` and the check at the registration.
+    Otherwise the server tries an expression on documents of another index,
+    where it can fail, and MongoDB 7 crashes on some `$jsonSchema` filters. The
+    barrier is a `$limit`, because neighbouring `$match` stages are merged.
+    Behind it, an expression must also come after the conditions next to it
+    (`withExpressionsLast`).
+    **Never join two filters in one condition.** MongoDB 7.0.28 crashes on `$or`
+    of a `$jsonSchema` filter and its `$nor`. Only the change stream has to join
+    them, and there it is safe.
 
-24. **A changed filter needs a scan only when it selects a document that the
-    previous one did not** (`selectsUnplannedDocuments`). This holds because the
-    change stream has no gap: everything both filters select was planned at its
-    last change. It does not hold for a filter with the current time, after
-    refused documents, or after a scan that `reconcileOnTriggerChange: false`
-    has skipped (`hasSkippedScan`), so those always scan, like a new
-    `watchProjection`.
-    The question can read a whole collection, and it has to be asked before the
-    change stream opens: the workers must know the config of the leader before
-    anything is planned with it. So it gets 2 s, and all of them together 10 s.
-    After that a scan answers, which works in the background.
+19. **A changed filter needs a scan only when it selects a document that the
+    previous one did not** (`selectsUnplannedDocuments`). Everything that both
+    select was planned at its last change, because the stream has no gap. That
+    does not hold, so there is always a scan:
+    - for a filter with the current time, after refused documents, after a
+      skipped scan (`hasSkippedScan`), and for a new `watchProjection`;
+    - for a task that has moved to another collection, or that the previous
+      leader did not have. A leader removes the configs of tasks that it does
+      not know, because nobody plans them;
+    - after `$out` or a rename onto the collection. The stream gets one `rename`
+      event for all the documents, and the flush calls `scanAgain`.
 
-25. **The cleanup checks twice before it deletes** (`deleteOrphans`). A document
+    `reconcileOnTriggerChange: false` leaves out only the scans for another
+    config, for a moved task, and for one that the previous leader did not have.
+    A task that was never scanned, a lost position, many refused documents,
+    `$out` and a rename cause a scan all the same.
+
+    **First store what is still to do, then what says that it is done**
+    (`checkEvolutionStrategies`): the records are reset for a new handler
+    version, and the marks of the scans are removed. Only then the new config
+    and version are stored. After a crash in between, the next leader does it
+    again. The other way round, it would see no change, and nobody would do it.
+
+    The question to the database comes before the stream opens, because the
+    workers must know the config of the leader (invariant 28) before anything is
+    planned with it. It can read a whole collection, so it has a time limit, and
+    after that a scan answers.
+
+20. **The cleanup checks twice before it deletes** (`deleteOrphans`). A document
     can come back at any moment, and the planner changes its record only when
-    the watched values differ. So the values are cleared between the two checks:
-    a planned record is not expired any more, and the deletion requires that the
-    values are still missing, because `updatedAt` is the time of the server and
-    the limit is the time of the leader. A running task keeps its record.
-    The first cleanup waits for one interval after the first start
+    the watched values differ. So the values are cleared between the checks, and
+    the deletion requires that they are still missing.
+    The first cleanup runs one interval after the first start
     (`cleanupPlannedAt`), so that the user can count the records and decide.
-    Nothing else may delete records in that time, so a scan deletes none. Only
-    the deletion of a document deletes its record at once.
-    The regular cleanup works in rounds of about 3 seconds and stores its place
-    (`cleanupProgress`), so that a missing scan does not wait for it, and it asks
-    `shouldStop()` after every reply (invariant 13). The query in
-    `docs/reactive-tasks/policy-cleanup.md` must count what it deletes:
-    `periodicCleanup.test.ts` runs the query from that file.
+    Until then only the deletion of a document may delete a record. The query in
+    `docs/reactive-tasks/policy-cleanup.md` must count what the cleanup deletes:
+    `periodicCleanup.test.ts` runs it from that file.
+
+21. **`addTask()` works only with the copy from `readTaskDefinition()`**,
+    because the app can change its objects later. Do not make this copy with
+    `structuredClone` or a BSON round trip: both change values.
+    A rejected `reactiveTask()` means that the task is not registered. So an
+    error of the indexes goes to `onError`, and the start creates them again.
+
+22. **The trigger config is stored only as text** (`triggerSignature.ts`). The
+    driver cannot read back every regular expression that it can send, and one
+    of them in the state would stop all the tasks. The order of fields has a
+    meaning in a filter and in an expression. Only the fields that a
+    `watchProjection` lists have none, so the worker compares the values in the
+    order of its own projection (`orderFields`). The planner does not: `$merge`
+    parses `whenMatched` for every record, so it must stay small.
+    For a task without a filter, the signature must stay the one of 2.12. And
+    the same signature must always mean the same compiled `watchProjection`, or
+    a rolling deploy loses runs.
+
+23. **The watched values may change only together with the document.** The
+    worker computes them again and takes a difference for a newer version, which
+    then must exist. `assertStableExpression()` refuses the expressions for time
+    and chance. A new server version can bring new ones: look into
+    `metrics.operatorCounters.expressions` of `serverStatus`.
+
+### Runs of reactive tasks
+
+24. **A run has one outcome: first decided, then reported, then stored**
+    (`storeOutcome`). An error of the database in this step never makes a failed
+    run, because the handler has done its work. `repeatUntilStored` repeats the
+    write while the lock lasts. That is safe: the write requires the `startedAt`
+    of the run and an open status. But the first write can be stored although
+    its reply got lost, and then the repeated one matches nothing. So it asks
+    before each repeat (`isOutcomeStored`). Only without a stored outcome does
+    no match mean a lost lock. Cron does the same with `alreadyFinished`.
+    A completion in a transaction, or one that ended with an error, counts only
+    when the record shows it (`isUncertain`), because the driver can repeat the
+    transaction. When it was rolled back, the run has failed, also when the
+    handler returned without an error: it may only have logged it.
+
+25. **`dueAt` is the time when the newest version of the document or the newest
+    retry by hand is due.** Deferrals and automatic retries do not move it. A
+    record that is `processing_dirty` at the end of its run gets
+    `nextRunAt = dueAt`, whatever the end is.
+    A retry by hand and a deferral give all attempts back (`attempts: 0`,
+    `firstErrorAt: null`), also during a run. So `finalizeTask()` keeps the
+    `firstErrorAt` of the stored record, not the one of the claim.
 
 26. **A lost run uses up an attempt.** The claim returns the record as it was
-    before (`previousStatus`): anything else than `pending` means that the last
-    run ended without an outcome. When no attempt is left, the worker fails the
-    task without a run. A change of the document during the lost run
-    (`processing_dirty`) always gets its own run.
+    before: any `previousStatus` but `pending` means that the last run ended
+    without an outcome. When no attempt is left, the worker fails the task
+    without a run. A change of the document during the lost run
+    (`processing_dirty`) always gets its own run. The worker settles this before
+    it can give the task back as `pending`.
+    Only one claim per instance and collection may take lost runs
+    (`isTakingLostRun`). The transaction of a killed process can hold such a
+    record for more than a minute, and every worker would wait for it.
+
+27. **A task finished without a run is not done.** When `getDocument` finds no
+    matching document, the completion stores `lastObservedValues: null`, so the
+    next planning that selects the document sees a change. This is the safety
+    net for every task that is finished in the wrong place.
+    The values of a document never go from the worker back to the server:
+    JavaScript changes the order of keys such as `'105'` and `'23'`, and the
+    document would not match any more. `getDocument` compares it with the record
+    in one pipeline (`createObservedValuesStages`). Ids do go back, so read them
+    with `EXACT_IDS`: `promoteBuffers` makes plain bytes of a UUID.
+
+28. **The config of the leader decides who may finish a task without a run.** In
+    a rolling deploy the filters differ, and no later scan would find a task
+    that the wrong instance has finished.
+    - A worker with another config than the record (`triggerSignature`) and the
+      leader leaves a task whose document it does not select (`yieldTask`), as
+      if it had never claimed it. After every skip it looks at the leader again
+      (`takeBackSkip`).
+    - Such a record gets a `nextRunAt` 50 years in the past (`yieldedTime.ts`),
+      so it has its own range in the polling index. An instance that has yielded
+      claims behind that range for 10 s. All others take these records first.
+      The wait ends when nobody has started such a task for an hour.
+    - A poll claims only the tasks of its own entry (`entry.tasks`), never all
+      registered ones. A task that has moved still has records in the old
+      collection, and their documents are not in the new one.
+    - The config of the leader is in the 2.x document, because 2.12 reads it
+      too (`leaderState.ts`). A leader of 2.x replaces it. So the next leader of
+      3.x sees that 2.x was at work, and counts the filter of 2.x as one more
+      previous one (invariant 19).
+
+29. **Mongodash chooses the read options of its own work, never the client.** A
+    secondary may not have the change yet, and a majority read does not see a
+    write with `w: 1` at once. Then a task is not planned, or its document does
+    not match. `getOwnCollection` opens the collections of Mongodash: primary,
+    `local`, plain numbers. `getPrimaryCollection` opens the source collections:
+    the same, but with values as the client reads them.
+    In a transaction, the read preference of the transaction counts, so
+    `withTransaction()` sets `primary`. An app can pass its own
+    `globalsCollection`, so reads of it state all the options, and counts from
+    it go through `Number()`. The change stream may read from a secondary: one
+    that is behind only makes tasks late.
+
+### Cron tasks
+
+30. **A cron run owns its task only while its entry is the first one in
+    `runLog`.** Every claim puts its entry first, so the renewal and the outcome
+    use `getOwnRunFilter`. Old versions sort the entries by time, so after a
+    wrong clock theirs can come second; the filter knows them by the server
+    time, which they never write.
+
+31. **A cron record says why it is due.** The claim of an ordered run sets
+    `runSince` to its start, so the order stays due until its end is stored.
+    While `intervalRetry.at` equals `runSince`, only the interval function is
+    due, not the task. `pastDate` says that the last date of the function was a
+    past one. The same date again means "try again" after a failed run. After a
+    successful one it is a mistake, which is reported and runs nothing.
+
+32. **`stopCronTasks()` stops at once and returns the promise of the end.** Many
+    callers do not await it, so `runCronTasks` and `runnerStarted` must change
+    before it returns, and the promise must never reject. A new start waits for
+    the same promise, and a later stop cancels that start.
+    - A claim that is answered after the stop is given back
+      (`polling.isStopping`). `runATask()` must read the queue without an
+      `await` before it, or a stopped worker takes a call that came later.
+    - A waiting `runCronTask()` is rejected through `rejectBeforeStart()`, which
+      adds an empty catch. Without it, a call that nobody awaits ends the
+      process while other tasks still run.
+
+### Start, stop and callers
+
+33. **A reactive `stop()` can arrive at any point of `start()`.** So a new await
+    in `launch()` needs the question `run.stopped` after it. What can go on
+    later must ask for itself, and must not touch the parts of a newer run. A
+    failed `start()` stops itself, so that the next one begins again. A stopped
+    `start()` resolves, also when its abandoned work fails.
+
+34. **A stop waits without a limit only for running tasks**: the handler and the
+    write of its outcome, because a task without an outcome runs again. Even
+    that write is not repeated until the database is back. Everything else has 2
+    seconds together (`StopLimit`). They start again when the last reactive task
+    ends, because the last push of the metrics follows. A claim that is answered
+    after the stop is given back (`refuseNewTasks`).
+
+35. **The result of a run is the result of the handler** (`callTask.ts`). A
+    caller (`cronTaskCaller`, `reactiveTaskCaller`) that rejects ends the run at
+    once, because nobody may wait for a handler that hangs. One that resolves
+    ends it with the last call of the task, and one that never calls it fails.
+    Mongodash itself sets no limit for a handler. Only the app knows how long
+    its work may take, and its caller can set one.
+    After its caller has ended, a reactive handler does not start any more,
+    because the outcome is decided. Cron lets it run and stores its outcome.
+    Ask the task filters only through `TaskFilter`: it never throws in a poll,
+    and a filter that fails leaves out only its own task.
+
+36. **A handler must not wait for something that waits for handlers.**
+    `nestedCalls.ts` finds such calls until the handler ends. A stop, or a start
+    of the reactive tasks, then only begins and resolves at once. In a cron
+    task, `runCronTask()` is rejected. Cron and reactive tasks have separate
+    scopes, because a cron task can really wait for `stopReactiveTasks()`.
+
+### Metrics, HTTP API and transactions
+
+37. **In the `cluster` mode, a scrape shows only the saved totals, and totals
+    only grow** (`clusterTotals.ts`). An instance adds its new counts with
+    `$inc` and then answers from the registry document. Never add a live counter
+    to the answer, and never answer with a part: Prometheus takes a lower value
+    for a restart. When the read fails, the answer is empty. `null` means that
+    monitoring is off or that the tasks have not started.
+    - A failed save is sent again with its old id before newer counts, so it
+      never counts twice (`saves`).
+    - An instance removes what it cannot read in `totals`, so a new stored form
+      needs a new field. Other buckets of the histogram need a new key: the old
+      and the new ones would mix in one series.
+    - `instances` belongs to 2.x. Do not add it to the totals, because its
+      entries disappear later.
+
+38. **A retry must never drop a part of its query**, or it runs more tasks than
+    the caller wrote down. So unknown fields, and `undefined` at any depth, are
+    refused. The lists stay tolerant: a blank value means "no filter" there.
+    Never send only `Number(text)` as an id: it rounds an int64 to the id of
+    another document (`createSmartIdFilter`). Answers of the HTTP API go through
+    `toJson()`, because `JSON.stringify` cannot write an int64.
+
+39. **A post-commit hook belongs to the current attempt of its session.** The
+    driver repeats the callback after a conflict, and then only the hooks of the
+    last attempt run. Do not find the attempt by the async context: a queue such
+    as p-limit runs a job in the context of an older one, and a lost hook is
+    worse than a doubled one.
+    `withTransaction()` must reject when the client is closed before the commit.
+    The driver takes this for an abort by the callback and resolves, although
+    nothing is stored. So `withTransaction()` wraps `endSession()` and notes
+    that the session has ended inside the transaction.
 
 ## Public API surface
 
@@ -409,21 +527,20 @@ Keep this list in sync when adding/removing exports:
 Root `mongodash`:
 - Reactive: `reactiveTask`, `startReactiveTasks`, `stopReactiveTasks`,
   `getReactiveTasks`, `countReactiveTasks`, `retryReactiveTasks`,
-  `getPrometheusMetrics`, plus types: `ReactiveTask`, `ReactiveTaskHandler`,
-  `ReactiveTaskRecord`, `ReactiveTaskStatus`, `ReactiveTaskQuery`,
-  `PrometheusClient`, `PrometheusRegistry`, `PagedResult`, `PaginationOptions`,
-  `TaskConditionFailedError`, `ReactiveTaskContext`, `ReactiveTaskCaller`,
-  `ReactiveTaskFilter`,
-  `ReactiveTaskSchedulerOptions`, `RetryPolicy`, `EvolutionConfig`,
-  `CleanupPolicy`, `CleanupDeleteWhen`, `DocumentFilter`,
-  `UntypedDocumentFilter`, `AnyIdDocumentFilter`, `_scheduler` (@internal).
-- Cron: `cronTask`, `startCronTasks`, `stopCronTasks` (resolves when running
-  tasks finished), `runCronTask` (awaits completion, test helper),
-  `scheduleCronTaskImmediately`, `getCronTasksList`,
-  `getRegisteredCronTaskIds`, plus types: `Interval`,
-  `IntervalFunction`, `ScalarInterval`, `StaticInterval`, `TaskFunction`,
-  `TaskId`, `CronTaskCaller`, `CronTaskFilter`, `CronTaskRecord`,
-  `CronTaskStatus`, `CronTaskQuery`, `CronPagedResult`.
+  `getPrometheusMetrics`, `TaskConditionFailedError`, plus types:
+  `ReactiveTask`, `ReactiveTaskHandler`, `ReactiveTaskContext`,
+  `ReactiveTaskCaller`, `ReactiveTaskFilter`, `ReactiveTaskRecord`,
+  `ReactiveTaskStatus`, `ReactiveTaskQuery`, `ReactiveTaskSchedulerOptions`,
+  `RetryPolicy`, `EvolutionConfig`, `CleanupPolicy`, `CleanupDeleteWhen`,
+  `DocumentFilter`, `UntypedDocumentFilter`, `AnyIdDocumentFilter`,
+  `PagedResult`, `PaginationOptions`, `PrometheusClient`, `PrometheusRegistry`.
+  `@internal`: `_scheduler` and its type `ReactiveTaskScheduler`.
+- Cron: `cronTask`, `startCronTasks`, `stopCronTasks`, `runCronTask`,
+  `scheduleCronTaskImmediately`, `getCronTasksList`, `getRegisteredCronTaskIds`,
+  plus types: `Interval`, `IntervalFunction`, `ScalarInterval`,
+  `StaticInterval`, `TaskFunction`, `TaskId`, `CronTaskCaller`,
+  `CronTaskFilter`, `CronTaskRecord`, `CronTaskRun`, `CronTaskStatus`,
+  `CronTaskQuery`, `CronPagedResult`.
 - Lock: `withLock`, `LockAlreadyAcquiredError`, `isLockAlreadyAcquiredError`,
   `WithLockOptions`, `LockKey`, `LockCallback`.
 - Transaction: `withTransaction`, `PostCommitHook`, `registerPostCommitHook`.
@@ -431,84 +548,59 @@ Root `mongodash`:
   `OperationalTaskController`, `serveDashboard`, `ServeDashboardOptions`,
   `init`, `InitOptions`, `TaskCaller`, `OnError`, `OnInfo`, `CollectionFactory`,
   `ProcessInBatchesOptions`, `ProcessInBatchesResult`.
-- Export every type that a public signature uses. Otherwise a consumer with
-  `declaration: true` gets TS2742 as soon as TypeScript has to name it.
+- Event codes: `CODE_REACTIVE_TASK_*`, `CODE_CRON_TASK_*` (5) and
+  `CODE_MANUAL_TRIGGER`. Every emitted code must be an exported constant.
 - Default export: the module itself. `export default` and the assignment to
-  `module.exports` at the end of `src/index.ts` belong together: without the
-  second one attw reports a CJS default export problem.
-- Event codes: `CODE_REACTIVE_TASK_*` (many, the newest are
-  `CODE_REACTIVE_TASK_RUN_LOST` and `CODE_REACTIVE_TASK_CLEANUP_SCHEDULED`),
-  `CODE_CRON_TASK_*` (5), `CODE_MANUAL_TRIGGER` (dashboard actions).
-  Every emitted code must be an exported constant - do not emit bare string
-  literals (2.9.0 promoted `CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION` and
-  `CODE_REACTIVE_TASK_DEFER_IGNORED` for exactly this reason).
+  `module.exports` at the end of `src/index.ts` belong together, or attw reports
+  a problem.
 
 Subpath `mongodash/testing` (not re-exported from the root):
-- `waitUntil` (generic poller), `waitUntilReactiveTasksIdle`,
-  `assertNoReactiveTaskErrors`, `configureForTesting`,
-  `resolveWhitelistFilter`, `WhitelistRule`.
+- `waitUntil`, `waitUntilReactiveTasksIdle`, `assertNoReactiveTaskErrors`,
+  `configureForTesting`, `resolveWhitelistFilter`, plus types: `WhitelistRule`,
+  `WhitelistResolution`, `WaitUntilOptions`,
+  `WaitUntilReactiveTasksIdleOptions`, `AssertNoReactiveTaskErrorsOptions`,
+  `ConfigureForTestingOptions`, and again `DocumentFilter`,
+  `UntypedDocumentFilter`, `AnyIdDocumentFilter`, `ReactiveTaskScheduler`.
 
-Package resolution tricks:
-- `exports` map has both `.` and `./testing` with `types`/`import`/`default`,
-  and `./package.json`, which tools ask for.
-- `typesVersions` mirrors `./testing` for node10 compat (attw would fail
-  otherwise).
-- Metrics client: two optional peers, `@prometheus-io/client` (tried first) and
-  the older `prom-client`. Neither is loaded unless the app sets
-  `monitoring.enabled: true`, nor when it passes `monitoring.client`.
-  `loadInstalledClient` in `MetricsCollector.ts` picks one. The new package
-  declares Node >= 22, but 0.16.1 works on Node 20; if a later version does not
-  load there, the fallback is `prom-client`.
-- The emitted typings must not import a metrics client: apps may have either
-  one or none. Public signatures use `PrometheusRegistry`; type-only imports of
-  `prom-client` are fine where they do not reach `dist/types`.
-- `type-tests/` is an example app that `npm run test:types` compiles against
-  the packed library, for every driver line and metrics client, with
-  `skipLibCheck` off. It also loads the package with `require` and `import`.
-  Add new public exports to `type-tests/consumer.ts`.
-- `files` ships `CHANGELOG.md` and only `docs/**/*.md`: agents and people read
-  them locally, the images and the site are on the web.
+Rules:
+- Export every type that a public signature uses, from the same entry point.
+  Otherwise an app with `declaration: true` gets TS2742 as soon as TypeScript
+  has to name it.
+- `type-tests/` is an example app that `npm run test:types` compiles against the
+  packed library, for every driver line and metrics client, with `skipLibCheck`
+  off. It also loads the package with `require` and `import`. Add new public
+  exports to `type-tests/consumer.ts`.
+- `./testing` stands in `exports` and again in `typesVersions`, for apps with
+  the old `node10` resolution.
+- The metrics client is an optional peer: `@prometheus-io/client` (tried first)
+  or the older `prom-client`. An app may have none, so the emitted typings must
+  not import one.
 
-## Build / ESM pitfalls
+## Build pitfalls
 
-### Dashboard vue-tsc will compile your src transitively
-
-`dashboard/tsconfig.json` has:
-- `include: [..., "../src/task-management/types.ts"]`
-- `paths: { "@shared/*": ["../src/task-management/*"] }`
-- `moduleResolution: "bundler"`, `isolatedModules: true`
-
-`task-management/types.ts` imports `CronTaskRecord` from `../cronTasks`,
-which imports `ConcurrentRunner`, which imports `debug`. vue-tsc in
-strict bundler mode **rejects** `import * as _debug from 'debug'`
-(namespace object is not callable).
-
-→ **`ConcurrentRunner.ts` uses `require('debug')` by design.** Do not
-"unify" the debug import style across the codebase without checking the
-dashboard build (`cd dashboard && npm run build`). Other files can keep
-`import * as _debug` because they are not in the dashboard's compile
-graph.
-
-### Docs subpath (`mongodash/testing`)
-
-Needs both the `./testing` export block and the `typesVersions` fallback
-for Node10. Attw runs in `npm run test:exports` and will fail CI
-otherwise.
+- **The dashboard compiles a part of `src/`**: `task-management/types.ts` and
+  everything that it imports, such as `cronTasks.ts` and `ConcurrentRunner.ts`.
+  Its `vue-tsc` is stricter and rejects `import * as _debug from 'debug'`. So
+  `ConcurrentRunner.ts` uses `require('debug')`. Files that the dashboard does
+  not compile can keep the import. After a change of imports, run
+  `npm run build --prefix dashboard`.
+- `src/` may import only what npm installs with the library: `dependencies` and
+  `peerDependencies`. `lodash` is for tests only.
 
 ## Driver compatibility
 
 - Supported drivers are 4.9 to 8.x; see "CI matrix" below for what is tested.
-- Version differences live in `src/mongoCompatibility.ts`. Do not import
-  `bson` directly, use the driver's `BSON` export (4.9 and newer have it). Do
-  not call `Long` methods on a `Timestamp`: bson 8 rejects objects of another
-  bson major and its `Timestamp` is not a `Long`.
+- Version differences live in `src/mongoCompatibility.ts`. Do not import `bson`
+  directly, use the driver's `BSON` export. The `Timestamp` of bson 8 is not a
+  `Long`: use `getTimestampSeconds()`.
+- A driver refuses BSON values of another major version. So `reactiveTask()`
+  refuses a client of another one. Cron tasks and `withLock()` work with it, as
+  long as they send no BSON value of our own driver. So the ids of locks and
+  claims are texts.
 - Jest runs with `diagnostics: false`, so tests are not type-checked;
-  `npm run test:ts` is. `npm run test:types` checks the emitted typings against
-  the older drivers.
-- The source must compile against the typings of every supported driver:
-  `dashboardBuild.test.ts` type-checks part of it with the installed driver in
-  each matrix job. Driver 4.x typings are the strictest about `$set` and lack
-  the `BSON` export.
+  `npm run test:ts` is.
+- The source must compile against the typings of every supported driver. Those
+  of 4.x are the strictest about `$set` and lack the `BSON` export.
 
 ### CI matrix (`test-matrix.json`)
 
@@ -526,8 +618,8 @@ So each version must meet the partners that can break it, not every partner:
   the 4.x downloads; the two stand in for the versions between them.
 - **Node 22** runs once, with driver 8: it is the oldest Node line that driver
   supports.
-- **The middle server (8)** runs with the two most used drivers. The drivers
-  do not treat servers 7, 8 and 9 differently.
+- **The middle server (8)** runs once with each driver that still gets
+  releases. The drivers do not treat servers 7, 8 and 9 differently.
 - **Node and the server** never talk to each other directly, so their pairs
   carry no risk. Mix them, so that a Node 26 failure does not look like a
   server 9 failure.
@@ -546,73 +638,54 @@ Required checks must point at the `engines-matrix` job, not at single matrix
 jobs: its name stays the same when the list changes.
 
 `npm run test:matrix -- --list` prints the jobs. The same command with
-`--node`, `--mongo` or `--driver` runs one of them locally in Docker.
+`--node`, `--mongo` or `--driver` runs one of them locally in Docker, in a copy
+of your checkout.
 
 ## Testing conventions
 
-- `test/**/*.ts` is picked up by regex; `testHelpers.ts` /
-  `testHelpersReactive.ts` are explicitly excluded. Some test files
-  legacy-named without `.test.ts` (`LeaderElector.ts`, etc.) —
-  **don't rename for "consistency"**, just churn.
-- `getNewInstance()` resets modules and returns a fresh `mongodash` import
-  with hooks (`setOnError`, `cleanUpInstance`, `initInstance`). Always
-  `await instance.cleanUpInstance()` in `afterEach` or `afterAll`.
-- `getTestingTask(handler?)` + `waitForNextRun()` is the legacy cron test
-  idiom, still used by `cronTasks.races.regression.ts`.
-  `createReusableWaitableStub` is the reactive-task equivalent.
-- For reactive tests that need a faster debounce, pass
-  `reactiveTaskConcurrency: N, minBatchIntervalMs: 10, minPollMs: 10`
-  via `initInstance` (note: internal options go through `as any`).
-- Replace fixed `wait(Xms)` with `waitUntil(fn, {timeoutMs})` polling.
-
-### Cron test files (post 2.7.0 test refactor)
-
-- `test/cronTasks.scheduling.ts` — interval / CRON / duration registration
-  semantics. Pure behaviour, no fake timers.
-- `test/cronTasks.behavior.ts` — public contract (registration,
-  runImmediately precedence, processing, stop/start lifecycle,
-  runCronTask, scheduleCronTaskImmediately, onInfo + correlationId).
-  Real time, polled via `waitUntil`; no driver stubs.
-- `test/cronTasks.parallel.ts` — `cronTaskConcurrency > 1` path.
-  Includes a serial-baseline sanity-check and the pendingWake /
-  runnerStopPromise regressions observed via public API.
-- `test/cronTasks.races.regression.ts` — implementation-aware invariants
-  (idle-DB, index/query-plan/projection, lock prolong + mid-prolong
-  race, revert-on-cancel, DB fault tolerance). **These intentionally
-  use `sandbox.useFakeTimers` + `sinon.stub(collection, …)`** — each
-  `it` has a JSDoc banner describing the invariant it pins.
-
-Before refactoring the cron scheduler, run all four files and verify
-green. Behaviour files are resilient to internal timing changes;
-regression file failures are a signal the change hit a known invariant
-and needs analysis.
-
-### Timing in tests and CI
-
-- Hosted runners sometimes stall a database write for hundreds of
-  milliseconds. Tests must wait for the condition they need (`waitUntil`),
-  not for a fixed time, and must not assert an order that depends on how
-  long a write took. Under fake timers, wait for pending queries before
-  advancing the clock.
-- CI starts MongoDB with the local `.github/actions/start-mongodb` action.
-  It retries and prints the mongod log when the server does not start.
+- Jest picks up every file in `test/` but `testHelpers*.ts`, also the older ones
+  without `.test.ts` in the name (`LeaderElector.ts`, etc.).
+- `getNewInstance()` resets modules and returns a fresh `mongodash` with hooks
+  (`initInstance`, `setOnError`, `cleanUpInstance`). Always
+  `await instance.cleanUpInstance()` in `afterEach` or `afterAll`. It rejects
+  after an unexpected error: a test that expects errors calls `setOnError()`.
+- The `collectionFactory` of `initInstance` ignores the options of the library,
+  such as the read concern. A test about them passes `collectionFactory: null`.
+- Internal options are no options of `init()`. For short waiting times, use
+  `configureForTesting()` or `_scheduler.updateInternalOptions()`.
+- Helpers: `createGate()` holds code at one point,
+  `createReusableWaitableStub()` waits for the next call,
+  `createPlanningProbe()` proves that a change caused nothing, `FaultyProxy`
+  cuts or silences a connection, `shiftClientClock()` moves the clock.
+- Wait with `waitUntil()` for the condition that the test needs, not for a fixed
+  time. Hosted runners sometimes stall a database write for hundreds of
+  milliseconds, so do not assert an order that depends on how long a write took.
+  Under fake timers, wait for pending queries before advancing the clock.
+- Do not `expect()` inside a handler: a failed one only fails the run, and one
+  that never runs proves nothing. Let the handler record, and compare outside.
+- A write that changes nothing causes no change event. To test that equal
+  watched values cause no run, change an unwatched field in the same update.
+- Do not compare a sent `ObjectId` with `toEqual()`: with drivers 4.x, equal ids
+  can differ. Use text ids.
+- `filterTruthTable.test.ts` compares every use of a filter with a real
+  `find()`. `FULL_FILTER_TABLE=1` runs the full table.
+- `cronTasks.races.regression.ts` is coupled to the implementation on purpose:
+  it uses fake timers and stubs of the collection, and a comment says which
+  invariant each test pins. A failure there needs analysis. The other
+  `cronTasks.*` files test behaviour. Run all of them before a refactor of the
+  scheduler.
 
 ## Git / commit conventions
 
-- **commitlint rules** enforce:
-  - Lowercase type (`feat`, `fix`, `refactor`, `test`, `docs`, `chore`,
-    `ci`, `perf`, `revert`, `style`, `build`, `breaking`).
-  - Breaking changes use the `breaking` type; the `feat!:` form is rejected.
-  - Lowercase scope.
-  - No sentence-case/pascal-case/uppercase subject.
-  - No trailing period in subject.
-  - 100 char header max.
-- **Scopes actually used**: `reactive-tasks`, `cron`, `deps`, `testing`,
-  `docs`, `api`, `concurrent-runner`, `leader-elector`. Match existing
-  scopes when possible.
-- Husky pre-commit runs lint-staged (organize-imports + prettier).
-- Husky commit-msg runs commitlint. If it fails, rewrite the commit
-  message — don't `--no-verify`.
+- **commitlint** (`commitlint.config.js`) wants type and scope in lower case, a
+  subject without a capital letter at the start and without a period at the
+  end, and at most 100 characters in the first line.
+- Breaking changes use the type `breaking`; the `feat!:` form is rejected.
+- Scopes in use: `reactive-tasks`, `api`, `cron`, `dashboard`, `release`,
+  `deps`, `leader-elector`, `testing`, `concurrent-runner`.
+- Husky pre-commit runs lint-staged (organize-imports + prettier) and
+  type-checks `src/`. commit-msg runs commitlint. If it fails, rewrite the
+  message, never use `--no-verify`.
 
 ## Release pipeline
 
@@ -638,84 +711,40 @@ and needs analysis.
   fails, fix the entry on npmjs.com; there is no fallback.
 - After a publish the job creates the tag `v<version>` on the released
   commit and a GitHub release with that version's `CHANGELOG.md` section.
-  The compare links in `CHANGELOG.md` need these tags.
+  The compare links in `CHANGELOG.md` need these tags. If only this step
+  fails, use "Re-run failed jobs": the job finds the version on npm and goes on.
 - Release runs do not overlap (`concurrency: release`), so two quick
   merges cannot both try to publish the same version.
-
-## Review / CI workflow cheatsheet
-
-Copilot review loop (works well for PRs with non-trivial surface):
-
-```bash
-# Re-request Copilot review after push
-gh api repos/OWNER/REPO/pulls/NUM/requested_reviewers \
-    -f "reviewers[]=copilot-pull-request-reviewer[bot]"
-
-# List unresolved threads
-gh api graphql -f query='{ repository(owner:"O",name:"R"){ pullRequest(number:N){ reviewThreads(first:50){ nodes{ id isResolved path line comments(first:1){ nodes{ body } } } } } } }' \
-    --jq '.data.repository.pullRequest.reviewThreads.nodes[]
-          | select(.isResolved == false) | .id'
-
-# Resolve a thread
-gh api graphql -f query='mutation{ resolveReviewThread(input:{threadId:"ID"}){ thread{ isResolved } } }'
-```
-
-Typical pattern: push → wait ~3 min → fetch unresolved threads →
-evaluate each (accept/reject with reasoning) → commit fixes → resolve
-threads → rerequest. Expect 5–10 rounds on large refactors; Copilot does
-converge.
-
-Flaky CI jobs: `gh run rerun <run-id> --failed` is the friend.
+- A flaky CI job: `gh run rerun <run-id> --failed`.
 
 ## Non-obvious code locations
 
-- **Task filter**: `src/reactiveTasks/queryFilter.ts`. The filter is a find()
-  query that MongoDB evaluates in every place: change stream `$match`,
-  planning, `getDocument`, cleanup, reconciliation. Nothing may interpret or
-  translate it. All of them use the simple collation (`FILTER_COLLATION`),
-  because the stream has no other. Only the change stream needs another form
-  of it (`toChangeStreamFilter`), and that form may let more events through,
-  never fewer. `test/reactiveTasks/filterTruthTable.test.ts` compares every path
-  with a real `find()`; `FULL_FILTER_TABLE=1` runs the full table.
-- **Task option checks**: `validateTaskDefinition.ts`. A new task option does
-  not compile until it is listed there. A value that cannot work is refused.
-  An unknown option is refused too: without a mistyped `filter`, the task would
-  run for every document.
-- **Watch projection compilation**: `src/reactiveTasks/compileWatchProjection.ts`
-  turns `{ foo: 1, 'bar.baz': 1 }` into `$project`-friendly paths. Memoised
-  via `WeakMap` keyed on the projection object — reuse the same projection
-  object instance across calls to hit the cache.
-- **Reconciliation**: `ReactiveTaskReconciler.ts`. Runs on planner start
-  and after oplog loss (errors 280 and 286). Uses `processIdsInBatches` to scan source
-  collections and plan tasks for each match.
-- **Dashboard HTTP API**: `src/task-management/apiDefinition.ts` defines the
-  routes, their fields and their responses. The request checks
-  (`apiInput.ts`) and `dist/openapi.json` (`tools/generate-openapi.ts`, a
-  step of `npm run build`) both come from it. Do not check a field or add a
-  route anywhere else; `openApiContract.test.ts` compares it with real
-  responses.
-- **Metrics**: `MetricsCollector.ts`. `cluster` vs `local` scrape modes.
-  Leader pushes global stats to `reactive_tasks_metrics_registry` doc so
-  followers can serve complete metrics during an LB scrape.
+- **Task filter** (`queryFilter.ts`): a `find()` query that MongoDB evaluates in
+  every place. Nothing may interpret or translate it. Everything uses the
+  simple collation (`FILTER_COLLATION`), because the change stream has no other.
+  Only the stream needs another form of the filter (invariant 16).
+- **Dashboard HTTP API** (`task-management/apiDefinition.ts`): defines the
+  routes, their fields and their responses. The checks of the requests
+  (`apiInput.ts`) and `dist/openapi.json` (`npm run build:openapi`) come from
+  it. Do not check a field or add a route anywhere else.
+  `openApiContract.test.ts` compares it with real responses.
+- **Getting Started**: `docs/getting-started.md` is made from `README.md` by
+  `npm run docs:sync`. Edit the README.
 
 ## Things I deliberately did NOT do
 
 Recorded so nobody re-debates them next time:
 
-1. **Did not reorganize `src/` into `/infra` vs `/features`.** Interior
-   structure doesn't affect the public surface; high-risk diff for zero
-   user benefit.
-2. **Did not introduce `MongodashError` base class.** Existing
-   `instanceof Error` checks work; adding a base class would imply moving
-   `TaskConditionFailedError` and `LockAlreadyAcquiredError` which their
-   users reference by exact class.
+1. **Did not reorganize `src/` into `/infra` vs `/features`.** High-risk diff
+   for zero user benefit.
+2. **Did not introduce a `MongodashError` base class.** Existing `instanceof`
+   checks work, and users refer to `TaskConditionFailedError` and
+   `LockAlreadyAcquiredError` by their exact class.
 3. **Did not convert the flat API to namespaces (`CronTasks.trigger()`).**
    Breaking. No discovery win over autocomplete on flat exports.
-4. **Did not remove `_scheduler` export.** The bundled
-   `OperationalTaskController` uses it; external users may too. Marked
-   `@internal` only.
-5. **Did not rename legacy test files** without `.test.ts` suffix. Pure
-   churn — the regex picks them up correctly.
+4. **Did not remove the `_scheduler` export.** `OperationalTaskController`
+   needs it; external users may too.
+5. **Did not rename legacy test files** without `.test.ts`. Pure churn.
 6. **Did not add mutation testing to CI.** The `test:stryker` script
    exists for manual pre-release runs; wiring it into every PR would
    double or triple CI time.

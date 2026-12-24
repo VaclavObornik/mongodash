@@ -1,98 +1,361 @@
 # Upgrading to 3.0
 
+This page is for apps that use Mongodash 2.x. Plan two or three deploys: the newest 2.12, your own changes, and 3.0. First follow [Before you upgrade](#before-you-upgrade). Then read only the parts of [What changes](#what-changes) that your app uses.
+
 > [!WARNING]
-> **3.0 deletes old task records, and you cannot undo it.** In 2.x the regular cleanup never ran, because of a bug. In 3.0 it runs, by default for the first time 24 hours after the first start. Until then, [count the records that it will delete](./reactive-tasks/policy-cleanup.md#how-the-regular-cleanup-works), and see [Cleanup of task records](#cleanup-of-task-records) if you want to keep them.
+> **3.0 deletes old task records, and you cannot undo it.** In 2.x the regular cleanup never ran, because of a bug. In 3.0 it runs, by default for the first time 24 hours after the first start. See [The regular cleanup runs](#the-regular-cleanup-runs).
 
-## The steps
+These changes affect the most apps:
 
-1.  **Upgrade to the newest 2.x first, at least to 2.12.0.** Run it with your real data and read what it sends to [`onError`](./error-handling.md#onerror). It reports most of the mistakes that 3.0 refuses. It does **not** report every filter that you have to change: expressions without `$expr`, such as `{ $gt: ['$spent', '$budget'] }` or `{ dueAt: { $lte: '$$NOW' } }`, and queries with a range or on an array, which can select other documents. Look at [Filters](#filters-of-reactive-tasks) for those.
-2.  Go through this guide and change your code. Almost all the changes also work with 2.12, so you can make them before the upgrade. Only the options `monitoring.client` and `frameAncestors`, the type argument of `getPrometheusMetrics`, and `await stopCronTasks()` need 3.0.
-3.  Deploy 3.0. Instances of 2.12 and 3.0 can run at the same time. See [Rolling deploy](#rolling-deploy).
+1.  [The `filter` of a reactive task](#a-filter-is-a-find-query) is a query, exactly as in `find()`.
+2.  [The regular cleanup](#the-regular-cleanup-runs) deletes old task records.
+3.  [Monitoring](#monitoring-is-off-until-you-turn-it-on) is off until you turn it on.
+4.  [`init()`](#init-refuses-wrong-options) and [`reactiveTask()`](#wrong-options-are-refused) refuse options that they do not know.
+5.  [A run that never finished](#a-run-that-never-finished-counts-as-an-attempt) uses up an attempt.
 
-You can also upgrade from an older 2.x directly. Then stop all the old instances before you start 3.0.
+## What 3.0 needs
+
+| | Needed | Recommended |
+| :--- | :--- | :--- |
+| Mongodash 2.x | 2.12.0 or newer for a [rolling deploy](#rolling-deploy) | The newest 2.12 |
+| Node.js | 20 or newer. Driver 7 needs 20.19, driver 8 needs 22.24. | 22.24 or newer |
+| The `mongodb` driver | 4.9 or newer | 8, or 7.9 and newer |
+| MongoDB server | 7, 8 or 9. Reactive tasks need a replica set, as before. | |
+| Prometheus client, only for metrics | `prom-client` 14 or newer, or `@prometheus-io/client` 0.16 or newer, which needs Node.js 22 | `@prometheus-io/client`. With Node.js 20, stay with `prom-client`. |
+
+Look at your versions:
+
+```bash
+node --version
+npm ls mongodb
+```
+
+**Update the driver when it is older than 7.8.0.** All older versions, also the last 4.x, 5.x and 6.x, have the critical security problem [GHSA-qmhq-mh7j-xr7c](https://github.com/advisories/GHSA-qmhq-mh7j-xr7c). An attacker who controls the DNS answers can lead a `mongodb+srv://` connection to another server. A `mongodb://` connection is not affected. With a Node.js older than 22.24, take driver 7:
+
+```bash
+npm install mongodb@7
+```
+
+A new major version of the driver has breaking changes of its own. So update the driver while you still run 2.12, in a deploy of its own.
+
+If you have to stay on 4.x, use 4.17. Versions before 4.13 go on using a connection that was cut without a word, so tasks can stop for about a minute.
+
+### A client from mongoose or another package
+
+-   **Who:** apps with reactive tasks that pass `mongoClient` to `init()`, when the client comes from another major version of `mongodb` than the one that Mongodash uses.
+-   **2.x:** the first change of a document with an `ObjectId` could stop all reactive tasks, without an error.
+-   **3.0:** `reactiveTask()` throws. Cron tasks and `withLock()` work with such a client.
+-   **Do:** run `npm ls mongodb`. When it shows two major versions, install the one of the other package in your app, for example `npm install mongodb@7`. See [A client from mongoose or another package](./initialization.md#a-client-from-mongoose-or-another-package).
+
+## Before you upgrade
+
+Do these steps while your app still runs 2.x. Steps 3 and 6 are only for reactive tasks.
+
+### Step 1: Deploy the newest 2.12
+
+```bash
+npm install mongodash@2.12
+```
+
+An upgrade from an older 2.x to 2.12 needs no change in your code. Deploy it to **all** instances. Older versions can lose tasks when they run together with 3.0.
+
+### Step 2: Read what 2.12 reports
+
+2.12 reports some of the mistakes that 3.0 refuses: most wrong options of a reactive task, a few conditions in a `filter`, wrong ids and functions of cron tasks, and a `runCronTask()` inside a cron task. The reports go to [`onError`](./error-handling.md#onerror), and unknown task options go to [`onInfo`](./error-handling.md#oninfo). Run it with all your tasks, and search the log of the app:
+
+```bash
+grep -iE "version 3\.0|unknown options are ignored" app.log
+```
+
+Correct what you find. **An empty result does not mean that you are ready.** For everything else, go through [What changes](#what-changes). Look above all at the [filters](#filters-of-reactive-tasks), the [watched fields](#watched-fields), [`init()`](#init-refuses-wrong-options), the [durations](#durations), the [callers](#a-caller-must-call-the-task-and-return-its-promise), [`withLock()`](#withlock-refuses-values-that-cannot-protect-anything) and the [retries by hand](#retryreactivetasks-refuses-a-query-that-is-not-exact).
+
+### Step 3: Compare your filters
+
+This script says how many documents the same `filter` selects in 2.12 and in 3.0. Run it in `mongosh` on a database where 2.12 runs with your tasks. It only reads, but in a big collection it can take long.
+
+Run it **before** 3.0 starts there for the first time. After that, the stored filter of 2.12 is gone.
+
+```javascript
+const state = db.getCollection('_mongodash_globals').findOne({ _id: '_mongodash_planner_meta' });
+
+function compare(task, collection, filter) {
+    const config = state?.tasks?.[task.replaceAll('.', '%2E')]?.triggerConfig;
+    if (!config) throw new Error(`2.12 has not planned the task '${task}' here. Check its name`);
+    if (config.signature) throw new Error('Too late: 3.0 has already started here');
+    const old = { $expr: config.filter }, documents = db.getCollection(collection);
+    const added = documents.countDocuments({ $and: [filter, { $nor: [old] }] });
+    const leftOut = documents.countDocuments({ $and: [old, { $nor: [filter] }] });
+    print(`${task}: 3.0 adds ${added} documents and leaves out ${leftOut}`);
+}
+
+// One line for each task: its name, its collection and the filter from your code
+compare('sync-order', 'orders', { status: 'paid', amount: { $lt: 100 } });
+```
+
+If you have set `globalsCollection`, use its name instead of `_mongodash_globals`.
+
+-   **Both numbers are 0:** the filter means the same.
+-   **3.0 adds documents:** the task runs for all of them after the first start of 3.0. With `evolution: { reconcileOnTriggerChange: false }`, it runs for each of them only at its next change.
+-   **3.0 leaves documents out:** the task does not run for them any more.
+-   **MongoDB refuses the query, or 3.0 leaves out everything:** the filter is probably an expression. See [A filter is a `find()` query](#a-filter-is-a-find-query).
+
+If a difference is not what you want, see [Keep the old meaning](#keep-the-old-meaning).
+
+### Step 4: Change your code
+
+Go through [What changes](#what-changes). This command finds most of the places:
+
+```bash
+grep -rnE "\binit\(|onError|mongoClient|monitoring|CleanupInterval|[tT]askCaller|TaskFilter|reactiveTask\(|watchProjection|retryPolicy|cleanupPolicy|getDocument\(|deferCurrent|throttleAll|ReactiveTasks\(|[cC]ronTask|withLock\(|PrometheusMetrics|serveDashboard" src
+```
+
+It does not find [durations](#durations) that come from another file, for example from your config.
+
+Almost all changes work with 2.12 too. So make them first, deploy them with 2.12, and change only the version later. These need 3.0:
+
+-   the options `monitoring.client` and `frameAncestors`
+-   the type argument of `getPrometheusMetrics`
+-   a call that waits for the end of the cron tasks: `await stopCronTasks()`
+
+### Step 5: Try 3.0 on a test database
+
+```bash
+npm install mongodash@3
+```
+
+Start the app once and run your tests. With TypeScript, run your compiler too. `init()`, `cronTask()` and `reactiveTask()` refuse wrong options at once, and the error says what to write.
+
+They reject their promise. So write `await` before each call, and let the start of the app fail:
+
+-   A rejected call without `await` ends the process.
+-   When you catch the error and only log it, the task is not registered. It never runs.
+
+### Step 6: Decide about old task records
+
+[Count the records](./reactive-tasks/policy-cleanup.md#how-the-regular-cleanup-works) that the first cleanup of 3.0 will delete. If you want to keep them, see [The regular cleanup runs](#the-regular-cleanup-runs).
+
+Then make a copy of the records, right before the deploy. You need it only when you go back to 2.12 after that cleanup. Run this in `mongosh`, with the names of your collections that have reactive tasks:
+
+```javascript
+for (const name of ['orders', 'users']) {
+    db.getCollection(`${name}_tasks`).aggregate([{ $out: `${name}_tasks_before_v3` }]);
+}
+```
+
+The copies need as much space as the records. Drop them when you are sure that you do not go back: `db.orders_tasks_before_v3.drop()`.
+
+## Rolling deploy
+
+Instances of 2.12.0 or newer and of 3.0 can run at the same time. From an older version, stop all old instances before you start 3.0: they take tasks that only 3.0 selects, and finish them without any work. Without reactive tasks, a rolling deploy works from every 2.x version.
+
+1.  Follow [Before you upgrade](#before-you-upgrade).
+2.  **Do not change a `filter`, a `watchProjection` or a `handlerVersion` in the same deploy.** With a higher [`handlerVersion`](./reactive-tasks/evolution.md#a-new-handler), instances of 2.12 would run some of the tasks with the old handler. You can change the `cleanupPolicy`, the `reactiveTaskCleanupInterval` and `reconcileOnTriggerChange`. The easiest way is to set them already with 2.12.
+3.  Do some of your instances run no reactive tasks (`reactiveTaskConcurrency: 0`)? Then update the instances with workers first, or finish the deploy within an hour. Otherwise a 2.12 worker can finish the tasks that only 3.0 selects without a run. See [Rolling deploys](./reactive-tasks/evolution.md#rolling-deploys).
+4.  Deploy 3.0 as you always do. Finish before the first cleanup, by default 24 hours after the first start of 3.0.
+
+At its first start, 3.0 goes on from the point where 2.12 has stopped. The [leader](./reactive-tasks/core-concepts.md#the-leader-planner), the one instance that plans the tasks, scans a collection only when 3.0 selects documents that 2.12 does not. It asks the database for that first. It scans to be sure when the answer takes longer than 2 seconds for a task, and when a filter uses `$$NOW`. A document that has not changed does not run again because of a scan.
+
+### While both versions run
+
+| What | How it works |
+| :--- | :--- |
+| Reactive tasks | Any instance can lead. A 2.12 worker leaves a task to 3.0 when only 3.0 selects its document. When the lead goes back to 2.12, it scans the collections of all tasks with a `filter`. |
+| Cron tasks and `withLock()` | Work together with 2.x. Runs and locks do not overlap. |
+| The dashboard | Both versions show the same tasks. |
+| Metrics in the `cluster` mode | 2.12 and 3.0 answer with different totals. Ignore `rate()` and `increase()` until the last 2.12 instance has stopped. |
+| `cleanupPolicy` with `sourceDocumentDeletedOrNoLongerMatching` | Each version deletes the records of documents that only the other version selects, when they are older than `keepFor`. The other version then runs the task again. The default of 24 hours is long enough for a short deploy. With a shorter `keepFor`, set `deleteWhen: 'never'` until the deploy is over. |
+| The corrections of 3.0 | They apply only to work that an instance of 3.0 does. For example, 2.12 still repeats a [lost run](#a-run-that-never-finished-counts-as-an-attempt) without a limit, and as the leader it can still miss a change that comes during a scan. |
+
+## Rollback
+
+You can go back to 2.12 at any time, also with a rolling deploy:
+
+```bash
+npm install mongodash@2.12
+```
+
+2.12 goes on from the point where its last leader stopped, and it scans the collections of the tasks with a `filter` once. Documents that have not changed do not run again. When MongoDB does not have the old changes any more, 2.12 scans all collections.
+
+Do not use query operators that 2.12 refuses, such as `$elemMatch` or `$mod`, in a `filter` until you are sure that you do not go back.
+
+**The first cleanup of 3.0 is the limit.** It runs 24 hours after the first start by default. Before it, you lose nothing. After it, the deleted records are gone:
+
+-   With the default policy, these are records of deleted documents. Nothing runs again.
+-   With `sourceDocumentDeletedOrNoLongerMatching`, these can be records of documents that 2.12 still selects. Without a record, 2.12 runs the task for them again. So put the records back from [your copy](#step-6-decide-about-old-task-records) **before** you start 2.12:
+
+    ```javascript
+    for (const name of ['orders', 'users']) {
+        db.getCollection(`${name}_tasks_before_v3`).aggregate([
+            { $merge: { into: `${name}_tasks`, on: ['sourceDocId', 'task'], whenMatched: 'keepExisting' } },
+        ]);
+    }
+    ```
+
+To have more time to decide, set `deleteWhen: 'never'` or a longer `reactiveTaskCleanupInterval` in the release with 3.0.
+
+**When you deploy 3.0 again later**, the first cleanup can run right after the start, because 3.0 remembers its first start. To get the full time again, run this before the deploy:
+
+```javascript
+db.getCollection('_mongodash_globals').updateOne(
+    { _id: '_mongodash_planner_state' },
+    { $unset: { cleanupPlannedAt: '', lastCleanupAt: '' } },
+);
+```
+
+### Back to a version before 2.12
+
+Stop **all** instances first. Then remove the old position, and start the old version. It scans all collections once.
+
+```javascript
+db.getCollection('_mongodash_globals').updateOne(
+    { _id: '_mongodash_planner_meta' },
+    { $unset: { streamState: '', reconciliation: '', reconciliationState: '' } },
+);
+```
+
+No instance may run when you do this, because a running leader writes its position back.
+
+## What changes
 
 | You use | Read |
 | :--- | :--- |
-| Anything | [Node.js and the MongoDB driver](#node-js-and-the-mongodb-driver) |
-| Reactive tasks | [Filters](#filters-of-reactive-tasks), [options](#options-of-reactive-tasks), [retries](#retries-of-reactive-tasks), [cleanup](#cleanup-of-task-records), [rolling deploy](#rolling-deploy) |
-| `getPrometheusMetrics()` | [Prometheus metrics](#prometheus-metrics) |
-| Cron tasks | [Cron tasks](#cron-tasks) |
-| `withLock()` | [Locks](#locks) |
-| The dashboard or its HTTP API | [Dashboard](#dashboard) |
-| The testing helpers | [Testing helpers](#testing-helpers) |
+| Anything | [init()](#init), [durations](#durations), [errors](#errors-and-reports) |
+| Reactive tasks | [Filters](#filters-of-reactive-tasks), [watched fields](#watched-fields), [other options](#other-options-of-a-task), [cleanup and retries](#cleanup-and-retries), [handlers](#handlers-callers-and-filters), [lists and retries by hand](#listing-and-retrying-tasks) |
+| Cron tasks | [Cron tasks](#cron-tasks), [callers](#a-caller-must-call-the-task-and-return-its-promise) |
+| `withLock()`, `withTransaction()` | [Locks and transactions](#locks-and-transactions) |
+| `getPrometheusMetrics()` | [Metrics](#metrics) |
+| The dashboard or its HTTP API | [Dashboard](#dashboard-and-http-api) |
+| TypeScript, or the testing helpers | [TypeScript and tests](#typescript-and-tests) |
 
-## Node.js and the MongoDB driver
+`processInBatches()` needs no change.
 
-**Who is affected:** apps with `mongodb` 4.0 to 4.8, or with Node.js older than 20.
+In the lists below, **Who** says who is affected. If that is not you, go on with the next part.
 
-**How to check:** run `npm ls mongodb` and `node --version`.
+## init()
 
-**What to change:** update the driver. Any version from 4.9 to 8.x works. We recommend 7.9 or 8:
+### init() refuses wrong options
 
-```bash
-npm install mongodb@7 # or mongodb@8, which needs Node.js 22.24 or newer
+-   **Who:** apps that pass fields of their own to `init()`, for example a whole config object, and apps with a wrong value.
+-   **2.x:** used something else, without an error.
+-   **3.0:** `init()` throws and names the option.
+-   **Do:** pass only the [options of Mongodash](./initialization.md#options-reference). 2.12 does not report these mistakes.
+
+| You wrote | 2.x did | Write instead |
+| :--- | :--- | :--- |
+| An unknown option, such as `runCronTask` or `serviceName` | Ignored it. Your cron tasks ran although you wanted them off. | The right name, or leave it out |
+| An option of the driver, such as `maxPoolSize` | Ignored it | `clientOptions: { maxPoolSize: 20 }` |
+| `cronExpressionParserOptions: { timezone }`, or a `tz` that does not exist | Used the time zone of the process, or failed later | `{ tz: 'Europe/Prague' }` |
+| `runCronTasks` or `monitoring.enabled` as a text, such as `'false'` or `'true'` | Read both texts as `true` | `true` or `false`, for example `process.env.RUN_CRON !== 'false'` |
+| `visibilityTimeoutMs` that is `NaN`, `0`, negative, `Infinity` or a text such as `'1m'` | Ran a task several times at once, or never | Milliseconds, such as `60000` |
+| `cronTaskConcurrency` that is `0`, negative or `NaN` | Ran one cron task at a time | `runCronTasks: false` for none |
+| `reactiveTaskConcurrency` that is negative, `NaN` or `''` | Ran one task at a time, or none for `''` | `0` for none |
+| `monitoring.pushIntervalMs` that is `NaN` or below `1` | Saved the metrics without a pause | `scrapeMode: 'local'` for no saves |
+| Another `monitoring.scrapeMode` or `readPreference` than the documented ones | Ignored it, or failed later | A [documented value](./reactive-tasks/monitoring.md#configuration) |
+| `instanceId` that is an object | Planned no reactive task | `id.toHexString()` |
+| A caller, a filter, `onError` or `onInfo` that is not a function | Failed at every run, or used the default | A function, or leave it out |
+| `w=0` in the connection string, or `writeConcern: { w: 0 }` in the client | Ran no reactive task, and lost locks | Remove it. Set it only on your own operations. |
+
+`null` and `undefined` mean that an option is not given. A number as a text, such as `'60000'` from the environment, is accepted.
+
+### Durations
+
+-   **Who:** apps with a duration text that 2.x read only in part. This can be the interval of a cron task, `debounce`, `keepFor`, `reactiveTaskCleanupInterval`, or a time in a `retryPolicy`.
+-   **2.x:** took the parts that it understood and ignored the rest.
+-   **3.0:** refuses the text. 2.12 does not report it.
+-   **Do:** write only numbers with units, such as `'1h 30m'`. Search your durations for everything else: a capital `M`, a comma inside a number, a number without a unit, and other words and signs.
+
+| You wrote | 2.x read | Write instead |
+| :--- | :--- | :--- |
+| `'1M'`, `'30M'` | Minutes | `'1m'` for a minute, `'1mo'` for a month |
+| `'1,5h'` | 15 hours | `'1.5h'` |
+| `'1h30'`, `'1h 10 sek'` | 1 hour | `'1h 30m'`, `'1h 10s'` |
+| `'1,000ms'` | 1 second | `'1000ms'` |
+| `'PT5M'`, `'P1D'` | 5 minutes, 1 day | `'5m'`, `'1d'` |
+| `'every 5 minutes'`, `'5 min.'` | 5 minutes | `'5m'` |
+| `'half an hour'` | 1 hour | `'30m'` |
+
+### One time zone for all cron expressions
+
+-   **Who:** apps that set `cronExpressionParserOptions: { tz }`, and also use a cron expression in `reactiveTaskCleanupInterval` or a `retryPolicy` of the type `cron`.
+-   **2.x:** used `tz` only for cron tasks, and the time zone of the process for these two.
+-   **3.0:** uses `tz` for all of them.
+-   **Do:** check that the times are what you want.
+
+### Errors and reports
+
+**`onError` always gets an `Error`.** When a handler throws something else, such as `{ code: 5 }`, 2.x passed it on as it was. In 3.0 you get an `Error`, and the original value is in `cause`. A real error reaches you as before, for example one of MongoDB. So when you read a field of the error, look in both places:
+
+```javascript
+// Before
+onError: (err) => log(err.code)
+
+// Works with 2.12 and 3.0
+onError: (err) => log(err.code ?? err.cause?.code)
 ```
 
-All versions below 7.8.0, so also the last 4.x, 5.x and 6.x, have the critical advisory [GHSA-qmhq-mh7j-xr7c](https://github.com/advisories/GHSA-qmhq-mh7j-xr7c). An attacker who controls the DNS answers can lead a `mongodb+srv://` connection to another server. A `mongodb://` connection is not affected.
+`runCronTask()` still rejects with the original value.
 
-Node.js 20 was needed before too. Now the package says so in `engines`, so npm prints a warning on an older version. With `engine-strict`, the install fails.
+**`onError` gets new reports**, so an alert can fire for something that was silent before:
+
+| Report | What to do |
+| :--- | :--- |
+| `Nobody plans these reactive tasks: ...` | The leader has not registered these tasks for 15 minutes. [Register the same tasks in every process](./reactive-tasks/core-concepts.md#several-apps-or-process-types-on-one-database), or give each app its own `globalsCollection`. During a long deploy of new tasks, this report is normal. |
+| `The lock '...' was lost while its callback was running ...` | See [When the lock expires](./with-lock.md#when-the-lock-expires). |
+| `The task caller ended without calling the task ...` | See [Callers](#a-caller-must-call-the-task-and-return-its-promise). |
+| `cronTaskFilter failed for the task ...`, the same for `reactiveTaskFilter` | Your filter threw. Only this task does not run on the instance. In 2.x no task ran. |
+
+**A change that cannot be processed is not skipped any more.** 2.x went on without it, and nobody saw an error. 3.0 tries it again, and until this works, no later change of any reactive task is handled. `onError` gets `The change stream keeps failing, so reactive tasks do not see new changes ...` at once, and again every hour. Look at the original error, which is in `cause`.
+
+When your `onError` itself fails, both errors are printed with `console.error`. In 2.x they were lost. This happens for example with `onError: logger.error`, when the logger needs its `this`. Write `onError: (err) => logger.error(err)`.
 
 ## Filters of reactive tasks
 
 ### A filter is a `find()` query
 
-In 3.0 the `filter` of a reactive task is a query, exactly as in `find()`. See [Filters](./reactive-tasks/guides.md#filters). In 2.x the library translated the query to an aggregation expression, which did not always select the same documents.
+-   **Who:** tasks with an aggregation expression in the `filter`, outside `$expr`. Also tasks with an empty list of conditions, such as `{ $and: [] }`. This can happen when your code builds the list.
+-   **2.x:** translated the filter to an expression, and accepted both.
+-   **3.0:** `reactiveTask()` refuses them and says what is wrong.
+-   **Do:** put the expression into `$expr`. 2.12 understands the new form too.
 
-**Who is affected:** tasks whose `filter` is or contains an aggregation expression without `$expr`. `reactiveTask()` refuses them. Queries stay as they are, but some of them [select other documents](#some-queries-select-other-documents).
+| You wrote | Write instead |
+| :--- | :--- |
+| `{ $gt: ['$spent', '$budget'] }` | `{ $expr: { $gt: ['$spent', '$budget'] } }` |
+| `{ dueAt: { $lte: '$$NOW' } }` | `{ $expr: { $lte: ['$dueAt', '$$NOW'] } }` |
+| `{ status: '$expected' }` | `{ $expr: { $eq: ['$status', '$expected'] } }` |
+| `{ $and: ['$isPaid', '$isSent'] }` | `{ $expr: { $and: ['$isPaid', '$isSent'] } }` |
+| `{ $not: { status: 'paid' } }` | `{ $nor: [{ status: 'paid' }] }` |
+| `{ status: { $eq: { $literal: 'paid' } } }`, `{ at: { $gte: { $toDate: '2026-01-01' } } }` | The value itself: `{ status: 'paid' }`, `{ at: { $gte: new Date('2026-01-01') } }` |
+| A text that really starts with `$`: `{ price: '$5.' }` | A regular expression: `{ price: /^\$5\.$/ }` |
+| `{ $expr: { status: 'paid' } }`. This was always true, so the task ran for every document. | `{ status: 'paid' }` |
+| An empty list: `{ $and: [] }`, `{ $or: [] }` or `{ $nor: [] }` | Leave the operator out when there are no conditions. Be careful with `$or`: an empty one selected no document in 2.x. |
+| `$rand` or `$$USER_ROLES` in an expression | Decide in the handler, or compare a stored field |
 
-**How to check:** `reactiveTask()` of 3.0 throws and says how to write the filter. 2.12 already accepts the new form.
+3.0 refuses everything that `find()` refuses. One more example is a regular expression in `$ne`: instead of `{ name: { $ne: /^test/ } }`, write `{ $nor: [{ name: /^test/ }] }`.
 
-**What to change:** put the expression into `$expr`.
-
-```typescript
-// 2.x
-filter: { $gt: ['$spent', '$budget'] }
-filter: { dueAt: { $lte: '$$NOW' } }
-filter: { status: '$expectedStatus' }
-filter: { $not: { status: 'paid' } }
-filter: { status: { $eq: { $literal: 'paid' } } }
-
-// 3.0
-filter: { $expr: { $gt: ['$spent', '$budget'] } }
-filter: { $expr: { $lte: ['$dueAt', '$$NOW'] } }
-filter: { $expr: { $eq: ['$status', '$expectedStatus'] } }
-filter: { $nor: [{ status: 'paid' }] }
-filter: { status: 'paid' }
-```
-
-The last two are not expressions as a whole. `$not` around conditions becomes `$nor` with a list. An expression in the place of a value, such as `$literal` or `$toDate`, becomes the value itself.
+See also [Filters](./reactive-tasks/guides.md#filters) and [Filters that are refused](./reactive-tasks/guides.md#filters-that-are-refused).
 
 ### Some queries select other documents
 
-**Who is affected:** tasks with one of these in the `filter`:
+This change gives no error. [The script](#step-3-compare-your-filters) shows if it affects your data.
 
--   **Ranges** compare only values of the same type. In 2.x, `{ n: { $lt: 5 } }` also selected a document where `n` is `null` or missing, and `{ n: { $gt: 5 } }` one where `n` is a text, a date or a boolean.
--   **Arrays** match by their elements. `{ roles: 'admin' }` selects `['admin', 'editor']`, and `{ roles: { $ne: 'admin' } }` does not.
--   **Paths through an array**, such as `{ 'items.sku': 'A-1' }`, look into every document of the array.
--   **`$type`** accepts numbers, lists and `'number'`.
--   **Collections with a default [collation](https://www.mongodb.com/docs/manual/reference/collation/)**: 2.x plans nothing for them. In 3.0 their tasks start to work, so the handler runs for every document that already matches. To avoid that, take such a task out before the upgrade.
+-   **Who:** tasks with one of the conditions in the table.
+-   **2.x:** the translation did not always select the same documents as `find()`.
+-   **3.0:** selects what `find()` returns.
+-   **Do:** nothing, if the new meaning is what you want.
 
-**How to check:** 2.12 does not report the differences in this list. Through `onError` it reports only the filters that it does not read as they are written, for example `$in` with a regular expression, and says what to write instead ([the whole list](https://github.com/VaclavObornik/mongodash/blob/v2.12.0/docs/reactive-tasks/configuration.md#filters-that-are-not-read-as-written)). Some forms in that list are only for 2.12: `$not`, `$ne`, `$eq` and `$isNumber` at the start of the filter, and `{ $eq: { $literal: ... } }`. 3.0 refuses them and says how to write them. To see what changes for your data, compare the filter with the expression that 2.x stores. Run this in `mongosh`:
+| Condition | 2.x | 3.0 |
+| :--- | :--- | :--- |
+| `{ n: { $lt: 5 } }` | Also selects documents where `n` is `null` or missing | Only numbers below 5 |
+| `{ n: { $gt: 5 } }` | Also selects texts, dates and booleans | Only numbers above 5 |
+| `{ roles: 'admin' }`, with a list in `roles` | Selects nothing | Selects `['admin', 'editor']` |
+| `{ roles: { $ne: 'admin' } }`, with a list in `roles` | Selects every list | Does not select a list with `'admin'` |
+| `{ 'items.sku': 'A-1' }`, with a list in `items` | Selects nothing | Looks into every item |
+| `{ n: { $type: 'number' } }`, `{ name: { $in: [/^a/] } }` | Selects nothing | Works as in `find()` |
+| Any filter, in a collection with a default [collation](https://www.mongodb.com/docs/manual/reference/collation/) | The tasks of this collection never ran | They start to work, so the handler runs for every document that matches. The filter compares texts exactly, without the collation. |
 
-```javascript
-const state = db.getCollection('_mongodash_globals').findOne({ _id: '_mongodash_planner_meta' });
-const old = { $expr: state.tasks['sync-order'].triggerConfig.filter };
-const filter = { amount: { $lt: 100 } }; // the filter in your code
+### Keep the old meaning
 
-db.orders.countDocuments({ $and: [filter, { $nor: [old] }] }); // 3.0 starts to select these
-db.orders.countDocuments({ $and: [old, { $nor: [filter] }] }); // 3.0 does not select these any more
-```
-
-A dot in the name of the task is stored as `%2E`.
-
-When both numbers are 0, nothing changes, and the first start of 3.0 does not scan the collection. It asks the database the same question first. When the answer takes longer than 2 seconds for a task, or 10 seconds for all tasks together, it scans the collection to be sure, but no task runs again because of that. When 3.0 selects more documents, it scans the collection once, and the handler runs for them. A filter with `$$NOW` or `$$CLUSTER_TIME` always causes this scan, because a document can start to match without a change.
-
-**What to change:** nothing, if the new meaning is what you want. To keep the old one, write it as a query, or use the stored expression inside `$expr`. In a busy collection, see [Performance](./reactive-tasks/guides.md#performance) first.
+Write the old meaning as a query:
 
 ```typescript
 // 2.x: also selected orders without an amount
@@ -102,418 +365,398 @@ filter: { amount: { $lt: 100 } }
 filter: { $or: [{ amount: { $lt: 100 } }, { amount: null }] }
 ```
 
-### Expressions that fail on a document
+Or use the expression that 2.12 has stored, inside `$expr`. In a busy collection, read [Performance](./reactive-tasks/guides.md#performance) first. This prints it:
 
-In 2.x, an expression that failed on one document stopped all the tasks. In 3.0 only this document is left out, and `onError` reports it. See [Expressions that fail on a document](./reactive-tasks/guides.md#expressions-that-fail-on-a-document). You do not have to change anything.
-
-### `getDocument()` ignores `sort`, `skip` and `limit`
-
-**Who is affected:** handlers that pass `sort`, `skip`, `limit` or `collation` to `getDocument()`. It reads one document by its `_id`, so the first three had hardly any effect. The `collation` now applies only to the `projection`, not to the `filter`. The task fails when another document has the same `_id` under this collation, such as `a` and `A`.
-
-It also ignores `readPreference` and `readConcern`, and always reads the newest version from the primary. Otherwise a secondary that is behind could make the task end without a run. In a transaction, the read concern of the transaction applies.
-
-**How to check:** search your handlers for `getDocument(` with one of these options.
-
-**What to change:** remove them.
-
-```typescript
-// 2.x
-const order = await getDocument({ projection: { items: 1 }, limit: 1 });
-
-// 3.0
-const order = await getDocument({ projection: { items: 1 } });
+```javascript
+db.getCollection('_mongodash_globals')
+    .findOne({ _id: '_mongodash_planner_meta' }).tasks['sync-order'].triggerConfig.filter;
 ```
 
-## Options of reactive tasks
+## Watched fields
 
-**Who is affected:** apps with one of these mistakes. In 3.0, `reactiveTask()` throws.
+### A watchProjection must watch fields
 
-| Mistake | What 2.12 does |
-| :--- | :--- |
-| `task` that is not a string | It is used as it is. |
-| `collection` without a name | The task never runs. |
-| `collection` from another database | The task runs for the collection of the same name in the default database. |
-| `collection` that is a view or a time-series collection | The task runs once for the documents that exist, but never for a change, because MongoDB does not report changes there. |
-| `handler` that is not a function | Every run fails. |
-| `executionHistoryLimit` that is not an integer | The integer part is used, or the default when it is not a number. |
-| `cleanupPolicy` that is not an object, unknown `cleanupPolicy.deleteWhen` | The default is used. |
-| An option with an unknown name, such as `fliter`, also in the `retryPolicy` or the `cleanupPolicy` | It is ignored. The task then runs for every document, or the default policy deletes records that you wanted to keep. |
-| Negative `cleanupPolicy.keepFor` | A record is deleted without any delay. |
-| `cleanupPolicy.keepFor` with an upper case `M`, or with a part that is not a number with a unit | `'3M'` means 3 minutes. A part such as the last one in `'2 weeks 3 foo'` is ignored. |
-| `evolution.handlerVersion: NaN` | It is ignored. |
+-   **Who:** tasks with a `watchProjection` from the table.
+-   **2.x:** did not run the task for some or for all changes, without an error. 2.12 does not report it.
+-   **3.0:** `reactiveTask()` throws and says what to write.
+-   **Do:** correct it. The watched values are then new, so the task runs **once more for every document**, also for old ones. Only a constant that you write as `$literal` does not cause this.
 
-**How to check:** 2.12 reports most of them through `onError`, with the words "Version 3.0 will refuse it". It reports options with an unknown name through `onInfo`, with the code `CODE_REACTIVE_TASK_UNKNOWN_OPTIONS`. 3.0 does not have this code any more. 2.12 does not report a wrong `keepFor`, a view or a time-series collection.
+| You wrote | 2.x did | Write instead |
+| :--- | :--- | :--- |
+| `{ address: { city: 1 } }` | Ran once for each document, and never for a change | `{ 'address.city': 1 }` |
+| `{ status: 2 }`, `{ status: 'status' }`, `{ status: null }` | The same | `{ status: 1 }`. For a constant on purpose: `{ version: { $literal: 2 } }` |
+| `['status']` | The same | `{ status: 1 }` |
+| `{ customer: 1, 'customer.email': 1 }` | Used only the last one | `{ customer: 1 }` |
+| `$$NOW`, `$$CLUSTER_TIME`, `$currentDate`, `$rand` or `$$USER_ROLES` | Could finish the task without its work | Watch the stored date, `{ dueAt: 1 }`, and compare it with the time in the handler |
 
-**What to change:** correct the value.
+If the old documents must not run again, set `evolution: { reconcileOnTriggerChange: false }` in the same deploy. Then each document runs at its next change.
+
+**Do several tasks share one `watchProjection` object that you change between the calls of `reactiveTask()`?** 2.x watched the fields of the first task for all of them. 3.0 reads the object at each call. Write a new object for each task.
+
+## Other options of a task
+
+### Wrong options are refused
+
+-   **Who:** apps with one of these mistakes in a call of `reactiveTask()`.
+-   **3.0:** `reactiveTask()` throws.
+-   **Do:** correct the option. 2.12 reports the mistakes, except the ones with a star.
+
+| You wrote | 2.x did | Write instead |
+| :--- | :--- | :--- |
+| An unknown option, such as `fliter` or `retryPolicy.maxAttemps` | Ignored it. The task ran for every document, or with the default policy. | The right name |
+| A field of your own, such as `description` | Ignored it | Take it out before the call. See the note below for classes. |
+| `retryPolicy.maxAttempts` that is `NaN` or a fraction, or negative and not `-1` * | Never gave up with `NaN`. Failed after the first run with a negative number. | A whole number, or `-1` for no limit |
+| `retryPolicy.factor` that is `NaN`, `0` or negative * | Retried without a pause, from the second retry on | A positive number |
+| `cleanupPolicy` that is not an object, or an unknown `deleteWhen` | Used the default | See [Cleanup Policy](./reactive-tasks/policy-cleanup.md) |
+| A negative `cleanupPolicy.keepFor` * | Deleted records without a delay | A [duration](#durations) |
+| `executionHistoryLimit` that is not an integer | Used the integer part, or the default | An integer |
+| `evolution.handlerVersion: NaN` | Ignored it | An integer |
+| `collection` that is a view or a time-series collection * | Ran for the documents that existed, never for a change | A normal collection. MongoDB reports no changes of the others. |
+| `collection` from another database | Used the collection of the same name in the default database | A collection of the default database |
+| `collection` without a name, a `task` that is not a text, a `handler` that is not a function | Never ran, or failed at every run | |
+
+You can still pass an instance of a class with fields of its own, such as an injected service. There, Mongodash refuses only a name that looks like a misspelled option.
+
+`maxAttempts: null` means the default of 5 attempts now. In 2.x the task failed after its first run.
+
+## Cleanup and retries
+
+### The regular cleanup runs
+
+-   **Who:** apps that need the task records of documents that no longer exist, for example as a history.
+-   **2.x:** never ran the regular cleanup, because of a bug. It deleted records only at the end of a scan, and right after the deletion of a document when its record was already older than `keepFor`.
+-   **3.0:** runs it every `reactiveTaskCleanupInterval`, 24 hours by default. A scan deletes nothing any more. The deletion of a document still does.
+-   **Do:** [count the records](./reactive-tasks/policy-cleanup.md#how-the-regular-cleanup-works) that it will delete. To keep them, say so in the task.
 
 ```typescript
-// 2.x: the wrong name was ignored, and '3M' meant 3 minutes
-cleanupPolicy: { deletewhen: 'never' }
-cleanupPolicy: { keepFor: '3M' }
-
-// 3.0
-cleanupPolicy: { deleteWhen: 'never' }
-cleanupPolicy: { keepFor: '3mo' }
+await reactiveTask({
+    task: 'invoice',
+    collection: 'orders',
+    handler,
+    cleanupPolicy: { deleteWhen: 'never' }, // or a longer time: { keepFor: '90d' }
+});
 ```
 
-If you keep fields of your own in the definition of a task, take them out before you call `reactiveTask()`.
+What it deletes:
 
-## Retries of reactive tasks
+-   records whose document is gone, in every status, also `failed`
+-   with `deleteWhen: 'sourceDocumentDeletedOrNoLongerMatching'`, also records of documents that do not match the `filter` any more
+-   only records without a change or a run for `keepFor`, 24 hours by default
+-   only records of tasks that are registered in your code
+
+The first cleanup runs one interval after the first start of 3.0. A restart does not move this date. `onInfo` reports it with the code `CODE_REACTIVE_TASK_CLEANUP_SCHEDULED`. With a cron expression as the interval, the first cleanup comes at the next such time, which can be soon.
+
+Does a job drop your collection and fill it again? Then the cleanup can delete all its records in the gap, and the task runs again for every document. See [the way out](./reactive-tasks/policy-cleanup.md#a-job-that-drops-and-refills-the-collection).
 
 ### A run that never finished counts as an attempt
 
-When a process stops in the middle of a run, another instance takes the task over. In 2.x it did so without a limit. In 3.0 such a lost run uses up an attempt. When `maxAttempts` is reached, the task gets the status `failed` and an error that starts with `Abandoned:`. Before that, each lost run is reported by the new event `CODE_REACTIVE_TASK_RUN_LOST`. See [Runs that never finish](./reactive-tasks/policy-retry.md#runs-that-never-finish).
+-   **Who:** tasks with a low `maxAttempts`, above all `maxAttempts: 1`, when their process is killed or crashes.
+-   **2.x:** another instance ran the task again, without a limit.
+-   **3.0:** a lost run uses up an attempt, for every task that ran in the process at that moment. When no attempt is left, the task is `failed`, and its error starts with `Abandoned:`. When the process dies right after it has taken the task, this happens although your handler did not run.
+-   **Do:** use at least `maxAttempts: 2`. A handler that throws then gets the second attempt too. Call `stopReactiveTasks()` before the process exits. This makes lost runs rare.
 
-**Who is affected:** tasks with a low `maxAttempts`, above all `maxAttempts: 1`. When their process is killed during the run, they do not run again. This applies to every task that ran in the process at that moment. The default is 5 attempts.
-
-**How to check:** search your code for `maxAttempts`. Check that your app calls `stopReactiveTasks()` before it exits.
-
-**What to change:** allow one more attempt if a lost run has to run again.
-
-```typescript
-// 2.x
-retryPolicy: { type: 'fixed', interval: '1m', maxAttempts: 1 }
-
-// 3.0
-retryPolicy: { type: 'fixed', interval: '1m', maxAttempts: 2 }
-```
-
-A handler that throws then also gets the second attempt.
-
-### `retryReactiveTasks()` refuses an unknown status
-
-**Who is affected:** code that passes a text with several statuses, or a text from a user. In 2.x such a call retried nothing. Now it throws an error with `statusCode` 400. `getReactiveTasks()` and `countReactiveTasks()` do the same. In 2.x they found nothing. They also refuse an operator such as `{ $in: [...] }` as the `status`, which worked in JavaScript. Use an array.
-
-**How to check:** search your code for `retryReactiveTasks`, `getReactiveTasks` and `countReactiveTasks`.
-
-**What to change:**
+To find and repeat such tasks:
 
 ```typescript
-// 2.x: retried nothing
-await retryReactiveTasks({ status: 'failed,pending' });
-
-// 3.0
-await retryReactiveTasks({ status: ['failed', 'pending'] });
+await retryReactiveTasks({ status: 'failed', errorMessage: 'Abandoned:' });
 ```
 
-## Cleanup of task records
+See [Runs that never finish](./reactive-tasks/policy-retry.md#runs-that-never-finish).
 
-In 2.x the regular cleanup of old task records never ran, because of a bug. In 3.0 it runs every `reactiveTaskCleanupInterval` (24 hours by default).
+### A retry by hand gives a task all its attempts
 
-The first cleanup runs one interval after the first start of 3.0, and `onInfo` reports its date with the code `CODE_REACTIVE_TASK_CLEANUP_SCHEDULED`. Until then you can count the records and decide. If you go back to 2.x in that time, you lose nothing. A restart does not move the date. With a cron expression as the interval, the first cleanup runs at the next such time, which can be soon.
+-   **Who:** apps that retry many failed tasks at once, with `retryReactiveTasks()`, the dashboard, or `onHandlerVersionChange`.
+-   **2.x:** a retried task had one attempt.
+-   **3.0:** it has all of them, with their pauses, and the time for `maxDuration` starts again. After `deferCurrent()`, this time starts again too. The attempts did so already in 2.x.
+-   **Do:** fix the cause before you retry many tasks. A task that still fails calls your service up to 5 times by default, not once. Does your code read the field `attempts` as the number of all runs? It starts from zero now more often.
 
-In exchange, a scan of the documents no longer deletes old records at its end, as it did in 2.x.
+### throttleAll() holds when the handler throws
 
-**Who is affected:** apps that need task records whose source document no longer exists. The cleanup deletes them when they are older than `keepFor` (24 hours by default), in every status, also `failed`. With `deleteWhen: 'sourceDocumentDeletedOrNoLongerMatching'`, it also deletes the records of documents that no longer match the filter. Records of tasks that are no longer registered in your code always stay. Delete them yourself.
+-   **Who:** handlers that call `throttleAll()` and then throw.
+-   **2.x:** ignored the pause.
+-   **3.0:** keeps it. The failed task waits for its end too.
+-   **Do:** nothing, if this is what you wanted.
 
-It also deletes too much when a job drops the source collection and fills it again. See [the way out](./reactive-tasks/policy-cleanup.md#a-job-that-drops-and-refills-the-collection).
+## Handlers, callers and filters
 
-**How to check:** [this query](./reactive-tasks/policy-cleanup.md#how-the-regular-cleanup-works) counts the records of a task that the cleanup will delete. Run it before the upgrade, or before the first cleanup. Use the `filter` that the task has in 3.0.
+### A caller must call the task and return its promise
 
-**What to change:** to keep the records, say so in the task.
-
-```typescript
-// 2.x: the records stayed
-await reactiveTask({ task: 'invoice', collection: 'orders', handler });
-
-// 3.0
-await reactiveTask({ task: 'invoice', collection: 'orders', handler, cleanupPolicy: { deleteWhen: 'never' } });
-```
-
-To keep them only for a longer time, set `keepFor`, for example `'90d'`. To have more time to decide, set a longer interval, for example `reactiveTaskCleanupInterval: '7d'`.
-
-## Rolling deploy
-
-1.  **All instances must run 2.12.0 or a later 2.x version before.** Its workers leave a task to an instance of 3.0 when only the filter of 3.0 selects the document. An older 2.x worker takes such a task, does not get the document from `getDocument()`, and finishes the task. Nobody handles the document later.
-2.  Do you use the cleanup policy `sourceDocumentDeletedOrNoLongerMatching`? Then each version deletes the records of the documents that only the other version selects. When the leader changes, the other version runs the task again for them, also when the document did not change.
-
-    -   2.12 deletes them at the end of every scan. Your `keepFor` must be longer than the deploy. The default of 24 hours is long enough, `keepFor: 0` is not.
-    -   3.0 deletes them in its [first cleanup](#cleanup-of-task-records), by default 24 hours after its first start. Finish the deploy before that. `keepFor` does not help here: it counts from the last run of the task, which can be weeks ago.
-
-    If you need more time, set `deleteWhen: 'never'` in this release and change it back in a later one. The same can happen whenever you deploy a new `filter` with 3.x and the regular cleanup runs during the deploy.
-3.  Deploy 3.0. Instances of both versions can run at the same time, and any of them can be the leader. When the leader changes from one version to the other, the new leader scans the collections of the tasks that have a `filter`. 3.0 does that only when 2.x does not select all the documents that 3.0 selects, or when it cannot find that out in 2 seconds.
-
-**The oldest version for a rolling deploy is 2.12.0**, if you use reactive tasks. From an older version, do one of these:
-
--   Stop all instances of 2.x before you start 3.0.
--   Keep the old meaning of the filters, as described above. Change them to queries later, when all instances run 3.0.
-
-3.0 keeps its state in its own document, `_mongodash_planner_state`. At its first start it continues from the state of 2.x. In the state of 2.x, it changes only the config of the tasks, so that the workers of 2.x see which version plans them. When 2.x was interrupted in the middle of a scan, 3.0 starts that scan again.
-
-Cron tasks, `withLock()` and the dashboard do not need this order. They work together with every 2.x version, as they did before.
-
-## Rollback
-
-Go back to 2.12.0 or a later 2.x version. It continues from the point where the last leader of 2.x stopped, and plans the changes made since then again. It also scans the collections of the tasks that have a `filter` once. A task that is planned already does not run a second time.
-
-Decide about it before the [first cleanup](#cleanup-of-task-records) of 3.0, which runs 24 hours after the first start by default. With the policy `sourceDocumentDeletedOrNoLongerMatching`, that cleanup deletes the records of documents that only 2.x selects, and 2.12 then runs the task again for them. If you need more time, set `deleteWhen: 'never'`.
-
-3.0 remembers its first start, also after a rollback. When you deploy it again later, the first cleanup can run right after the start.
-
-When MongoDB does not have the changes any more, 2.x scans all the collections.
-
-An older version than 2.12.0 can stop planning in that case. Stop all instances, delete its state, and start it again. It then scans the collections once:
+-   **Who:** apps with a `taskCaller`, `reactiveTaskCaller` or `cronTaskCaller` that catches the error of the task, skips the task, or starts it later (a queue, `setImmediate`).
+-   **2.x:** the caller decided the result of a reactive task. When it hid an error, the task was `completed`, and the failed work was never repeated. A skipped cron task stayed locked.
+-   **3.0:** the task decides its result. A caller that ends without a call of the task is an error. A skipped reactive task then uses up its attempts, and a skipped cron task is tried again within 5 minutes.
+-   **Do:** let every path end with the promise of the task. TypeScript refuses most of the other callers, so look above all at JavaScript. To leave tasks out, use `reactiveTaskFilter` or `cronTaskFilter`. To log errors, use `onError`.
 
 ```javascript
-db.getCollection('_mongodash_globals').deleteOne({ _id: '_mongodash_planner_meta' });
+// 2.x: the task was completed although it had failed
+taskCaller: async (task) => {
+    try { await task(); } catch (err) { logger.error(err); }
+},
+
+// 3.0
+taskCaller: (task) => task(),
+onError: (err) => logger.error(err),
 ```
 
-This document also holds the lock of the leader, which 2.x and 3.x share. That is why no instance may run when you delete it: otherwise two instances can be the leader for a moment.
+A caller with a time limit still works: when it rejects, the run has failed. For a cron task, `runCronTask()` now rejects at that moment, although your code can still be running. See [Task caller](./initialization.md#task-caller).
 
-## Prometheus metrics
+### Wrong values in deferCurrent() and throttleAll()
+
+-   **Who:** handlers that pass something else than a number of milliseconds or a valid `Date`.
+-   **3.0:** the call throws a `TypeError`, so the run fails and `onError` gets the reason.
+
+| You wrote | 2.x did | Write instead |
+| :--- | :--- | :--- |
+| A text, such as `'30'` from a header, or `'1m'` | Stopped all tasks of the instance, or failed the run without a report | `30 * 1000` |
+| A dayjs or moment object | The same | `date.toDate()` |
+| `undefined`, `null` | `deferCurrent()` completed the task, `throttleAll()` did nothing | Check the value first |
+| `Date.now() + 60000` | Waited for decades | `60000`, or `new Date(Date.now() + 60000)` |
+| `NaN`, `Infinity` | Failed the run without a report | At most 10 years |
+
+### A change during a run ends its deferral
+
+-   **Who:** handlers that write a watched field of their own document, for example to count the deferrals, then work on for a moment, and call `deferCurrent()`. A task without a `watchProjection` watches the whole document.
+-   **2.x:** waited until the given time. Only when the handler ended right after its write, the task ran again after the `debounce`.
+-   **3.0:** always runs again after the `debounce`. So it can call a busy service in a loop.
+-   **Do:** add a `watchProjection` without the field that the handler writes.
+
+### getDocument() ignores some options
+
+-   **Who:** handlers that pass `sort`, `skip`, `limit`, `readPreference`, `readConcern` or `collation` to `getDocument()`.
+-   **2.x:** used them. With a `skip`, the task ended without a run.
+-   **3.0:** reads one document by its `_id`, always the newest version from the primary. It ignores all these options, except the `collation`, which counts only for the `projection`. In a transaction, the read concern of the transaction applies.
+-   **Do:** remove them.
+
+### A task filter must answer at once
+
+-   **Who:** apps with an async `cronTaskFilter` or `reactiveTaskFilter`.
+-   **2.x:** read the promise as `true`, so every instance ran every task.
+-   **3.0:** `cronTask()` and `reactiveTask()` throw.
+-   **Do:** load what the filter needs earlier, for example at the start, and return `true` or `false`.
+
+## Listing and retrying tasks
+
+### retryReactiveTasks() refuses a query that is not exact
+
+-   **Who:** code that passes optional fields as `undefined`, a field that does not exist, or a query from a request or from settings.
+-   **2.x:** ignored such a condition, and ran **more** tasks again than you wrote down.
+-   **3.0:** throws an error with the `statusCode` 400, and no task runs. So a regular job that retries failed tasks can stop doing so until you correct it.
+-   **Do:** check your calls. TypeScript does not report an `undefined` value.
+
+| You wrote | 2.x did | Write instead |
+| :--- | :--- | :--- |
+| `{ task: 'charge', status: undefined }` | Ran every charge again | Leave the field out, or check the value first |
+| `{ task: 'charge', sourceDocId: 1 }` | Ran every charge again | `{ task: 'charge', sourceDocFilter: { _id: 1 } }` |
+| `{ sourceDocFilter: { customerId: undefined } }` | Ran the tasks of all documents without a customer | Check the value first |
+| `{ status: 'failed,pending' }` | Ran nothing | `{ status: ['failed', 'pending'] }` |
+| `{ _id: { $in: ids } }`, `{ status: { $in: [...] } }` | Worked in JavaScript | `{ _id: ids }`, `{ status: [...] }` |
+| `{ hasError: 'false' }` | Read it as `true` | `{ hasError: false }` |
+
+`getReactiveTasks()` and `countReactiveTasks()` now refuse three things too:
+
+-   an unknown `status`. In 2.x it found nothing.
+-   an operator as the `status`, such as `{ $in: [...] }`. In 2.x it worked. Write a list.
+-   a `hasError` that is not `true` or `false`. In 2.x, `'false'` and `1` counted as `true`.
+
+See [Selecting Tasks](./reactive-tasks/management.md#selecting-tasks).
+
+### Finished tasks come last in a list
+
+-   **Who:** code that reads the first page of `getReactiveTasks()` for one task or one collection, to find finished tasks.
+-   **2.x:** finished tasks came first.
+-   **3.0:** waiting tasks come first, as in a list of several collections.
+-   **Do:** add a `status` to the query.
+
+## Cron tasks
+
+### stopCronTasks() returns a promise
+
+-   **Who:** apps that close the database connection when they stop. Also code that passes `stopCronTasks` to something that waits for the returned value, such as `afterAll(stopCronTasks)`, and code with a lint rule against promises that nobody waits for.
+-   **2.x:** returned nothing. A running cron task failed when you closed the connection.
+-   **3.0:** resolves when the running tasks have finished. It also rejects each `runCronTask()` that has not started yet. In 2.x such a call waited for the next start.
+-   **Do:** wait for it before you close the connection. A call without `await` works as before. Where you do not want to wait, write `void stopCronTasks()`.
+
+```typescript
+await Promise.all([stopReactiveTasks(), stopCronTasks()]);
+await client.close();
+```
+
+### runCronTask() inside a cron task is always refused
+
+-   **Who:** cron tasks that call `runCronTask()`, also in a function that they call, in the `cronTaskCaller` or in an interval function.
+-   **2.x:** worked when another worker was free, or when the task did not wait for the call. Otherwise no cron task ran any more. 2.12 reports such calls.
+-   **3.0:** the promise is rejected.
+-   **Do:** use `scheduleCronTaskImmediately()`. It does not wait for the end of the other task.
+
+```typescript
+await cronTask('import', '1h', async () => {
+    await importOrders();
+    await scheduleCronTaskImmediately('send-emails'); // 2.x: runCronTask('send-emails')
+});
+```
+
+### cronTask() refuses a wrong id or a wrong task
+
+| You wrote | 2.x did | Write instead |
+| :--- | :--- | :--- |
+| An id that is `undefined` or an object, such as an `ObjectId` | Never ran the task. 2.12 reports it. | `String(shop._id)` |
+| The id `null` | Ran the task | A text |
+| The same id twice, without `await` | Never ran one of the two tasks | An own id for each task |
+| Something else than a function as the task | Failed at every run. 2.12 reports it. | A function |
+
+A number as the id still works.
+
+### An interval function that returns a past date
+
+-   **Who:** tasks with an interval function that returns the same past date after a run, such as `() => new Date('2026-01-01')`.
+-   **2.x:** ran the task again and again, about 5 times a second.
+-   **3.0:** does not run it again after a successful run, and reports it to `onError`. After a failed run, the same date means "try again". The pauses are then 5 seconds to 5 minutes, not 200 ms.
+-   **Do:** return a later date after each run. To run again at once, return `new Date()`.
+
+### triggerCronTask() is gone
+
+Use `scheduleCronTaskImmediately()`. It does the same. Do not accept `import triggerCronTask from 'mongodash'` when your editor offers it: that is the default export, an object with all functions.
+
+### getCronTasksList() sorts only by some fields
+
+The sort accepts `_id`, `nextRunAt`, `lastRun`, `lockedTill` and `runImmediately`. It throws for other fields. In 2.x, a sort by `status` or `isRegistered` had no effect. Write `nextRunAt` instead of the internal name `runSince`.
+
+## Locks and transactions
+
+### withLock() refuses values that cannot protect anything
+
+2.12 does not report these mistakes. In 3.0 the promise is rejected with a `TypeError`.
+
+| You wrote | 2.x did | Write instead |
+| :--- | :--- | :--- |
+| The key `{ user: userId }`, `undefined` or `null` | Used one lock for all such keys | `` `user-${userId}` `` |
+| `expireIn` that is `0`, negative, `NaN`, `Infinity` or a text | Did not lock at all | A positive number of milliseconds |
+| `maxWaitForLock` or `startingDelay` that is `NaN` or a text, such as a value from the environment | Made only one attempt with such a `maxWaitForLock` | `Number(process.env.LOCK_WAIT)` |
+
+`maxWaitForLock: Infinity` now waits until it gets the lock. In 2.x it made only one attempt.
+
+### A closed client rejects withTransaction()
+
+-   **Who:** apps that close the MongoDB client while a `withTransaction()` is still running.
+-   **2.x:** returned the value of the callback, although nothing was stored.
+-   **3.0:** rejects.
+-   **Do:** close the client last. See [Graceful Shutdown](./reactive-tasks/guides.md#graceful-shutdown).
+
+## Metrics
 
 ### Monitoring is off until you turn it on
 
-**Who is affected:** apps that read the metrics of reactive tasks and do not set `monitoring.enabled`. This includes apps that set only other `monitoring` options, such as `scrapeMode`.
-
-**How to check:** search your code for `getPrometheusMetrics`. After the upgrade it returns `null` when monitoring is off. Code that uses the result without a check, such as the example in the README of 2.x, then throws at the first scrape. In a handler of Express 4, this ends the process. As in 2.x, the function also returns `null` before `startReactiveTasks()`. When you pass `monitoring` without `enabled`, `init()` throws.
-
-**What to change:**
+-   **Who:** apps that call `getPrometheusMetrics()` and do not set `monitoring.enabled`.
+-   **2.x:** monitoring was on by default.
+-   **3.0:** it is off, and `getPrometheusMetrics()` returns `null`. Code without a check then throws at the first scrape. In a handler of Express 4, this ends the process. When you pass `monitoring` without `enabled`, `init()` throws.
+-   **Do:** turn it on, and check the result.
 
 ```typescript
-// 2.x
-await init({ uri });
-
-// 3.0
 await init({ uri, monitoring: { enabled: true } });
-```
 
-Check the result too:
-
-```typescript
 app.get('/metrics', async (req, res) => {
     const registry = await getPrometheusMetrics();
-    if (!registry) {
-        res.status(503).end();
-        return;
-    }
+    if (!registry) return res.status(503).end();
     res.set('Content-Type', registry.contentType);
     res.end(await registry.metrics());
 });
 ```
 
-Do you have `monitoring: { enabled: false }` only to avoid the error about a missing package? You can remove it.
+Did you set `monitoring: { enabled: false }` only to avoid the error about a missing package? You can remove it.
 
-### `@prometheus-io/client` wins over `prom-client`
+### Counters do not start from 0 any more
 
-**Who is affected:** apps with monitoring on and both packages installed. One of them can come from another dependency.
+-   **Who:** apps with an alert or a graph on the raw value of a counter (`reactive_tasks_..._total`, `reactive_tasks_duration_seconds_...`), in the `cluster` mode, which is the default.
+-   **2.x:** each instance added up what it knew, so a counter went down with a restart or another instance.
+-   **3.0:** the totals are in the database and never go down. An alert such as "more than 10 failures" would stay on for ever.
+-   **Do:** use `increase()` or `rate()`. Once, with the upgrade, all counters start from 0.
 
-**How to check:** run `npm ls @prometheus-io/client prom-client`.
-
-**What to change:** nothing, the metrics are the same. To choose the package yourself, pass it:
-
-```typescript
-// 3.0
-import * as client from 'prom-client';
-
-await init({ uri, monitoring: { enabled: true, client } });
+```
+increase(reactive_tasks_duration_seconds_count{status="failed"}[1h]) > 10
 ```
 
-### The type of `getPrometheusMetrics()`
+Does your code read the document `reactive_tasks_metrics_registry`? Its form has changed. Use `getPrometheusMetrics()`.
 
-**Who is affected:** TypeScript apps that use more than `contentType` and `metrics()` of the returned registry, for example `getMetricsAsJSON()` or `Registry.merge()`. The object itself is the same as before.
+### Gauges without a value are missing
 
-**How to check:** the compiler reports these places.
+-   **Who:** apps with an alert on `reactive_tasks_change_stream_lag_seconds` or `reactive_tasks_last_reconciliation_timestamp_seconds`.
+-   **2.x:** they were 0 until their value was known. The lag stayed near 0 while the stream delivered nothing.
+-   **3.0:** they are missing until then. The lag shows how far the stream is really behind, and goes up to about 20 seconds when nothing is written.
+-   **Do:** set the limit for the lag to 60 seconds or more. See [Alerts](./reactive-tasks/monitoring.md#alerts).
 
-**What to change:** pass the `Registry` type of your client.
+### Which Prometheus client is used
 
-```typescript
-import { Registry } from 'prom-client'; // or '@prometheus-io/client'
+-   **Who:** apps with both `prom-client` and `@prometheus-io/client`. Another dependency can bring one of them, see `npm ls prom-client @prometheus-io/client`.
+-   **2.x:** used `prom-client`.
+-   **3.0:** uses `@prometheus-io/client`. The metrics are the same.
+-   **Do:** nothing, or choose the package yourself with the new option: `monitoring: { enabled: true, client }`.
 
-// 2.x
-const registry = await getPrometheusMetrics();
+Do you use the Grafana dashboard of Mongodash? Import the new file `node_modules/mongodash/grafana/reactive_tasks.json` and choose your data source. An imported dashboard does not change on its own.
 
-// 3.0
-const registry = await getPrometheusMetrics<Registry>();
-```
+## Dashboard and HTTP API
 
-The types of mongodash no longer import `prom-client`. If you added a file with `declare module 'prom-client'` for 2.10, delete it.
+### Only the same origin can show the page in a frame
 
-## Cron tasks
-
-### `stopCronTasks()` returns a promise
-
-It resolves when the running cron tasks have finished. Inside a cron task and in `cronTaskCaller` it resolves at once. A call without `await` works as before.
-
-**Who is affected:**
-
--   Code that passes `stopCronTasks` to something that waits for the returned value, such as `afterAll(stopCronTasks)`. It now waits for the running tasks.
--   Code with a lint rule against promises that nobody waits for.
-
-**How to check:** search your code for `stopCronTasks`.
-
-**What to change:** when your app shuts down, wait for the promise before you close the database connection.
+-   **Who:** apps that show the dashboard in an `<iframe>` of a page on another origin, and do not set `X-Frame-Options` or `frame-ancestors` themselves.
+-   **2.x:** every page could do that.
+-   **3.0:** the browser refuses the frame.
+-   **Do:** name the origin of that page. See [Embedding in Another Page](./dashboard.md#embedding-in-another-page).
 
 ```typescript
-// 2.x: a running cron task failed when the connection was closed
-stopCronTasks();
-await stopReactiveTasks();
-await client.close();
-
-// 3.0
-await Promise.all([stopReactiveTasks(), stopCronTasks()]);
-await client.close();
-```
-
-If you do not want to wait somewhere, write `void stopCronTasks()`.
-
-### `triggerCronTask` is gone
-
-**Who is affected:** apps that call this deprecated function.
-
-**How to check:** search your code for `triggerCronTask`.
-
-**What to change:** `scheduleCronTaskImmediately` does the same.
-
-```typescript
-// 2.x
-await triggerCronTask('nightly-report');
-
-// 3.0
-await scheduleCronTaskImmediately('nightly-report');
-```
-
-Your editor or TypeScript can suggest `import triggerCronTask from 'mongodash'`. Do not accept it: this is the default export, an object with all the functions, and not the old function.
-
-### `runCronTask()` inside a cron task is always refused
-
-**Who is affected:** cron tasks that call `runCronTask()`, also through another function, in `cronTaskCaller` or in the function that computes their interval. The promise is rejected. In 2.x such a call worked when another worker was free, or when the task did not wait for it. Otherwise no cron task ran any more.
-
-**How to check:** 2.12 (and 2.11.2) reports such a call of the task itself through `onError`. Search your `cronTaskCaller` and your interval functions for `runCronTask`.
-
-**What to change:** use `scheduleCronTaskImmediately()`. It does not wait for the end of the other task.
-
-```typescript
-// 2.x
-await cronTask('import', '1h', async () => {
-    await importOrders();
-    await runCronTask('send-emails');
-});
-
-// 3.0
-await cronTask('import', '1h', async () => {
-    await importOrders();
-    await scheduleCronTaskImmediately('send-emails');
-});
-```
-
-### `cronTask()` refuses a wrong id or a wrong task
-
-**Who is affected:** apps that register a task with an id that is not a string, or with something else than a function as the task. Only a task with the id `null` worked in 2.x. The other ones never ran, or failed on every run.
-
-**How to check:** 2.12 (and 2.11.2) reports them through `onError`, except for the id `null`.
-
-**What to change:** correct or remove the registration.
-
-```typescript
-// 2.x: the id was an ObjectId, so the task never ran
-await cronTask(shop._id, '1h', () => syncShop(shop));
-
-// 3.0
-await cronTask(String(shop._id), '1h', () => syncShop(shop));
-```
-
-## Locks
-
-**Who is affected:** calls of `withLock()` with the key `undefined`, `null` or a plain object, or with an `expireIn` that is not a positive, finite number. The promise is rejected. In 2.x all calls with such a key shared one lock, and with such an `expireIn` there was no lock at all.
-
-**How to check:** search your code for `withLock(`, and look at keys that can be missing. 2.x does not report this.
-
-**What to change:** use a string, a number or an `ObjectId` as the key.
-
-```typescript
-// 2.x: one lock for all the users
-await withLock({ user: userId }, callback);
-
-// 3.0
-await withLock(`user-${userId}`, callback);
-```
-
-## Dashboard
-
-### Only the same origin can show it in a frame
-
-**Who is affected:** apps that show the dashboard in an `<iframe>` of a page on another origin, and do not set `X-Frame-Options` or a `Content-Security-Policy` with `frame-ancestors` themselves.
-
-**How to check:** open the page with the frame. The browser console says that the frame was refused.
-
-**What to change:** list the origin of that page. See [Embedding in Another Page](./dashboard.md#embedding-in-another-page).
-
-```typescript
-// 2.x
-await serveDashboard(req, res);
-
-// 3.0
 await serveDashboard(req, res, { frameAncestors: ['https://admin.example.com'] });
 ```
 
 ### A command from another site needs its exact origin
 
-**Who is affected:** apps with a page on another site that retries reactive tasks or triggers cron tasks through the dashboard API, when the app allows every origin (`Access-Control-Allow-Origin: *`). These two requests now get a `403`.
+-   **Who:** pages on another site that retry reactive tasks or trigger cron tasks through the API, when your app allows every origin.
+-   **2.x:** `Access-Control-Allow-Origin: *` was enough.
+-   **3.0:** these two requests get a `403`. Reading still works.
+-   **Do:** name the origin: `cors({ origin: 'https://admin.example.com', credentials: true })`. See [Requests From Other Sites](./dashboard.md#requests-from-other-sites).
 
-**How to check:** look at the CORS settings of the dashboard path. `cors()` without options allows every origin.
+### The API is stricter and returns fewer fields
 
-**What to change:** name the origin.
+| Who | 2.x | 3.0 |
+| :--- | :--- | :--- |
+| Scripts that send `POST .../api/reactive/retry` with a `status` that does not exist, such as `error` | `200`, nothing ran | `400` |
+| Scripts that read internal fields from `GET .../api/reactive/list`, such as `triggerSignature` | Returned them | Returns only the fields in `node_modules/mongodash/dist/openapi.json` |
+| Scripts that read a 64-bit `sourceDocId` above 2^53 | `{ "high": 287445236, "low": 2112454657, "unsigned": false }` | The digits as a text: `"1234567890123456513"`. The filter `sourceDocId` accepts it. |
+| Scripts that read the first page of the list of one task or one collection, to find finished tasks | They came first | They come last. Add a `status`. |
 
-```typescript
-// 2.x
-app.use('/dashboard', cors(), requireAdmin, dashboard);
+## TypeScript and tests
 
-// 3.0
-app.use('/dashboard', cors({ origin: 'https://admin.example.com', credentials: true }), requireAdmin, dashboard);
-```
+| What the compiler or a test says | Do |
+| :--- | :--- |
+| `mongodash` has no `waitUntil`, `waitUntilReactiveTasksIdle`, `assertNoReactiveTaskErrors`, `configureForTesting`, `resolveWhitelistFilter` or `WhitelistRule` | Import them from `mongodash/testing`. This works with 2.12 too. |
+| `getMetricsAsJSON()` and other methods are missing on the result of `getPrometheusMetrics()` | Pass the type of your client: `getPrometheusMetrics<Registry>()`. The object is the same. |
+| `enabled` is missing in `monitoring` | Set it to `true` or `false` |
+| `mongodash` has no `CODE_REACTIVE_TASK_UNKNOWN_OPTIONS` | Remove the code. 3.0 refuses unknown options. |
+| `'status'` or `'isRegistered'` cannot be a sort field of `getCronTasksList()` | See [above](#getcrontaskslist-sorts-only-by-some-fields) |
+| `lastRuns` is missing in a `CronTaskRecord` that your test builds | Add `lastRuns: []` |
+| `Promise<void>` is not assignable to `void`, at `stopCronTasks()` | [Wait for it](#stopcrontasks-returns-a-promise), or write `void stopCronTasks()` |
+| `assertNoReactiveTaskErrors()`: `'since' must be a Date` | Pass the time when the test started. Without it, the check always passed in 2.x. |
+| `assertNoReactiveTaskErrors()` finds an error of a task with `executionHistoryLimit: 0` | 2.x did not see such errors. When you expect the error, list it in `excludeErrors`. |
+| `waitUntilReactiveTasksIdle()` ends with a timeout in a test that sets `Date` to the past or freezes it | Keep the real time. The tasks were not run in 2.x either, but the helper did not say so. |
 
-### A retry over HTTP refuses an unknown status
-
-**Who is affected:** scripts that send `POST <mount path>/api/reactive/retry` with a `status` that does not exist. In 2.x the API ignored it. Now it answers `400`, and no task runs.
-
-**How to check:** search your scripts for `api/reactive/retry`, and compare the status with `pending`, `processing`, `processing_dirty`, `completed` and `failed`.
-
-**What to change:** correct the name.
-
-```bash
-# 2.x: retried nothing
-curl -X POST "$DASHBOARD/api/reactive/retry" -H 'Content-Type: application/json' -d '{ "status": "error" }'
-
-# 3.0
-curl -X POST "$DASHBOARD/api/reactive/retry" -H 'Content-Type: application/json' -d '{ "status": "failed" }'
-```
-
-### The list returns only documented fields
-
-**Who is affected:** scripts that read internal fields of the task records from `GET <mount path>/api/reactive/list`, such as `resetRetriesOnDataChange`. The same applies to code that calls `getReactiveTasks()` of the exported class `OperationalTaskController`.
-
-**How to check:** compare the fields that you read with `node_modules/mongodash/dist/openapi.json`. The file describes the whole API.
-
-**What to change:** read the internal fields in your code. They can change in any version.
-
-```typescript
-// 2.x
-const { items } = await (await fetch(`${dashboardUrl}/api/reactive/list`)).json();
-
-// 3.0
-const { items } = await getReactiveTasks({});
-```
-
-## Testing helpers
-
-**Who is affected:** tests that import `waitUntil`, `waitUntilReactiveTasksIdle`, `assertNoReactiveTaskErrors`, `configureForTesting`, `resolveWhitelistFilter` or `WhitelistRule` from `mongodash`.
-
-**How to check:** search your tests for these names.
-
-**What to change:**
-
-```typescript
-// 2.x
-import { waitUntilReactiveTasksIdle } from 'mongodash';
-
-// 3.0
-import { waitUntilReactiveTasksIdle } from 'mongodash/testing';
-```
+Did you add a file with `declare module 'prom-client'` for an older 2.x? Delete it.
 
 ## Smaller changes
 
--   `LockAlreadyAcquiredError` has its own `name`, so logs show `LockAlreadyAcquiredError: ...` instead of `Error: ...`. If you search the logs for the old text, change the search. In code, use `isLockAlreadyAcquiredError(error)`.
--   The npm package no longer contains the images and the website files of the docs. The Markdown files stay in `node_modules/mongodash/docs`, and the changelog is new there.
--   mongodash uses only the `bson` that comes with your driver. If you installed `bson` only for mongodash, you can remove it.
--   The state of the reactive task planner moved from the document `_mongodash_planner_meta` to `_mongodash_planner_state` in the same collection. The old document stays: it holds the lock of the leader. If a script of yours reads or deletes the state, change the id there.
+| Who | What is different |
+| :--- | :--- |
+| You search your logs for the text of a lock error | It is `LockAlreadyAcquiredError: ...`, not `Error: ...`. In code, use `isLockAlreadyAcquiredError(error)`. |
+| You use the rejection of `reactiveTask()` to notice that the database is down | When only the indexes cannot be created, the error goes to `onError`. `startReactiveTasks()` creates them again, or rejects. |
+| A task has kept its name and moved to another collection | The new collection is scanned now. Waiting records in the old one stay `pending`. 2.x did not scan, and gave the old records to the new handler. [Delete them](./reactive-tasks/policy-cleanup.md#how-the-regular-cleanup-works) after the deploy. |
+| A task watches `orders_tasks`, and another one watches `orders` in the same process | It gets the task records now. In 2.x it got the documents of `orders`, or never ran. Delete its old records: `db.orders_tasks.deleteMany({ task: '<name of the watching task>' })`. |
+| Your replica set has an arbiter | When its only secondary is down and a scan is due, `startReactiveTasks()` waits until the secondary is back. |
+| A script of yours reads the state of the planner | It is in the document `_mongodash_planner_state` now. The old one, `_mongodash_planner_meta`, still holds the lock of the leader. |
+| You installed `bson` only for Mongodash | You can remove it. Mongodash uses the one of your driver. |
+| You use the images or the website files in the npm package | They are not in the package any more. The Markdown files of the docs are. |
+
+## Better without any change
+
+-   **No lost work in more cases**: the last change of a document during a scan, a failover with `w: 1`, a lost reply of the database, a cron task that you started by hand in a process that then died.
+-   **Nothing hangs for ever**: requests, locks and elections go on [when MongoDB does not answer](./initialization.md#when-mongodb-does-not-answer).
+-   **One bad document stops only itself**: [an expression that fails on it](./reactive-tasks/guides.md#expressions-that-fail-on-a-document) no longer stops all reactive tasks.
+-   **A new filter costs less**: it causes a [scan](./reactive-tasks/reconciliation.md) only when it selects more documents, and the scan can use an index.
+-   **Cron expressions**: a task runs once in the night when the clocks go back, and `H` is a fixed time for each task.
+
+The whole list is in the [changelog](https://github.com/VaclavObornik/mongodash/blob/master/CHANGELOG.md).
