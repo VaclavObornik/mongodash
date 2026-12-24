@@ -47,7 +47,10 @@ describe('Reactive tasks - a client that reads from secondaries', () => {
         await mongodash.getCollection<any>('items').insertOne({ _id: 'after the start', n: 1 });
         await waitUntil(() => handled.length === 2, { timeoutMs: 20_000, message: 'both documents were handled' });
 
-        expect(reads.map(({ command }) => command)).toEqual(expect.arrayContaining(['aggregate items', 'aggregate items_tasks', 'find _mongodash_globals']));
+        await mongodash.getCollection<any>('items').deleteOne({ _id: 'after the start' });
+        await waitUntil(() => reads.some(({ command }) => command === 'aggregate items_tasks'), { timeoutMs: 20_000, message: 'the record was looked for' });
+
+        expect(reads.map(({ command }) => command)).toEqual(expect.arrayContaining(['aggregate items', 'find _mongodash_globals']));
         expect(reads.filter(({ mode }) => mode && mode !== 'primary')).toEqual([]);
         await mongodash.getCollection('items').find().toArray();
         expect(reads[reads.length - 1]).toEqual({ command: 'find items', mode: 'secondaryPreferred' });

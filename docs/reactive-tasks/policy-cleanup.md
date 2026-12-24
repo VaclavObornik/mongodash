@@ -59,8 +59,7 @@ await reactiveTask({
 ### When the cleanup runs
 
 1. **When a source document is deleted.** The leader sees the deletion in the change stream and deletes the record at once, if its grace period is over.
-2. **At the end of a [reconciliation](./reconciliation.md)** of the task.
-3. **Regularly**, every `reactiveTaskCleanupInterval`.
+2. **Regularly**, every `reactiveTaskCleanupInterval`. The [first time](#the-first-cleanup) is one interval after the first start.
 
 Set the interval of the regular cleanup in the options of `init`:
 
@@ -76,12 +75,21 @@ Supported formats:
 - Milliseconds: `86400000`
 - Cron expression: `'CRON 0 3 * * *'` (e.g., daily at 3 AM). The `CRON ` prefix is required.
 
+### The first cleanup
+
+The first regular cleanup runs one `reactiveTaskCleanupInterval` after the first start, so after 24 hours by default. Until then you can [count the records](#how-the-regular-cleanup-works) that it will delete, and change the policy.
+
+- `onInfo` reports the date once, with the code `CODE_REACTIVE_TASK_CLEANUP_SCHEDULED`.
+- The start is stored in the database, so a restart or a new leader does not move the date. A longer interval does.
+- With a cron expression, the first cleanup runs at the next such time. That can be soon after the start.
+
 ### How the regular cleanup works
 
-- It is due when the interval since the last cleanup is over. A cleanup that has never run is due at once. With a cron expression, the first cleanup also waits for the given time.
+- It is due when the interval since the last cleanup is over.
 - It deletes the selected records in **every status**. This includes `failed` records, and `pending` records that have not run yet. Only the record of a task that runs right now stays until a later cleanup, so that the result of the run is not lost.
 - It deletes only records of tasks that are registered in your code. When you remove a task from the code, delete its records yourself: `db.getCollection('orders_tasks').deleteMany({ task: 'old-task' })`.
 - When a document comes back while its record is being deleted, the task can run once more for it.
+- See also [jobs that drop and refill the collection](#a-job-that-drops-and-refills-the-collection).
 - It goes through all task records, 1000 at a time, and works for about 3 seconds in a row. Then it pauses until the next heartbeat of the leader (10 seconds). A large collection therefore takes several minutes.
 - After a restart or a change of the leader it continues where it ended.
 - `CODE_REACTIVE_TASK_CLEANUP` reports the number of deleted records. Errors go to [`onError`](../error-handling.md#onerror), and the cleanup tries again after 5 minutes.
@@ -108,3 +116,14 @@ db.getCollection('orders_tasks').aggregate([
     { $count: 'records' },
 ]);
 ```
+
+### A job that drops and refills the collection
+
+A job can drop the source collection and fill it again, or rename another collection to its name. When the regular cleanup runs in the gap, it finds no documents, so it deletes all the records that are older than `keepFor`. After that the task runs again for **every** document, also for those that did not change.
+
+For the tasks of such a collection, do one of these:
+
+- Set `deleteWhen: 'never'`, and delete old records yourself.
+- Run the cleanup at another time than the job, for example `reactiveTaskCleanupInterval: 'CRON 0 15 * * *'`. The interval is the same for all tasks.
+
+A job that empties the collection with `deleteMany()` deletes the records at once, together with the documents. Only `deleteWhen: 'never'` helps then.

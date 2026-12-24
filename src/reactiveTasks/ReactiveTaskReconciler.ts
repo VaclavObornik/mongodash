@@ -13,6 +13,7 @@ import { groupByFilter, ReactiveTaskOps, RefusedDocument, TaskFailure } from './
 import { ReactiveTaskRegistry, TaskMapEntry } from './ReactiveTaskRegistry';
 import {
     CODE_REACTIVE_TASK_CLEANUP,
+    CODE_REACTIVE_TASK_CLEANUP_SCHEDULED,
     CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_FINISHED,
     CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED,
     isClientClosedError,
@@ -42,6 +43,7 @@ interface MissingScan {
 const CLEANUP_PAGE_SIZE = 1000;
 const CLEANUP_ROUND_MS = 3000;
 const CLEANUP_RETRY_MS = 5 * 60 * 1000;
+const CLEANUP_DOCS_URL = 'https://vaclavobornik.github.io/mongodash/reactive-tasks/policy-cleanup';
 
 /**
  * Responsible for reconciling reactive tasks when the Change Stream history is lost or on startup.
@@ -171,7 +173,7 @@ export class ReactiveTaskReconciler {
         return scans.sort((a, b) => Number(a.isPatient) - Number(b.isPatient));
     }
 
-    /** Plans every document for tasks with the same filter, and removes their orphaned records. */
+    /** Plans every document for tasks with the same filter. */
     private async scan(
         entry: TaskMapEntry,
         tasks: ReactiveTaskInternal<Document>[],
@@ -182,7 +184,7 @@ export class ReactiveTaskReconciler {
         const { sourceCollection } = entry;
         const { filter } = tasks[0];
         const remaining = new Map(tasks.map((task) => [task.task, task]));
-        const refusedDocuments: RefusedDocument[] = [];
+        const tasksWithRefusedDocuments = new Set<string>();
         let checkpoint = this.getCheckpoint(tasks, metaDoc);
         tasks.forEach(({ task }) => this.tasksToScanAgain.delete(task));
         debug(`[Scheduler ${this.instanceId}] Scanning ${sourceCollection.collectionName} for ${Array.from(remaining.keys())}, checkpoint:`, checkpoint);
@@ -194,7 +196,7 @@ export class ReactiveTaskReconciler {
             const result = await this.ops.executePlanningPipeline(sourceCollection.collectionName, ids, { allowedTaskNames, isPatient, shouldStop });
             if (shouldStop()) return;
             await this.noteRefusedDocuments(result.refusedDocuments);
-            refusedDocuments.push(...result.refusedDocuments);
+            result.refusedDocuments.forEach(({ task }) => tasksWithRefusedDocuments.add(task));
             this.noteUnfinishedTasks(result.unfinishedTasks);
             result.unfinishedTasks.forEach(({ task }) => remaining.delete(task));
             if (isOver()) return;
@@ -238,18 +240,13 @@ export class ReactiveTaskReconciler {
         };
         await scanWith([...indexed, sort, ...rest]);
 
-        for (const { task, cleanupPolicyParsed } of remaining.values()) {
-            if (shouldStop()) return;
-            const refused = await entry.repository.deleteOrphanedTasks(task, sourceCollection, filter as Document | undefined, cleanupPolicyParsed, shouldStop);
-            refusedDocuments.push(...refused.map(({ id, error }) => ({ task, docId: id, error })));
-        }
         if (isOver()) return;
         await this.saveProgress(remaining.keys(), (key) => ({
             $set: { [`reconciliation.${key}`]: true },
             $unset: { [`reconciliationState.${key}`]: '' },
         }));
         for (const task of remaining.keys()) {
-            if (!refusedDocuments.some((refused) => refused.task === task)) {
+            if (!tasksWithRefusedDocuments.has(task)) {
                 this.taskFailures.delete(task);
             }
         }
@@ -339,13 +336,13 @@ export class ReactiveTaskReconciler {
         if (this.nextCleanupTime !== null && Date.now() < this.nextCleanupTime) {
             return;
         }
-        if (!(await this.loadDueCleanup()) || shouldStop()) {
+        if (!(await this.loadDueCleanup(shouldStop)) || shouldStop()) {
             return;
         }
 
         const cleanUp = async (): Promise<void> => {
             // Double-check after acquiring lock
-            const due = await this.loadDueCleanup();
+            const due = await this.loadDueCleanup(shouldStop);
             if (due && !shouldStop()) {
                 await this.runCleanupRound(due.progress, shouldStop);
             }
@@ -367,12 +364,14 @@ export class ReactiveTaskReconciler {
         }
     }
 
-    private async loadDueCleanup(): Promise<{ progress?: MetaDocument['cleanupProgress'] } | null> {
+    private async loadDueCleanup(shouldStop: () => boolean): Promise<{ progress?: MetaDocument['cleanupProgress'] } | null> {
         const metaDoc = await readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
+        if (shouldStop()) return null;
         if (metaDoc?.cleanupProgress) {
             return { progress: metaDoc.cleanupProgress };
         }
-        const nextRun = this.getNextCleanupTime(metaDoc?.lastCleanupAt);
+        const countedFrom = metaDoc?.lastCleanupAt ?? metaDoc?.cleanupPlannedAt ?? (await this.planFirstCleanup());
+        const nextRun = this.internalOptions.getNextCleanupDate(new Date(countedFrom)).getTime();
         if (Date.now() < nextRun) {
             this.nextCleanupTime = nextRun;
             return null;
@@ -380,20 +379,19 @@ export class ReactiveTaskReconciler {
         return {};
     }
 
-    private getNextCleanupTime(lastCleanupAt?: Date): number {
-        const { getNextCleanupDate } = this.internalOptions;
-        if (lastCleanupAt) {
-            return getNextCleanupDate(new Date(lastCleanupAt)).getTime();
-        }
-        if (this.nextCleanupTime !== null) {
-            return this.nextCleanupTime;
-        }
-        // A cleanup that has never run is due. Only a cron expression, whose next date does not depend
-        // on the reference, asks for a certain time of the day.
-        const now = Date.now();
-        const nextRun = getNextCleanupDate().getTime();
-        const isFixedTime = nextRun === getNextCleanupDate(new Date(now - 1)).getTime();
-        return isFixedTime ? nextRun : now;
+    /** The user has one interval to decide what may be deleted. The date is stored, so that restarts do not move the cleanup. */
+    private async planFirstCleanup(): Promise<Date> {
+        const cleanupPlannedAt = new Date();
+        await this.updateState({ $set: { cleanupPlannedAt } });
+        const nextRunDate = this.internalOptions.getNextCleanupDate(cleanupPlannedAt);
+        this.onInfo({
+            message:
+                `The first cleanup of reactive task records runs at ${nextRunDate.toISOString()}. ` +
+                `From then on, old records are deleted as the cleanupPolicy of their task says. See ${CLEANUP_DOCS_URL}.`,
+            code: CODE_REACTIVE_TASK_CLEANUP_SCHEDULED,
+            nextRunDate,
+        });
+        return cleanupPlannedAt;
     }
 
     /** Works for a limited time, so that a missing scan does not have to wait for the whole cleanup. */
@@ -425,7 +423,7 @@ export class ReactiveTaskReconciler {
 
             const lastCleanupAt = new Date();
             await this.updateState({ $set: { lastCleanupAt }, $unset: { cleanupProgress: '' } });
-            this.nextCleanupTime = this.getNextCleanupTime(lastCleanupAt);
+            this.nextCleanupTime = this.internalOptions.getNextCleanupDate(lastCleanupAt).getTime();
         } finally {
             deletedCounts.forEach((count, task) =>
                 this.onInfo({ message: `Cleaned up ${count} orphaned tasks for '${task}'`, code: CODE_REACTIVE_TASK_CLEANUP, meta: { count } }),

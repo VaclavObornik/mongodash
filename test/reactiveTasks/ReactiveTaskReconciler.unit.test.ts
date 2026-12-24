@@ -19,7 +19,6 @@ function makeEntry(aggregateImpl?: () => unknown, taskNames = ['t1']) {
         },
         tasksCollection: { collectionName: 'tasksColl' },
         tasks: new Map(taskNames.map((task) => [task, { task, filter: { [task]: 1 }, storedConfig: { filter: task, watchProjection: '{}' } }])),
-        repository: { deleteOrphanedTasks: jest.fn().mockResolvedValue([]) },
     };
 }
 
@@ -133,7 +132,6 @@ describe('ReactiveTaskReconciler (unit)', () => {
 
             await reconciler.reconcile(() => stopRequested);
 
-            expect(entry.repository.deleteOrphanedTasks).not.toHaveBeenCalled();
             expect(updateState).not.toHaveBeenCalled();
             expect(finishedEmitted(onInfo)).toBe(false);
             expect(onError).not.toHaveBeenCalled();
@@ -357,11 +355,11 @@ describe('ReactiveTaskReconciler (unit)', () => {
         it('skips the cleanup when the fresh lastCleanupAt read under the lock says it already ran', async () => {
             const findOne = jest
                 .fn()
-                // Pre-lock read: never cleaned up -> proceed into the lock.
-                .mockResolvedValueOnce(null)
+                // Pre-lock read: the first cleanup is due -> proceed into the lock.
+                .mockResolvedValueOnce({ cleanupPlannedAt: new Date(0) })
                 // Fresh read under the lock: cleaned up moments ago.
                 .mockResolvedValueOnce({ lastCleanupAt: new Date() });
-            const getNextCleanupDate = (date?: Date) => (date ? new Date(Date.now() + 3_600_000) : new Date(0));
+            const getNextCleanupDate = (date?: Date) => new Date(date!.getTime() + 3_600_000);
             const { reconciler, registry, updateState } = buildReconciler({ findOne, getNextCleanupDate, ReconcilerClass });
 
             await reconciler.performPeriodicCleanup(() => false);
@@ -376,7 +374,10 @@ describe('ReactiveTaskReconciler (unit)', () => {
         });
 
         it('reports an error thrown inside the locked section', async () => {
-            const findOne = jest.fn().mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('fresh read failed'));
+            const findOne = jest
+                .fn()
+                .mockResolvedValueOnce({ cleanupPlannedAt: new Date(0) })
+                .mockRejectedValueOnce(new Error('fresh read failed'));
             const getNextCleanupDate = () => new Date(0);
             const { reconciler, registry, updateState, onError } = buildReconciler({ findOne, getNextCleanupDate, ReconcilerClass });
 

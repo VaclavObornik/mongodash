@@ -54,15 +54,17 @@ describe('Reactive tasks - who may write the state of the planner', () => {
         });
     }
 
-    it.each([
+    it.each<[string, string, Document?]>([
         ['the migrated collections', '"legacyMigratedCollections"'],
         ['the config', '"tasks.task.triggerConfig"'],
         ['the start position', '"streamState.startOperationTime":{'],
         ['the checkpoint of a scan', '"reconciliationState.'],
         ['the mark of a finished scan', '"reconciliation.task":true'],
         ['the position', '"streamState.resumeToken":{'],
-        ['the time of the cleanup', '"lastCleanupAt"'],
-    ])('does not replace %s of the next leader when its own write comes late', async (_, text) => {
+        ['the plan of the first cleanup', '"cleanupPlannedAt"'],
+        ['the time of the cleanup', '"lastCleanupAt"', { cleanupPlannedAt: new Date(0) }],
+    ])('does not replace %s of the next leader when its own write comes late', async (_, text, previousState = {}) => {
+        await globals.insertOne({ _id: PLANNER_STATE_DOC_ID, ...previousState });
         const stateOfNextLeader = { _id: PLANNER_STATE_DOC_ID, leader: NEXT_LEADER, reconciliation: { other: true } };
         await source.insertOne({ _id: 1 });
         beforeWrite(text, async () => {

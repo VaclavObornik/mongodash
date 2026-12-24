@@ -86,7 +86,7 @@ describe('Reactive Tasks - a stop during the start of the planner', () => {
             target: require('../../src/reactiveTasks/ReactiveTaskOps').ReactiveTaskOps.prototype,
             method: 'executePlanningPipeline',
         }),
-        'the cleanup of orphaned records': () => ({ target: repositories()[0], method: 'deleteOrphanedTasks' }),
+        'the plan of the first cleanup': () => ({ target: globals, method: 'updateOne', matches: isMetaUpdate('cleanupPlannedAt') }),
     };
 
     it.each(Object.keys(steps))('does nothing more in the database after %s', async (name) => {

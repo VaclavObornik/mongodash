@@ -29,6 +29,7 @@ Reconciliation is **persistent and resilient**.
 -   **No Lost Documents**: If the oplog no longer contains some changes, the scan finds the documents that need a run. States between the lost changes are skipped.
 -   **Performance**: The scan reads the documents that match the `filter`, in batches, and only their `_id`. An index on the filtered fields makes it much faster. Without such an index, or when a task has no filter, it is a **full collection scan**, which means a higher database load during startup or recovery on huge collections.
 -   **Batch Processing**: Both reconciliation and periodic cleanup process documents in batches to avoid overwhelming the database and the application memory.
+-   **Nothing Is Deleted**: The scan only plans tasks. Old task records are deleted by the [regular cleanup](./policy-cleanup.md#when-the-cleanup-runs).
 
 > [!CAUTION]
 > **Limitations of `$$NOW` in filters**  
