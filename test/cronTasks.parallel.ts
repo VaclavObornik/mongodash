@@ -2,7 +2,7 @@ import * as assert from 'assert';
 import { noop, times } from 'lodash';
 import { Collection } from 'mongodb';
 import * as sinon from 'sinon';
-import { getNewInstance, wait, waitUntil } from './testHelpers';
+import { createGate, getNewInstance, wait, waitUntil } from './testHelpers';
 
 // Several tests here poll via waitUntil with budgets up to 15s (to cope with
 // slow CI while still catching real hangs). Jest's default per-test timeout
@@ -53,15 +53,16 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
     async function withInstance<T>(
         concurrency: number,
         fn: (ctx: { mongodash: ReturnType<typeof getNewInstance>['mongodash']; collection: Collection<TaskDocument>; onError: sinon.SinonSpy }) => Promise<T>,
+        { runCronTasks } = { runCronTasks: true },
     ): Promise<T> {
         const instance = getNewInstance();
         const onError = sinon.spy();
         instance.setOnError(onError);
         try {
-            await instance.initInstance({ cronTaskConcurrency: concurrency });
+            await instance.initInstance({ cronTaskConcurrency: concurrency, runCronTasks });
             const collection = instance.mongodash.getCollection<TaskDocument>('cronTasks');
             await collection.deleteMany({});
-            instance.mongodash.startCronTasks();
+            if (runCronTasks) instance.mongodash.startCronTasks();
             return await fn({ mongodash: instance.mongodash, collection, onError });
         } finally {
             await instance.cleanUpInstance();
@@ -209,6 +210,59 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
 
             assert.strictEqual((onError.firstCall.args[0] as Error).message, 'parallel-boom');
             assert.strictEqual(succeeding.handler.callCount, 1);
+        });
+    });
+
+    describe('with runCronTasks: false', () => {
+        const options = { runCronTasks: false };
+
+        it('a long runCronTask() neither blocks a short one nor lets the free worker claim due tasks', async () => {
+            await withInstance(
+                2,
+                async ({ mongodash, collection }) => {
+                    const gate = createGate();
+                    const short = makeTrackedHandler();
+                    const due = makeTrackedHandler();
+                    await mongodash.cronTask('due', () => new Date(0), due.handler);
+                    await mongodash.cronTask('long', distantFuture, gate.pass);
+                    await mongodash.cronTask('short', distantFuture, short.handler);
+                    const claims = sinon.spy(collection, 'findOneAndUpdate');
+
+                    const long = mongodash.runCronTask('long');
+                    await gate.reached;
+                    await wait(300); // the free worker polls after 200 ms
+                    await mongodash.runCronTask('short');
+                    gate.open();
+                    await long;
+
+                    assert.strictEqual(short.handler.callCount, 1);
+                    assert.strictEqual(due.handler.callCount, 0);
+                    assert.strictEqual(claims.callCount, 2);
+                },
+                options,
+            );
+        });
+
+        it('a runCronTask() runs also when the database needs a long time for its claim', async () => {
+            await withInstance(
+                2,
+                async ({ mongodash, collection }) => {
+                    const { handler } = makeTrackedHandler();
+                    await mongodash.cronTask('task', distantFuture, handler);
+                    const { findOneAndUpdate } = collection;
+                    collection.findOneAndUpdate = async (...args: any[]) => {
+                        collection.findOneAndUpdate = findOneAndUpdate;
+                        const result = await (findOneAndUpdate as any).apply(collection, args);
+                        await wait(2500); // longer than a stop waits for a claim
+                        return result;
+                    };
+
+                    await mongodash.runCronTask('task');
+
+                    assert.strictEqual(handler.callCount, 1);
+                },
+                options,
+            );
         });
     });
 

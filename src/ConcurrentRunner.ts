@@ -53,6 +53,7 @@ export class ConcurrentRunner {
     private wakeUpSignals: (() => void)[] = [];
     private tryRunATask: TryRunATaskCallback | null = null;
     private _activeWorkerCount = 0;
+    private lastCheckAt = 0;
 
     constructor(
         options: ConcurrentRunnerOptions,
@@ -91,12 +92,7 @@ export class ConcurrentRunner {
         // sleep for the remainder of that (possibly hour-long) window
         // before noticing new work. Reset schedules so a fresh start polls
         // immediately.
-        const now = Date.now();
-        for (const state of this.sources.values()) {
-            state.nextRunAt = now;
-            state.currentBackoff = state.options.minPollMs;
-            state.scheduleVersion++;
-        }
+        this.resetSchedules();
 
         // Guard against a misconfigured concurrency (negative, NaN or
         // fractional): zero workers would report success while every task
@@ -124,13 +120,20 @@ export class ConcurrentRunner {
     public speedUp(sourceName: string): void {
         const state = this.sources.get(sourceName);
         if (state) {
-            // Reset backoff and schedule immediately
-            state.currentBackoff = state.options.minPollMs;
-            state.nextRunAt = Date.now();
-            state.scheduleVersion++;
+            this.scheduleNow(state);
             this.wakeUpOneWorker();
             debug(`SpeedUp called for ${sourceName}`);
         }
+    }
+
+    private scheduleNow(state: SourceState): void {
+        state.currentBackoff = state.options.minPollMs;
+        state.nextRunAt = Date.now();
+        state.scheduleVersion++;
+    }
+
+    private resetSchedules(): void {
+        this.sources.forEach((state) => this.scheduleNow(state));
     }
 
     private createPollContext(state: SourceState): PollContext {
@@ -169,7 +172,10 @@ export class ConcurrentRunner {
 
     private async runWorker(run: { isActive: boolean }): Promise<void> {
         while (run.isActive) {
+            // When the clock was set back, every planned time is too far away.
+            if (Date.now() < this.lastCheckAt) this.resetSchedules();
             const now = Date.now();
+            this.lastCheckAt = now;
             let bestSource: SourceState | null = null;
             let minNextRunAt = Infinity;
 
