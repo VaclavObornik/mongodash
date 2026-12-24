@@ -251,6 +251,8 @@ describe('OpenAPI document of the dashboard API', () => {
         });
 
         it('can have an unknown status, which selects nothing', async () => {
+            const { schema } = parameters(listReactiveTasks).find(({ name }) => name === 'status');
+            expect(schema.items).toEqual({ type: 'string' });
             expect(await count(listReactiveTasks, '?status=unknown')).toBe(0);
             expect(await count(listReactiveTasks, '?status=unknown,failed')).toBe(await count(listReactiveTasks, '?status=failed'));
         });
