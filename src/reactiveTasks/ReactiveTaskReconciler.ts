@@ -17,8 +17,8 @@ import {
     CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_FINISHED,
     CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED,
     isClientClosedError,
-    MetaDocument,
     PLANNER_STATE_DOC_ID,
+    PlannerState,
     REACTIVE_TASK_META_DOC_ID,
     ReactiveTaskInternal,
 } from './ReactiveTaskTypes';
@@ -150,7 +150,7 @@ export class ReactiveTaskReconciler {
     }
 
     /** Those of failing tasks can take long, so they go last, and they hold back no other task with the same filter. */
-    private getMissingScans(metaDoc: MetaDocument | null): MissingScan[] {
+    private getMissingScans(metaDoc: PlannerState | null): MissingScan[] {
         const now = Date.now();
         const scans: MissingScan[] = [];
         for (const entry of this.registry.getAllEntries()) {
@@ -174,7 +174,7 @@ export class ReactiveTaskReconciler {
     private async scan(
         entry: TaskMapEntry,
         tasks: ReactiveTaskInternal<Document>[],
-        metaDoc: MetaDocument | null,
+        metaDoc: PlannerState | null,
         isPatient: boolean,
         shouldStop: () => boolean,
     ): Promise<void> {
@@ -250,7 +250,7 @@ export class ReactiveTaskReconciler {
     }
 
     /** The place that all the tasks have reached. */
-    private getCheckpoint(tasks: ReactiveTaskInternal<Document>[], metaDoc: MetaDocument | null): { lastId: unknown } | undefined {
+    private getCheckpoint(tasks: ReactiveTaskInternal<Document>[], metaDoc: PlannerState | null): { lastId: unknown } | undefined {
         // The checkpoint of such a task was removed, possibly after the state was loaded.
         if (tasks.some(({ task }) => this.tasksToScanAgain.has(task))) return undefined;
         const checkpoints = tasks.map(({ task }) => metaDoc?.reconciliationState?.[toMetaKey(task)]);
@@ -361,7 +361,7 @@ export class ReactiveTaskReconciler {
         }
     }
 
-    private async loadDueCleanup(shouldStop: () => boolean): Promise<{ progress?: MetaDocument['cleanupProgress'] } | null> {
+    private async loadDueCleanup(shouldStop: () => boolean): Promise<{ progress?: PlannerState['cleanupProgress'] } | null> {
         if (shouldStop()) return null;
         const metaDoc = await readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
         if (shouldStop()) return null;
@@ -393,7 +393,7 @@ export class ReactiveTaskReconciler {
     }
 
     /** Works for a limited time, so that a missing scan does not have to wait for the whole cleanup. */
-    private async runCleanupRound(progress: MetaDocument['cleanupProgress'], shouldStop: () => boolean): Promise<void> {
+    private async runCleanupRound(progress: PlannerState['cleanupProgress'], shouldStop: () => boolean): Promise<void> {
         debug(`[Scheduler ${this.instanceId}] Cleanup of orphaned tasks: starting a round.`, progress);
         const deadline = Date.now() + CLEANUP_ROUND_MS;
         const entries = this.registry.getAllEntries();
@@ -413,7 +413,7 @@ export class ReactiveTaskReconciler {
                     index++;
                 }
                 if (index < entries.length && Date.now() >= deadline) {
-                    const cleanupProgress: MetaDocument['cleanupProgress'] = { tasksCollection: entries[index].tasksCollection.collectionName, lastId };
+                    const cleanupProgress: PlannerState['cleanupProgress'] = { tasksCollection: entries[index].tasksCollection.collectionName, lastId };
                     await this.updateState({ $set: { cleanupProgress } });
                     return;
                 }

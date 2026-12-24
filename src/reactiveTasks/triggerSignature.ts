@@ -14,8 +14,8 @@ export interface TriggerConfig {
     ignoreUndefined?: boolean;
 }
 
-/** Without these options, the settings of the client could change a config that is read back. */
-export const CONFIG_READ_OPTIONS = { bsonRegExp: true, promoteBuffers: false, promoteValues: true, promoteLongs: true };
+/** Otherwise a regular expression of a stored config loses the flags that JavaScript does not know. */
+export const CONFIG_READ_OPTIONS = { bsonRegExp: true };
 
 /** BSON stores only these flags of a RegExp, and `g` as `s`. */
 const toBsonOptions = (flags: string) =>

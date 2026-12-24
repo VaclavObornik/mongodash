@@ -1,4 +1,5 @@
 import { ClientSession, Collection, Document, FindOptions } from 'mongodb';
+import { NEWEST_VERSION } from '../getCollection';
 import { FILTER_COLLATION, isContainer } from './queryFilter';
 
 /** They mean the same in `aggregate()`. Every other option needs a `find()`. */
@@ -20,19 +21,18 @@ function isOnlyForFind(projection: unknown): boolean {
     );
 }
 
-/**
- * For the document and the record of its task. With the read preference of the handler or the read concern of the client,
- * the server could still see the state before the task was planned, and the task would be skipped.
- */
-const NEWEST_VIEW = { readPreference: 'primary', readConcern: { level: 'local' } } as const;
 /** The transaction has its own read concern, and older drivers send another one along. */
 const VIEW_OF_TRANSACTION = { readPreference: 'primary', readConcern: undefined } as const;
 /** The server refuses the time of the snapshot with every other read concern. */
 const VIEW_OF_SNAPSHOT = { readPreference: 'primary', readConcern: { level: 'snapshot' } } as const;
 
+/**
+ * For the document and the record of its task. With the read preference of the handler or the read concern of the client,
+ * the server could still see the state before the task was planned, and the task would be skipped.
+ */
 function getView(session: ClientSession | undefined): FindOptions {
     if (session?.snapshotEnabled) return VIEW_OF_SNAPSHOT;
-    return session?.inTransaction() ? VIEW_OF_TRANSACTION : NEWEST_VIEW;
+    return session?.inTransaction() ? VIEW_OF_TRANSACTION : NEWEST_VERSION;
 }
 
 /** Reads the document when it comes out of the stages. */

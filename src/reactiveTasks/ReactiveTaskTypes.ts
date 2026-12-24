@@ -129,10 +129,9 @@ export interface StoredTriggerConfig {
     watchProjection: string;
 }
 
-export interface MetaDocument {
+/** `REACTIVE_TASK_META_DOC_ID`: what the instances of 2.x and 3.x share. 2.x also keeps the state of its planner here. */
+export interface SharedDocument {
     _id: string;
-    /** The only one that may write the state of the planner. */
-    leader?: PlannerLeader;
     lock?: {
         expiresAt: Date;
         /** See lockExpirationFields(). */
@@ -143,6 +142,18 @@ export interface MetaDocument {
     };
     /** The last `runId` given to a starting instance. */
     leaderRunCounter?: number;
+    yieldedRuns?: {
+        [taskKey: string]: Date; // When a task that instances with another config had left was started last
+    };
+    /** The config of the leader, see leaderState.ts. */
+    tasks?: { [taskKey: string]: Document };
+}
+
+/** `PLANNER_STATE_DOC_ID`: the state of the planner of 3.x. The keys of the tasks come from toMetaKey(). */
+export interface PlannerState {
+    _id: string;
+    /** The only one that may write this document. */
+    leader?: PlannerLeader;
     streamState?: {
         resumeToken?: ResumeToken;
         lastClusterTime?: Date;
@@ -150,19 +161,16 @@ export interface MetaDocument {
         startOperationTime?: Timestamp;
     };
     reconciliation?: {
-        [taskName: string]: boolean; // true if reconciled
+        [taskKey: string]: boolean; // true if reconciled
     };
     reconciliationState?: {
-        [taskName: string]: {
+        [taskKey: string]: {
             lastId: unknown; // The last _id successfully processed
             updatedAt: Date; // Timestamp of last checkpoint
         };
     };
-    yieldedRuns?: {
-        [taskName: string]: Date; // When a task that instances with another config had left was started last
-    };
     tasks?: {
-        [taskName: string]: {
+        [taskKey: string]: {
             triggerConfig?: StoredTriggerConfig | null;
             hasSkippedScan?: boolean; // The config changed with `reconcileOnTriggerChange: false`, so not every document that it selects is planned
             hasRefusedDocuments?: boolean; // The server could not evaluate the task on some documents since the config was stored

@@ -65,6 +65,11 @@ export const EXACT_IDS = { promoteBuffers: false };
 /** Values as they are stored, whatever the options of the client are. The driver refuses `useBigInt64` together with raw values. */
 export const EXACT_VALUES = { ...EXACT_IDS, promoteValues: false, useBigInt64: false };
 
+/** For values of the app in an own collection of mongodash, which reads all numbers as plain ones. */
+export function getNumberOptions({ bsonOptions }: Pick<Collection, 'bsonOptions'>): BSONSerializeOptions {
+    return { promoteValues: bsonOptions?.promoteValues, promoteLongs: bsonOptions?.promoteLongs, useBigInt64: bsonOptions?.useBigInt64 };
+}
+
 /** An exact value in the form in which the client reads it. */
 export function toClientValue<T>(value: T, { bsonOptions }: Pick<Collection, 'bsonOptions'>): T {
     return bsonOptions?.promoteBuffers ? (deserialize(serialize({ value } as Document), bsonOptions).value as T) : value;

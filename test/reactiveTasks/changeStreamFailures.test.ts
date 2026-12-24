@@ -1,4 +1,5 @@
-import { ChangeStream, Collection } from 'mongodb';
+import { times } from 'lodash';
+import { ChangeStream, Collection, Int32 } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
@@ -172,6 +173,24 @@ describe('Reactive Tasks - failures of the change stream', () => {
 
             await waitUntil(() => errors.length > 0, { timeoutMs: 15000, message: 'the failure was reported' });
             expect(errorMessages()).toEqual([expect.stringMatching(/keeps failing.*cannot create/)]);
+        });
+
+        it('reports a change that cannot be processed, and handles it as soon as that works', async () => {
+            await startAndHandleOne();
+            // An event that comes after a pause, as in a cluster whose shards are idle.
+            wrapNext = async (next) => {
+                const change = await next();
+                times(3, () => streams[streams.length - 1].emit('resumeTokenChanged', {}));
+                return change;
+            };
+            const enqueue = sandbox.stub(planner(), 'enqueueTaskChange').throws(new Error('cannot be processed'));
+
+            await source.insertOne({ _id: 'unprocessed' });
+            await waitUntil(() => enqueue.callCount >= 4, { timeoutMs: 15000, message: 'the change was read 4 times' });
+            enqueue.restore();
+
+            await waitUntil(() => handled.has('unprocessed'), { timeoutMs: 15000, message: 'the change was handled' });
+            expect(errorMessages()).toEqual([expect.stringMatching(/keeps failing.*cannot be processed/)]);
         });
 
         it('does not wait long for a running scan before it restarts', async () => {
@@ -354,7 +373,11 @@ describe('Reactive Tasks - failures of the change stream', () => {
             });
         }
 
-        it.each([280, 286])('scans everything and goes on after error %i', async (code) => {
+        it.each([
+            ['280', 280],
+            ['286', 286],
+            ['286 of a client with promoteValues: false', new Int32(286)],
+        ])('scans everything and goes on after error %s', async (_, code) => {
             await startAndHandleOne();
             await instance.mongodash.stopReactiveTasks();
             await forgetSavedPosition();

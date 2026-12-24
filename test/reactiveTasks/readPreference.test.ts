@@ -3,10 +3,10 @@ import { getNewInstance, waitUntil } from '../testHelpers';
 
 const { getConnectionString } = require('../../tools/testingDatabase');
 
-describe('Reactive tasks - a client that reads from secondaries', () => {
+describe('Reactive tasks - a client that reads old versions', () => {
     jest.setTimeout(30_000);
 
-    const clientOptions = { readPreference: 'secondaryPreferred', monitorCommands: true } as const;
+    const clientOptions = { readPreference: 'secondaryPreferred', readConcernLevel: 'majority', monitorCommands: true } as const;
     let instance: ReturnType<typeof getNewInstance>;
     let clientOfApp: MongoClient;
 
@@ -15,19 +15,19 @@ describe('Reactive tasks - a client that reads from secondaries', () => {
     });
     afterEach(() => Promise.all([instance.cleanUpInstance(), clientOfApp.close()]));
 
-    it.each(['its own', 'a given'])('reads the documents and the state only from the primary, with %s globalsCollection', async (kind) => {
+    it.each(['its own', 'a given'])('reads the newest documents and the newest state, with %s globalsCollection', async (kind) => {
         instance = getNewInstance();
         const globalsCollection = kind === 'a given' ? clientOfApp.db().collection('_mongodash_globals') : undefined;
         // The queries behind the metrics have their own option.
         const monitoring = { enabled: false };
         await instance.initInstance({ runCronTasks: false, onInfo: () => {}, monitoring, clientOptions, globalsCollection, collectionFactory: null } as any);
         const { mongodash } = instance;
-        const reads: { command: string; mode?: string }[] = [];
+        const reads: { command: string; mode?: string; level?: string }[] = [];
         for (const client of [mongodash.getMongoClient(), clientOfApp]) {
             client.on('commandStarted', ({ commandName, command, databaseName }: CommandStartedEvent) => {
                 const isChangeStream = command.pipeline?.some((stage: Document) => stage.$changeStream);
                 if (!['find', 'aggregate'].includes(commandName) || databaseName !== clientOfApp.db().databaseName || isChangeStream) return;
-                reads.push({ command: `${commandName} ${command[commandName]}`, mode: command.$readPreference?.mode });
+                reads.push({ command: `${commandName} ${command[commandName]}`, mode: command.$readPreference?.mode, level: command.readConcern?.level });
             });
         }
         const handled: unknown[] = [];
@@ -51,8 +51,8 @@ describe('Reactive tasks - a client that reads from secondaries', () => {
         await waitUntil(() => reads.some(({ command }) => command === 'aggregate items_tasks'), { timeoutMs: 20_000, message: 'the record was looked for' });
 
         expect(reads.map(({ command }) => command)).toEqual(expect.arrayContaining(['aggregate items', 'find _mongodash_globals']));
-        expect(reads.filter(({ mode }) => mode && mode !== 'primary')).toEqual([]);
+        expect(reads.filter(({ mode, level }) => (mode && mode !== 'primary') || level !== 'local')).toEqual([]);
         await mongodash.getCollection('items').find().toArray();
-        expect(reads[reads.length - 1]).toEqual({ command: 'find items', mode: 'secondaryPreferred' });
+        expect(reads[reads.length - 1]).toEqual({ command: 'find items', mode: 'secondaryPreferred', level: 'majority' });
     });
 });

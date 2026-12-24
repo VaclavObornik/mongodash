@@ -17,6 +17,11 @@ function isTemporary({ name, errorLabels }: ServerError, code: number): boolean 
     );
 }
 
+/** NaN without a code. A client with `promoteValues: false` gets it as an object. */
+export function getErrorCode(error: unknown): number {
+    return Number((error as ServerError)?.code ?? NaN);
+}
+
 /**
  * The code of the server when it has answered that it cannot do this, so another try alone does not help.
  *
@@ -24,8 +29,7 @@ function isTemporary({ name, errorLabels }: ServerError, code: number): boolean 
  * lasting error taken for a temporary one would repeat the same changes forever, and no task would go on.
  */
 export function getRefusalCode(error: unknown): number | null {
-    // A client with promoteValues: false gets the code as an object.
-    const code = Number((error as ServerError)?.code ?? NaN);
+    const code = getErrorCode(error);
     return Number.isInteger(code) && !isTemporary(error as ServerError, code) ? code : null;
 }
 

@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import type { Document } from 'mongodb';
 import type * as PromClient from 'prom-client';
 import type { Counter, Gauge, Histogram, MetricObjectWithValues, MetricValue, Registry } from 'prom-client';
+import { OWN_COLLECTION_OPTIONS } from '../getCollection';
 import { getRealTime } from '../getRealTime';
 import { GlobalsCollection } from '../globalsCollection';
 import { omitUndefined } from '../omitUndefined';
@@ -9,8 +10,8 @@ import { defaultOnError, OnError } from '../OnError';
 import { LeaderElector } from './LeaderElector';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import {
-    MetaDocument,
     PLANNER_STATE_DOC_ID,
+    PlannerState,
     PrometheusClient,
     PrometheusRegistry,
     ReactiveTaskSchedulerOptions,
@@ -504,7 +505,7 @@ export class MetricsCollector {
         try {
             const registryDoc = (await this.globalsCollection.findOne(
                 { _id: REGISTRY_DOC_ID },
-                { readPreference: this.options.readPreference },
+                { ...OWN_COLLECTION_OPTIONS, readPreference: this.options.readPreference },
             )) as RegistryDocument | null;
 
             if (!registryDoc) {
@@ -742,7 +743,7 @@ export class MetricsCollector {
             const metaDoc = (await this.globalsCollection.findOne(
                 { _id: PLANNER_STATE_DOC_ID },
                 { readPreference: this.options.readPreference },
-            )) as MetaDocument | null;
+            )) as PlannerState | null;
 
             if (metaDoc?.lastReconciledAt) {
                 setValue(new Date(metaDoc.lastReconciledAt).getTime() / 1000);
@@ -757,7 +758,7 @@ export class MetricsCollector {
             const metaDoc = (await this.globalsCollection.findOne(
                 { _id: PLANNER_STATE_DOC_ID },
                 { readPreference: this.options.readPreference },
-            )) as MetaDocument | null;
+            )) as PlannerState | null;
 
             if (metaDoc?.streamState?.lastClusterTime) {
                 const lagSeconds = Math.max(0, (Date.now() - new Date(metaDoc.streamState.lastClusterTime).getTime()) / 1000);

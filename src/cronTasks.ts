@@ -3,7 +3,7 @@ import { Collection, Document, Filter } from 'mongodb';
 import { clientError } from './clientError';
 import { ConcurrentRunner, PollContext } from './ConcurrentRunner';
 import { createContinuousLock } from './createContinuousLock';
-import { getCollection } from './getCollection';
+import { getOwnCollection } from './getCollection';
 import { initPromise } from './initPromise';
 import { isLockExpired, isWrittenByOldVersion, lockExpirationFields, serverFieldOf } from './lockExpiration';
 import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult } from './mongoCompatibility';
@@ -158,7 +158,7 @@ const state = {
 
     get collection(): Collection<TaskDocument> {
         if (!this._collection) {
-            this._collection = getCollection<TaskDocument>('cronTasks');
+            this._collection = getOwnCollection<TaskDocument>('cronTasks');
         }
         return this._collection;
     },

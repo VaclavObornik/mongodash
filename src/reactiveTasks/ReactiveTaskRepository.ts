@@ -1,4 +1,4 @@
-import { Collection, Document, Filter, UpdateFilter } from 'mongodb';
+import { Collection, Document, Filter, FindOptions, UpdateFilter } from 'mongodb';
 import { isLockExpired, lockExpirationFields, serverFieldOf } from '../lockExpiration';
 import {
     CompatibleBulkWriteOptions,
@@ -6,6 +6,7 @@ import {
     CompatibleModifyResult,
     EXACT_IDS,
     EXACT_VALUES,
+    getNumberOptions,
     isDocumentRefused,
 } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
@@ -129,6 +130,7 @@ export class ReactiveTaskRepository<T extends Document> {
                 sort: { nextRunAt: 1 },
                 returnDocument: 'before',
                 includeResultMetadata: true,
+                ...getNumberOptions(taskDefs[0].sourceCollection),
                 ...EXACT_IDS,
             } as CompatibleFindOneAndUpdateOptions);
 
@@ -326,10 +328,7 @@ export class ReactiveTaskRepository<T extends Document> {
         await this.tasksCollection.bulkWrite(operations, options || {});
     }
 
-    public async findTasks(
-        filter: Filter<ReactiveTaskRecord<T>>,
-        options: { limit?: number; skip?: number; sort?: Record<string, 1 | -1> } = {},
-    ): Promise<ReactiveTaskRecord<T>[]> {
+    public async findTasks(filter: Filter<ReactiveTaskRecord<T>>, options: FindOptions = {}): Promise<ReactiveTaskRecord<T>[]> {
         return this.tasksCollection.find(filter, options).toArray();
     }
 

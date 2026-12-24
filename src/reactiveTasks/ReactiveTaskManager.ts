@@ -1,6 +1,7 @@
 import { Document, Filter, ObjectId } from 'mongodb';
 import { blankToUndefined, refuseBlankFields } from '../blankFilter';
 import { clientError } from '../clientError';
+import { getNumberOptions } from '../mongoCompatibility';
 import { processIdsInBatches } from '../processInBatches';
 import { refuseUnknownValues } from '../unknownValues';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
@@ -67,8 +68,9 @@ export class ReactiveTaskManager {
     private async findPage(groups: TaskGroup[], { limit, skip, sortField, sort }: Page): Promise<ReactiveTaskRecord<Document>[]> {
         const [first, ...others] = groups;
         if (!first) return [];
+        const numberOptions = getNumberOptions(first.collection.sourceCollection);
         if (others.length === 0) {
-            return first.collection.repository.findTasks(first.mongoQuery, { limit, skip, sort });
+            return first.collection.repository.findTasks(first.mongoQuery, { limit, skip, sort, ...numberOptions });
         }
 
         const blanksLast = { [BLANK_MARK]: 1, ...sort };
@@ -79,16 +81,19 @@ export class ReactiveTaskManager {
         ];
 
         return first.collection.tasksCollection
-            .aggregate<ReactiveTaskRecord<Document>>([
-                ...select(first.mongoQuery),
-                ...others.map(({ collection, mongoQuery }) => ({
-                    $unionWith: { coll: collection.tasksCollection.collectionName, pipeline: select(mongoQuery) },
-                })),
-                { $sort: blanksLast },
-                { $skip: skip },
-                ...(limit ? [{ $limit: limit }] : []),
-                { $unset: BLANK_MARK },
-            ])
+            .aggregate<ReactiveTaskRecord<Document>>(
+                [
+                    ...select(first.mongoQuery),
+                    ...others.map(({ collection, mongoQuery }) => ({
+                        $unionWith: { coll: collection.tasksCollection.collectionName, pipeline: select(mongoQuery) },
+                    })),
+                    { $sort: blanksLast },
+                    { $skip: skip },
+                    ...(limit ? [{ $limit: limit }] : []),
+                    { $unset: BLANK_MARK },
+                ],
+                numberOptions,
+            )
             .toArray();
     }
 

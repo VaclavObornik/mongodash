@@ -29,7 +29,7 @@ export async function loadLeaderState(globalsCollection: GlobalsCollection, task
     const key = toMetaKey(taskName);
     const projection = { [`tasks.${key}.triggerConfig`]: 1, [`yieldedRuns.${key}`]: 1 };
     const metaDoc = await readMetaDocument(globalsCollection, REACTIVE_TASK_META_DOC_ID, { projection, ...CONFIG_READ_OPTIONS });
-    const config = metaDoc?.tasks?.[key]?.triggerConfig as SharedConfig | undefined;
+    const config: SharedConfig | undefined = metaDoc?.tasks?.[key]?.triggerConfig;
     return { signature: config && getSignature(config), yieldedRunAt: metaDoc?.yieldedRuns?.[key] };
 }
 
@@ -40,7 +40,7 @@ export async function noteYieldedRun(globalsCollection: GlobalsCollection, taskN
 /** By the keys of the tasks. */
 export async function loadSharedConfigs(globalsCollection: GlobalsCollection): Promise<Map<string, SharedConfig>> {
     const metaDoc = await readMetaDocument(globalsCollection, REACTIVE_TASK_META_DOC_ID, { projection: { tasks: 1 }, ...CONFIG_READ_OPTIONS });
-    const configs = Object.entries((metaDoc?.tasks ?? {}) as Document).map(([key, state]): [string, SharedConfig] => [key, state?.triggerConfig]);
+    const configs = Object.entries(metaDoc?.tasks ?? {}).map(([key, state]): [string, SharedConfig] => [key, state?.triggerConfig]);
     return new Map(configs.filter(([, config]) => config));
 }
 

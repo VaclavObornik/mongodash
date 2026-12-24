@@ -6,7 +6,7 @@ import { findRefusedIds, MAX_REFUSED_DOCUMENTS, splitIds } from './idBatches';
 import { FILTER_COLLATION, selectByIds } from './queryFilter';
 import { ReactiveTaskRegistry, TaskMapEntry } from './ReactiveTaskRegistry';
 import { ReactiveTaskInternal } from './ReactiveTaskTypes';
-import { isRefusedByServer } from './serverErrors';
+import { getErrorCode, isRefusedByServer } from './serverErrors';
 
 const debug = _debug('mongodash:reactiveTasks:ops');
 
@@ -48,7 +48,7 @@ const PLANNING_INDEX_NAME = /sourceDocId_1_task_1/;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function isPlanningUniqueViolation(err: any): boolean {
-    if (err?.code !== 11000 && err?.code !== 11001) return false;
+    if (![11000, 11001].includes(getErrorCode(err))) return false;
     // Without a keyPattern we cannot tell which index was hit; treat it as the
     // planning index only if the message names both of its fields, so an
     // unrelated unique index is never silently swallowed.
@@ -65,7 +65,7 @@ function isPlanningUniqueViolation(err: any): boolean {
 
 /** `$merge` found no unique index on its `on` fields. */
 function isMissingIndexError(error: unknown): boolean {
-    return (error as { code?: unknown })?.code === 51183;
+    return getErrorCode(error) === 51183;
 }
 
 /** The expected race on the index that `$merge` needs. Any other unique index, such as one of the application, is a real error. */

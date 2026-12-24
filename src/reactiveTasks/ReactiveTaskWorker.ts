@@ -451,8 +451,8 @@ export class ReactiveTaskWorker {
         };
 
         const context: ReactiveTaskContext<Document> = {
-            docId: toClientValue(taskRecord.sourceDocId, tasksCollection),
-            watchedValues: toClientValue(taskRecord.lastObservedValues || null, tasksCollection),
+            docId: toClientValue(taskRecord.sourceDocId, taskDef.sourceCollection),
+            watchedValues: toClientValue(taskRecord.lastObservedValues || null, taskDef.sourceCollection),
             getDocument: async (options?: FindOptions) => {
                 const sourceDoc = await readDocument(taskDef.sourceCollection, taskRecord.sourceDocId, this.createDocumentStages(taskRecord, taskDef), options);
 
