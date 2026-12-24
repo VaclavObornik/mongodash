@@ -1,7 +1,7 @@
 'use strict';
 
-import { ClientSession } from 'mongodb';
-import { inspect } from 'util';
+import { ClientSession, TransactionOptions } from 'mongodb';
+import { inspect, types } from 'util';
 import { getMongoClient } from './getMongoClient';
 import { getCurrentTransaction, isTransactionAborted, watchForAbort } from './mongoCompatibility';
 import { onError } from './OnError';
@@ -17,7 +17,7 @@ const postCommitHooks = new WeakMap<ClientSession, RegisteredHook[]>();
 export function registerPostCommitHook(session: ClientSession, hook: PostCommitHook): void {
     // After the commit, it would be too late to notice it.
     if (typeof hook !== 'function') {
-        throw new TypeError(`registerPostCommitHook(): the hook must be a function, got ${inspect(hook)}.`);
+        throw new TypeError(`registerPostCommitHook(): the hook must be a function, got ${types.isPromise(hook) ? 'a Promise' : inspect(hook)}.`);
     }
     if (!session.inTransaction()) {
         throw new Error('It is not possible to register a post commit hook without active transaction.');
@@ -40,7 +40,7 @@ export function registerPostCommitHook(session: ClientSession, hook: PostCommitH
  */
 export async function withTransaction<T>(callback: (session: ClientSession) => Promise<T>): Promise<T> {
     // MongoDB allows no other read preference in a transaction, so the one of the client must not get into it.
-    const clientSession = getMongoClient().startSession({ defaultTransactionOptions: { readPreference: 'primary' } });
+    const clientSession = getMongoClient().startSession({ defaultTransactionOptions: { readPreference: 'primary' } as unknown as TransactionOptions });
 
     let endedInTransaction = false;
     const endSession = clientSession.endSession;

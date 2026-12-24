@@ -130,7 +130,7 @@ describe('reactiveTasks - validation of the task options', () => {
             ['Symbol(paid)', 'filter.status.$in.0', { filter: { status: { $in: [paid] } } }],
             ['Symbol(paid)', 'watchProjection.isPaid.$eq.1', { watchProjection: { isPaid: { $eq: ['$status', paid] } } }],
             ['Invalid Date', 'filter.at.$gte', { filter: { at: { $gte: new Date(NaN) } } }],
-            ['Promise { 5 }', 'filter.shopId', { filter: { shopId: Promise.resolve(5) } }],
+            ['a Promise', 'filter.shopId', { filter: { shopId: Promise.resolve(5) } }],
         ])('refuses %s as %s', async (value, path, options) => {
             await expect(register(options)).rejects.toThrow(`'${path}' is ${value}, which cannot be sent to MongoDB. Write the value itself.`);
         });
