@@ -149,7 +149,7 @@ describe('ReactiveTaskOps.executePlanningPipeline duplicate-key handling', () =>
     it('is a no-op when the collection has no registered entry', async () => {
         const onTaskPlanned = jest.fn();
         const ops = new ReactiveTaskOps({ getEntry: () => undefined } as never, onTaskPlanned);
-        await expect(ops.executePlanningPipeline('missing', [1])).resolves.toEqual({ refusedDocuments: [], unfinishedTasks: [] });
+        await expect(ops.executePlanningPipeline('missing', [1])).resolves.toEqual({ refusedDocuments: [], unfinishedTasks: [], unreadableIds: [] });
         expect(onTaskPlanned).not.toHaveBeenCalled();
     });
 });
@@ -198,7 +198,7 @@ describe('ReactiveTaskOps.executePlanningPipeline with an error of the server', 
     it('does not search long for the documents of a task that fails on many of them', async () => {
         const { planning, planned, aggregate } = run(range(1000), failsFor(range(0, 1000, 2)));
 
-        expect(await planning).toEqual({ refusedDocuments: [], unfinishedTasks: [{ task: 't2', error: expect.any(Error) }] });
+        expect(await planning).toEqual({ refusedDocuments: [], unfinishedTasks: [{ task: 't2', error: expect.any(Error) }], unreadableIds: [] });
         expect(planned['{"n":1}']).toEqual(range(1000));
         expect(aggregate.mock.calls.length).toBeLessThan(60);
     });

@@ -36,7 +36,7 @@ function buildReconciler(options: {
         getAllTasks: () => [],
         getAllEntries: jest.fn(() => entries),
     };
-    const ops = { executePlanningPipeline: jest.fn().mockResolvedValue({ refusedDocuments: [], unfinishedTasks: [] }) };
+    const ops = { executePlanningPipeline: jest.fn().mockResolvedValue({ refusedDocuments: [], unfinishedTasks: [], unreadableIds: [] }) };
     const onInfo = jest.fn();
     const onError = jest.fn();
     const ReconcilerClass = options.ReconcilerClass ?? ReactiveTaskReconciler;
@@ -237,7 +237,7 @@ describe('ReactiveTaskReconciler (unit)', () => {
                 const [task] = allowedTaskNames;
                 scans.push(`${task}${isPatient ? ' patiently' : ''}`);
                 if (isPatient) now.mockReturnValue(Date.now() + durationMs);
-                return { refusedDocuments: [], unfinishedTasks: task === 't1' && !isPatient ? [FAILURE] : [] };
+                return { refusedDocuments: [], unfinishedTasks: task === 't1' && !isPatient ? [FAILURE] : [], unreadableIds: [] };
             });
             return { ...built, scans, reconcile: () => built.reconciler.reconcile(() => false), reconciled };
         }
@@ -292,7 +292,7 @@ describe('ReactiveTaskReconciler (unit)', () => {
             await reconciler.noteRefusedDocuments([{ ...FAILURE, docId: { a: 5 } }]);
             expect(onError.mock.calls[1][0].message).toMatch(/^MongoDB refuses some documents .* 't1' \(document { a: 5 }: refused\)/);
 
-            ops.executePlanningPipeline.mockResolvedValue({ refusedDocuments: [], unfinishedTasks: [] });
+            ops.executePlanningPipeline.mockResolvedValue({ refusedDocuments: [], unfinishedTasks: [], unreadableIds: [] });
             await reconciler.markAsUnreconciled(['t1']);
             now.mockReturnValue(3700 * SECOND);
             await reconcile();

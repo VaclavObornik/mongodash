@@ -17,7 +17,7 @@ import {
 import { inspect } from 'util';
 import { getMongoClient } from '../getMongoClient';
 import { GlobalsCollection } from '../globalsCollection';
-import { EJSON, EXACT_IDS, getTimestampSeconds } from '../mongoCompatibility';
+import { ANY_TEXT, EJSON, EXACT_IDS, getTimestampSeconds } from '../mongoCompatibility';
 import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
@@ -49,6 +49,7 @@ import { ReplyWatch } from './ReplyWatch';
 import { getErrorCode, getRefusalCode, isRefusedByServer, isTimeout } from './serverErrors';
 import { surviveFailover } from './surviveFailover';
 import { readStoredFilter, StoredTriggerConfig } from './triggerSignature';
+import { REPLACEMENT_CHARACTER } from './unreadableIds';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 const debug = _debug('mongodash:reactiveTasks:planner');
@@ -673,7 +674,9 @@ export class ReactiveTaskPlanner {
         // With the collection, because documents of two collections can have the same _id.
         const key =
             change.operationType === 'rename' ? change.to.coll : `${change.ns?.coll ?? ''}\u0000${EJSON.stringify(change.documentKey._id, { relaxed: false })}`;
-        this.taskBatch.set(key, change);
+        // Different ids can be read as the same text with this character, so no event may replace another one.
+        const suffix = key.includes(REPLACEMENT_CHARACTER) ? EJSON.stringify(change._id) : '';
+        this.taskBatch.set(key + suffix, change);
         this.streamProgress.lastToken = change._id;
         this.streamProgress.lastTime = change.clusterTime;
 
@@ -855,7 +858,9 @@ export class ReactiveTaskPlanner {
         const options = { eventTime, shouldStop: this.shouldAbandonFlush };
         const results = await Promise.allSettled(entries.map(([name, ids]) => this.ops.executePlanningPipeline(name, Array.from(ids), options)));
 
-        return this.getValues(results, 'executeUpsertOperations', labels);
+        const planned = this.getValues(results, 'executeUpsertOperations', labels);
+        planned.forEach(({ unreadableIds }, index) => this.reconciler.reportUnreadableIds(entries[index][0], unreadableIds));
+        return planned;
     }
 
     /** @throws When any operation was rejected. */
@@ -916,7 +921,7 @@ export class ReactiveTaskPlanner {
         const pipeline = [{ $changeStream: position }, ...(readToEnd ? [{ $match: { operationType: 'none' } }] : [])];
         try {
             const db = this.getWatchedDatabase();
-            const { cursor } = await db.command({ aggregate: 1, pipeline, cursor: {} });
+            const { cursor } = await db.command({ aggregate: 1, pipeline, cursor: {} }, ANY_TEXT);
             // The server ends a stream without an error when the database was dropped. No later change can be read from there.
             if (String(cursor.id) === '0') return STREAM_ENDED;
             await db.command({ killCursors: '$cmd.aggregate', cursors: [cursor.id] }).catch(() => undefined);

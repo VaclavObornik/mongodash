@@ -1,6 +1,6 @@
 import * as _debug from 'debug';
 import { AggregateOptions, Document, Timestamp } from 'mongodb';
-import { calculateObjectSize } from '../mongoCompatibility';
+import { ANY_TEXT, calculateObjectSize } from '../mongoCompatibility';
 import { compileWatchProjection } from './compileWatchProjection';
 import { findRefusedIds, MAX_REFUSED_DOCUMENTS, splitIds } from './idBatches';
 import { getOperationTime, readAfter } from './operationTime';
@@ -9,6 +9,7 @@ import { ReactiveTaskRegistry, TaskMapEntry } from './ReactiveTaskRegistry';
 import { ReactiveTaskInternal } from './ReactiveTaskTypes';
 import { getErrorCode, isRefusedByServer } from './serverErrors';
 import { surviveFailover } from './surviveFailover';
+import { findUnreadableIds } from './unreadableIds';
 
 const debug = _debug('mongodash:reactiveTasks:ops');
 
@@ -35,6 +36,8 @@ export interface PlanningResult {
     refusedDocuments: RefusedDocument[];
     /** Some documents of these tasks are not planned although the server could plan them. */
     unfinishedTasks: TaskFailure[];
+    /** No task can handle these documents, because the driver cannot ask for them. */
+    unreadableIds: unknown[];
 }
 
 export interface PlanningOptions {
@@ -152,7 +155,7 @@ export class ReactiveTaskOps {
         order: PlanningOrder,
     ): Promise<PlanningResult> {
         debug(`executePlanningPipeline called for ${collectionName} with ${sourceDocIds.length} ids`);
-        const result: PlanningResult = { refusedDocuments: [], unfinishedTasks: [] };
+        const result: PlanningResult = { refusedDocuments: [], unfinishedTasks: [], unreadableIds: [] };
         const entry = this.registry.getEntry(collectionName);
         if (!entry) {
             debug(`No entry found for collection ${collectionName}`);
@@ -199,6 +202,7 @@ export class ReactiveTaskOps {
         if (errors.length > 0) {
             throw errors[0];
         }
+        if (!shouldStop()) result.unreadableIds = await findUnreadableIds(entry.sourceCollection, sourceDocIds);
         return result;
     }
 
@@ -219,7 +223,7 @@ export class ReactiveTaskOps {
         shouldStop: () => boolean,
     ): Promise<void> {
         const execute = (options?: AggregateOptions) =>
-            sourceCollection.aggregate(pipeline, { collation: FILTER_COLLATION, ...surviveFailover(sourceCollection), ...options }).toArray();
+            sourceCollection.aggregate(pipeline, { collation: FILTER_COLLATION, ...ANY_TEXT, ...surviveFailover(sourceCollection), ...options }).toArray();
         // $merge looks for a record and inserts it in two steps. When the change stream and a scan plan the same
         // new document at once, one of them fails with a duplicate key. The next attempt finds the record.
         const maxAttempts = 3;

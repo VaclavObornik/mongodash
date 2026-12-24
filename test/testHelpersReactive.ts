@@ -1,8 +1,12 @@
 import { find } from 'lodash';
-import { Document, ObjectId } from 'mongodb';
+import { Collection, Document, ObjectId } from 'mongodb';
+import { connect } from 'net';
 import { MetricObjectWithValues, MetricValue } from 'prom-client';
 import * as Mongodash from '../src';
+import { deserialize, serialize } from '../src/mongoCompatibility';
 import { waitUntil } from './testHelpers';
+
+const { getConnectionString } = require('../tools/testingDatabase');
 
 /**
  * Interface for the Globals Registry Document used in monitoring tests.
@@ -20,6 +24,20 @@ export interface GlobalsRegistryDoc extends Document {
         leaderId: string;
         metrics: MetricObjectWithValues<MetricValue<string>>[];
     };
+}
+
+/** Stores every `#` as a byte that UTF-8 does not allow. The driver cannot send it. */
+export async function insertInvalidText(source: Collection<any>, document: Document): Promise<void> {
+    const { hostname, port } = new URL(getConnectionString());
+    const command = Buffer.from(serialize({ insert: source.collectionName, documents: [document], $db: source.dbName }));
+    const bytes = command.map((byte) => (byte === '#'.charCodeAt(0) ? 0xc8 : byte));
+    const header = Buffer.alloc(21);
+    [21 + bytes.length, 1, 0, 2013].forEach((value, index) => header.writeInt32LE(value, 4 * index));
+    const socket = connect(Number(port), hostname);
+    socket.write(Buffer.concat([header, bytes]));
+    const reply = await new Promise<Buffer>((resolve, reject) => socket.once('data', resolve).once('error', reject));
+    socket.destroy();
+    expect(deserialize(reply.subarray(21))).toMatchObject({ n: 1, ok: 1 });
 }
 
 /** Tells the update that numbers a run of the leader election from the election itself. */

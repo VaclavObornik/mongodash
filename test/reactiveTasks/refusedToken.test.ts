@@ -4,6 +4,7 @@ import { ReactiveTask } from '../../src';
 import { getTokenTime } from '../../src/reactiveTasks/getTokenTime';
 import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
+import { insertInvalidText } from '../testHelpersReactive';
 const { getConnectionString } = require('../../tools/testingDatabase');
 
 jest.setTimeout(60_000);
@@ -142,6 +143,17 @@ describe('Reactive Tasks - a deploy after which MongoDB does not accept the save
 
             await insert('kept', 'after');
             await second.waitUntilHandled('kept:after');
+
+            expect([second.errors, second.scans, second.goesOnFromTime()]).toEqual([[], [], true]);
+        });
+
+        it('when a collection without a task has got a text that is not valid UTF-8', async () => {
+            await leaveTokenOf('others', [KEPT, OTHERS]);
+            await insertInvalidText(client.db().collection('unrelated'), { _id: 1, name: '#' });
+            await insert('kept', 'missed');
+
+            const second = await deploy([KEPT]);
+            await second.waitUntilHandled('kept:missed');
 
             expect([second.errors, second.scans, second.goesOnFromTime()]).toEqual([[], [], true]);
         });

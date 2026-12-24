@@ -1,4 +1,6 @@
 const REMINDER_INTERVAL_MS = 60 * 60 * 1000;
+/** Keeps the memory bounded. */
+const MAX_CAUSES = 10_000;
 
 type Failure = { code?: unknown; message: string };
 
@@ -32,6 +34,7 @@ export class RepeatedFailures {
         const cause = getCause(error);
         const reportedAt = this.reportedAt.get(cause);
         if (reportedAt !== undefined && now - reportedAt < REMINDER_INTERVAL_MS) return false;
+        if (this.reportedAt.size >= MAX_CAUSES) this.reportedAt.clear();
         this.reportedAt.set(cause, now);
         return true;
     }

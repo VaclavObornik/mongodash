@@ -97,7 +97,7 @@ describe('Reconciliation of tasks with different filters on one collection', () 
             sandbox.stub(ReactiveTaskOps.prototype, 'executePlanningPipeline').callsFake(async function (this: unknown, ...args: any[]) {
                 if (args[2].allowedTaskNames.has('even') && ++batchesOfEven === 3) {
                     resolve(instance.mongodash.stopReactiveTasks());
-                    return { refusedDocuments: [], unfinishedTasks: [] };
+                    return { refusedDocuments: [], unfinishedTasks: [], unreadableIds: [] };
                 }
                 return plan.apply(this, args);
             });

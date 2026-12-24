@@ -1,5 +1,6 @@
 import { Filter } from 'mongodb';
 import { inspect } from 'util';
+import { ANY_TEXT } from '../mongoCompatibility';
 import { ReactiveTaskRecord, ReactiveTaskScheduler, _scheduler } from '../reactiveTasks';
 import { narrowToWhitelist } from './narrowToWhitelist';
 import { WhitelistRule } from './resolveWhitelistFilter';
@@ -50,7 +51,7 @@ export async function assertNoReactiveTaskErrors(options: AssertNoReactiveTaskEr
         const query = await narrowToWhitelist(hasFailed, whitelist, entry);
         if (!query) continue;
 
-        for (const record of await entry.tasksCollection.find(query).toArray()) {
+        for (const record of await entry.tasksCollection.find(query, ANY_TEXT).toArray()) {
             for (const { at, error } of getFailedRuns(record, since)) {
                 if (isExcluded(error)) continue;
                 errorsFound.push({ at, text: `[${at.toISOString()}] Task '${record.task}' (Doc: ${record.sourceDocId}): ${error}` });
