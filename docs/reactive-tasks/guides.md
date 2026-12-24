@@ -13,6 +13,8 @@ The `filter` is a query, exactly as in `find()`: what `db.orders.find(filter)` r
 
 In an expression, a missing field is smaller than every number and date. So `{ $expr: { $gt: ['$spent', '$budget'] } }` also selects documents without a `budget`. To leave them out, add a condition: `{ budget: { $type: 'number' }, $expr: { $gt: ['$spent', '$budget'] } }`.
 
+`undefined` as a value means `null`, also as in `find()`. With `ignoreUndefined: true` in the options of the client, the condition is left out, so the task can run for every document.
+
 ### A filter must stay the same
 
 ::: warning
@@ -38,6 +40,7 @@ These filters work in `find()`, but not in a task:
 | A text that starts with `$`, outside `$expr`, e.g. `{ status: '$expected' }` | `The text '$expected' for 'status' is not a field or a variable in a query.` It also shows how to write both meanings. |
 | An expression in the place of a value, e.g. `{ status: { $eq: { $literal: 'paid' } } }`. `find()` accepts it and finds nothing. | `'status' is compared with the object { $literal: ... }, because a query knows only plain values here.` Write the value itself, or put the whole comparison into `$expr`. |
 | `$not` around conditions, e.g. `{ $not: { status: 'paid' } }` | `'$not' does not start a query. To negate conditions, use { $nor: [{ ... }] }.` |
+| A function, a promise (a missing `await`) or an invalid date as a value | `'filter.at.$gte' is Invalid Date, which cannot be sent to MongoDB. Write the value itself.` |
 | `$where` | `'$where' cannot be used in the filter of a task. Use $expr instead.` |
 | `$text` | `'$text' cannot be used in the filter of a task. Use $regex instead.` |
 | `$near`, `$nearSphere` | `'$near' cannot be used in the filter of a task. Use $geoWithin instead.` |
@@ -68,8 +71,6 @@ When an expression in the `filter` or in the `watchProjection` still fails on a 
 -   All the other documents and all the other tasks go on.
 -   `onError` names the task, the reason and one such document, once and then every hour.
 -   When you change the `filter` or the `watchProjection`, Mongodash scans the collection and finds these documents.
-
-On MongoDB before 8.1, a document whose `_id` is `null` never starts a task. `onError` reports it in the same way.
 
 When the expression fails on many documents that change at once, the filter itself is probably wrong. Mongodash then scans the collection for this task. When this happens again and again, there is a pause of up to 10 minutes between two scans. Nothing is lost, but correct the filter soon.
 
@@ -186,6 +187,15 @@ To prevent it, use one of these:
 -   A `watchProjection` with only the fields that matter, for example `watchProjection: { status: 1 }`. Leave out the fields that the handler writes.
 -   A `filter` that the document leaves when the work is done, for example `filter: { invoicedAt: null }` for a handler that stores `invoicedAt`.
 
+### Unusual documents
+
+Some values that MongoDB can store cause problems in your app. They are rare, for example after an import of a file in another encoding. All the other documents go on.
+
+-   **An `_id` with text that is not valid UTF-8:** no task runs for the document, and `onError` names it. Store a copy with a valid `_id` and delete the original.
+-   **Such text in another field:** `getDocument()` throws, so the task ends as `failed` after its attempts. With `getDocument({ enableUtf8Validation: false })` and in `watchedValues`, you get the character `U+FFFD` in place of the broken part.
+-   **A regular expression that JavaScript does not know**, such as `(?i)^acme`: call `getDocument({ bsonRegExp: true })`, or it throws. In `watchedValues`, all regular expressions of such a document are `BSONRegExp` objects.
+-   **The `_id` `null`, on MongoDB before 8.1:** no task runs for the document, and `onError` reports it.
+
 ## The Handler Context
 
 The handler gets one object with these parts:
@@ -252,7 +262,8 @@ handler: async ({ docId, markCompleted, getDocument }) => {
     });
 }
 ```
-Call `markCompleted` last in the transaction. If another worker has taken the task in the meantime, `markCompleted({ session })` throws. Do not catch this error inside the transaction: it aborts the transaction, so the work is not saved twice.
+
+Call `markCompleted` last in the transaction. If another worker has taken the task in the meantime, or your [task caller](../initialization.md#task-caller) has given the run up, `markCompleted({ session })` throws. Do not catch this error inside the transaction: it aborts the transaction, so the work is not saved twice.
 
 After `markCompleted({ session })`, the lock of the task is not renewed any more. Everything that follows must end within about 45 seconds. This includes the repeats when the transaction runs more than once. Otherwise another worker can start the task too. The writes in the transaction are still saved only once, but other work, such as a call to another service, can happen twice. If you need more time, set a longer [`visibilityTimeoutMs`](./configuration.md#advanced-initialization).
 

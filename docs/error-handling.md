@@ -48,10 +48,10 @@ const onInfo: OnInfo = (event) => {
             metrics.increment('cron_tasks.failed', { task: event.taskId });
             break;
         case CODE_REACTIVE_TASK_FAILED:
-            metrics.increment('reactive_tasks.failed');
+            metrics.increment('reactive_tasks.failed', { task: event.task, status: event.status });
             break;
         case CODE_REACTIVE_TASK_LOCK_LOST:
-            metrics.increment('reactive_tasks.lock_lost');
+            metrics.increment('reactive_tasks.lock_lost', { task: event.task });
             break;
     }
     logger.info(event);
@@ -60,11 +60,9 @@ const onInfo: OnInfo = (event) => {
 await init({ uri: '...', onInfo });
 ```
 
-`taskId` is the name of the task in the events of cron tasks. In the events of
-reactive tasks it is the `_id` of the task record, a different value for every
-document, so do not use it as a metric label. The
-[Prometheus metrics](./reactive-tasks/monitoring.md) of reactive tasks have a
-label with the task name.
+**The name of the task** is in `taskId` for cron tasks, and in `task` for reactive tasks. For reactive tasks, `taskId` is the `_id` of the task record, a different value for every document, so do not use it as a metric label.
+
+An event comes once for each thing that has happened, so you can count the events by their `code`.
 
 ### Signature
 
@@ -78,14 +76,10 @@ When your `onInfo` throws or rejects, Mongodash goes on and prints only the firs
 
 | Code constant | Subsystem | When it fires |
 | :--- | :--- | :--- |
-| `CODE_CRON_TASK_STARTED` | cron | A cron task starts. The event also comes once during `init`, without `taskId`. |
-| `CODE_CRON_TASK_FINISHED` | cron | A cron task has finished without an error. |
-| `CODE_CRON_TASK_FAILED` | cron | A cron task has failed. The same error is also passed to `onError`, or to the caller of `runCronTask()`. |
-| `CODE_CRON_TASK_SCHEDULED` | cron | The next run of a cron task was planned. |
-| `CODE_CRON_TASK_LOCK_LOST` | cron | A running task lost its lock, and another instance may run it at the same time. The result of this run is not stored. |
+| `CODE_CRON_TASK_...` | cron | See [the events of cron tasks](./cron-tasks.md#monitoring). |
 | `CODE_REACTIVE_TASK_STARTED` | reactive | A reactive task starts. |
 | `CODE_REACTIVE_TASK_FINISHED` | reactive | A reactive task has finished without an error, or it was [skipped](#taskconditionfailederror). |
-| `CODE_REACTIVE_TASK_FAILED` | reactive | A run has failed, or the task was [abandoned](./reactive-tasks/policy-retry.md#runs-that-never-finish). The same error is also passed to `onError`. |
+| `CODE_REACTIVE_TASK_FAILED` | reactive | A run has failed, or the task was [abandoned](./reactive-tasks/policy-retry.md#runs-that-never-finish). The field `status` says [what happens next](#a-failed-run). `onError` gets the same error, a moment earlier. |
 | `CODE_REACTIVE_TASK_LOCK_LOST` | reactive | A run could not renew its lock in time, so another worker can take the task. The result of this run is not stored. |
 | `CODE_REACTIVE_TASK_RUN_LOST` | reactive | A task runs again, because its last run [never finished](./reactive-tasks/policy-retry.md#runs-that-never-finish). |
 | `CODE_REACTIVE_TASK_YIELDED` | reactive | A task was left to an instance with the same `filter` and `watchProjection` as the leader. Normal during a [rolling deploy](./reactive-tasks/evolution.md#rolling-deploys). |
@@ -95,15 +89,26 @@ When your `onInfo` throws or rejects, Mongodash goes on and prints only the firs
 | `CODE_REACTIVE_TASK_CLEANUP` | reactive | The [cleanup](./reactive-tasks/policy-cleanup.md) has deleted old task records. |
 | `CODE_REACTIVE_TASK_CLEANUP_SCHEDULED` | reactive | The date of the [first regular cleanup](./reactive-tasks/policy-cleanup.md#the-first-cleanup) (`nextRunDate`). Reported once. |
 | `CODE_REACTIVE_TASK_INITIALIZED` | reactive | A reactive task was registered. |
-| `CODE_REACTIVE_TASK_PLANNER_STARTED` | reactive | This instance plans the tasks now, because it became the leader or after an error. Some notes about the position in the change stream have this code too. |
-| `CODE_REACTIVE_TASK_PLANNER_STOPPED` | reactive | This instance does not plan the tasks any more. The event can come twice for one stop. |
-| `CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR` | reactive | The change stream was interrupted. A single interruption heals on its own; a stream that keeps failing is also reported through `onError`, once per cause. |
+| `CODE_REACTIVE_TASK_PLANNER_STARTED` | reactive | This instance plans the tasks now, because it became the leader or after an error. |
+| `CODE_REACTIVE_TASK_PLANNER_STOPPED` | reactive | This instance does not plan the tasks any more. |
+| `CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR` | reactive | The change stream was interrupted. A single interruption heals on its own. When the stream fails again and again, `onError` gets a report too, at once and then every hour. |
 | `CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED` | reactive | The leader checks whether a [scan](./reactive-tasks/reconciliation.md) is missing, and runs it. The event comes at every start of a leader, also when there is nothing to scan. |
 | `CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_FINISHED` | reactive | No scan is missing any more. |
 | `CODE_REACTIVE_TASK_LEADER_LOCK_LOST` | reactive | This instance is not the leader any more: the lock expired on it, or it waited too long for a reply of MongoDB. |
 | `CODE_MANUAL_TRIGGER` | dashboard | Somebody retried reactive tasks or triggered a cron task in the dashboard. |
 
-To learn about a lost history of the change stream, use `onError`, not one of the reconciliation events. See also the [Prometheus metrics](./reactive-tasks/monitoring.md) of reactive tasks and the [events of cron tasks](./cron-tasks.md#monitoring) with their fields.
+To learn about a lost history of the change stream, use `onError`, not one of the reconciliation events. See also the [Prometheus metrics](./reactive-tasks/monitoring.md) of reactive tasks.
+
+#### A failed run
+
+The `status` in `CODE_REACTIVE_TASK_FAILED` says what happens with the task:
+
+| `status` | Meaning |
+| :--- | :--- |
+| `pending` | The task runs again. |
+| `failed` | No attempt is left. Use this one for an alert on lost work. |
+| `completed` | The handler threw after `markCompleted()`. |
+| missing | The run could not store its result, for example because it lost its lock. See [Runs that never finish](./reactive-tasks/policy-retry.md#runs-that-never-finish). |
 
 ## Typed errors
 

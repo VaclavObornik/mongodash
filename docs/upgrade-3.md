@@ -67,7 +67,7 @@ An upgrade from an older 2.x to 2.12 needs no change in your code. Deploy it to 
 grep -iE "version 3\.0|unknown options are ignored" app.log
 ```
 
-Correct what you find. **An empty result does not mean that you are ready.** For everything else, go through [What changes](#what-changes). Look above all at the [filters](#filters-of-reactive-tasks), the [watched fields](#watched-fields), [`init()`](#init-refuses-wrong-options), the [durations](#durations), the [callers](#a-caller-must-call-the-task-and-return-its-promise), [`withLock()`](#withlock-refuses-values-that-cannot-protect-anything) and the [retries by hand](#retryreactivetasks-refuses-a-query-that-is-not-exact).
+Correct what you find. **An empty result does not mean that you are ready.** For everything else, go through [What changes](#what-changes). Look above all at the [filters](#filters-of-reactive-tasks), the [watched fields](#watched-fields), [`init()`](#init-refuses-wrong-options), the [durations and cron expressions](#durations), the [callers](#a-caller-must-call-the-task-and-return-its-promise), [`withLock()`](#withlock-refuses-values-that-cannot-protect-anything) and the [retries by hand](#retryreactivetasks-refuses-a-query-that-is-not-exact).
 
 ### Step 3: Compare your filters
 
@@ -106,7 +106,7 @@ If a difference is not what you want, see [Keep the old meaning](#keep-the-old-m
 Go through [What changes](#what-changes). This command finds most of the places:
 
 ```bash
-grep -rnE "\binit\(|onError|mongoClient|monitoring|CleanupInterval|[tT]askCaller|TaskFilter|reactiveTask\(|watchProjection|retryPolicy|cleanupPolicy|getDocument\(|deferCurrent|throttleAll|ReactiveTasks\(|[cC]ronTask|withLock\(|PrometheusMetrics|serveDashboard" src
+grep -rnE "\binit\(|onError|onInfo|mongoClient|monitoring|CleanupInterval|[tT]askCaller|TaskFilter|reactiveTask\(|watchProjection|retryPolicy|cleanupPolicy|getDocument\(|deferCurrent|throttleAll|ReactiveTasks\(|[cC]ronTask|withLock\(|PostCommitHook|PrometheusMetrics|serveDashboard" src
 ```
 
 It does not find [durations](#durations) that come from another file, for example from your config.
@@ -219,7 +219,7 @@ No instance may run when you do this, because a running leader writes its positi
 
 | You use | Read |
 | :--- | :--- |
-| Anything | [init()](#init), [durations](#durations), [errors](#errors-and-reports) |
+| Anything | [init()](#init), [durations and cron expressions](#durations), [errors and events](#errors-and-reports) |
 | Reactive tasks | [Filters](#filters-of-reactive-tasks), [watched fields](#watched-fields), [other options](#other-options-of-a-task), [cleanup and retries](#cleanup-and-retries), [handlers](#handlers-callers-and-filters), [lists and retries by hand](#listing-and-retrying-tasks) |
 | Cron tasks | [Cron tasks](#cron-tasks), [callers](#a-caller-must-call-the-task-and-return-its-promise) |
 | `withLock()`, `withTransaction()` | [Locks and transactions](#locks-and-transactions) |
@@ -274,6 +274,13 @@ In the lists below, **Who** says who is affected. If that is not you, go on with
 | `'every 5 minutes'`, `'5 min.'` | 5 minutes | `'5m'` |
 | `'half an hour'` | 1 hour | `'30m'` |
 
+### Cron expressions need all fields
+
+-   **Who:** apps with a cron expression that has fewer than 5 fields, for example an empty one from a variable that is not set. Also a `retryPolicy` of the type `cron` without an `expression`.
+-   **2.x:** filled in the missing fields. An empty expression meant every minute.
+-   **3.0:** refuses the expression. Names such as `@daily` still work.
+-   **Do:** write 5 or 6 fields, such as `CRON 0 3 * * *`.
+
 ### One time zone for all cron expressions
 
 -   **Who:** apps that set `cronExpressionParserOptions: { tz }`, and also use a cron expression in `reactiveTaskCleanupInterval` or a `retryPolicy` of the type `cron`.
@@ -303,10 +310,19 @@ onError: (err) => log(err.code ?? err.cause?.code)
 | `The lock '...' was lost while its callback was running ...` | See [When the lock expires](./with-lock.md#when-the-lock-expires). |
 | `The task caller ended without calling the task ...` | See [Callers](#a-caller-must-call-the-task-and-return-its-promise). |
 | `cronTaskFilter failed for the task ...`, the same for `reactiveTaskFilter` | Your filter threw. Only this task does not run on the instance. In 2.x no task ran. |
+| `The cron task '...' does not run, because its interval gives no next time ...` | The interval function failed. In 2.x you got only the error of the function. Now it is in `cause`. |
+| `No reactive task can handle these documents ...` | The text in their `_id` is [not valid UTF-8](./reactive-tasks/guides.md#unusual-documents). In 2.x, one such document stopped all reactive tasks. |
 
 **A change that cannot be processed is not skipped any more.** 2.x went on without it, and nobody saw an error. 3.0 tries it again, and until this works, no later change of any reactive task is handled. `onError` gets `The change stream keeps failing, so reactive tasks do not see new changes ...` at once, and again every hour. Look at the original error, which is in `cause`.
 
 When your `onError` itself fails, both errors are printed with `console.error`. In 2.x they were lost. This happens for example with `onError: logger.error`, when the logger needs its `this`. Write `onError: (err) => logger.error(err)`.
+
+### onInfo gets fewer events
+
+-   **Who:** apps that count the events of `onInfo` by their `code`.
+-   **2.x:** sent some events two or three times, for example `CODE_REACTIVE_TASK_PLANNER_STOPPED`. `CODE_CRON_TASK_STARTED` also came once during `init()`, without a `taskId`.
+-   **3.0:** sends one event for each thing that has happened. The events about a run of a reactive task also have the name of the task, in the new field `task`, and `CODE_REACTIVE_TASK_FAILED` has a [`status`](./error-handling.md#a-failed-run).
+-   **Do:** check the limits of your alerts.
 
 ## Filters of reactive tasks
 
@@ -329,6 +345,8 @@ When your `onError` itself fails, both errors are printed with `console.error`. 
 | `{ $expr: { status: 'paid' } }`. This was always true, so the task ran for every document. | `{ status: 'paid' }` |
 | An empty list: `{ $and: [] }`, `{ $or: [] }` or `{ $nor: [] }` | Leave the operator out when there are no conditions. Be careful with `$or`: an empty one selected no document in 2.x. |
 | `$rand` or `$$USER_ROLES` in an expression | Decide in the handler, or compare a stored field |
+| `{ customerId: getId() }` with a forgotten `await`. The task never ran. | `{ customerId: await getId() }` |
+| An invalid date, such as `{ at: { $gte: new Date(process.env.SINCE) } }` without the variable. It counted as 1970. | Check the value first |
 
 3.0 refuses everything that `find()` refuses. One more example is a regular expression in `$ne`: instead of `{ name: { $ne: /^test/ } }`, write `{ $nor: [{ name: /^test/ }] }`.
 
@@ -351,6 +369,7 @@ This change gives no error. [The script](#step-3-compare-your-filters) shows if 
 | `{ roles: { $ne: 'admin' } }`, with a list in `roles` | Selects every list | Does not select a list with `'admin'` |
 | `{ 'items.sku': 'A-1' }`, with a list in `items` | Selects nothing | Looks into every item |
 | `{ n: { $type: 'number' } }`, `{ name: { $in: [/^a/] } }` | Selects nothing | Works as in `find()` |
+| `{ customerId: undefined }`, with `ignoreUndefined: true` in the options of the client | Selects documents without a customer | Selects **every** document, as in `find()`, because the driver leaves the condition out |
 | Any filter, in a collection with a default [collation](https://www.mongodb.com/docs/manual/reference/collation/) | The tasks of this collection never ran | They start to work, so the handler runs for every document that matches. The filter compares texts exactly, without the collation. |
 
 ### Keep the old meaning
@@ -409,7 +428,10 @@ If the old documents must not run again, set `evolution: { reconcileOnTriggerCha
 | `retryPolicy.factor` that is `NaN`, `0` or negative * | Retried without a pause, from the second retry on | A positive number |
 | `cleanupPolicy` that is not an object, or an unknown `deleteWhen` | Used the default | See [Cleanup Policy](./reactive-tasks/policy-cleanup.md) |
 | A negative `cleanupPolicy.keepFor` * | Deleted records without a delay | A [duration](#durations) |
+| `retryPolicy.resetRetriesOnDataChange` as a text, such as `'false'` * | Read it as `true` | `true` or `false` |
+| `retryPolicy` or `evolution` that is `false` * | Used the default | Leave it out |
 | `executionHistoryLimit` that is not an integer | Used the integer part, or the default | An integer |
+| A negative `executionHistoryLimit` * | Kept the oldest runs and never showed a new one | `0` for no history |
 | `evolution.handlerVersion: NaN` | Ignored it | An integer |
 | `collection` that is a view or a time-series collection * | Ran for the documents that existed, never for a change | A normal collection. MongoDB reports no changes of the others. |
 | `collection` from another database | Used the collection of the same name in the default database | A collection of the default database |
@@ -607,10 +629,10 @@ A number as the id still works.
 
 ### An interval function that returns a past date
 
--   **Who:** tasks with an interval function that returns the same past date after a run, such as `() => new Date('2026-01-01')`.
--   **2.x:** ran the task again and again, about 5 times a second.
--   **3.0:** does not run it again after a successful run, and reports it to `onError`. After a failed run, the same date means "try again". The pauses are then 5 seconds to 5 minutes, not 200 ms.
--   **Do:** return a later date after each run. To run again at once, return `new Date()`.
+-   **Who:** tasks with an interval function that can return the same past date after a run. This can be a fixed date, such as `() => new Date('2026-01-01')`, or the time of the next open item, when several items have the same time.
+-   **2.x:** ran the task again about 5 times a second.
+-   **3.0:** runs it again after 5 seconds, then after longer and longer pauses of up to 5 minutes. After a successful run, `onError` also gets a report. No item gets lost, but a queue with one item per run gets slow: ten items with the same time take about 15 minutes, and a hundred take hours.
+-   **Do:** return a later date after each run, or `new Date()` while something is still due. Then the task runs again at once. The page about cron tasks has [examples](./cron-tasks.md#interval-as-a-function), also for a task that runs only once.
 
 ### triggerCronTask() is gone
 
@@ -633,6 +655,13 @@ The sort accepts `_id`, `nextRunAt`, `lastRun`, `lockedTill` and `runImmediately
 | `maxWaitForLock` or `startingDelay` that is `NaN` or a text, such as a value from the environment | Made only one attempt with such a `maxWaitForLock` | `Number(process.env.LOCK_WAIT)` |
 
 `maxWaitForLock: Infinity` now waits until it gets the lock. In 2.x it made only one attempt.
+
+### registerPostCommitHook() refuses the result of a call
+
+-   **Who:** code that calls the hook itself, such as `registerPostCommitHook(session, sendMail())`.
+-   **2.x:** did the work of the hook before the commit, committed the transaction, and gave an error to `onError`.
+-   **3.0:** throws, so the transaction is rolled back.
+-   **Do:** pass a function: `registerPostCommitHook(session, () => sendMail())`.
 
 ### A closed client rejects withTransaction()
 
@@ -746,6 +775,7 @@ Did you add a file with `declare module 'prom-client'` for an older 2.x? Delete 
 | You use the rejection of `reactiveTask()` to notice that the database is down | When only the indexes cannot be created, the error goes to `onError`. `startReactiveTasks()` creates them again, or rejects. |
 | A task has kept its name and moved to another collection | The new collection is scanned now. Waiting records in the old one stay `pending`. 2.x did not scan, and gave the old records to the new handler. [Delete them](./reactive-tasks/policy-cleanup.md#how-the-regular-cleanup-works) after the deploy. |
 | A task watches `orders_tasks`, and another one watches `orders` in the same process | It gets the task records now. In 2.x it got the documents of `orders`, or never ran. Delete its old records: `db.orders_tasks.deleteMany({ task: '<name of the watching task>' })`. |
+| You use `reconcileOnTriggerChange: false` | When the last leader did not have the task, its collection is scanned now, because changes were missed. The task then also runs for old documents that match and have no task record yet. |
 | Your replica set has an arbiter | When its only secondary is down and a scan is due, `startReactiveTasks()` waits until the secondary is back. |
 | A script of yours reads the state of the planner | It is in the document `_mongodash_planner_state` now. The old one, `_mongodash_planner_meta`, still holds the lock of the leader. |
 | You installed `bson` only for Mongodash | You can remove it. Mongodash uses the one of your driver. |
@@ -755,7 +785,7 @@ Did you add a file with `declare module 'prom-client'` for an older 2.x? Delete 
 
 -   **No lost work in more cases**: the last change of a document during a scan, a failover with `w: 1`, a lost reply of the database, a cron task that you started by hand in a process that then died.
 -   **Nothing hangs for ever**: requests, locks and elections go on [when MongoDB does not answer](./initialization.md#when-mongodb-does-not-answer).
--   **One bad document stops only itself**: [an expression that fails on it](./reactive-tasks/guides.md#expressions-that-fail-on-a-document) no longer stops all reactive tasks.
+-   **One bad document stops only itself**: [an expression that fails on it](./reactive-tasks/guides.md#expressions-that-fail-on-a-document), or [broken text](./reactive-tasks/guides.md#unusual-documents), no longer stops all reactive tasks.
 -   **A new filter costs less**: it causes a [scan](./reactive-tasks/reconciliation.md) only when it selects more documents, and the scan can use an index.
 -   **Cron expressions**: a task runs once in the night when the clocks go back, and `H` is a fixed time for each task.
 

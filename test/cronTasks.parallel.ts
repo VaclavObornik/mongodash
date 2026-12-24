@@ -158,18 +158,15 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
         });
     });
 
-    it('rapid stop+start leaves the runner healthy (runnerStopPromise regression)', async () => {
+    it('a task registered right after a stop and a start runs', async () => {
         await withInstance(4, async ({ mongodash }) => {
-            // Start already happens inside withInstance. Now stop+start rapidly.
             mongodash.stopCronTasks();
             mongodash.startCronTasks();
 
             const { handler, callTimes } = makeTrackedHandler();
             await mongodash.cronTask(nextTaskId(), runOnceIn(50), handler);
 
-            await waitUntil(() => callTimes.length >= 1, {
-                message: 'runner must be healthy after rapid stop+start',
-            });
+            await waitUntil(() => callTimes.length >= 1, { message: 'the task has run' });
         });
     });
 

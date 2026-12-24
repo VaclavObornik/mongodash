@@ -55,11 +55,13 @@ One place for each thing. Use these instead of new code:
   not know.
 - **Options**: `readInitOptions.ts` for `init()`, `validateTaskDefinition.ts`
   for a task, `unknownValues.ts` for "did you mean". A new option does not
-  compile until it is listed there, except in `evolution`, which has its own
-  list (`validateEvolutionConfig`). Unknown names and impossible values are
+  compile until it is listed there. Unknown names and impossible values are
   refused: without a mistyped `filter`, a task would run for every document. A
   task can be an instance of a class with an injected service, so there only a
   likely typo of an option is refused.
+- **Conditions of the app** (a filter, a retry): `refuseUnsentParts()` refuses
+  what the driver drops or changes without a word, such as a function or a
+  promise. A query with a missing condition selects more.
 - **Errors**: only `onError()` turns other values into an `Error`. `toFailure()`
   only replaces an empty value, because empty means "no error" in the code.
   `RepeatedFailures` reports each cause once, then every hour.
@@ -90,9 +92,9 @@ One place for each thing. Use these instead of new code:
    not carry out a repeated write twice. An own timer around the request can do
    neither. `Db.command()` needs `commandReplyWithin()`. An index needs
    `createIndexes([...], options)`: with driver 8, `createIndex()` sends the
-   option to the server, which refuses it. Without a limit: the work of the
-   planner (invariant 8), and the indexes of the `_tasks` collections, which can
-   take minutes to build.
+   option to the server, which refuses it. Without a limit, because they can
+   take minutes: the work of the planner (invariant 8), the indexes of the
+   `_tasks` collections, and the search for the records of a retry.
 
 3. **A claim that ended with an error counts as never made.** Its reply can get
    lost or wait for the replication, and the claim is stored all the same. So
@@ -108,6 +110,10 @@ One place for each thing. Use these instead of new code:
      lost an attempt.
    - The id stays after a renewal, because `$set` in a pipeline merges objects.
      So the filter also asks for the expiration that the claim has written.
+   - One error is different: the reply has come, but JavaScript cannot read a
+     value in it, such as the pattern `(?i)a` (`isUnreadableReply`). That claim
+     is stored, so its record is read again with `bsonRegExp`. Never give it
+     back: it would be the first in line for ever, and no other task would run.
 
 4. **A renewal never takes a lost lock back.** Pass `ownerFilter` to
    `createContinuousLock` (cron, `withLock`), or `expectedInitialValue`
@@ -136,9 +142,9 @@ One place for each thing. Use these instead of new code:
    Failed flushes are counted on their own (`failedFlushesInARow`), because a
    working stream resets the counter of the stream.
    A round waits until the last planner has stopped (`losing`) before it starts
-   a new one, so there are never two at work. `loseLeadership()` returns this
-   same promise and must not become `async`: `resign()` has to go on before a
-   round that waits for the same stop.
+   a new one, so there are never two at work. Such a round can go on before
+   `resign()` and lead again. So `resign()` gives up the lead until `_isLeader`
+   stays false, and only then releases the lock.
    A restart counts in `reactive_tasks_leader_elections_total` too. The counters
    of stream errors and flush failures tell it from a real change.
 
@@ -170,7 +176,11 @@ One place for each thing. Use these instead of new code:
      slow queries would pile up.
    - Each request of a round has a limit of (TTL - heartbeat) / 2. The driver
      sends it twice, so a leader without replies stops planning when another
-     instance can take the lock.
+     instance can take the lock. These writes use `w: 1`: a majority that is
+     behind can take longer than the limit, and then nobody could lead. A
+     failover can take such a lock back, and two instances lead until the next
+     heartbeat. The claim of the state (invariant 9) and the stamp (invariant
+     14) cover that.
 
 9. **2.x and 3.x do not share the state of the planner.** They select other
    documents with the same filter, so with one resume token each would skip what
@@ -223,8 +233,12 @@ One place for each thing. Use these instead of new code:
       for the metrics and can be later than the token.
     - An accepted position is no proof either: a new replica set accepts every
       older time, and every server a time from the future. So
-      `isPositionOfAnotherHistory` compares it with the time of the primary and
-      with the first write to the globals.
+      `isPositionOfAnotherHistory` compares it with the time of the primary, and
+      looks in the oplog for a write to the globals that is not later: first in
+      the minute before the position (a leader writes every few seconds), then
+      from the beginning. Without such a write, or without an answer in time,
+      everything is scanned. Do not add `afterClusterTime`: a set whose only
+      secondary is down would lose its position at every start.
 
 14. **The planning that has seen the newer version wins, also when it writes
     first.** `$merge` reads at once and can write much later: a transaction
@@ -301,15 +315,14 @@ One place for each thing. Use these instead of new code:
     - for a filter with the current time, after refused documents, after a
       skipped scan (`hasSkippedScan`), and for a new `watchProjection`;
     - for a task that has moved to another collection, or that the previous
-      leader did not have. A leader removes the configs of tasks that it does
-      not know, because nobody plans them;
+      leader did not have. Such a leader removes the config of the task, and it
+      moves the position past the changes of its time;
     - after `$out` or a rename onto the collection. The stream gets one `rename`
       event for all the documents, and the flush calls `scanAgain`.
 
     `reconcileOnTriggerChange: false` leaves out only the scans for another
-    config, for a moved task, and for one that the previous leader did not have.
-    A task that was never scanned, a lost position, many refused documents,
-    `$out` and a rename cause a scan all the same.
+    config and for a moved task. All the others are there because changes were
+    missed, also the one for a task without a stored config.
 
     **First store what is still to do, then what says that it is done**
     (`checkEvolutionStrategies`): the records are reset for a new handler
@@ -363,8 +376,14 @@ One place for each thing. Use these instead of new code:
     write while the lock lasts. That is safe: the write requires the `startedAt`
     of the run and an open status. But the first write can be stored although
     its reply got lost, and then the repeated one matches nothing. So it asks
-    before each repeat (`isOutcomeStored`). Only without a stored outcome does
+    before each repeat (`readStoredOutcome`). Only without a stored outcome does
     no match mean a lost lock. Cron does the same with `alreadyFinished`.
+    Only the server knows whether the document has changed during the run, and
+    with it whether a failed task runs again. So a failure is stored with
+    `findOneAndUpdate()`, and `CODE_REACTIVE_TASK_FAILED` waits for its status.
+    A handler that its caller has given up can still work. After `isOver`,
+    `markCompleted({ session })` must throw, or its transaction would commit the
+    work of a run that has failed.
     A completion in a transaction, or one that ended with an error, counts only
     when the record shows it (`isUncertain`), because the driver can repeat the
     transaction. When it was rolled back, the run has failed, also when the
@@ -384,9 +403,10 @@ One place for each thing. Use these instead of new code:
     without a run. A change of the document during the lost run
     (`processing_dirty`) always gets its own run. The worker settles this before
     it can give the task back as `pending`.
-    Only one claim per instance and collection may take lost runs
-    (`isTakingLostRun`). The transaction of a killed process can hold such a
-    record for more than a minute, and every worker would wait for it.
+    Only one claim per instance and collection may take lost runs, and when it
+    fails, none for up to 30 seconds (`lostRunsPausedUntil`). The transaction of
+    a killed process can hold such a record for more than a minute, and every
+    worker would wait for it.
 
 27. **A task finished without a run is not done.** When `getDocument` finds no
     matching document, the completion stores `lastObservedValues: null`, so the
@@ -428,6 +448,13 @@ One place for each thing. Use these instead of new code:
     `globalsCollection`, so reads of it state all the options, and counts from
     it go through `Number()`. The change stream may read from a secondary: one
     that is behind only makes tasks late.
+    Every read that can meet text of the app needs `ANY_TEXT` (a part of
+    `EXACT_IDS`). MongoDB also stores text that is not valid UTF-8, and it cuts
+    characters in its error messages. The driver would then refuse the whole
+    reply, and the planner would ask for it for ever. Only `getDocument()` does
+    without: a handler must not get changed text. An id with a replaced
+    character is never stored as the place of a scan, because it sorts elsewhere
+    (`unreadableIds.ts`).
 
 ### Cron tasks
 
@@ -441,16 +468,21 @@ One place for each thing. Use these instead of new code:
     `runSince` to its start, so the order stays due until its end is stored.
     While `intervalRetry.at` equals `runSince`, only the interval function is
     due, not the task. `pastDate` says that the last date of the function was a
-    past one. The same date again means "try again" after a failed run. After a
-    successful one it is a mistake, which is reported and runs nothing.
+    past one, and since when. The same date again runs the task after a growing
+    pause (5 s to 5 min), also after a success: a queue of items with equal
+    times must not stand still.
+    Next to a change of the clocks, `cron-parser` can throw or give an earlier
+    time. Never ask it only with the stored times (`getNextCronTime`): they stay
+    the same, so the task would stand still for ever.
 
 32. **`stopCronTasks()` stops at once and returns the promise of the end.** Many
-    callers do not await it, so `runCronTasks` and `runnerStarted` must change
-    before it returns, and the promise must never reject. A new start waits for
-    the same promise, and a later stop cancels that start.
-    - A claim that is answered after the stop is given back
-      (`polling.isStopping`). `runATask()` must read the queue without an
-      `await` before it, or a stopped worker takes a call that came later.
+    callers do not await it, so `runCronTasks` and `polling.isStopping` must
+    change before it returns, and the promise must never reject. A new start
+    waits for the same promise (`runnerStopPromise`), and a later stop cancels
+    that start.
+    - A claim that is answered after the stop is given back. `runATask()` must
+      read the queue without an `await` before it, or a stopped worker takes a
+      call that came later.
     - A waiting `runCronTask()` is rejected through `rejectBeforeStart()`, which
       adds an empty catch. Without it, a call that nobody awaits ends the
       process while other tasks still run.
@@ -550,6 +582,9 @@ Root `mongodash`:
   `ProcessInBatchesOptions`, `ProcessInBatchesResult`.
 - Event codes: `CODE_REACTIVE_TASK_*`, `CODE_CRON_TASK_*` (5) and
   `CODE_MANUAL_TRIGGER`. Every emitted code must be an exported constant.
+  Send one event for each thing that happens, because apps count them, and use
+  `debug` for notes. Only `reportInterruption()` tells an interruption of the
+  change stream.
 - Default export: the module itself. `export default` and the assignment to
   `module.exports` at the end of `src/index.ts` belong together, or attw reports
   a problem.
@@ -655,8 +690,9 @@ of your checkout.
   `configureForTesting()` or `_scheduler.updateInternalOptions()`.
 - Helpers: `createGate()` holds code at one point,
   `createReusableWaitableStub()` waits for the next call,
-  `createPlanningProbe()` proves that a change caused nothing, `FaultyProxy`
-  cuts or silences a connection, `shiftClientClock()` moves the clock.
+  `createPlanningProbe()` proves that a change caused nothing,
+  `interceptWrites()` disturbs the outcome of a run, `FaultyProxy` cuts or
+  silences a connection, `shiftClientClock()` moves the clock.
 - Wait with `waitUntil()` for the condition that the test needs, not for a fixed
   time. Hosted runners sometimes stall a database write for hundreds of
   milliseconds, so do not assert an order that depends on how long a write took.

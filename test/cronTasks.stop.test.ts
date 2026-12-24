@@ -290,6 +290,25 @@ describe('the promise returned by stopCronTasks', () => {
         expect(next.finished).toBe(1);
     });
 
+    it('never runs more tasks at once than cronTaskConcurrency, also after a stop and a start during a run', async () => {
+        await start();
+        const running = makeBlockedTask();
+        const next = makeBlockedTask();
+        await instance.mongodash.cronTask(next.id, inAnHour, next.handler);
+        await runNow(running);
+
+        instance.mongodash.stopCronTasks();
+        instance.mongodash.startCronTasks();
+        await instance.mongodash.scheduleCronTaskImmediately(next.id);
+        for (let i = 0; i < 20; i++) await getDocuments();
+        expect(next.runs).toBe(0);
+
+        running.release();
+        next.release();
+        await waitUntil(() => next.finished === 1, { message: 'the second task ran after the first one' });
+        expect(errors).toEqual([]);
+    });
+
     it('resolves at once inside a cron task, which would wait for itself', async () => {
         await start();
         const { mongodash } = instance;

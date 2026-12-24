@@ -118,7 +118,7 @@ In the `cluster` mode, the counters are the totals of all instances. In the `loc
 A gauge without a value is missing in the output. `reactive_tasks_queue_depth` and `reactive_tasks_global_lag_seconds` are missing when there is nothing to count. The last reconciliation is missing until the first scan has finished, and the change stream lag until the first position in the change stream is saved.
 
 > [!NOTE]
-> **The queue depth and the lag cost a query over all task records.** The leader runs it with every save in the `cluster` mode, and with every scrape that it answers, in both modes. With millions of records this is a load for the database. Keep the [cleanup](./policy-cleanup.md) on, so that old records do not pile up, and make the scrape interval and `pushIntervalMs` longer if you need to. In the `local` mode, only a longer scrape interval helps.
+> **The queue depth and the lag cost a query over all task records.** The leader runs it with every save in the `cluster` mode, and with every scrape that it answers, in both modes. With millions of records this is a load for the database. After 30 seconds without a reply, the query is sent once more. Then `onError` gets an error, and the last values stay. Keep the [cleanup](./policy-cleanup.md) on, so that old records do not pile up, and make the scrape interval and `pushIntervalMs` longer if you need to. In the `local` mode, only a longer scrape interval helps.
 
 ## Alerts
 

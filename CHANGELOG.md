@@ -17,8 +17,8 @@ Reactive tasks:
   first start of 3.0.
 - **[The `filter` is a query, exactly as in `find()`.](https://vaclavobornik.github.io/mongodash/upgrade-3#a-filter-is-a-find-query)**
   An aggregation expression goes inside `$expr`, where `$rand` and
-  `$$USER_ROLES` are refused. An empty list, such as `{ $and: [] }`, is refused
-  too.
+  `$$USER_ROLES` are refused. An empty list, such as `{ $and: [] }`, a promise
+  and an invalid date are refused too.
 - [Ranges, arrays and paths through arrays](https://vaclavobornik.github.io/mongodash/upgrade-3#some-queries-select-other-documents)
   in a `filter` can select other documents than in 2.x.
 - [A `watchProjection`](https://vaclavobornik.github.io/mongodash/upgrade-3#a-watchprojection-must-watch-fields)
@@ -58,8 +58,8 @@ Cron tasks:
 - [`cronTask()`](https://vaclavobornik.github.io/mongodash/upgrade-3#crontask-refuses-a-wrong-id-or-a-wrong-task)
   refuses the id `null`, `undefined` or an object, the same id twice, and a task
   that is not a function.
-- [An interval function that returns the same past date](https://vaclavobornik.github.io/mongodash/upgrade-3#an-interval-function-that-returns-a-past-date)
-  after a successful run does not repeat the task.
+- [An interval function that returns the same past date again](https://vaclavobornik.github.io/mongodash/upgrade-3#an-interval-function-that-returns-a-past-date)
+  repeats the task after pauses of 5 seconds to 5 minutes, not 5 times a second.
 - [`triggerCronTask`](https://vaclavobornik.github.io/mongodash/upgrade-3#triggercrontask-is-gone)
   is gone; `scheduleCronTaskImmediately` does the same.
 - [`getCronTasksList()`](https://vaclavobornik.github.io/mongodash/upgrade-3#getcrontaskslist-sorts-only-by-some-fields)
@@ -78,16 +78,24 @@ Both kinds of tasks:
 - [Durations](https://vaclavobornik.github.io/mongodash/upgrade-3#durations)
   that 2.x read only in part, such as `'1M'`, `'1,5h'` and `'1h30'`, are
   refused.
+- [A cron expression](https://vaclavobornik.github.io/mongodash/upgrade-3#cron-expressions-need-all-fields)
+  with fewer than 5 fields is refused; an empty one meant every minute.
 - [`cronExpressionParserOptions.tz`](https://vaclavobornik.github.io/mongodash/upgrade-3#one-time-zone-for-all-cron-expressions)
   counts for the cleanup interval and the retry policy `cron` too.
 - [`onError`](https://vaclavobornik.github.io/mongodash/upgrade-3#errors-and-reports)
   always gets an `Error`; another thrown value is in its `cause`.
+- [`onInfo`](https://vaclavobornik.github.io/mongodash/upgrade-3#oninfo-gets-fewer-events)
+  gets one event for each start, stop and interruption, not two or three. The
+  events of reactive tasks have the name of the task, and
+  `CODE_REACTIVE_TASK_FAILED` says with `status` whether the task runs again.
 
 Locks and transactions:
 
 - [`withLock()`](https://vaclavobornik.github.io/mongodash/upgrade-3#withlock-refuses-values-that-cannot-protect-anything)
   refuses the keys `undefined`, `null` and plain objects, a wrong `expireIn`,
   and waiting times that are not numbers.
+- [`registerPostCommitHook()`](https://vaclavobornik.github.io/mongodash/upgrade-3#registerpostcommithook-refuses-the-result-of-a-call)
+  throws when the hook is not a function, and the transaction is rolled back.
 - [`withTransaction()`](https://vaclavobornik.github.io/mongodash/upgrade-3#a-closed-client-rejects-withtransaction)
   rejects when the client is closed before the commit.
 
@@ -173,6 +181,8 @@ Lost, repeated or late work of reactive tasks:
 - A task that moved to another collection did not run for the documents there.
 - After a restore from data files into another cluster, changes could stay
   unhandled.
+- With `reconcileOnTriggerChange: false`, a task lost the changes that were made
+  while an instance without this task was the leader.
 - With some connection options, such as `readConcernLevel=local`, new changes
   were not handled at all.
 - A change that could not be processed was skipped without an error; now
@@ -181,11 +191,16 @@ Lost, repeated or late work of reactive tasks:
   end of the handler.
 - A document whose `_id` is a UUID was not handled with the client option
   `promoteBuffers`.
+- A task never ran for a document with a regular expression that JavaScript does
+  not know, such as `(?i)^acme`, in a watched field.
+- A retry by hand starts at once on the instance that got the request, not up to
+  10 seconds later.
 
 One problem that stopped all reactive tasks:
 
 - An expression that failed on one document stopped all tasks; now only this
   document is left out and reported.
+- One document with text that is not valid UTF-8 in its `_id` stopped all tasks.
 - An instance that could not read the changes kept the lead, so no instance
   planned new changes.
 - An instance without reactive tasks could become the leader, and then nobody
@@ -232,6 +247,11 @@ Cron tasks:
 - One long task held up a `runCronTask()` although another worker was free.
 - After the clock of a machine was set back, its workers stopped looking for
   cron and reactive tasks.
+- When MongoDB refused all writes, for example because of a full disk, each
+  instance asked for a due task hundreds of times a second.
+- A process that was suspended for minutes while it asked for a task could run
+  it although another instance had it already.
+- The report about a failed interval function did not name the task.
 - The list of cron tasks could show a task twice and another one never.
 
 Metrics and Grafana:
@@ -274,6 +294,8 @@ Dashboard and HTTP API:
 - `withLock()` did not work with a client from another major version of the
   driver.
 - `LockAlreadyAcquiredError` has its own `name`.
+- The errors about wrong values name the function, the option and the task.
+- `getReactiveTasks()` and `countReactiveTasks()` work without a query.
 - The testing helpers could say that all is well too early, or time out although
   the condition was true.
 - The types compile without a Prometheus client, also with

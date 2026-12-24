@@ -4,6 +4,8 @@ With these functions you can list the tasks, count them and run them again, for 
 
 **Failed tasks wait for you.** Other systems have a dead letter queue (DLQ) for messages that have failed. Here these are the task records with the status `failed`. They stay until a watched field of their document changes, until you retry them, or until the [cleanup](./policy-cleanup.md) deletes them.
 
+To react to them in your code, for example with a message to your team, register another reactive task on the task records. Give it `collection: 'orders_tasks'`, `filter: { status: 'failed' }` and `watchProjection: { lastFinalizedAt: 1 }`. It must only read the records.
+
 > [!IMPORTANT]
 > The functions know only the tasks that are **registered in the same process**. In a process without them, such as a separate admin app or a script, a query with a `task` throws. Without a `task`, the lists are empty and a retry returns `modifiedCount: 0`. Register the same tasks there. Their handlers run only in a process that calls `startReactiveTasks()`.
 
@@ -97,6 +99,7 @@ Use `retryReactiveTasks` to run tasks again, for example after you have fixed a 
 - A retried task gets [all its attempts](./policy-retry.md#retrying-a-failed-task-by-hand) again.
 - The workers of the instance that gets the call start the tasks at once. Other instances find them [within about 10 seconds](./core-concepts.md#when-a-task-starts).
 - A task that runs at the moment runs once more after this run.
+- When the call fails because of the connection, some of the tasks can already be waiting for their run. Call it again.
 
 ```typescript
 import { retryReactiveTasks } from 'mongodash';
