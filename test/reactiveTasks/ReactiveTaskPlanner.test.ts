@@ -39,6 +39,7 @@ describe('ReactiveTaskPlanner', () => {
                 _id: 1,
                 operationType: 1,
                 ns: 1,
+                to: 1,
                 documentKey: 1,
                 clusterTime: 1,
             });
@@ -61,7 +62,7 @@ describe('ReactiveTaskPlanner', () => {
                     cleanupPolicyParsed: deleteWhen && { deleteWhen, keepForMs: 0 },
                 }));
             const planner = new ReactiveTaskPlanner({} as any, 'instance-id', { getAllTasks } as any, { onStreamError: noop, onTaskPlanned: noop }, {} as any);
-            return (planner as any).getChangeStreamPipeline()[0].$match.$or;
+            return (planner as any).getChangeStreamPipeline()[0].$match.$or.slice(0, -1);
         }
 
         it('has one condition for all the collections where every change counts', () => {

@@ -2,6 +2,7 @@ import { noop } from 'lodash';
 import { Document } from 'mongodb';
 import * as sinon from 'sinon';
 import { ReactiveTaskRegistry } from '../../src/reactiveTasks/ReactiveTaskRegistry';
+import { EvolutionConfig, PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { createReusableWaitableStub, getNewInstance, waitUntil } from '../testHelpers';
 import { createPlanningProbe } from '../testHelpersReactive';
 
@@ -372,6 +373,74 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
         const processedDoc = await calls[0].getDocument();
         expect(processedDoc._id).toBe('docC');
     }, 20000);
+
+    describe('A task that moves to another collection', () => {
+        const OLD = 'orders';
+        const NEW = 'ordersV2';
+
+        /** Runs the task until it has nothing to do, and returns the documents that it has handled. */
+        async function runRelease(collection: string, { evolution = {}, change = async () => {}, isFirst = false }: Release = {}): Promise<unknown[]> {
+            const handled: unknown[] = [];
+            const setUp = (api: typeof instance.mongodash) =>
+                api.reactiveTask({ task: TASK_NAME, collection, debounce: 0, evolution, handler: async ({ docId }) => void handled.push(docId) });
+            const app = await deployApp(collection, setUp, !isFirst);
+            await change(app.mongodash);
+            await app.waitUntilSettled();
+            await app.cleanUpInstance();
+            return handled.sort();
+        }
+        type Release = { evolution?: EvolutionConfig; change?: (api: typeof instance.mongodash) => Promise<unknown>; isFirst?: boolean };
+
+        const insert =
+            (collection: string, ...ids: string[]) =>
+            ({ getCollection }: typeof instance.mongodash) =>
+                getCollection<{ _id: string }>(collection).insertMany(ids.map((_id) => ({ _id })));
+        const updateState =
+            (update: Document) =>
+            ({ getCollection }: typeof instance.mongodash) =>
+                getCollection<{ _id: string }>(GLOBALS_COLLECTION).updateOne({ _id: PLANNER_STATE_DOC_ID }, update);
+
+        it('plans all documents of the new collection, also those that came while the old release was the leader again', async () => {
+            await runRelease(OLD, { isFirst: true, change: insert(NEW, 'before the move') });
+
+            expect(await runRelease(NEW)).toEqual(['before the move']);
+            await runRelease(OLD, { change: insert(NEW, 'during a rollback') });
+            expect(await runRelease(NEW)).toEqual(['during a rollback']);
+        });
+
+        it.each([
+            ['the scan is on', {}],
+            ['the scan is off', { reconcileOnTriggerChange: false }],
+        ])('does not use the place of an interrupted scan of the old collection when %s', async (_, evolution) => {
+            await runRelease(OLD, {
+                isFirst: true,
+                change: async (api) => {
+                    await insert(NEW, 'a', 'z')(api);
+                    const place = { lastId: 'm', updatedAt: new Date() };
+                    await updateState({ $unset: { reconciliation: '' }, $set: { [`reconciliationState.${TASK_NAME}`]: place } })(api);
+                },
+            });
+
+            expect(await runRelease(NEW, { evolution })).toEqual(['a', 'z']);
+        });
+
+        it('plans only new changes with reconcileOnTriggerChange: false', async () => {
+            await runRelease(OLD, { isFirst: true, change: insert(NEW, 'before the move') });
+
+            const handled = await runRelease(NEW, { evolution: { reconcileOnTriggerChange: false }, change: insert(NEW, 'after the move') });
+
+            expect(handled).toEqual(['after the move']);
+        });
+
+        it('is noticed only after a start of a version that stores the collection', async () => {
+            const forgetCollection = updateState({ $unset: { [`tasks.${TASK_NAME}.collection`]: '' } });
+            await runRelease(OLD, { isFirst: true, change: async (api) => (await insert(NEW, 'before the move')(api), forgetCollection(api)) });
+
+            expect(await runRelease(NEW)).toEqual([]);
+            await runRelease(OLD);
+            expect(await runRelease(NEW)).toEqual(['before the move']);
+        });
+    });
 
     it('Scenario 6: Validation (Should prevent startup on invalid config)', async () => {
         const app = getNewInstance();

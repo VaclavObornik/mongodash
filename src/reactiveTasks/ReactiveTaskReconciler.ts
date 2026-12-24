@@ -278,6 +278,13 @@ export class ReactiveTaskReconciler {
     }
 
     /** After this, the change stream may go on: a scan plans the documents of these tasks, also with another leader. */
+    public async scanAgain(taskNames: string[]): Promise<void> {
+        if (taskNames.length === 0) return;
+        await this.markAsUnreconciled(taskNames, surviveFailover(this.globalsCollection));
+        this.planScan();
+    }
+
+    /** As {@link scanAgain}, for tasks that MongoDB refuses for many documents. */
     public async requireScan(failures: TaskFailure[]): Promise<void> {
         if (failures.length === 0) return;
         const taskNames = failures.map(({ task }) => task);
