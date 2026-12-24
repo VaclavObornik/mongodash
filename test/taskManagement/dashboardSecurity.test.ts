@@ -64,7 +64,7 @@ describe('dashboard request rules', () => {
     });
 
     const wrongType = { status: 415, error: 'Send the body as JSON with the header "Content-Type: application/json"' };
-    const otherSite = { status: 403, error: 'Requests from another site are not allowed' };
+    const otherSite = { status: 403, error: expect.stringMatching(/exact origin .* Access-Control-Allow-Origin/) };
     const json = { 'Content-Type': 'application/json' };
 
     describe.each([
@@ -105,12 +105,17 @@ describe('dashboard request rules', () => {
         describe('from another site', () => {
             const crossSite = { ...json, 'Sec-Fetch-Site': 'cross-site', Origin: 'https://admin.example.com' };
 
-            it.each(['https://admin.example.com', '*'])('is accepted when the application allows the origin (%s)', async (origin) => {
-                allowedOrigin = origin;
+            it('is accepted when the application allows exactly this origin', async () => {
+                allowedOrigin = 'https://admin.example.com';
                 const response = await send('POST', path, crossSite, JSON.stringify(body));
                 expect(JSON.parse(response.body)).toEqual(result);
                 expect(response.status).toBe(200);
-                expect(response.headers['access-control-allow-origin']).toBe(origin);
+                expect(response.headers['access-control-allow-origin']).toBe(allowedOrigin);
+            });
+
+            it('is refused when the application allows the origin "null", which any page can have', async () => {
+                allowedOrigin = 'null';
+                expect((await send('POST', path, { ...crossSite, Origin: 'null' }, JSON.stringify(body))).status).toBe(403);
             });
 
             it.each([
@@ -119,6 +124,7 @@ describe('dashboard request rules', () => {
                 'https://admin.example.co',
                 'http://admin.example.com',
                 'https://admin.example.com, https://other.example.com',
+                '*',
                 'null',
                 '',
             ])('is refused when the application allows only "%s"', async (origin) => {
@@ -136,10 +142,9 @@ describe('dashboard request rules', () => {
             });
 
             it('still needs the JSON content type when the application allows the origin', async () => {
-                for (allowedOrigin of ['https://admin.example.com', '*']) {
-                    const response = await send('POST', path, { ...crossSite, 'Content-Type': 'text/plain' }, JSON.stringify(body));
-                    expect({ status: response.status, error: JSON.parse(response.body).error }).toEqual(wrongType);
-                }
+                allowedOrigin = 'https://admin.example.com';
+                const response = await send('POST', path, { ...crossSite, 'Content-Type': 'text/plain' }, JSON.stringify(body));
+                expect({ status: response.status, error: JSON.parse(response.body).error }).toEqual(wrongType);
             });
         });
     });

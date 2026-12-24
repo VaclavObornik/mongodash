@@ -176,6 +176,18 @@ describe('retry of reactive tasks from the dashboard', () => {
             expect(await retried()).toEqual([]);
         });
 
+        it.each([
+            ['unknown', '"unknown"'],
+            ['failed,unknown', '"unknown"'],
+            [['failed', 'Failed', 'done'], '"Failed", "done"'],
+            ['failed,', '""'],
+            [[''], '""'],
+        ])('refuses to retry by the unknown status in %j', async (status, unknown) => {
+            const error = `Unknown status: ${unknown}. Use only: pending, processing, processing_dirty, completed, failed`;
+            expect(await call('/reactive/retry', { task: 'charge', status })).toEqual({ status: 400, body: { error } });
+            expect(await retried()).toEqual([]);
+        });
+
         it('ignores an unknown parameter of the list', async () => {
             const { status, body } = await call('/reactive/list?status=failed&colection=payments');
             expect({ status, items: names(body.items) }).toEqual({ status: 200, items: failed });

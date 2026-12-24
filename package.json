@@ -34,10 +34,11 @@
         "node": ">=20"
     },
     "scripts": {
-        "build": "tsc --sourceMap false && npm run build --prefix dashboard",
+        "build": "tsc --sourceMap false && npm run build:openapi && npm run build --prefix dashboard",
+        "build:openapi": "ts-node tools/generate-openapi.ts",
         "dev": "tsc --watch",
         "test": "run-p test:lint test:coverage test:exports --aggregate-output",
-        "test:exports": "publint && attw . --pack",
+        "test:exports": "publint && attw . --pack && npm run build:openapi -- --check",
         "test:ts": "run-p test:ts:*",
         "test:ts:src": "tsc -p tsconfig.dev.json",
         "test:ts:test": "cd test && tsc --noEmit",
@@ -95,6 +96,7 @@
         "@types/sinon": "^22.0.2",
         "@typescript-eslint/eslint-plugin": "^8.77.0",
         "@typescript-eslint/parser": "^8.77.0",
+        "ajv": "^8.20.0",
         "correlation-id": "^5.2.0",
         "deepdash": "^5.3.9",
         "eslint": "^10.17.0",

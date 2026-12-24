@@ -182,6 +182,8 @@ app.listen(3000);
 
 **The dashboard has no login of its own.** Always put it behind the login check of your application. Anyone who can open it can read your tasks and run them again.
 
+The dashboard also has an HTTP API. The package contains its OpenAPI document: `node_modules/mongodash/dist/openapi.json`.
+
 See detailed description [here](./dashboard.md).
 
 <br>

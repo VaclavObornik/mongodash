@@ -4,7 +4,9 @@ import * as path from 'path';
 import { clientError } from '../clientError';
 import { onError } from '../OnError';
 import { _scheduler as defaultScheduler, ReactiveTaskScheduler } from '../reactiveTasks/index';
-import { buildRetryQuery, OperationalTaskController, parseFlag } from './OperationalTaskController';
+import { apiRoutes, findRoute, Route, RouteName } from './apiDefinition';
+import { checkUnknownFields, readFields } from './apiInput';
+import { buildRetryQuery, OperationalTaskController } from './OperationalTaskController';
 import { parseRequestUrl } from './parseRequestUrl';
 import { RetryReactiveTasksRequest } from './types';
 
@@ -49,49 +51,12 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
     const requestMethod = (req.method || 'GET').toUpperCase();
     const method = requestMethod === 'HEAD' ? 'GET' : requestMethod;
 
-    // 1. Handle API Requests
-    // We look for /api/ in the path. This supports mounting with prefixes.
-    const apiIndex = pathname.lastIndexOf('/api/');
-    if (apiIndex !== -1) {
-        const apiPath = pathname.substring(apiIndex); // e.g. /api/reactive/list
-
+    // The mount path is not known and can itself contain `/api/`.
+    const routeName = findRoute(method, pathname.substring(pathname.lastIndexOf('/api/')));
+    if (routeName) {
         try {
-            if (method === 'GET' && apiPath === '/api/reactive/list') {
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                const result = await controller.getReactiveTasks(query as Record<string, any>);
-                return sendJson(res, frameRule, result);
-            }
-
-            if (method === 'POST' && apiPath === '/api/reactive/retry') {
-                refuseForgedRequest(req, res);
-                const body = await getBody(req);
-                requireKnownFields(body);
-                requireFilterOrAll(scheduler, body);
-                const result = await controller.retryReactiveTasks(body);
-                return sendJson(res, frameRule, result);
-            }
-
-            if (method === 'GET' && apiPath === '/api/cron/list') {
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                const result = await controller.getCronTasks(query as Record<string, any>);
-                return sendJson(res, frameRule, result);
-            }
-
-            if (method === 'POST' && apiPath === '/api/cron/trigger') {
-                refuseForgedRequest(req, res);
-                const body = await getBody(req);
-                const result = await controller.triggerCronTask(body as { taskId: string });
-                return sendJson(res, frameRule, result);
-            }
-
-            if (method === 'GET' && apiPath === '/api/info') {
-                const result = await controller.getInfo();
-                return sendJson(res, frameRule, result);
-            }
-
-            // If it matched /api/ but no handler, we continue to check for static files
-            // (e.g. if the base path itself contains /api/)
-            // return false;
+            const input = method === 'POST' ? await readCommand(req, res, apiRoutes[routeName]) : query;
+            return sendJson(res, frameRule, await apiHandlers[routeName]({ controller, scheduler }, input));
         } catch (err) {
             return sendError(res, frameRule, err);
         }
@@ -106,6 +71,31 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
     }
 
     return false;
+}
+
+interface ApiContext {
+    controller: OperationalTaskController;
+    scheduler: ReactiveTaskScheduler;
+}
+
+/** The input is still unchecked here. The controller reads it with `readFields`. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export const apiHandlers: Record<RouteName, (context: ApiContext, input: any) => Promise<unknown>> = {
+    listReactiveTasks: ({ controller }, query) => controller.getReactiveTasks(query),
+    retryReactiveTasks: async ({ controller, scheduler }, body) => {
+        requireFilterOrAll(scheduler, body);
+        return controller.retryReactiveTasks(body);
+    },
+    listCronTasks: ({ controller }, query) => controller.getCronTasks(query),
+    triggerCronTask: ({ controller }, body) => controller.triggerCronTask(body),
+    getInfo: ({ controller }) => controller.getInfo(),
+};
+
+async function readCommand(req: IncomingMessage, res: ServerResponse, route: Route): Promise<object> {
+    refuseForgedRequest(req, res);
+    const body = await getBody(req);
+    checkUnknownFields(route, body);
+    return body;
 }
 
 /** Files deeper in the dashboard directory are not found. Without a limit, a long URL means thousands of lookups. */
@@ -150,10 +140,10 @@ function reportMissingFiles(dashboardPath: string | undefined): void {
     );
 }
 
-/** The CORS middleware of the application has already set the header when it runs before the dashboard. */
+/** `*` and `null` match pages that the application does not know, so they are no consent to change tasks. */
 function isOriginAllowed(req: IncomingMessage, res: ServerResponse): boolean {
     const allowed = res.getHeader('Access-Control-Allow-Origin');
-    return allowed === '*' || (allowed !== undefined && allowed === req.headers.origin);
+    return allowed !== undefined && allowed !== 'null' && allowed === req.headers.origin;
 }
 
 /**
@@ -162,7 +152,7 @@ function isOriginAllowed(req: IncomingMessage, res: ServerResponse): boolean {
  */
 function refuseForgedRequest(req: IncomingMessage, res: ServerResponse): void {
     if (req.headers['sec-fetch-site'] === 'cross-site' && !isOriginAllowed(req, res)) {
-        throw clientError(403, 'Requests from another site are not allowed');
+        throw clientError(403, 'Requests from another site need the exact origin of their page in Access-Control-Allow-Origin. "*" is not enough');
     }
     const mediaType = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
     if (mediaType !== 'application/json') {
@@ -170,29 +160,9 @@ function refuseForgedRequest(req: IncomingMessage, res: ServerResponse): void {
     }
 }
 
-const retryFields: Record<keyof RetryReactiveTasksRequest, true> = {
-    task: true,
-    collection: true,
-    status: true,
-    errorMessage: true,
-    hasError: true,
-    sourceDocId: true,
-    _id: true,
-    all: true,
-};
-
-/** An ignored field, such as a misspelled filter, would retry more tasks than requested. */
-function requireKnownFields(body: RetryReactiveTasksRequest): void {
-    const known = Object.keys(retryFields);
-    const unknown = Object.keys(body).filter((field) => !known.includes(field));
-    if (unknown.length > 0) {
-        throw clientError(400, `Unknown field: ${unknown.join(', ')}. Use only: ${known.join(', ')}`);
-    }
-}
-
 /** Only for HTTP: in code, `retryReactiveTasks({})` is already an explicit way to retry everything. */
 function requireFilterOrAll(scheduler: ReactiveTaskScheduler, body: RetryReactiveTasksRequest): void {
-    const all = parseFlag('all', body.all);
+    const { all } = readFields({ all: apiRoutes.retryReactiveTasks.fields.all }, body);
     const hasFilter = Object.keys(buildRetryQuery(scheduler, body)).length > 0;
     if (all && hasFilter) {
         throw clientError(400, 'Send either a filter or "all": true, not both');

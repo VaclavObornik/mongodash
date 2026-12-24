@@ -9,7 +9,7 @@ The dashboard provides a visual overview of your task system's health and operat
 - **Debug** issues by viewing error messages and stack traces directly in the UI.
 - **Retry** failed reactive tasks manually or in bulk based on filters.
 - **Trigger** cron tasks immediately for testing or ad-hoc execution.
-- **Analyze** performance by viewing execution history and last observed values (internal state is hidden by default).
+- **Analyze** performance by viewing execution history.
 
 ## Look and Feel
 ![Dashboard Screenshot](./assets/dashboard.png)
@@ -148,6 +148,22 @@ The API works the same as with the UI. For any other request, `serveDashboard` r
 
 The package also exports the class `OperationalTaskController`, which does the work behind the API. Prefer the HTTP API. If you call the class directly, you lose the checks that belong to HTTP requests: the [rules for requests from other sites](#requests-from-other-sites), the refusal of unknown fields and the refusal of a retry without a filter.
 
+### OpenAPI Document
+
+The package contains an [OpenAPI 3.1](https://spec.openapis.org/oas/v3.1.0) document of the HTTP API: `node_modules/mongodash/dist/openapi.json`. It describes every request, every field, every answer and every error. Use it to generate a client, to show the API in a tool such as Swagger UI, or to tell an AI agent how to call the API.
+
+The build generates it from the same definition that checks the requests, so it always fits the installed version. It is a part of the public API of mongodash. The list of tasks returns only the documented fields. A stored task record also has internal fields, which can change at any time.
+
+The paths in the document start after your mount path. Set the server variable `mountPath` to it, for example `/dashboard`. To read the file in your code:
+
+```typescript
+import * as fs from 'fs';
+import * as path from 'path';
+
+const file = path.join(path.dirname(require.resolve('mongodash')), '../openapi.json');
+const openApiDocument = JSON.parse(fs.readFileSync(file, 'utf8'));
+```
+
 ### Bundled Applications
 
 The dashboard page is a file in the package, in `node_modules/mongodash/dist/dashboard`. Bundlers such as esbuild, webpack or Rollup do not copy it. Then the API works, but the page is not found, and your [`onError`](./error-handling.md#onerror) handler gets one error about it. You can fix it in two ways:
@@ -236,14 +252,14 @@ When a request is not valid, the dashboard API answers with a `4xx` status and a
 Two requests change something: `POST <mount path>/api/reactive/retry` and `POST <mount path>/api/cron/trigger`. A page on another site must not be able to send them for your logged-in user, so they have two rules:
 
 - The body is JSON and the request has the header `Content-Type: application/json`. Anything else gets a `415`.
-- A request that the browser marks as sent from another site (`Sec-Fetch-Site: cross-site`) gets a `403`, unless your application allows the origin of that page with CORS. For that, the header `Access-Control-Allow-Origin` must be on `res` before you call `serveDashboard`.
+- A request that the browser marks as sent from another site (`Sec-Fetch-Site: cross-site`) gets a `403`, unless your application allows the origin of that page with CORS. For that, the header `Access-Control-Allow-Origin` must be on `res` before you call `serveDashboard`, and it must name exactly this origin. `*` does not count: it says that any page may read the answer, not that any page may change your tasks.
 
 | Sender | Result |
 | --- | --- |
 | The dashboard itself, also behind a reverse proxy or under a sub-path | works |
 | A script or a server (`curl`, `fetch` in Node.js) with the JSON header | works |
 | Your own page on another subdomain or port of the same site | works if your application allows that origin with CORS |
-| A page on another site that your application allows with CORS before it calls `serveDashboard` | works |
+| A page on another site whose exact origin your application allows with CORS before it calls `serveDashboard` | works |
 | Any other page on another site, also when only a reverse proxy adds the CORS headers | `403` |
 | Anyone without the JSON header, such as an HTML form | `415`, or `403` from another site |
 
@@ -270,7 +286,7 @@ If a reverse proxy adds the CORS headers, `serveDashboard` cannot see them and r
 res.setHeader('Access-Control-Allow-Origin', 'https://admin.example.com');
 ```
 
-Do not allow every origin, for example with `cors()` without options. Then a page on any site can send these requests.
+Do not use `cors()` without options for the dashboard. Any page could read your tasks, and over plain HTTP also change them, because browsers send `Sec-Fetch-Site` only over HTTPS and to `localhost`.
 
 These rules do not replace the login check of your application. Only the login check protects a dashboard in a private network against DNS rebinding, where a page on another site makes the browser treat your server as its own.
 
@@ -298,7 +314,7 @@ A request without any filter gets a `400`, so that a mistake does not run everyt
 
 You cannot combine `"all": true` with a filter. That is also a `400`.
 
-A field that the request does not know, such as a misspelled one, is also a `400`. So is a field with a blank value (`""` or `null`). The message names the field, and no task runs. The list ignores such fields: a blank value lists everything, but a retry never selects more tasks than you wrote down.
+A field that the request does not know, such as a misspelled one, is also a `400`. So is a field with a blank value (`""` or `null`), and a `status` that does not exist. The message says what is wrong, and no task runs. The list is more tolerant: it ignores an unknown field, a blank value lists everything, and an unknown status selects nothing. But a retry never selects other tasks than you wrote down.
 
 The check for an empty filter is only in the HTTP API. In your code, [`retryReactiveTasks({})`](./reactive-tasks/management.md#retrying-tasks) retries everything.
 
