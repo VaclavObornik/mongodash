@@ -23,7 +23,6 @@ describe('Reactive Tasks - Resiliency Test', () => {
     it('should recover from Change Stream error by restarting planner', async () => {
         const onInfoStub = sandbox.stub();
         await instance.initInstance({
-            onError: (err) => console.error('Resiliency Test Error:', err),
             onInfo: onInfoStub,
         });
         const scheduler = (instance.mongodash as any)._scheduler;

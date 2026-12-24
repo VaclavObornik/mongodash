@@ -10,7 +10,6 @@ describe('processInBatches', () => {
     beforeAll(async () => {
         instance = getNewInstance();
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
         });
         collection = instance.mongodash.getCollection('test_process_in_batches');

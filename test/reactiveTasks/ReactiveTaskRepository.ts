@@ -16,7 +16,6 @@ describe('ReactiveTaskRepository', () => {
     beforeEach(async () => {
         instance = getNewInstance();
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
         });
         tasksCollection = instance.mongodash.getCollection('repository_tasks');

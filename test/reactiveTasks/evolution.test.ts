@@ -1,3 +1,4 @@
+import { noop } from 'lodash';
 import { Document } from 'mongodb';
 import * as sinon from 'sinon';
 import { ReactiveTaskRegistry } from '../../src/reactiveTasks/ReactiveTaskRegistry';
@@ -129,6 +130,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
             },
             false,
         ); // Clean DB
+        appV1.setOnError(noop);
 
         const sourceCol = appV1.mongodash.getCollection(COLLECTION_NAME);
 

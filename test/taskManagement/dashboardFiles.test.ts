@@ -1,18 +1,18 @@
 import * as fs from 'fs';
-import { createServer, IncomingHttpHeaders, request, Server } from 'http';
-import { AddressInfo, connect, Socket } from 'net';
+import { IncomingHttpHeaders, request } from 'http';
+import { connect, Socket } from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import { Readable } from 'stream';
 import * as ts from 'typescript';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
+import { HttpServer, startHttpServer } from '../testHelpersHttp';
 
 const SHIPPED_PAGE = '<html><title>Mongodash Task Management</title></html>';
 
 describe('dashboard files', () => {
     let instance: Instance;
-    let server: Server;
-    let port: number;
+    let http: HttpServer;
     let directory: string;
     let dashboardPath: string | undefined;
     let serveDashboard: Instance['mongodash']['serveDashboard'];
@@ -23,15 +23,13 @@ describe('dashboard files', () => {
         instance = getNewInstance();
         instance.setOnError((error) => onError(error));
         await instance.initInstance({ runCronTasks: false, onInfo: () => undefined });
-        server = createServer(async (req, res) => {
+        http = await startHttpServer(async (req, res) => {
             for (const [name, value] of Object.entries(appHeaders)) res.setHeader(name, value);
             if (!(await serveDashboard(req, res, { dashboardPath }))) {
                 res.statusCode = 404;
                 res.end('not handled');
             }
         });
-        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-        port = (server.address() as AddressInfo).port;
     });
 
     beforeEach(() => {
@@ -50,14 +48,13 @@ describe('dashboard files', () => {
     afterEach(() => fs.rmSync(directory, { recursive: true, force: true }));
 
     afterAll(async () => {
-        server.closeAllConnections();
-        await new Promise((resolve) => server.close(resolve));
+        await http.stop();
         await instance.cleanUpInstance();
     });
 
     function send(target: string, method = 'GET') {
         return new Promise<{ status: number; headers: IncomingHttpHeaders; body: string }>((resolve, reject) => {
-            const req = request({ host: '127.0.0.1', port, method, path: target }, async (res) => {
+            const req = request({ host: '127.0.0.1', port: http.port, method, path: target }, async (res) => {
                 const chunks: Buffer[] = [];
                 for await (const chunk of res) chunks.push(chunk);
                 resolve({ status: res.statusCode!, headers: res.headers, body: Buffer.concat(chunks).toString() });
@@ -116,7 +113,7 @@ describe('dashboard files', () => {
 
         const startDownload = () =>
             new Promise<Socket>((resolve, reject) => {
-                const socket = connect(port, '127.0.0.1', () => socket.write('GET /dashboard HTTP/1.1\r\nHost: localhost\r\n\r\n'));
+                const socket = connect(http.port, '127.0.0.1', () => socket.write('GET /dashboard HTTP/1.1\r\nHost: localhost\r\n\r\n'));
                 socket.on('error', reject);
                 socket.once('data', () => resolve(socket.pause()));
             });

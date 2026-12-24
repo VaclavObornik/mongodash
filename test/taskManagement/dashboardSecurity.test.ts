@@ -1,12 +1,11 @@
-import { createServer, IncomingHttpHeaders, request, Server } from 'http';
-import { AddressInfo } from 'net';
+import { IncomingHttpHeaders, request } from 'http';
 import { getNewInstance, Instance } from '../testHelpers';
+import { HttpServer, startHttpServer } from '../testHelpersHttp';
 
 describe('dashboard request rules', () => {
     let instance: Instance;
     let mongodash: Instance['mongodash'];
-    let server: Server;
-    let port: number;
+    let http: HttpServer;
     let onError: jest.Mock;
     let parseBodyFirst: boolean;
     let allowedOrigin: string | undefined;
@@ -23,7 +22,7 @@ describe('dashboard request rules', () => {
         await mongodash.getCollection('orders_tasks').insertOne({ task: 'ship', sourceDocId: 'a', status: 'failed', lastError: 'x', nextRunAt: null });
         await mongodash.cronTask('nightly', '1h', async () => undefined);
 
-        server = createServer(async (req, res) => {
+        http = await startHttpServer(async (req, res) => {
             if (allowedOrigin !== undefined) res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
             if (parseBodyFirst) {
                 const chunks: Buffer[] = [];
@@ -35,20 +34,17 @@ describe('dashboard request rules', () => {
                 res.end('not handled');
             }
         });
-        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-        port = (server.address() as AddressInfo).port;
     });
 
     afterEach(async () => {
-        server.closeAllConnections();
-        await new Promise((resolve) => server.close(resolve));
+        await http.stop();
         await instance.cleanUpInstance();
         expect(onError).not.toHaveBeenCalled();
     });
 
     function send(method: string, path: string, headers: Record<string, string> = {}, body?: string) {
         return new Promise<{ status: number; headers: IncomingHttpHeaders; body: string }>((resolve, reject) => {
-            const req = request({ host: '127.0.0.1', port, method, path, headers }, async (res) => {
+            const req = request({ host: '127.0.0.1', port: http.port, method, path, headers }, async (res) => {
                 const chunks: Buffer[] = [];
                 for await (const chunk of res) chunks.push(chunk);
                 resolve({ status: res.statusCode!, headers: res.headers, body: Buffer.concat(chunks).toString() });

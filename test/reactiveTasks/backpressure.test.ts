@@ -1,3 +1,4 @@
+import { noop } from 'lodash';
 import { Collection } from 'mongodb';
 import { createSandbox, SinonStub } from 'sinon';
 import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
@@ -111,6 +112,7 @@ describe('Reactive Tasks - reading faster than planning', () => {
     });
 
     it('does not save a position past a failed batch while others are waiting', async () => {
+        instance.setOnError(noop);
         await insertMany(0, BACKLOG);
         await fillWaitingBatch();
         const firstIds = planStub.firstCall.args[1] as number[];

@@ -1,3 +1,4 @@
+import { noop } from 'lodash';
 import { getNewInstance, wait, waitUntil } from '../testHelpers';
 
 jest.setTimeout(30000);
@@ -132,6 +133,7 @@ describe('waitUntilReactiveTasksIdle', () => {
     });
 
     it('resolves even if a task fails (current behavior)', async () => {
+        instance.setOnError(noop);
         let attempts = 0;
         await reactiveTask({
             task: 'task_fail',
@@ -159,6 +161,7 @@ describe('waitUntilReactiveTasksIdle', () => {
     });
 
     it('resolves intentionally if a task is retrying in the distant future', async () => {
+        instance.setOnError(noop);
         let attempts = 0;
         await reactiveTask({
             task: 'task_future_retry',

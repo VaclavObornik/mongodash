@@ -8,7 +8,6 @@ describe('Reactive Task Worker Context', () => {
     beforeEach(async () => {
         instance = getNewInstance();
         await instance.initInstance({
-            onError: (err) => console.error('Error:', err),
             onInfo: () => {}, // silence info
         });
     }, 10000);

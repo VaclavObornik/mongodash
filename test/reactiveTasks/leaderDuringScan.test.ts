@@ -1,25 +1,13 @@
 import { Collection } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { PLANNER_STATE_DOC_ID, REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
-import { getNewInstance, Instance, waitUntil } from '../testHelpers';
+import { createGate, getNewInstance, Instance, waitUntil } from '../testHelpers';
 
 jest.setTimeout(30_000);
 
 const SOURCE = 'leaderDuringScan';
 // Longer than any stall of the machine, so that only a release can end the leadership.
 const LOCK_TTL_MS = 60_000;
-
-function createGate() {
-    let markReached!: () => void;
-    let open!: () => void;
-    const reached = new Promise<void>((resolve) => (markReached = resolve));
-    const opened = new Promise<void>((resolve) => (open = resolve));
-    const pass = async () => {
-        markReached();
-        await opened;
-    };
-    return { reached, open, pass };
-}
 
 describe('Reactive Tasks - leadership during a long scan', () => {
     const sandbox = createSandbox();

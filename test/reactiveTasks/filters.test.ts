@@ -21,8 +21,8 @@ describe('reactiveTasks - filters', () => {
         await instance.initInstance();
         const collection = instance.mongodash.getCollection(`filterTasks_${testId}`);
 
-        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (doc: any) => {
-            debug(`Processing task ${testId}`, JSON.stringify(doc, null, 2));
+        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (context: any) => {
+            debug(`Processing task ${testId}`, JSON.stringify(context, null, 2));
         });
 
         await instance.mongodash.reactiveTask({

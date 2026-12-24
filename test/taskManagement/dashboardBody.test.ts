@@ -1,13 +1,13 @@
 import { once } from 'events';
-import { createServer, IncomingMessage, Server } from 'http';
-import { AddressInfo, connect } from 'net';
+import { IncomingMessage } from 'http';
+import { connect } from 'net';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
+import { HttpServer, startHttpServer } from '../testHelpersHttp';
 
 describe('dashboard request body read before serveDashboard', () => {
     let instance: Instance;
     let mongodash: Instance['mongodash'];
-    let server: Server;
-    let port: number;
+    let http: HttpServer;
     let onError: jest.Mock;
     let middleware: (req: IncomingMessage) => Promise<unknown>;
     let handledRequests: number;
@@ -19,13 +19,11 @@ describe('dashboard request body read before serveDashboard', () => {
         await instance.initInstance({ runCronTasks: false, onInfo: () => undefined });
         await mongodash.cronTask('nightly', '1h', async () => undefined);
 
-        server = createServer(async (req, res) => {
+        http = await startHttpServer(async (req, res) => {
             await middleware(req);
             await mongodash.serveDashboard(req, res);
             handledRequests++;
         });
-        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-        port = (server.address() as AddressInfo).port;
     });
 
     beforeEach(async () => {
@@ -35,8 +33,7 @@ describe('dashboard request body read before serveDashboard', () => {
     });
 
     afterAll(async () => {
-        server.closeAllConnections();
-        await new Promise((resolve) => server.close(resolve));
+        await http.stop();
         await instance.cleanUpInstance();
     });
 
@@ -47,7 +44,7 @@ describe('dashboard request body read before serveDashboard', () => {
     };
 
     const trigger = async (body = '{"taskId":"nightly"}') => {
-        const response = await fetch(`http://127.0.0.1:${port}/dashboard/api/cron/trigger`, {
+        const response = await fetch(`${http.origin}/dashboard/api/cron/trigger`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body,
@@ -109,7 +106,7 @@ describe('dashboard request body read before serveDashboard', () => {
             await read(req);
             Object.assign(req, { body: { status: undefined, all: undefined } });
         };
-        const response = await fetch(`http://127.0.0.1:${port}/dashboard/api/reactive/retry`, {
+        const response = await fetch(`${http.origin}/dashboard/api/reactive/retry`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: '{}',
@@ -134,7 +131,7 @@ describe('dashboard request body read before serveDashboard', () => {
                 resolve();
             };
         });
-        const socket = connect(port, '127.0.0.1');
+        const socket = connect(http.port, '127.0.0.1');
         socket.write('POST /dashboard/api/cron/trigger HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"taskId"');
         await left;
         await waitUntil(() => handledRequests === 1, { intervalMs: 10 });

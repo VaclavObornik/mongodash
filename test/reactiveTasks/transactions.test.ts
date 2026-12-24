@@ -1,3 +1,4 @@
+import { noop } from 'lodash';
 import { ObjectId } from 'mongodb';
 import { CODE_REACTIVE_TASK_DEFER_IGNORED, CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION } from '../../src';
 import { getNewInstance, waitUntil } from '../testHelpers';
@@ -94,6 +95,7 @@ describe('Reactive Task Transactions', () => {
     });
 
     it('should retry task if transaction aborts (rollback)', async () => {
+        instance.setOnError(noop);
         // This test simulates a failure inside the transaction AFTER markCompleted was called.
         // The transaction should rollback the 'completed' status, and the worker should catch the error.
 
@@ -259,6 +261,7 @@ describe('Reactive Task Transactions', () => {
     }, 30000);
 
     it('keeps the task completed when the handler throws after a non-transactional markCompleted', async () => {
+        instance.setOnError(noop);
         // Counterpart to the aborted-transaction case above: here the completion
         // is durable, so the later throw must NOT revert it, retry it, or be
         // reported as a lost lock.

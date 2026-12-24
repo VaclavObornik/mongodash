@@ -1,3 +1,4 @@
+import { noop } from 'lodash';
 import { ObjectId } from 'mongodb';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
@@ -51,6 +52,8 @@ describe('Reactive Task Management', function () {
     });
 
     describe('A. Standard Lifecycle (DLQ)', () => {
+        beforeEach(() => instance.setOnError(noop));
+
         const waitForFailedTask = () =>
             waitUntil(async () => (await API.getReactiveTasks({ task: taskName, status: 'failed' })).items.length > 0, { message: 'a failed task is listed' });
 

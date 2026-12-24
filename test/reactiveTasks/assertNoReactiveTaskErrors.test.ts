@@ -1,3 +1,4 @@
+import { noop } from 'lodash';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 describe('assertNoReactiveTaskErrors', () => {
@@ -13,6 +14,7 @@ describe('assertNoReactiveTaskErrors', () => {
 
     beforeEach(async () => {
         instance = getNewInstance();
+        instance.setOnError(noop);
         await instance.initInstance({
             globalsCollection: 'globals',
             reactiveTaskConcurrency: 2,

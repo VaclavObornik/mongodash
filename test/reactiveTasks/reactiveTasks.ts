@@ -198,7 +198,6 @@ describe('reactiveTasks', () => {
 
     it('should debounce multiple updates', async () => {
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
         });
         const collection = instance.mongodash.getCollection('debounceTasks');
@@ -248,9 +247,9 @@ describe('reactiveTasks', () => {
     }, 10000);
 
     it('should retry failed tasks', async () => {
+        instance.setOnError(noop);
         // Configure scheduler with fast retry
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
         });
         const collection = instance.mongodash.getCollection('retryTasks');
@@ -299,9 +298,9 @@ describe('reactiveTasks', () => {
     }, 25000);
 
     it('should move failed tasks to DLQ (failed status)', async () => {
+        instance.setOnError(noop);
         // Configure scheduler with maxAttempts = 3 and fast retry
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
         });
         const collection = instance.mongodash.getCollection('dlqTasks');
@@ -369,7 +368,6 @@ describe('reactiveTasks', () => {
         // 3. Configure scheduler with default settings (long visibility timeout)
         await mongodash.init({
             uri: getConnectionString(),
-            onError: noop,
             onInfo: noop,
             reactiveTaskConcurrency: 5,
         });
@@ -459,7 +457,6 @@ describe('reactiveTasks', () => {
             await instance2.initInstance(
                 {
                     globalsCollection: '_mongodash_globals',
-                    onError: noop,
                     onInfo: noop,
                 } as any,
                 true,
@@ -511,7 +508,6 @@ describe('reactiveTasks', () => {
         });
 
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
             reactiveTaskCaller: callerStub,
         });
@@ -552,7 +548,6 @@ describe('reactiveTasks', () => {
 
         // Initialize with generic taskCaller
         await instance.initInstance({
-            onError: noop,
             onInfo: noop,
             taskCaller: callerStub,
         } as any); // cast to any because taskCaller is new in InitOptions

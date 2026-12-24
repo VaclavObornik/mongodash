@@ -1,4 +1,5 @@
 import * as _debug from 'debug';
+import { noop } from 'lodash';
 import { ObjectId } from 'mongodb';
 import { createReusableWaitableStub, getNewInstance, waitUntil } from '../testHelpers';
 
@@ -9,6 +10,7 @@ describe('reactiveTasks - Retry Policy', () => {
 
     beforeEach(async () => {
         instance = getNewInstance();
+        instance.setOnError(noop);
         await instance.initInstance();
         instance.mongodash._scheduler.updateInternalOptions({ minPollMs: 20, maxPollMs: 100 });
     });

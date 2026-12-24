@@ -1,3 +1,4 @@
+import { noop } from 'lodash';
 import type { configureForTesting as ConfigureForTesting } from '../../src/testing';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
@@ -54,6 +55,7 @@ describe('configureForTesting - options that were not passed', () => {
     });
 
     it('still runs retries when called on a running scheduler', async () => {
+        instance.setOnError(noop);
         await instance.mongodash.startReactiveTasks();
         configureForTesting();
 

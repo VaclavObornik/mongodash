@@ -1,14 +1,12 @@
 import * as fs from 'fs';
-import { createServer, Server } from 'http';
-import { AddressInfo } from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import { getNewInstance, Instance } from '../testHelpers';
+import { HttpServer, startHttpServer } from '../testHelpersHttp';
 
 describe('dashboard framing', () => {
     let instance: Instance;
-    let server: Server;
-    let origin: string;
+    let http: HttpServer;
     let appHeaders: Record<string, string | string[]>;
     let frameAncestors: any;
     let thrown: Error | undefined;
@@ -21,7 +19,7 @@ describe('dashboard framing', () => {
         instance = getNewInstance();
         instance.setOnError((error) => errors.push(error));
         await instance.initInstance({ runCronTasks: false, onInfo: () => undefined });
-        server = createServer(async (req, res) => {
+        http = await startHttpServer(async (req, res) => {
             for (const [name, value] of Object.entries(appHeaders)) res.setHeader(name, value);
             const handled = await instance.mongodash.serveDashboard(req, res, { frameAncestors, dashboardPath }).catch((error) => {
                 thrown = error;
@@ -31,8 +29,6 @@ describe('dashboard framing', () => {
                 res.end();
             }
         });
-        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-        origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     });
 
     beforeEach(() => {
@@ -42,14 +38,13 @@ describe('dashboard framing', () => {
     });
 
     afterAll(async () => {
-        server.closeAllConnections();
-        await new Promise((resolve) => server.close(resolve));
+        await http.stop();
         await instance.cleanUpInstance();
         fs.rmSync(dashboardPath, { recursive: true });
     });
 
     const frameHeaders = async (path = '/dashboard/api/info') => {
-        const { headers } = await fetch(`${origin}${path}`);
+        const { headers } = await fetch(`${http.origin}${path}`);
         return { frameOptions: headers.get('x-frame-options'), policy: headers.get('content-security-policy') };
     };
 
@@ -126,10 +121,10 @@ describe('dashboard framing', () => {
         /** The errors of all the tests are kept, because each mistake is reported once per process. */
         async function expectOnlyApi(message: string) {
             for (let i = 0; i < 2; i++) {
-                const page = await fetch(`${origin}/dashboard/`);
+                const page = await fetch(`${http.origin}/dashboard/`);
                 expect(page.status).toBe(500);
                 expect(await page.json()).toEqual({ error: 'Internal server error' });
-                expect((await fetch(`${origin}/dashboard/api/info`)).status).toBe(200);
+                expect((await fetch(`${http.origin}/dashboard/api/info`)).status).toBe(200);
                 for (const path of ['/dashboard/', '/dashboard/api/info']) {
                     expect(await frameHeaders(path)).toEqual({ frameOptions: 'SAMEORIGIN', policy: null });
                 }

@@ -1,12 +1,11 @@
-import { createServer, Server } from 'http';
-import { AddressInfo, connect } from 'net';
+import { connect } from 'net';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
+import { HttpServer, startHttpServer } from '../testHelpersHttp';
 
 describe('dashboard API input', () => {
     let instance: Instance;
     let mongodash: Instance['mongodash'];
-    let server: Server;
-    let port: number;
+    let http: HttpServer;
     let onError: jest.Mock;
     let handledRequests: number;
 
@@ -18,24 +17,21 @@ describe('dashboard API input', () => {
         await instance.initInstance({ runCronTasks: false, onInfo: () => undefined });
 
         handledRequests = 0;
-        server = createServer(async (req, res) => {
+        http = await startHttpServer(async (req, res) => {
             await mongodash.serveDashboard(req, res);
             handledRequests++;
         });
-        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-        port = (server.address() as AddressInfo).port;
     });
 
     afterEach(async () => {
-        server.closeAllConnections();
-        await new Promise((resolve) => server.close(resolve));
+        await http.stop();
         await instance.cleanUpInstance();
     });
 
     async function call(path: string, body?: unknown): Promise<{ status: number; body: any }> {
         const headers = { 'Content-Type': 'application/json' };
         const init = body === undefined ? {} : { method: 'POST', headers, body: typeof body === 'string' ? body : JSON.stringify(body) };
-        const response = await fetch(`http://127.0.0.1:${port}/dashboard/api${path}`, init);
+        const response = await fetch(`${http.origin}/dashboard/api${path}`, init);
         return { status: response.status, body: await response.json() };
     }
 
@@ -232,8 +228,8 @@ describe('dashboard API input', () => {
         });
 
         it('does not report a client that disconnects mid-body', async () => {
-            const socket = connect(port, '127.0.0.1');
-            const received = new Promise<void>((resolve) => server.once('request', () => resolve()));
+            const socket = connect(http.port, '127.0.0.1');
+            const received = new Promise<void>((resolve) => http.server.once('request', () => resolve()));
             socket.write(
                 'POST /dashboard/api/cron/trigger HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{"taskId"',
             );

@@ -1,7 +1,7 @@
 import { ChangeStream, Collection, Document } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { CODE_REACTIVE_TASK_LEADER_LOCK_LOST, REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
-import { createReusableWaitableStub, getNewInstance, waitUntil } from '../testHelpers';
+import { createGate, createReusableWaitableStub, getNewInstance, waitUntil } from '../testHelpers';
 import { isLeaderRunNumbering } from '../testHelpersReactive';
 
 jest.setTimeout(20_000);
@@ -21,25 +21,6 @@ const IDLE = {
     openStreams: 0,
     lockOwner: null as string | null,
 };
-
-const openGates = new Set<() => void>();
-
-function createGate() {
-    let isReached = false;
-    let open!: () => void;
-    let fail!: (error: Error) => void;
-    const opened = new Promise<void>((resolve, reject) => {
-        open = resolve;
-        fail = reject;
-    });
-    const pass = async () => {
-        isReached = true;
-        await opened;
-    };
-    const waitUntilReached = () => waitUntil(() => isReached, { intervalMs: 5, message: 'the gate was reached' });
-    openGates.add(open);
-    return { waitUntilReached, open, fail, pass };
-}
 
 type Gate = ReturnType<typeof createGate>;
 
@@ -90,8 +71,6 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
     });
 
     afterEach(async () => {
-        openGates.forEach((open) => open()); // a failed test leaves its gate closed, and stop waits for what is held there
-        openGates.clear();
         await instance.cleanUpInstance();
         sandbox.restore();
     });
@@ -189,7 +168,7 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             holdPoints[holdPoint](gate);
 
             const starting = instance.mongodash.startReactiveTasks();
-            await gate.waitUntilReached();
+            await gate.reached;
             const stopping = instance.mongodash.stopReactiveTasks();
             gate.open();
             await stopping;
@@ -205,7 +184,7 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             holdPoints[holdPoint](gate);
 
             const starting = instance.mongodash.startReactiveTasks();
-            await gate.waitUntilReached();
+            await gate.reached;
             await instance.mongodash.stopReactiveTasks();
             const streamsOpenedBeforeStop = openedStreamCount();
 
@@ -222,7 +201,7 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             holdPoints[holdPoint](gate);
 
             const starting = instance.mongodash.startReactiveTasks();
-            await gate.waitUntilReached();
+            await gate.reached;
             const stopping = instance.mongodash.stopReactiveTasks();
             const restarting = instance.mongodash.startReactiveTasks();
             gate.open();
@@ -260,7 +239,7 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             events.push('handler finished');
         };
         await instance.mongodash.startReactiveTasks();
-        await gate.waitUntilReached();
+        await gate.reached;
 
         const stops = ['first', 'second'].map((name) => instance.mongodash.stopReactiveTasks().then(() => events.push(`${name} stop resolved`)));
         await source.findOne({});
@@ -276,7 +255,7 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
         const gate = createGate();
         handlerBody = () => gate.pass();
         await instance.mongodash.startReactiveTasks();
-        await gate.waitUntilReached();
+        await gate.reached;
 
         const command = sandbox.spy(dbPrototype(), 'command');
         const stopping = instance.mongodash.stopReactiveTasks();
@@ -309,7 +288,7 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
         };
         const { startReactiveTasks, stopReactiveTasks } = instance.mongodash;
         await startReactiveTasks();
-        await gate.waitUntilReached();
+        await gate.reached;
 
         const pending = [stopReactiveTasks(), startReactiveTasks()];
         const lastStop = stopReactiveTasks().then(() => events.push('last stop resolved'));
@@ -338,7 +317,7 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             const gate = createGate();
             holdFirst(scheduler.taskPlanner, 'checkEvolutionStrategies', gate);
             scheduler.leaderElector.forceLoseLeader();
-            await gate.waitUntilReached();
+            await gate.reached;
             return gate;
         };
 
@@ -478,7 +457,7 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             const gate = createGate();
             holdPoints['the replica set check'](gate);
             const starting = instance.mongodash.startReactiveTasks();
-            await gate.waitUntilReached();
+            await gate.reached;
             await instance.mongodash.stopReactiveTasks();
             await instance.mongodash.startReactiveTasks();
 
@@ -501,7 +480,7 @@ describe('Reactive Tasks - start/stop lifecycle', () => {
             () => events.push('push finished'),
         );
         await instance.mongodash.startReactiveTasks();
-        await gate.waitUntilReached();
+        await gate.reached;
 
         const stopping = instance.mongodash.stopReactiveTasks().then(() => events.push('stop resolved'));
         await waitUntil(async () => (await getState()).lockOwner === null, { intervalMs: 10 });
