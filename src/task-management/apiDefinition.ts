@@ -191,7 +191,7 @@ export const reactiveTaskSchema = {
             items: {
                 type: 'object',
                 properties: {
-                    at: { type: 'date', description: 'When the run ended.' },
+                    at: { type: 'date', description: 'When the run ended, or when it was found that it never finished.' },
                     status: { type: 'string', values: { completed: 'the run was successful', failed: 'the run failed' } },
                     durationMs: { type: 'integer', description: 'How long it took, in milliseconds.' },
                     error: { type: 'string', optional: true, description: 'The error, if the run failed. A long text is cut.' },

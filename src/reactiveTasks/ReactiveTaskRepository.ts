@@ -16,12 +16,16 @@ import {
     ReactiveTaskRecord,
     ReactiveTaskStatsOptions,
     ReactiveTaskStatsResult,
+    ReactiveTaskStatus,
 } from './ReactiveTaskTypes';
 import { isRefusedByServer } from './serverErrors';
 import { getEndOfYieldedTimes, toYieldedTime } from './yieldedTime';
 
 /** Characters of all errors in one execution history. Together with the other fields it stays far below the 16 MB of a document. */
 const MAX_HISTORY_TEXT = 1_000_000;
+
+/** With another `previousStatus` than `pending`, the last run ended without an outcome, e.g. because its process stopped. */
+export type ClaimedTaskRecord<T extends Document> = ReactiveTaskRecord<T> & { previousStatus: ReactiveTaskStatus };
 
 /**
  * Handles all database interactions for reactive tasks.
@@ -109,7 +113,7 @@ export class ReactiveTaskRepository<T extends Document> {
     public async findAndLockNextTask(
         taskDefs: ReactiveTaskInternal<T>[],
         options: { visibilityTimeoutMs: number; isStopped?: () => boolean; skipsYielded?: boolean },
-    ): Promise<ReactiveTaskRecord<T> | null> {
+    ): Promise<ClaimedTaskRecord<T> | null> {
         const now = new Date();
 
         const filter: Filter<ReactiveTaskRecord<T>> = {
@@ -122,21 +126,14 @@ export class ReactiveTaskRepository<T extends Document> {
             $or: [{ status: { $nin: ['processing', 'processing_dirty'] } }, { $expr: isLockExpired('nextRunAt') }],
         };
 
-        const update: Document[] = [
-            {
-                $set: {
-                    status: 'processing',
-                    ...lockExpirationFields('nextRunAt', options.visibilityTimeoutMs),
-                    startedAt: now,
-                    attempts: { $add: [{ $ifNull: ['$attempts', 0] }, 1] },
-                },
-            },
-        ];
+        const { nextRunAt, ...serverFields } = lockExpirationFields('nextRunAt', options.visibilityTimeoutMs);
+        const claim = { status: 'processing' as const, nextRunAt, startedAt: now };
+        const update: Document[] = [{ $set: { ...claim, ...serverFields, attempts: { $add: [{ $ifNull: ['$attempts', 0] }, 1] } } }];
 
         try {
             const result = await this.tasksCollection.findOneAndUpdate(filter, update, {
                 sort: { nextRunAt: 1 },
-                returnDocument: 'after',
+                returnDocument: 'before',
                 includeResultMetadata: true,
             } as CompatibleFindOneAndUpdateOptions);
 
@@ -147,7 +144,9 @@ export class ReactiveTaskRepository<T extends Document> {
             // result is derived from findOneAndUpdate which is generic.
 
             // Should be safe to access .value if runtime behaves as expected.
-            return (result as unknown as CompatibleModifyResult<ReactiveTaskRecord<T>>).value || null;
+            const previous = (result as unknown as CompatibleModifyResult<ReactiveTaskRecord<T>>).value;
+            if (!previous) return null;
+            return { ...previous, ...claim, attempts: Number(previous.attempts ?? 0) + 1, previousStatus: previous.status };
         } catch (error) {
             if (!(options.isStopped?.() && isClientClosedError(error))) {
                 this.onError(error as Error);
@@ -316,6 +315,12 @@ export class ReactiveTaskRepository<T extends Document> {
     public async returnTask(taskRecord: ReactiveTaskRecord<T>): Promise<void> {
         const { startedAt, yieldedSince } = taskRecord;
         await this.giveBack(taskRecord, yieldedSince ? toYieldedTime(startedAt!) : startedAt!, '$yieldedSince');
+    }
+
+    public async addLostRun({ _id, startedAt }: ReactiveTaskRecord<T>, error: string, executionHistoryLimit: number): Promise<void> {
+        const entry = { at: new Date(), status: 'failed', durationMs: 0, error };
+        const executionHistory = { $slice: [{ $concatArrays: [{ $ifNull: ['$executionHistory', []] }, [{ $literal: entry }]] }, -executionHistoryLimit] };
+        await this.tasksCollection.updateOne({ _id, startedAt } as Filter<ReactiveTaskRecord<T>>, [{ $set: { executionHistory } }]);
     }
 
     /**

@@ -106,7 +106,7 @@ The system follows a **Reactive (State-Based)** execution model. It works with t
 | :--- | :--- |
 | The document changes while the handler runs | The handler runs once more after it finishes. More changes during one run lead to one more run, with the last state. |
 | The handler throws | It runs again according to the [Retry Policy](./policy-retry.md) (5 attempts by default). After the last attempt, the task is `failed` and does not run until the document changes or you [retry it](./policy-retry.md#retrying-a-failed-task-by-hand). |
-| The process dies while the handler runs | Another worker runs the whole handler again when the lock expires, 1 minute later by default (`visibilityTimeoutMs`). |
+| The process dies while the handler runs | Another worker runs the whole handler again when the lock expires, 1 minute later by default (`visibilityTimeoutMs`). The lost run counts as an attempt. When [no attempt is left](./policy-retry.md#runs-that-never-finish), the task is `failed` instead, so a handler that kills its process cannot do it again and again. |
 | The process dies after the handler finished, but before the result was saved | The same: the handler runs again. |
 | The leader dies | Another instance becomes the leader in about 40 seconds. New changes are planned after that. Tasks that are already planned continue to run meanwhile. |
 | The leader gets no reply from MongoDB, for example because a connection was cut silently | It gives up the lead after about 5 minutes. Then the same or another instance goes on. If one query really takes that long, the instance waits twice as long the next time, and so on. |
@@ -384,7 +384,7 @@ process.on('SIGINT', () => gracefulShutdown('SIGINT'));   // Ctrl+C
 > Always call `stopReactiveTasks()` and `stopCronTasks()` **before** closing database connections, as the stop process needs to communicate with MongoDB.
 
 > [!NOTE]
-> **Self-Healing Design**: While graceful shutdown is recommended best practice, the system is designed to be resilient. If your application crashes or is forcefully terminated, task locks will automatically expire after a timeout (default: 1 minute), allowing other instances to pick up and process the unfinished tasks. Similarly, leadership locks expire, ensuring another instance takes over. See the [delivery guarantees](#delivery-guarantees).
+> **Self-Healing Design**: While graceful shutdown is recommended best practice, the system is designed to be resilient. If your application crashes or is forcefully terminated, task locks will automatically expire after a timeout (default: 1 minute), allowing other instances to pick up and process the unfinished tasks (up to [`maxAttempts`](./policy-retry.md)). Similarly, leadership locks expire, ensuring another instance takes over. See the [delivery guarantees](#delivery-guarantees).
 
 ## Testing
 

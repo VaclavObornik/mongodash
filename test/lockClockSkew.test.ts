@@ -292,7 +292,7 @@ describe('locks and the clocks of the instances', () => {
             await locks['reactive task'].prepare!();
             const { repository, task, claim } = getReactiveTask();
             const record = (await claim())!;
-            expect(record).toHaveProperty('nextRunAtByServer');
+            expect(await getCollection('source_tasks').findOne({})).toHaveProperty('nextRunAtByServer');
 
             await (end === 'finalized' ? repository.finalizeTask(record, task.retryStrategy) : repository.deferTask(record, 1000));
 

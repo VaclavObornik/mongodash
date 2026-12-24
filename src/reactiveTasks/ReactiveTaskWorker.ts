@@ -1,5 +1,6 @@
 import * as _debug from 'debug';
 import { Document, Filter, FindOptions } from 'mongodb';
+import { inspect } from 'util';
 import { createContinuousLock, getRenewalDelay } from '../createContinuousLock';
 import { startStopwatch } from '../getRealTime';
 import { onError } from '../OnError';
@@ -14,6 +15,7 @@ import {
     CODE_REACTIVE_TASK_FAILED,
     CODE_REACTIVE_TASK_FINISHED,
     CODE_REACTIVE_TASK_LOCK_LOST,
+    CODE_REACTIVE_TASK_RUN_LOST,
     CODE_REACTIVE_TASK_STARTED,
     CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION,
     CODE_REACTIVE_TASK_YIELDED,
@@ -42,6 +44,7 @@ const SKIP_YIELDED_MS = 10 * 1000;
 /** Longer than a usual rolling deploy. */
 const MAX_YIELD_MS = 60 * 60 * 1000;
 const NOTE_YIELDED_RUN_MS = 60 * 1000;
+const LOST_RUN_ERROR = 'The run did not finish. Its process probably stopped.';
 
 /** A rejection without an error must still count as a failure: an empty value means "no error" further on. */
 function toFailure(reason: unknown): Error {
@@ -145,23 +148,76 @@ export class ReactiveTaskWorker {
         }
 
         const getClaimAgeMs = startStopwatch();
-        const taskRecord = await entry.repository.findAndLockNextTask(tasks, {
+        const claimed = await entry.repository.findAndLockNextTask(tasks, {
             visibilityTimeoutMs: this.internalOptions.visibilityTimeoutMs,
             isStopped: () => this.isRefusingTasks,
             skipsYielded: now < this.skipsYieldedUntil,
         });
-        if (taskRecord && this.isRefusingTasks) {
+        if (!claimed) return;
+
+        const { previousStatus, ...taskRecord } = claimed;
+        // Not from the registry: a late check of the filter can remove the task there at any time.
+        const taskDef = tasks.find(({ task }) => task === taskRecord.task)!;
+        if (!this.isRefusingTasks) {
+            this.callbacks.onTaskFound(collectionName);
+        }
+
+        // Before the task can be given back as `pending`, which does not show that its last run was lost.
+        const wasRunLost = previousStatus !== 'pending';
+        // A change of the document during the lost run (`processing_dirty`) always gets its own run.
+        if (previousStatus === 'processing' && taskDef.retryStrategy.shouldFail(taskRecord.attempts - 1)) {
+            await this.failAbandonedTask(taskRecord, taskDef);
+            return;
+        }
+        if (wasRunLost) {
+            await this.reportLostRun(taskRecord, taskDef);
+        }
+        if (this.isRefusingTasks) {
             await entry.repository.returnTask(taskRecord);
             return;
         }
-        if (taskRecord) {
-            this.callbacks.onTaskFound(collectionName);
-            // Not from the registry: a late check of the filter can remove the task there at any time.
-            await this.runOrYield(
-                taskRecord,
-                tasks.find(({ task }) => task === taskRecord.task)!,
-                getClaimAgeMs,
-            );
+        await this.runOrYield(taskRecord, taskDef, getClaimAgeMs, wasRunLost);
+    }
+
+    /** The next run starts also when this fails, because the attempt is already counted. */
+    private async reportLostRun(
+        taskRecord: ReactiveTaskRecord<Document>,
+        { repository, executionHistoryLimit }: ReactiveTaskInternal<Document>,
+    ): Promise<void> {
+        const { task, attempts } = taskRecord;
+        onInfo({
+            message: `Reactive task '${task}' runs again, because its last run did not finish.`,
+            taskId: taskRecord._id.toString(),
+            code: CODE_REACTIVE_TASK_RUN_LOST,
+            attempt: attempts,
+        });
+        await repository.addLostRun(taskRecord, LOST_RUN_ERROR, executionHistoryLimit).catch((error) => this.reportFailure(error));
+    }
+
+    /** Ends the task as if its handler had thrown in the last allowed attempt. */
+    private async failAbandonedTask(
+        taskRecord: ReactiveTaskRecord<Document>,
+        { repository, retryStrategy, debounceMs, executionHistoryLimit }: ReactiveTaskInternal<Document>,
+    ): Promise<void> {
+        const { task, sourceDocId } = taskRecord;
+        const error = new Error(
+            `Abandoned: the last run of the reactive task '${task}' for the document ${inspect(sourceDocId, { breakLength: Infinity })} did not finish ` +
+                `(its process probably stopped), and no attempt is left (maxAttempts: ${retryStrategy.policy.maxAttempts}).`,
+        );
+
+        onError(error);
+        onInfo({
+            message: `Reactive task '${task}' failed without a run.`,
+            taskId: taskRecord._id.toString(),
+            code: CODE_REACTIVE_TASK_FAILED,
+            reason: error.message,
+            duration: 0,
+        });
+        this.metricsCollector?.recordTaskExecution(task, 'failed', 0);
+
+        const finalized = await repository.finalizeTask(taskRecord, retryStrategy, error, debounceMs, { durationMs: 0 }, executionHistoryLimit);
+        if (!finalized) {
+            this.reportFailureNotSaved(taskRecord);
         }
     }
 
@@ -169,16 +225,21 @@ export class ReactiveTaskWorker {
      * In a rolling deploy, instances have different filters, and the filter of the leader decides. A task whose document
      * does not match here is left to an instance with that filter. It is finished without a run only when this instance has it.
      */
-    private async runOrYield(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>, getClaimAgeMs: () => number): Promise<void> {
+    private async runOrYield(
+        taskRecord: ReactiveTaskRecord<Document>,
+        taskDef: ReactiveTaskInternal<Document>,
+        getClaimAgeMs: () => number,
+        wasRunLost: boolean,
+    ): Promise<void> {
         const hasOwnConfig = !taskRecord.triggerSignature || taskRecord.triggerSignature === taskDef.triggerSignature;
         const leader = hasOwnConfig ? undefined : await this.askForLeader(taskRecord.task);
         const hasRightConfig = hasOwnConfig || (leader !== undefined && this.hasConfigOfLeader(taskDef, leader));
 
         if (hasRightConfig || this.isRefusingTasks || !(await this.matchesOnlyElsewhere(taskRecord, taskDef))) {
             if (hasRightConfig && taskRecord.yieldedSince) await this.noteYieldedRun(taskRecord.task);
-            // Without a question, a task runs also with a slow database and a short visibility timeout.
-            const hasAsked = !hasOwnConfig || !!taskRecord.yieldedSince;
-            await this.runTask(taskRecord, taskDef, hasAsked ? getClaimAgeMs : () => 0, async () => {
+            // Straight after the claim, a task runs also with a slow database and a short visibility timeout.
+            const hasWaited = wasRunLost || !hasOwnConfig || !!taskRecord.yieldedSince;
+            await this.runTask(taskRecord, taskDef, hasWaited ? getClaimAgeMs : () => 0, async () => {
                 const run = { wasSkipped: false };
                 await this.processTask(taskRecord, taskDef, run);
                 if (run.wasSkipped) await this.takeBackSkip(taskRecord, taskDef);
@@ -239,10 +300,10 @@ export class ReactiveTaskWorker {
 
     /** Undefined when the question failed. An error here must not keep the claimed task locked. */
     private async askForLeader(taskName: string): Promise<LeaderState | undefined> {
-        return this.callbacks.loadLeaderState(taskName).catch((error) => this.reportFailedQuestion(error));
+        return this.callbacks.loadLeaderState(taskName).catch((error) => this.reportFailure(error));
     }
 
-    private reportFailedQuestion(error: unknown): undefined {
+    private reportFailure(error: unknown): undefined {
         if (!(this.isRefusingTasks && isClientClosedError(error))) onError(error as Error);
     }
 
@@ -256,7 +317,7 @@ export class ReactiveTaskWorker {
         const now = Date.now();
         if (now - (this.yieldedRunNotedAt.get(taskName) ?? 0) < NOTE_YIELDED_RUN_MS) return;
         this.yieldedRunNotedAt.set(taskName, now);
-        await this.callbacks.noteYieldedRun(taskName).catch((error) => this.reportFailedQuestion(error));
+        await this.callbacks.noteYieldedRun(taskName).catch((error) => this.reportFailure(error));
     }
 
     private createDocumentStages(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Document[] {
@@ -646,12 +707,16 @@ export class ReactiveTaskWorker {
             // re-claimed the task. The failure metric is kept (the handler did
             // throw) but we surface lock-lost so operators can see why retry
             // scheduling / dead-letter transitions did not persist.
-            this.metricsCollector?.recordLockLost(taskRecord.task);
-            onInfo({
-                message: `Reactive task '${taskRecord.task}' error-finalize skipped - lock lost (startedAt mismatch). Another worker is handling this task.`,
-                taskId: taskRecord._id.toString(),
-                code: CODE_REACTIVE_TASK_LOCK_LOST,
-            });
+            this.reportFailureNotSaved(taskRecord);
         }
+    }
+
+    private reportFailureNotSaved(taskRecord: ReactiveTaskRecord<Document>): void {
+        this.metricsCollector?.recordLockLost(taskRecord.task);
+        onInfo({
+            message: `Reactive task '${taskRecord.task}' error-finalize skipped - lock lost (startedAt mismatch). Another worker is handling this task.`,
+            taskId: taskRecord._id.toString(),
+            code: CODE_REACTIVE_TASK_LOCK_LOST,
+        });
     }
 }
