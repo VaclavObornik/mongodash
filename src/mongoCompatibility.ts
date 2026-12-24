@@ -1,5 +1,4 @@
-import * as mongodb from 'mongodb';
-import { BulkWriteOptions, ClientSession, Document, FindOneAndUpdateOptions, MongoError } from 'mongodb';
+import { BSON, BulkWriteOptions, ClientSession, Document, FindOneAndUpdateOptions, MongoError } from 'mongodb';
 
 /**
  * Compatible options for findOneAndUpdate across MongoDB drivers v4, v5, v6, v7.
@@ -79,21 +78,5 @@ interface CompatibleBSON {
     deserialize(bytes: Uint8Array, options?: { bsonRegExp?: boolean; promoteValues?: boolean }): Document;
 }
 
-function loadBSON(): CompatibleBSON {
-    const driverBson = (mongodb as { BSON?: CompatibleBSON }).BSON;
-    if (driverBson) {
-        return driverBson;
-    }
-    // The try block marks this require as optional for bundlers, so they do not fail when bson is not resolvable.
-    try {
-        return require('bson');
-    } catch (cause) {
-        throw Object.assign(new Error('mongodash needs the "bson" package when used with a mongodb driver older than 4.9.'), { cause });
-    }
-}
-
-/**
- * From the driver's own bson copy: bson rejects values created by another major version.
- * Drivers older than 4.9 do not re-export BSON.
- */
-export const { EJSON, calculateObjectSize, serialize, deserialize }: CompatibleBSON = loadBSON();
+/** From the driver's own bson copy: bson rejects values created by another major version. */
+export const { EJSON, calculateObjectSize, serialize, deserialize }: CompatibleBSON = BSON;

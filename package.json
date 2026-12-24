@@ -64,7 +64,7 @@
     },
     "peerDependencies": {
         "@prometheus-io/client": ">=0.16",
-        "mongodb": ">=4",
+        "mongodb": ">=4.9",
         "prom-client": ">=14"
     },
     "peerDependenciesMeta": {
