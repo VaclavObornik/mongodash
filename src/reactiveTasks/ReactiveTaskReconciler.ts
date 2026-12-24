@@ -5,7 +5,7 @@ import { GlobalsCollection } from '../globalsCollection';
 import { EJSON } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
 import { OnInfo } from '../OnInfo';
-import { processInBatches } from '../processInBatches';
+import { processIdsInBatches } from '../processInBatches';
 import { isLockAlreadyAcquiredError, withLock } from '../withLock';
 import { toMetaKey } from './metaDocumentKeys';
 import { FILTER_COLLATION, getPlainConditions, selectAll } from './queryFilter';
@@ -206,15 +206,14 @@ export class ReactiveTaskReconciler {
             }));
         };
         const planSelected = (stages: Document[]) =>
-            processInBatches(
+            processIdsInBatches(
                 sourceCollection,
                 [
                     // Only $expr compares ids of different types in the order of the sort. It uses the index, too.
                     ...(checkpoint ? [{ $match: { $expr: { $gt: ['$_id', { $literal: checkpoint.lastId }] } } }] : []),
                     ...stages,
-                    { $project: { _id: 1 } },
                 ],
-                (doc) => doc._id,
+                '_id',
                 planBatch,
                 { batchSize: this.internalOptions.batchSize, shouldStop: isOver, collation: FILTER_COLLATION },
             );

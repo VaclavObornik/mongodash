@@ -1,9 +1,16 @@
 import { Collection, Document, Filter, UpdateFilter } from 'mongodb';
 import { isLockExpired, lockExpirationFields, serverFieldOf } from '../lockExpiration';
-import { CompatibleBulkWriteOptions, CompatibleFindOneAndUpdateOptions, CompatibleModifyResult, isDocumentRefused } from '../mongoCompatibility';
+import {
+    CompatibleBulkWriteOptions,
+    CompatibleFindOneAndUpdateOptions,
+    CompatibleModifyResult,
+    EXACT_IDS,
+    EXACT_VALUES,
+    isDocumentRefused,
+} from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
-import { processInBatches } from '../processInBatches';
+import { processIdsInBatches } from '../processInBatches';
 import { cutText, getErrorText } from './getErrorText';
 import { findRefusedIds, MAX_REFUSED_DOCUMENTS, RefusedId, splitIds } from './idBatches';
 import { FILTER_COLLATION, isEmptyFilter, selectByIds } from './queryFilter';
@@ -135,6 +142,7 @@ export class ReactiveTaskRepository<T extends Document> {
                 sort: { nextRunAt: 1 },
                 returnDocument: 'before',
                 includeResultMetadata: true,
+                ...EXACT_IDS,
             } as CompatibleFindOneAndUpdateOptions);
 
             // In MongoDB v4, findOneAndUpdate returns { value: T } by default.
@@ -171,7 +179,7 @@ export class ReactiveTaskRepository<T extends Document> {
         debounceMs = 1000,
         executionStats?: { durationMs: number },
         executionHistoryLimit = 5,
-        { session, wasSkipped = false }: { session?: import('mongodb').ClientSession; wasSkipped?: boolean } = {},
+        { session, skippedWith }: { session?: import('mongodb').ClientSession; skippedWith?: string } = {},
     ): Promise<boolean> {
         const isError = !!error;
         const errorMessage = getErrorText(error);
@@ -238,9 +246,14 @@ export class ReactiveTaskRepository<T extends Document> {
             updateSet.attempts = { $cond: { if: { $eq: ['$status', 'processing_dirty'] }, then: 0, else: '$attempts' } };
         }
 
-        if (wasSkipped) {
+        if (skippedWith !== undefined) {
             // No run has seen the document, so the next leader whose filter selects it plans it again.
             updateSet.lastObservedValues = { $cond: { if: { $eq: ['$status', 'processing_dirty'] }, then: '$lastObservedValues', else: null } };
+            // Planned with another config, the task can still be taken back.
+            const isPlannedElsewhere = { $not: [{ $in: [{ $ifNull: ['$triggerSignature', null] }, [skippedWith, null]] }] };
+            updateSet.skippedValues = {
+                $cond: { if: { $and: [{ $eq: ['$status', 'processing'] }, isPlannedElsewhere] }, then: '$lastObservedValues', else: '$$REMOVE' },
+            };
         }
 
         if (taskRecord.yieldedSince) {
@@ -509,10 +522,10 @@ export class ReactiveTaskRepository<T extends Document> {
         const requiredFilter = deleteWhen === 'sourceDocumentDeletedOrNoLongerMatching' ? taskFilter : undefined;
         const refused: RefusedId[] = [];
 
-        await processInBatches(
+        await processIdsInBatches(
             this.tasksCollection,
-            [{ $match: { ...expired, ...(limitToSourceIds ? { sourceDocId: { $in: limitToSourceIds } } : {}) } }, { $project: { _id: 0, sourceDocId: 1 } }],
-            ({ sourceDocId }) => sourceDocId,
+            [{ $match: { ...expired, ...(limitToSourceIds ? { sourceDocId: { $in: limitToSourceIds } } : {}) } }],
+            'sourceDocId',
             async (ids) => {
                 const deletedCount = await this.deleteOrphans(expired, ids, sourceCollection, requiredFilter, refused, shouldStop);
                 if (deletedCount === 0) return;
@@ -540,9 +553,7 @@ export class ReactiveTaskRepository<T extends Document> {
         const deletedByTask = new Map<string, number>();
         // $expr compares ids of different types too; a plain $gt would stop at the first other type.
         const position = (afterId === null ? {} : { $expr: { $gt: ['$_id', { $literal: afterId }] } }) as Filter<ReactiveTaskRecord<T>>;
-        const page = await this.tasksCollection
-            .find(position, { projection: { task: 1, sourceDocId: 1 }, sort: { _id: 1 }, limit, promoteValues: false })
-            .toArray();
+        const page = await this.tasksCollection.find(position, { projection: { task: 1, sourceDocId: 1 }, sort: { _id: 1 }, limit, ...EXACT_VALUES }).toArray();
 
         for (const { task, filter, sourceCollection, cleanupPolicyParsed } of taskDefs) {
             const { deleteWhen, keepForMs } = cleanupPolicyParsed;
@@ -612,7 +623,7 @@ export class ReactiveTaskRepository<T extends Document> {
     ): Promise<unknown[] | null> {
         const isFiltered = !isEmptyFilter(requiredFilter);
         // Only the default collation of the collection can use the index on a text `_id`. The deletion compares the ids exactly.
-        const options = { collation: isFiltered ? FILTER_COLLATION : undefined, promoteValues: false };
+        const options = { collation: isFiltered ? FILTER_COLLATION : undefined, ...EXACT_VALUES };
         const keptIds: unknown[] = [];
         const keepMatching = async (part: unknown[]): Promise<void> => {
             const documents = await sourceCollection.aggregate([...selectByIds(part, requiredFilter), { $project: { _id: 1 } }], options).toArray();

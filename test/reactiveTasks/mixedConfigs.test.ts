@@ -331,6 +331,27 @@ describe('Reactive tasks - instances with different filters at the same time', (
             expect(newWorker.finished).toEqual([1]);
         });
 
+        it('keeps the watched values of a skipped task as they are stored', async () => {
+            const n = new Map([105, 23].map((key) => [String(key), 1])) as any;
+            const WITH_NUMBER: Config = { ...NEW, filter: { n: { $exists: true } } };
+            await startInstance(OLD, 0);
+            const newPlanner = await startInstance(WITH_NUMBER, 0);
+            const onRun = async () => {
+                await source.updateOne({ _id: 1 }, { $set: { active: false } });
+                await scanAsLeader(WITH_NUMBER, newPlanner);
+            };
+            const worker = await startInstance({ ...OLD, onRun });
+            await source.insertOne({ _id: 1, n, active: true });
+            await waitForCount(1, { status: 'pending', yieldedSince: { $exists: true } });
+
+            const newWorker = await startInstance(WITH_NUMBER);
+            await waitForCount(1, { status: 'completed' });
+
+            expect(worker.started).toEqual([1]);
+            expect(newWorker.finished).toEqual([1]);
+            expect(await tasks.findOne({})).not.toHaveProperty('skippedValues');
+        });
+
         it.each<[string, Document | null]>([
             ['of a deleted document', null],
             ['that the new leader does not select either', { _id: 1, n: -1 }],
