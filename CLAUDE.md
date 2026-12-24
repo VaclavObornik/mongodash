@@ -229,19 +229,16 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    a leader with another config; older versions too). This is the safety net
    for every task that is finished in the wrong place.
 
-17. **One text form of the trigger config** (`triggerSignature.ts`) serves the
-   check of the stored config and the signature on the records. It must be
-   equal before and after a BSON round trip, on every driver: otherwise every
-   leader start scans the source collections. The stored `triggerConfig` keeps
-   its layout, because older versions read it too. Both are made from the
-   filter that the pipelines use (`task.filter`, never the one the user wrote),
-   and a late filter check that changes it must renew the signature.
-   The order of keys counts, because MongoDB compares objects with it. Only the
-   fields that a `watchProjection` lists have none, so the worker compares the
-   watched values in the order of its own projection (`orderFields`). The
-   planner compares them as they are: a comparison that ignores the order made
-   planning several times slower, because `$merge` parses `whenMatched` for
-   every record.
+17. **The trigger config is stored only as text** (`triggerSignature.ts`): the
+    filter as BSON in base64, the `watchProjection` in a canonical form. The
+    driver cannot read back every regular expression that it can send, and one
+    of them in the state would stop all the tasks. The order of the fields has
+    a meaning in a filter and in an expression. Only the fields that a
+    `watchProjection` lists have none, so the worker compares the watched values
+    in the order of its own projection (`orderFields`). The planner compares them as they are: `$merge` parses
+    `whenMatched` for every record, so nothing in it may grow with the number
+    of tasks or fields. For a task without a filter, the signature must stay
+    the one of 2.12.
 
 18. **The config of the leader decides who may finish a task without a run.**
     A worker with another config than the record (`triggerSignature`) and the
@@ -250,6 +247,11 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
     worker looks at the leader again (`takeBackSkip`). The wait ends when no
     instance has started such a task for an hour; those that start one note it
     in the meta document (`yieldedRuns`), at most once a minute.
+    The config of the leader is in the 2.x document, which 2.12 reads too: a
+    leader of 3.x stores its signature there (`leaderState.ts`), and any 2.x
+    leader replaces it. That is how the next leader of 3.x sees that 2.x was at
+    work: its workers finish what only 3.x selects, and its cleanup removes
+    the records. So its filter counts as one more previous filter (invariant 23).
 
 19. **A yield looks as if the record had never been claimed**: no attempt, no
     history, a CAS on `startedAt`, and a document changed in the meantime
@@ -278,46 +280,67 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
       `{ $elemMatch: { $nin: [] } }` silently selects nothing.
     A plain query never fails on a document. Planning evaluates the whole
     filter, so the stream may let more through, never less.
+    When nothing remains of a filter, every change of its collection counts.
+    All such collections share one list of names in the pipeline. A condition
+    for each, even one that is always true, makes the stream of an app with
+    200 collections about five times slower.
 
 21. **Planning uses several pipelines per batch**, each with its own `$merge`
-    (`ReactiveTaskOps`). What `executePlanningPipeline` does with a failure
-    depends on `isRefusedByServer`:
+    (`ReactiveTaskOps`). What happens after a failure depends on
+    `isRefusedByServer`:
     - A temporary error rejects. The flush fails as a whole and invariant 5
       replays it. A replay is safe: a record whose watched values did not
       change stays as it is.
     - A refusal (usually an expression that fails on a document) is split per
-      filter and then per task, until only the failing tasks remain. They are
-      returned, and all the others are planned. The token then moves on, but
-      only after `requireScan` has removed their reconciliation marks: from
-      that moment the scan owes them the documents, also after a crash. So the
-      token never passes a document that is neither planned nor owed.
-    - A scan that runs at that moment may have passed the document already, so
-      it must not store its progress for such a task (`tasksToScanAgain`).
+      filter, per task, and then by halving the ids (`findRefusedIds`), until
+      only the refused documents remain. They are left out. No scan owes them:
+      the change that repairs such a document plans it. But the state remembers
+      it (`hasRefusedDocuments`), so that a new config always scans. A document
+      is left out only after a proof: the server accepts the same pipeline
+      without ids, and refuses the document again. That is why an unknown error
+      code can count as a refusal.
+    - With more than 10 of them in a batch, the search ends and a scan owes the
+      rest of the batch for this task. `requireScan` removes the mark of the
+      task before the token moves on: from that moment also the next leader
+      scans after a crash. So the token never passes a document that is neither
+      planned, refused nor owed. A scan that runs at that moment may have
+      passed the document already, so it must not store its progress for such
+      a task (`tasksToScanAgain`).
+    - That scan searches without the limit, after all the other scans and never
+      within a start. After it the task rests ten times as long, at most 10
+      minutes. When the expression ends the cursor of any scan, the scan goes
+      on with the plain conditions only, and planning evaluates the filter.
+
+    **Only `_id` or plain conditions may choose an index; the whole filter is
+    checked behind a barrier** (`selectByIds`, `selectAll`). This one rule holds
+    for planning, scan, probe, cleanup, `getDocument` and the check at
+    registration. Without it the server tries an expression on documents of
+    another index, where it can fail, and MongoDB 7 crashes on some
+    `$jsonSchema` filters. The barrier is a `$limit`: neighbouring `$match`
+    stages are merged. Behind it the server keeps the written order, except that
+    it moves nested conditions to the end. So `withExpressionsLast` wraps the
+    conditions next to an `$expr` in a double `$nor`, which stays in its place.
 
     **Never join the filters of two tasks (or an old and a new filter) in one
     query.** MongoDB 7.0.28 crashes on `$or` of a `$jsonSchema` filter and its
-    `$nor`. The scan runs once per filter, planning has a branch per filter,
-    the probe has a barrier. Only the change stream has to join them, and
-    there it is safe (1051 joins tested).
-
-    **The conditions next to an `$expr` come first only in a stage of their
-    own** (`toMatchStages`): with an index on `_id`, the server evaluates the
-    expression before them, although plain `find()` does not. Neighbouring
-    `$match` stages are merged, so a `$limit` stands between them.
+    `$nor`. Only the change stream has to join them, and there it is safe (1051
+    joins tested).
 
 22. **2.x and 3.x do not share the planner state.** 3.x keeps it in
     `_mongodash_planner_state`; `adoptStateOf2x` copies the 2.x state
-    (`_mongodash_planner_meta`) once and only reads it. It leaves out the
+    (`_mongodash_planner_meta`) once. It leaves out the
     checkpoint of an interrupted scan: 2.x stores one per collection, 3.x one
     per task (`reconciliationState.<task>`). Both versions select
     other documents with the same filter, so with a shared resume token each
-    would skip what only the other one leaves out. Only the leader lock is
-    shared: it stays in `_mongodash_planner_meta`.
+    would skip what only the other one leaves out. Only the leader lock and
+    the config of the leader (invariant 18) are shared: they stay in
+    `_mongodash_planner_meta`.
 
 23. **A changed filter needs a scan only when it selects a document that the
-    previous one did not** (`selectsMoreDocuments`). This holds because the
+    previous one did not** (`selectsUnplannedDocuments`). This holds because the
     change stream has no gap: everything both filters select was planned at its
-    last change. A new `watchProjection` always scans.
+    last change. It does not hold for a filter with the current time or after
+    refused documents, so those always scan, like a new `watchProjection`.
 
 ## Public API surface
 
@@ -572,9 +595,8 @@ Flaky CI jobs: `gh run rerun <run-id> --failed` is the friend.
   never fewer. `test/reactiveTasks/filterTruthTable.test.ts` compares every path
   with a real `find()`; `FULL_FILTER_TABLE=1` runs the full table.
 - **Task option checks**: `validateTaskDefinition.ts`. A new task option does
-  not compile until it is listed there. A 2.x release refuses only what stops
-  all the tasks. Other mistakes go to `reportMistake` in
-  `ReactiveTaskRegistry.ts`: throw there in 3.0.
+  not compile until it is listed there. A value that cannot work is refused;
+  an unknown option is only reported.
 - **Watch projection compilation**: `src/reactiveTasks/compileWatchProjection.ts`
   turns `{ foo: 1, 'bar.baz': 1 }` into `$project`-friendly paths. Memoised
   via `WeakMap` keyed on the projection object — reuse the same projection

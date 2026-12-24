@@ -13,9 +13,9 @@ a planner flush that needed to be retried, etc. Errors of a function that
 you call are thrown from it directly (e.g. `init()` on a bad URI, or a
 failed `runCronTask()`); they are not routed through `onError`.
 
-`reactiveTask` also uses `onError` to report
-[filters that are not read as written](./reactive-tasks/configuration.md#filters-that-are-not-read-as-written)
-and [options with a mistake](./reactive-tasks/configuration.md#options-that-are-only-reported).
+It also receives the
+[documents for which a reactive task cannot be evaluated](./reactive-tasks/guides.md#expressions-that-fail-on-a-document),
+because an expression of the task fails on them.
 
 ```typescript
 import { init, OnError } from 'mongodash';

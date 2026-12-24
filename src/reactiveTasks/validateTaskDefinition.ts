@@ -2,9 +2,6 @@ import { Document } from 'mongodb';
 import { inspect } from 'util';
 import { CleanupDeleteWhen, CleanupPolicy, ReactiveTask, RetryPolicy } from './ReactiveTaskTypes';
 
-/** Receives a mistake that 2.x has always accepted: what is wrong and what happens now. */
-export type OnMistake = (mistake: string) => void;
-
 type KeyOfUnion<T> = T extends unknown ? keyof T : never;
 
 // Records, so that a new option does not compile until it is listed here.
@@ -43,47 +40,40 @@ export function toHistoryLimit(limit: number | undefined | null): number {
     return Number.isNaN(integer) ? DEFAULT_HISTORY_LIMIT : Math.max(1 - 2 ** 31, Math.min(integer, 2 ** 31));
 }
 
-/** Refuses values that stop all the tasks, and reports those that only break this one. The values come from untyped code too. */
-export function validateTaskDefinition(taskDef: ReactiveTask<Document>, onMistake: OnMistake): void {
+/** Refuses values that can never work. The values come from untyped code too. */
+export function validateTaskDefinition(taskDef: ReactiveTask<Document>): void {
     const { task, collection, handler, debounce, executionHistoryLimit, cleanupPolicy, evolution } = taskDef;
 
-    if (task === undefined || task === null || String(task).includes('\0')) {
+    if (typeof task !== 'string' || task.includes('\0')) {
         throw new Error(`Reactive task: invalid 'task' name: ${inspect(task)}. It must be a string without null characters.`);
     }
-    if (typeof task !== 'string') {
-        onMistake(`'task' must be a string, got ${inspect(task)}. It is used as it is now.`);
-    }
+    const refuse = (mistake: string): never => {
+        throw new Error(`Task '${task}': ${mistake}`);
+    };
 
-    if (collection === undefined || collection === null) {
-        throw new Error(`Task '${task}': 'collection' must be a collection name or a Collection.`);
-    }
-    if (!(typeof collection === 'string' ? collection : collection.collectionName)) {
-        onMistake(`'collection' must be a collection name or a Collection, got ${inspect(collection, { depth: 0 })}. The task never runs now.`);
+    if (!(typeof collection === 'string' ? collection : collection?.collectionName)) {
+        refuse(`'collection' must be a collection name or a Collection, got ${inspect(collection, { depth: 0 })}.`);
     }
     if (typeof handler !== 'function') {
-        onMistake(`'handler' must be a function, got ${inspect(handler)}. Every run of the task fails now.`);
+        refuse(`'handler' must be a function, got ${inspect(handler)}.`);
     }
     if (debounce !== undefined && typeof debounce !== 'string' && !(Number.isFinite(debounce) && debounce >= 0)) {
-        throw new Error(`Task '${task}': 'debounce' must be a non-negative number or a duration such as '5s'.`);
+        refuse(`'debounce' must be a non-negative number or a duration such as '5s'.`);
     }
-
-    const historyLimit = toHistoryLimit(executionHistoryLimit);
-    if (executionHistoryLimit !== undefined && executionHistoryLimit !== null && historyLimit !== Number(executionHistoryLimit)) {
-        onMistake(`'executionHistoryLimit' must be an integer, got ${inspect(executionHistoryLimit)}. It counts as ${historyLimit} now.`);
+    if (executionHistoryLimit !== undefined && executionHistoryLimit !== null && toHistoryLimit(executionHistoryLimit) !== Number(executionHistoryLimit)) {
+        refuse(`'executionHistoryLimit' must be an integer, got ${inspect(executionHistoryLimit)}.`);
     }
     if (cleanupPolicy !== undefined && cleanupPolicy !== null) {
         const { deleteWhen } = cleanupPolicy;
         if (typeof cleanupPolicy !== 'object') {
-            onMistake(`'cleanupPolicy' must be an object, got ${inspect(cleanupPolicy)}. The default policy is used now.`);
-        } else if (deleteWhen !== undefined && deleteWhen !== null && !Object.keys(DELETE_WHEN).includes(deleteWhen)) {
-            onMistake(
-                `'cleanupPolicy.deleteWhen' must be one of ${Object.keys(DELETE_WHEN).join(', ')}, got ${inspect(deleteWhen)}. ` +
-                    `The default 'sourceDocumentDeleted' is used now.`,
-            );
+            refuse(`'cleanupPolicy' must be an object, got ${inspect(cleanupPolicy)}.`);
+        }
+        if (deleteWhen !== undefined && deleteWhen !== null && !Object.keys(DELETE_WHEN).includes(deleteWhen)) {
+            refuse(`'cleanupPolicy.deleteWhen' must be one of ${Object.keys(DELETE_WHEN).join(', ')}, got ${inspect(deleteWhen)}.`);
         }
     }
     if (Number.isNaN(evolution?.handlerVersion)) {
-        onMistake(`'evolution.handlerVersion' must be a non-negative integer, got NaN. It is ignored now, so 'onHandlerVersionChange' does nothing.`);
+        refuse(`'evolution.handlerVersion' must be a non-negative integer, got NaN.`);
     }
 }
 

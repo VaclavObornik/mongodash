@@ -21,7 +21,7 @@ import { adoptStateOf2x } from './adoptStateOf2x';
 import { getTokenTime } from './getTokenTime';
 import { getConfigOf2x, loadSharedConfigs, shareSignatures } from './leaderState';
 import { buildUnescapedStateMigration, toMetaKey } from './metaDocumentKeys';
-import { BARRIER, dependsOnTime, FILTER_COLLATION, selectAll, toChangeStreamFilter } from './queryFilter';
+import { BARRIER, dependsOnTime, FILTER_COLLATION, isEmptyFilter, selectAll, toChangeStreamFilter } from './queryFilter';
 import { PlanningResult, ReactiveTaskOps } from './ReactiveTaskOps';
 import { ReactiveTaskReconciler } from './ReactiveTaskReconciler';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
@@ -474,34 +474,37 @@ export class ReactiveTaskPlanner {
     }
 
     private getChangeStreamPipeline(): Document[] {
-        const collectionFilters = this.registry.getAllTasks().reduce((acc, taskDef) => {
-            const collectionName = taskDef.sourceCollection.collectionName;
-            if (!acc.has(collectionName)) {
-                acc.set(collectionName, { 'ns.coll': collectionName, $or: [] });
-            }
-            acc.get(collectionName)!.$or.push(toChangeStreamFilter(taskDef.filter));
-            return acc;
-        }, new Map<string, Document>());
+        const tasksByCollection = new Map<string, ReactiveTaskInternal<Document>[]>();
+        for (const task of this.registry.getAllTasks()) {
+            const { collectionName } = task.sourceCollection;
+            tasksByCollection.set(collectionName, [...(tasksByCollection.get(collectionName) ?? []), task]);
+        }
 
-        // Delete events never carry `fullDocument`, so the filters above drop
-        // them server-side - breaking real-time cleanup. Let
-        // deletes through, but only for collections that actually act on them:
-        // when every task there uses cleanupPolicy.deleteWhen 'never', matching
-        // deletes would just stream events that processDeletions discards.
-        for (const taskDef of this.registry.getAllTasks()) {
-            const collectionName = taskDef.sourceCollection.collectionName;
-            const filter = collectionFilters.get(collectionName)!;
-            // Absent policy means the default ('sourceDocumentDeleted'), so deletes are needed.
-            if (taskDef.cleanupPolicyParsed?.deleteWhen !== 'never' && !filter.$or.some((c: Document) => c.operationType === 'delete')) {
-                filter.$or.push({ operationType: 'delete' });
+        const conditions: Document[] = [];
+        const unfiltered: string[] = [];
+        const unfilteredWithoutDeletes: string[] = [];
+        for (const [collectionName, tasks] of tasksByCollection) {
+            const filters = tasks.map(({ filter }) => toChangeStreamFilter(filter as Document | undefined));
+            // Otherwise `processDeletions` would discard every one of them. An absent policy means the default, which needs them.
+            const needsDeletes = tasks.some(({ cleanupPolicyParsed }) => cleanupPolicyParsed?.deleteWhen !== 'never');
+            if (filters.some(isEmptyFilter)) {
+                (needsDeletes ? unfiltered : unfilteredWithoutDeletes).push(collectionName);
+            } else if (needsDeletes) {
+                // A delete has no `fullDocument`, so the filters would drop it.
+                conditions.push({ 'ns.coll': collectionName, $or: [...filters, { operationType: 'delete' }] });
+            } else {
+                conditions.push({ 'ns.coll': collectionName, operationType: { $ne: 'delete' }, $or: filters });
             }
         }
+        // The server checks one list of names many times faster than a condition for each collection.
+        if (unfiltered.length > 0) conditions.push({ 'ns.coll': { $in: unfiltered } });
+        if (unfilteredWithoutDeletes.length > 0) conditions.push({ 'ns.coll': { $in: unfilteredWithoutDeletes }, operationType: { $ne: 'delete' } });
 
         const pipeline = [
             {
                 $match: {
                     operationType: { $in: ['insert', 'update', 'replace', 'delete'] },
-                    $or: Array.from(collectionFilters.values()),
+                    $or: conditions,
                 },
             },
             {

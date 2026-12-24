@@ -203,10 +203,12 @@ function moveIntoEvent(query: Document): Document {
 /**
  * The filter for change events. It can let more events through than the task needs: planning evaluates the filter itself.
  * An expression would stop the stream of all tasks when it fails on one document, and it sees the time when the stream was opened as `$$NOW`.
+ *
+ * @returns An empty query when every event has to get through.
  */
 export function toChangeStreamFilter(filter: Document | undefined): Document {
     const query = withoutConditions(filter ?? {}, (key, value) => isExpression(key, value) || isSpoiledInChangeStream(value));
-    return { $and: [{ [EVENT_DOCUMENT]: { $type: 'object' } }, moveIntoEvent(query)] };
+    return getConditions(query).length > 0 ? moveIntoEvent(query) : {};
 }
 
 /** The driver cannot send some values at all. */
