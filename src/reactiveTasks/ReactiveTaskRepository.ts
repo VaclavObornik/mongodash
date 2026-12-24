@@ -183,14 +183,14 @@ export class ReactiveTaskRepository<T extends Document> {
         const tasks = taskDefs.map((c) => c.task);
         const takesLostRuns = getRealTime() >= this.lostRunsPausedUntil;
 
-        const filter: Filter<ReactiveTaskRecord<T>> = {
+        const filter = {
             task: { $in: tasks },
             nextRunAt: { $lte: now, $type: 'date', ...(options.skipsYielded ? { $gt: getEndOfYieldedTimes(now) } : {}) },
             // Versions before 2.3.1 leave a date in the `nextRunAt` of a finished task, which must not run again.
             status: takesLostRuns ? { $nin: ['completed', 'failed'] } : 'pending',
             // While a task is processed, nextRunAt is the expiration of its lock.
             $or: [{ status: { $nin: ['processing', 'processing_dirty'] } }, { $expr: isLockExpired('nextRunAt') }],
-        };
+        } as Filter<ReactiveTaskRecord<T>>;
 
         const claim = createClaim('nextRunAt', options.visibilityTimeoutMs, { status: '$status', nextRunAt: '$nextRunAt', startedAt: '$startedAt' });
         // The partial index needs the type.
@@ -482,7 +482,7 @@ export class ReactiveTaskRepository<T extends Document> {
     }
 
     public async resetTasks(filter: Filter<ReactiveTaskRecord<T>>, options?: UpdateOptions): Promise<{ matchedCount: number; modifiedCount: number }> {
-        const result = await this.tasksCollection.updateMany(filter, [{ $set: RESET }], options);
+        const result = await this.tasksCollection.updateMany(filter, [{ $set: RESET }], options ?? {});
         return {
             matchedCount: result.matchedCount,
             modifiedCount: result.modifiedCount,
@@ -559,7 +559,10 @@ export class ReactiveTaskRepository<T extends Document> {
             const page: RecordsPage<T> = await this.readNextRecords(lastId, FORGET_PAGE_SIZE, { planning: 1 });
             const ids = page.records.filter(({ planning }) => planning && planning.compare(time) > 0).map(({ _id }) => _id);
             if (ids.length > 0) {
-                await this.tasksCollection.updateMany({ _id: { $in: ids } } as Filter<ReactiveTaskRecord<T>>, { $unset: { planning: '' } } as Document);
+                await this.tasksCollection.updateMany(
+                    { _id: { $in: ids } } as Document as Filter<ReactiveTaskRecord<T>>,
+                    { $unset: { planning: '' } } as Document,
+                );
             }
             lastId = page.lastId;
         } while (lastId !== null && !shouldStop());
