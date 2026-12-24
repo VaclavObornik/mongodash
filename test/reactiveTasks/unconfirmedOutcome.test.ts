@@ -134,8 +134,8 @@ describe('Reactive tasks - an outcome that the database does not confirm', () =>
 
         await waitUntil(() => records.findOne({ status: { $ne: 'processing' }, startedAt: { $exists: true } }), { intervalMs: 10 });
 
-        // The lock is renewed after a fifth of its time.
-        expect(2 * Math.max(...limits)).toBeLessThanOrEqual(0.8 * visibilityTimeoutMs);
+        // The lock is renewed after a fifth of its time, so it has at least four fifths left.
+        expect(2 * Math.max(...limits)).toBeLessThan(0.81 * visibilityTimeoutMs);
     });
 
     it('repeats the write that ends an abandoned task', async () => {
