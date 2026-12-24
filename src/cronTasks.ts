@@ -54,10 +54,6 @@ export function init(options: InitOptions): void {
     state.cronTaskCaller = options.cronTaskCaller;
     state.taskFilter = new TaskFilter('cronTaskFilter', (taskId) => options.cronTaskFilter({ taskId }));
     state.runner = new ConcurrentRunner({ concurrency: options.cronTaskConcurrency }, (error) => onError(error));
-
-    if (state.runCronTasks) {
-        onInfo({ message: 'Cron tasks processing started', code: CODE_CRON_TASK_STARTED });
-    }
 }
 
 export const CODE_CRON_TASK_STARTED = 'cronTaskStarted';

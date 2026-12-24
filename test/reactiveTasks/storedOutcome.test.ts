@@ -262,7 +262,7 @@ describe('Reactive tasks - storing the outcome of a run', () => {
             const record = { _id: new ObjectId(), status: 'processing', attempts: 1, startedAt: new Date(), executionHistory: Array(limit).fill(entry) };
             await records.insertOne(record);
 
-            expect(await finalize(record, new Error('€'.repeat(MAX_LENGTH + 1)), limit)).toBe(true);
+            expect(await finalize(record, new Error('€'.repeat(MAX_LENGTH + 1)), limit)).toBe('failed');
 
             const { lastError, executionHistory } = await records.findOne({ _id: record._id });
             expect(lastError).toHaveLength(MAX_LENGTH);
@@ -367,9 +367,9 @@ describe('Reactive tasks - storing the outcome of a run', () => {
         };
 
         it.each([10334, 17419, 121])('stores the outcome when the server refused the document with the code %i', async (code) => {
-            sinon.stub(records, 'updateOne').onFirstCall().rejects(createServerError(code)).callThrough();
+            sinon.stub(records, 'findOneAndUpdate').onFirstCall().rejects(createServerError(code)).callThrough();
 
-            expect(await finalize()).toBe(true);
+            expect(await finalize()).toBe('failed');
 
             expect(await records.findOne()).toMatchObject({ status: 'failed', lastError: `${NOT_STORED}refused`, executionHistory: [] });
         });
@@ -383,34 +383,33 @@ describe('Reactive tasks - storing the outcome of a run', () => {
             ['a failed write concern', () => createServerError(64)],
         ])('does not happen after %s', async (_, createError) => {
             const error = createError();
-            const updateOne = sinon.stub(records, 'updateOne').onFirstCall().rejects(error).callThrough();
+            const store = sinon.stub(records, 'findOneAndUpdate').onFirstCall().rejects(error).callThrough();
 
             await expect(finalize()).rejects.toBe(error);
 
-            expect(updateOne.callCount).toBe(1);
+            expect(store.callCount).toBe(1);
             expect(await records.findOne()).toEqual({ _id: 'record', ...record });
         });
 
         it('does not touch a record that another worker has taken over', async () => {
             const startedAt = new Date(record.startedAt.getTime() + 1000);
-            const updateOne = records.updateOne.bind(records);
             sinon
-                .stub(records, 'updateOne')
+                .stub(records, 'findOneAndUpdate')
                 .onFirstCall()
                 .callsFake(async () => {
-                    await updateOne({ _id: 'record' }, { $set: { startedAt } });
+                    await records.updateOne({ _id: 'record' }, { $set: { startedAt } });
                     throw createServerError(121);
                 })
                 .callThrough();
 
-            expect(await finalize()).toBe(false);
+            expect(await finalize()).toBeUndefined();
 
             expect(await records.findOne()).toEqual({ _id: 'record', ...record, startedAt });
         });
 
         it('cuts the reason in the stored error', async () => {
             sinon
-                .stub(records, 'updateOne')
+                .stub(records, 'findOneAndUpdate')
                 .onFirstCall()
                 .rejects(createServerError(121, 'x'.repeat(5000)))
                 .callThrough();

@@ -32,7 +32,6 @@ import { ReactiveTaskReconciler } from './ReactiveTaskReconciler';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import {
     CODE_REACTIVE_TASK_LEGACY_MIGRATION,
-    CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED,
     CODE_REACTIVE_TASK_PLANNER_STARTED,
     CODE_REACTIVE_TASK_PLANNER_STOPPED,
     CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
@@ -115,6 +114,8 @@ interface StreamProgress {
     savedPosition: Document | null;
     /** The stream has delivered something, or the server has answered to a read. */
     hasWorked: boolean;
+    /** The stream was interrupted, and nobody was told yet. */
+    hasNewInterruption: boolean;
     replies: ReplyWatch;
 }
 
@@ -124,6 +125,7 @@ const createStreamProgress = (savedPosition: Document | null): StreamProgress =>
     holdsEvent: false,
     savedPosition,
     hasWorked: false,
+    hasNewInterruption: false,
     replies: new ReplyWatch(),
 });
 
@@ -162,6 +164,7 @@ export class ReactiveTaskPlanner {
     private probesEndAt = 0;
 
     private currentRun: PlannerRun;
+    private isStartAnnounced = false;
     /** The running start, reconciliation or cleanup; never rejects. */
     private backgroundWork: Promise<void> | null = null;
     private backgroundReplies = new ReplyWatch();
@@ -204,6 +207,7 @@ export class ReactiveTaskPlanner {
         this.currentRun = run;
         this.ops.expectOlderPlannings();
         this.streamProgress = createStreamProgress(null);
+        this.isStartAnnounced = true;
         this.onInfo({
             message: `Reactive task planner started.`,
             code: CODE_REACTIVE_TASK_PLANNER_STARTED,
@@ -246,8 +250,8 @@ export class ReactiveTaskPlanner {
         this.currentRun.stopped = true;
         this.isAbandoned = true;
         this.markAbandoned();
-        this.changeStream?.close().catch(() => undefined);
-        this.changeStream = null;
+        const stream = this.takeStreamToClose();
+        stream?.close().catch(() => undefined);
         clearTimeout(this.batchFlushTimer ?? undefined);
     }
 
@@ -302,6 +306,8 @@ export class ReactiveTaskPlanner {
     }
 
     public async stop(limit = new StopLimit()): Promise<void> {
+        const { isStartAnnounced } = this;
+        this.isStartAnnounced = false;
         this.currentRun.stopped = true;
         if (!this.isAbandoned) {
             const closing = this.stopChangeStream();
@@ -309,10 +315,12 @@ export class ReactiveTaskPlanner {
             const isWorthWaiting = this.backgroundReplies.silentMs < limit.remainingMs;
             await Promise.all([Promise.race([closing, waitForInFlight(closing, limit)]), isWorthWaiting && waitForInFlight(this.backgroundWork, limit)]);
         }
-        this.onInfo({
-            message: `Reactive task planner stopped.`,
-            code: CODE_REACTIVE_TASK_PLANNER_STOPPED,
-        });
+        if (isStartAnnounced) {
+            this.onInfo({
+                message: `Reactive task planner stopped.`,
+                code: CODE_REACTIVE_TASK_PLANNER_STOPPED,
+            });
+        }
     }
 
     private getIsStoppedTester(): () => boolean {
@@ -385,14 +393,9 @@ export class ReactiveTaskPlanner {
             this.streamProgress = createStreamProgress(position.isSaved ? position.options : null);
             this.readChangeStream(stream).catch((error) => this.onError(error as Error));
         } catch (error) {
-            this.onInfo({
-                message: `Failed to start Change Stream: ${(error as Error).message}`,
-                code: CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
-                error: (error as Error).message,
-            });
             // A newer run may be working by now.
             if (run.stopped) return;
-            this.callbacks.onStreamError();
+            this.reportInterruption(`Failed to start Change Stream: ${(error as Error).message}`, { error: (error as Error).message });
             this.reportRepeatedFailure(error as Error);
             this.restartAfterStreamFailure();
         }
@@ -408,6 +411,9 @@ export class ReactiveTaskPlanner {
         let closesInARow = 0;
         let repliesSinceClose = 0;
         const onWorking = () => {
+            if (this.streamProgress.hasNewInterruption) {
+                this.reportInterruption('The change stream was interrupted. The driver has resumed it, so no change is missed.');
+            }
             closesInARow = 0;
             this.streamProgress.hasWorked = true;
             this.lastFailureCause = null;
@@ -419,11 +425,11 @@ export class ReactiveTaskPlanner {
             if (this.changeStream !== stream) return;
             repliesSinceClose = 0;
             closesInARow += 1;
-            if (closesInARow === 1) {
-                this.callbacks.onStreamError();
-            }
+            if (closesInARow === 1) this.streamProgress.hasNewInterruption = true;
             if (closesInARow === MAX_CLOSES_IN_A_ROW) {
-                this.reportStreamFailure(new Error('The change stream is interrupted every time it is resumed.'));
+                const message = 'The change stream is interrupted every time it is resumed.';
+                this.reportInterruption(message, { error: message });
+                this.reportRepeatedFailure(new Error(message));
                 this.restartAfterStreamFailure();
             }
         });
@@ -458,21 +464,17 @@ export class ReactiveTaskPlanner {
             }
         } catch (error) {
             if (this.changeStream !== stream) return;
-            if (closesInARow === 0) {
-                this.callbacks.onStreamError();
-            }
             replies.noteReply();
+            this.streamProgress.hasNewInterruption = true;
             await this.handleStreamError(error as MongoError);
         }
     }
 
-    private reportStreamFailure(error: Error): void {
-        this.onInfo({
-            message: `Change Stream error: ${error.message}`,
-            code: CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
-            error: error.message,
-        });
-        this.reportRepeatedFailure(error);
+    /** Once for each interruption, because applications count the events. */
+    private reportInterruption(message: string, details: Record<string, unknown> = {}): void {
+        this.streamProgress.hasNewInterruption = false;
+        this.onInfo({ message, code: CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR, ...details });
+        this.callbacks.onStreamError();
     }
 
     private reportRepeatedFailure(error: Error & { code?: unknown }): void {
@@ -502,18 +504,23 @@ export class ReactiveTaskPlanner {
         }
     }
 
-    private async stopChangeStream(): Promise<void> {
+    /** From now on, a new stream can be opened while this one is still closing. */
+    private takeStreamToClose(): ChangeStream | null {
         const stream = this.changeStream;
-        const { replies } = this.streamProgress;
-        // Cleared first: a new stream can be opened while this one is still closing.
         this.changeStream = null;
+        if (stream && this.streamProgress.hasNewInterruption) {
+            this.reportInterruption('The change stream was interrupted, and the planner stopped before the stream came back.');
+        }
+        return stream;
+    }
+
+    private async stopChangeStream(): Promise<void> {
+        const { replies } = this.streamProgress;
+        const stream = this.takeStreamToClose();
         if (stream) {
             debug(`[Scheduler ${this.instanceId}] Stopping Change Stream...`);
             await stream.close();
-            this.onInfo({
-                message: `Change Stream closed.`,
-                code: CODE_REACTIVE_TASK_PLANNER_STOPPED,
-            });
+            debug(`[Scheduler ${this.instanceId}] Change Stream closed.`);
         }
         await this.flushTaskBatch();
         replies.end();
@@ -593,7 +600,7 @@ export class ReactiveTaskPlanner {
                 'The saved position of the change stream does not seem to belong to this oplog, as after a restore or a copy of the database. ' +
                     'All documents are scanned now, so no change is missed.',
             );
-            await this.forgetLostPosition(false);
+            await this.forgetLostPosition();
             if (this.isStopped(run)) return null;
         } else {
             // When both exist, the token was saved by a version that does not know the start time, and did not read from it.
@@ -604,18 +611,11 @@ export class ReactiveTaskPlanner {
         const operationTime = await getOperationTime();
         if (this.isStopped(run)) return null;
         if (!operationTime) {
-            this.onInfo({
-                message: `Could not fetch operationTime. Starting standard watch.`,
-                code: CODE_REACTIVE_TASK_PLANNER_STARTED,
-            });
+            debug(`[Scheduler ${this.instanceId}] Could not fetch operationTime. Starting standard watch.`);
             return { options: {}, isSaved: false };
         }
 
-        this.onInfo({
-            message: `No token found. Starting from operationTime: ${operationTime}`,
-            code: CODE_REACTIVE_TASK_PLANNER_STARTED,
-            operationTime,
-        });
+        debug(`[Scheduler ${this.instanceId}] No token found. Starting from operationTime: ${operationTime}`);
         for (const { repository } of this.registry.getAllEntries()) {
             await repository.forgetPlanningsAfter(operationTime, () => this.isStopped(run));
             if (this.isStopped(run)) return null;
@@ -936,8 +936,18 @@ export class ReactiveTaskPlanner {
         const startTime = (await this.isPositionRefused(error, run)) && !run.stopped ? await this.findTimeOfRefusedToken() : undefined;
         if (run.stopped) return;
 
+        if (startTime) {
+            this.reportInterruption(
+                `MongoDB does not accept the saved position of the change stream any more. This is normal after a task was removed or its filter changed. ` +
+                    `The change stream goes on from the time of that position, so no change is missed.`,
+                { operationTime: startTime },
+            );
+        } else {
+            this.reportInterruption(`Change Stream error: ${error.message}`, { error: error.message });
+        }
+
         if (startTime === undefined) {
-            this.reportStreamFailure(error);
+            this.reportRepeatedFailure(error);
             // The restart stops a running scan, which does not need the stream: when it never opens, the scan is all that works.
             await waitForInFlight(this.backgroundWork);
             if (!run.stopped) {
@@ -957,17 +967,7 @@ export class ReactiveTaskPlanner {
         this.runInBackground(
             run,
             async () => {
-                if (startTime) {
-                    this.onInfo({
-                        message:
-                            `MongoDB does not accept the saved position of the change stream any more. This is normal after a task was removed or its filter changed. ` +
-                            `The change stream goes on from the time of that position, so no change is missed.`,
-                        code: CODE_REACTIVE_TASK_PLANNER_STARTED,
-                        operationTime: startTime,
-                    });
-                } else {
-                    await this.forgetLostPosition(isHistoryLost);
-                }
+                if (!startTime) await this.forgetLostPosition();
                 await this.openStreamAndScan(run, startTime);
             },
             () => this.callbacks.onCannotPlan?.(),
@@ -980,14 +980,10 @@ export class ReactiveTaskPlanner {
         this.onError(new Error(`Critical error: ${reason}`));
     }
 
-    private async forgetLostPosition(isHistoryLost: boolean): Promise<void> {
+    private async forgetLostPosition(): Promise<void> {
         // In one update: when an older version takes over right after it, only the missing marks make it scan.
         const $unset = { 'streamState.resumeToken': '', 'streamState.startOperationTime': '', reconciliation: '', reconciliationState: '' };
         await this.updateState({ $unset }, surviveFailover(this.globalsCollection));
-        this.onInfo({
-            message: `${isHistoryLost ? 'Oplog' : 'Position in the change stream'} lost, triggering reconciliation...`,
-            code: CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED,
-        });
     }
 
     /** Once per collection, see migrateLegacyScheduledFields(). A failure is reported and does not stop the planner. */

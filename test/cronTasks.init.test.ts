@@ -1,5 +1,4 @@
 import { ObjectId } from 'mongodb';
-import { CODE_CRON_TASK_STARTED } from '../src';
 import { getNewInstance, waitUntil } from './testHelpers';
 const { cleanTestingDatabases } = require('../tools/testingDatabase');
 
@@ -7,7 +6,6 @@ jest.setTimeout(20_000);
 
 describe('cronTasks - start and stop while init is pending', () => {
     let instance: ReturnType<typeof getNewInstance>;
-    let infos: any[];
     let runs: number;
     let dueTaskId: string;
     let markerTaskId: string;
@@ -15,7 +13,6 @@ describe('cronTasks - start and stop while init is pending', () => {
     beforeEach(async () => {
         await cleanTestingDatabases();
         instance = getNewInstance();
-        infos = [];
         runs = 0;
         const uniqueSuffix = new ObjectId().toHexString();
         dueTaskId = `due-${uniqueSuffix}`;
@@ -24,9 +21,7 @@ describe('cronTasks - start and stop while init is pending', () => {
 
     afterEach(() => instance.cleanUpInstance());
 
-    const beginInit = () => instance.initInstance({ onInfo: (info) => infos.push(info) }, true);
-
-    const isProcessingAnnounced = () => infos.some(({ code, taskId }) => code === CODE_CRON_TASK_STARTED && !taskId);
+    const beginInit = () => instance.initInstance({ onInfo: () => undefined }, true);
 
     async function registerDueTask() {
         const { cronTask, scheduleCronTaskImmediately } = instance.mongodash;
@@ -39,7 +34,6 @@ describe('cronTasks - start and stop while init is pending', () => {
     async function expectCronRunning() {
         await registerDueTask();
         await waitUntil(() => runs === 1);
-        expect(isProcessingAnnounced()).toBe(true);
     }
 
     async function expectCronStopped() {
@@ -48,7 +42,6 @@ describe('cronTasks - start and stop while init is pending', () => {
         await instance.mongodash.runCronTask(markerTaskId);
         await instance.mongodash.runCronTask(markerTaskId);
         expect(runs).toBe(0);
-        expect(isProcessingAnnounced()).toBe(false);
     }
 
     it('runs tasks when nobody stopped them', async () => {

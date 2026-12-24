@@ -1,7 +1,7 @@
 import { times } from 'lodash';
 import { ChangeStream, Collection, Int32 } from 'mongodb';
 import { createSandbox } from 'sinon';
-import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
+import { CODE_REACTIVE_TASK_PLANNER_STOPPED, CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR, PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { createGate, getNewInstance, waitUntil } from '../testHelpers';
 import { FaultyProxy } from '../testHelpersProxy';
 
@@ -73,6 +73,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
     const openStreams = () => streams.filter((stream) => !stream.closed);
     const readSavedToken = async () => (await globals.findOne({ _id: PLANNER_STATE_DOC_ID }))?.streamState?.resumeToken;
     const countMessage = (message: string) => infos.filter((info) => info.message === message).length;
+    const countCode = (code: string) => infos.filter((info) => info.code === code).length;
 
     async function expectHandles(id: string) {
         await source.insertOne({ _id: id });
@@ -92,7 +93,8 @@ describe('Reactive Tasks - failures of the change stream', () => {
         await proxy.cutNext('getMore');
         await expectHandles('after');
 
-        expect(countMessage('Change Stream error.')).toBeGreaterThanOrEqual(1);
+        expect(countCode(CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR)).toBe(1);
+        expect(countCode(CODE_REACTIVE_TASK_PLANNER_STOPPED)).toBe(0);
         expect(errors).toEqual([]);
     });
 
@@ -103,7 +105,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
         await expectHandles('after');
 
         expect(streams).toHaveLength(2);
-        expect(countMessage('Change Stream error.')).toBe(1);
+        expect(countCode(CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR)).toBe(1);
         expect(errors).toEqual([]);
     });
 
@@ -146,17 +148,18 @@ describe('Reactive Tasks - failures of the change stream', () => {
             await waitUntil(() => handled.has('existing'), { timeoutMs: 15000, message: 'the existing document was handled' });
             await waitUntil(() => errors.length > 0, { timeoutMs: 15000, message: 'the failure was reported' });
             expect(errorMessages()).toEqual([expect.stringContaining('not authorized')]);
-            expect(countMessage('Change Stream error.')).toBeGreaterThanOrEqual(1);
+            expect(countCode(CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR)).toBeGreaterThanOrEqual(1);
         });
 
         it('reports a stream that cannot even be created', async () => {
             dbPrototype().watch.restore();
-            sandbox.stub(dbPrototype(), 'watch').throws(new Error('cannot create'));
+            const watch = sandbox.stub(dbPrototype(), 'watch').throws(new Error('cannot create'));
 
             await instance.mongodash.startReactiveTasks();
 
             await waitUntil(() => errors.length > 0, { timeoutMs: 15000, message: 'the failure was reported' });
             expect(errorMessages()).toEqual([expect.stringMatching(/keeps failing.*cannot create/)]);
+            expect(countCode(CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR)).toBe(watch.callCount);
         });
 
         it('reports a change that cannot be processed, and handles it as soon as that works', async () => {
@@ -200,7 +203,10 @@ describe('Reactive Tasks - failures of the change stream', () => {
                 message: 'the interruptions were reported',
             });
             expect(streams.length).toBeGreaterThan(1);
-            expect(countMessage('Change Stream error.')).toBeLessThanOrEqual(streams.length);
+            const interruptions = infos.filter(({ code }) => code === CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR).map(({ message }) => message);
+            expect(interruptions.slice(0, 2)).toEqual(Array(2).fill('The change stream is interrupted every time it is resumed.'));
+            // The newest stream may still try to resume.
+            expect([streams.length - 1, streams.length]).toContain(interruptions.length);
             expect(proxy.cuts).toBeLessThanOrEqual(12 * streams.length);
 
             proxy.cutEvery(null);
@@ -223,8 +229,8 @@ describe('Reactive Tasks - failures of the change stream', () => {
 
         await instance.mongodash.stopReactiveTasks();
 
-        expect(countMessage('Change Stream error.')).toBe(0);
-        expect(countMessage('Change Stream closed.')).toBe(1);
+        expect(countCode(CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR)).toBe(0);
+        expect(countCode(CODE_REACTIVE_TASK_PLANNER_STOPPED)).toBe(1);
         expect(errors).toEqual([]);
     });
 
@@ -292,7 +298,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
             await starting;
 
             await expectUndisturbed(1);
-            expect(countMessage('Change Stream error.')).toBe(0);
+            expect(countCode(CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR)).toBe(0);
         });
 
         it('keeps the new run when the recovery of the old one fails', async () => {

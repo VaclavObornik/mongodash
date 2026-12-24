@@ -3,6 +3,7 @@ import { restore, stub } from 'sinon';
 import { CODE_REACTIVE_TASK_LOCK_LOST, CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION } from '../../src';
 import { ReactiveTaskHandler } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
+import { interceptWrites } from '../testHelpersReactive';
 
 type Handler = ReactiveTaskHandler<Document>;
 
@@ -14,18 +15,17 @@ describe('Reactive tasks - an outcome that the database does not confirm', () =>
     let errors: string[];
     let infoCodes: (string | undefined)[];
     let runs: number;
+    let writes: number;
 
     beforeEach(() => {
         errors = [];
         infoCodes = [];
         runs = 0;
+        writes = 0;
         instance = getNewInstance();
         instance.setOnError(({ message }) => errors.push(message));
     });
-    afterEach(async () => {
-        restore();
-        await instance.cleanUpInstance();
-    });
+    afterEach(() => instance.cleanUpInstance());
 
     async function start(handler: Handler, { visibilityTimeoutMs = 60_000, maxAttempts = 1 } = {}) {
         const { mongodash } = instance;
@@ -47,11 +47,11 @@ describe('Reactive tasks - an outcome that the database does not confirm', () =>
     }
 
     /** With isDone, the server does the write, and only its reply gets lost. */
-    function failWritesWhile(shouldFail: () => boolean, isDone = false) {
-        const updateOne = records.updateOne.bind(records);
-        return stub(records, 'updateOne').callsFake(async (...args: Parameters<typeof updateOne>) => {
-            if (!shouldFail()) return updateOne(...args);
-            if (isDone) await updateOne(...args);
+    function failWritesWhile(shouldFail: () => boolean, isDone = false): void {
+        interceptWrites(records, async (write) => {
+            writes += 1;
+            if (!shouldFail()) return write();
+            if (isDone) await write();
             throw new Error(CUT);
         });
     }
@@ -77,7 +77,7 @@ describe('Reactive tasks - an outcome that the database does not confirm', () =>
             ['a deferral', async ({ deferCurrent }) => (runs === 1 ? deferCurrent(1000) : undefined), { status: 'completed' }, 'success'],
         ])('stores %s once', async (name, handler, expected, sample) => {
             await start(handler);
-            const writes = failWritesWhile(() => writes.callCount === 1, isDone);
+            failWritesWhile(() => writes === 1, isDone);
             await insertOrder();
 
             const record = await waitForEnd();
@@ -105,7 +105,7 @@ describe('Reactive tasks - an outcome that the database does not confirm', () =>
 
     it('repeats the write that ends an abandoned task', async () => {
         await start(async () => undefined);
-        const writes = failWritesWhile(() => writes.callCount === 1);
+        failWritesWhile(() => writes === 1);
         const past = new Date(0);
 
         await records.insertOne({ task: 'pay', sourceDocId: 'order', status: 'processing', attempts: 1, nextRunAt: past, dueAt: past, startedAt: past });
@@ -131,9 +131,9 @@ describe('Reactive tasks - an outcome that the database does not confirm', () =>
         ['does not hold a stop until the lock is over', Infinity, 'processing'],
     ])('%s', async (_name, faults, status) => {
         await start(async () => undefined);
-        const writes = failWritesWhile(() => writes.callCount <= faults);
+        failWritesWhile(() => writes <= faults);
         await insertOrder();
-        await waitUntil(() => writes.callCount === 1, { intervalMs: 5 });
+        await waitUntil(() => writes === 1, { intervalMs: 5 });
 
         await instance.mongodash.stopReactiveTasks();
 
