@@ -27,7 +27,7 @@ function updateProgress() {
 
 function startProgressTimer() {
   if (progressIntervalId) clearInterval(progressIntervalId)
-  progressIntervalId = setInterval(updateProgress, 100) // Update every 100ms for smooth animation
+  progressIntervalId = setInterval(updateProgress, 100)
 }
 
 const autoRefreshValue = computed(() => refreshState.autoRefresh.value ? refreshState.intervalSeconds.value : 0)
@@ -55,12 +55,6 @@ onMounted(() => {
 onUnmounted(() => {
   if (progressIntervalId) clearInterval(progressIntervalId)
 })
-
-// Tabs configuration (Legacy - replaced by sidebar)
-// const tabs = [
-//   { name: 'reactive', label: 'Reactive Tasks', path: '/reactive' },
-//   { name: 'cron', label: 'Cron Tasks', path: '/cron' },
-// ]
 
 const reactiveTasksByCollection = computed(() => {
   // A plain {} already has properties such as `constructor`, which can also be the name of a collection
@@ -112,7 +106,6 @@ const isReactiveTaskSelected = computed(() =>
     <header>
       <div class="header-row">
         <div class="header-title">
-          <!-- Logo removed as per user request -->
           <h1>
             Task Management
             <span v-if="refreshState.databaseName.value" class="title-separator">:</span>
@@ -229,7 +222,6 @@ const isReactiveTaskSelected = computed(() =>
       </main>
     </div>
 
-    <!-- Settings Modal -->
     <ModalDialog v-if="showSettings" title="Settings" @close="showSettings = false">
           <label class="setting-row">
             <span>Timezone</span>
@@ -403,7 +395,7 @@ h1 {
     border: 1px solid var(--border-color);
     border-radius: 4px;
     font-size: 12px;
-    min-width: auto !important; /* Override global min-width */
+    min-width: auto !important;
 }
 
 .auto-refresh-wrapper {
@@ -433,7 +425,7 @@ button.refresh-btn { padding: 6px 12px; }
 
 .refresh-progress-bar {
     height: 100%;
-    background: #d1d5db; /* Light gray */
+    background: #d1d5db;
     transition: width 0.1s linear;
 }
 
@@ -644,7 +636,6 @@ button.refresh-btn { padding: 6px 12px; }
   color: var(--primary-color);
 }
 
-/* Common Components Styles */
 :focus-visible {
   outline: 2px solid var(--primary-color);
   outline-offset: 2px;
@@ -911,7 +902,7 @@ td.actions-cell { background-color: var(--card-bg); }
   color: var(--text-secondary);
   border-radius: 6px;
   transition: all 0.2s;
-  height: 35px; /* Match auto-refresh select height roughly */
+  height: 35px; /* about as high as the select next to it */
   width: 35px;
 }
 

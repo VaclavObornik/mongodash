@@ -2,20 +2,11 @@ import { omitUndefined } from '../omitUndefined';
 import { _scheduler } from '../reactiveTasks';
 
 export interface ConfigureForTestingOptions {
-    /**
-     * The `debounce` of all tasks (ms), also of the ones that are registered already.
-     * Default: 10ms
-     */
+    /** The `debounce` of all tasks (ms), also of the ones that are registered already. Default: 10. */
     debounce?: number;
-    /**
-     * The shortest pause between two looks of a worker for tasks (ms). An idle worker waits longer and longer.
-     * Default: 10ms
-     */
+    /** The shortest pause between two looks of a worker for tasks (ms). An idle worker waits longer and longer. Default: 10. */
     minPollMs?: number;
-    /**
-     * The shortest time that the leader collects changes before it plans them (ms).
-     * Default: 10ms
-     */
+    /** The shortest time that the leader collects changes before it plans them (ms). Default: 10. */
     minBatchIntervalMs?: number;
 }
 
@@ -28,13 +19,11 @@ export function configureForTesting(options: ConfigureForTestingOptions = {}): v
         ...omitUndefined(options),
     };
 
-    // Update internal scheduler options (affecting polling and batching)
     _scheduler.updateInternalOptions({
         minPollMs: config.minPollMs,
         minBatchIntervalMs: config.minBatchIntervalMs,
     });
 
-    // Override task defaults (affecting debounce)
     _scheduler.overrideDefaults({
         debounce: config.debounce,
     });

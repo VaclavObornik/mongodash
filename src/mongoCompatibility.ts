@@ -13,10 +13,6 @@ export interface CompatibleModifyResult<T extends Document = Document> {
     lastErrorObject?: Document;
 }
 
-/**
- * Compatible options for bulkWrite.
- * Ensures strict typing.
- */
 export type CompatibleBulkWriteOptions = BulkWriteOptions;
 
 /** Seconds since epoch. Older bson has no `Timestamp#t`, bson 8 has no `getHighBits()`. */
@@ -64,7 +60,8 @@ const REPLY_LIMIT_MS = 30 * 1000;
 
 /**
  * Options of one operation, missing in the types of the driver. Without them, it waits for ever on a connection that was cut without a word.
- * After the limit, the driver closes the connection and repeats the operation once. The server does not carry out a repeated write twice.
+ * After the limit, the driver closes the connection and repeats the operation once, but not a write of many documents. The server does not
+ * carry out a repeated write twice.
  */
 export function replyWithin(limitMs = REPLY_LIMIT_MS): object {
     return { socketTimeoutMS: Math.min(Math.max(limitMs, 1000), REPLY_LIMIT_MS) };

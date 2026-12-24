@@ -73,11 +73,10 @@ export function createCronFunction(expression: string, options: CronOptions = {}
     const hashSeed = options.cronOptions?.hashSeed ?? options.hashSeed ?? expression;
     const cronOptions = { tz: cronTimeZone, ...options.cronOptions, hashSeed };
 
-    // Validate immediately
     refuseMissingFields(expression);
     CronParser.CronExpressionParser.parse(expression, cronOptions);
 
-    // We use parse to handle the options correctly, specifically currentDate
+    // Parsed again for every call, because the reference date is an option of the parser.
     return (referenceDate?: Date) => {
         const opts = { ...cronOptions, currentDate: referenceDate ?? new Date() };
         return CronParser.CronExpressionParser.parse(expression, opts).next().toDate();
@@ -85,12 +84,8 @@ export function createCronFunction(expression: string, options: CronOptions = {}
 }
 
 /**
- * Create a function that returns the next run Date based on an interval specification.
- *
- * Supports:
- * - Number: returns Date that is `interval` milliseconds from now
- * - Duration string: '1h', '24h', '7d' - returns Date that is duration from now
- * - Cron expression: 'CRON 0 3 * * *' (must start with CRON) - returns next cron occurrence
+ * The returned function gives the next time after the reference date, which is the current time by default. The interval is a number of
+ * milliseconds, a duration such as '7d', or a cron expression such as 'CRON 0 3 * * *'.
  */
 export function createIntervalFunction(
     interval: number | string | ((date?: Date) => Date | number),
@@ -119,7 +114,6 @@ export function createIntervalFunction(
         }
     }
 
-    // Safety check: if it looks like a cron expression but missing prefix, throw
     if (interval.includes('*') && interval.split(' ').length >= 5) {
         throw new Error(`Invalid interval. Cron expressions must start with 'CRON ': write 'CRON ${interval.trim()}'.`);
     }

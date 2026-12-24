@@ -63,9 +63,9 @@ function isOverdue(nextRunAt: string | Date) {
 function getCountdownProgress(nextRunAt: string | Date) {
   const nextRunMs = new Date(nextRunAt).getTime()
   const timeLeft = nextRunMs - now.value
-  if (timeLeft <= 0) return 100 // Overdue
-  if (timeLeft >= 10000) return 0 // More than 10s away
-  return ((10000 - timeLeft) / 10000) * 100 // 0-100% in last 10 seconds
+  if (timeLeft <= 0) return 100
+  if (timeLeft >= 10000) return 0
+  return ((10000 - timeLeft) / 10000) * 100
 }
 
 onMounted(() => {
@@ -197,7 +197,7 @@ onUnmounted(() => {
 
 .next-run-progress-bar {
   height: 100%;
-  background: #d1d5db; /* Light gray */
+  background: #d1d5db;
   transition: width 0.1s linear;
 }
 

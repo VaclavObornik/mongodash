@@ -9,11 +9,11 @@ let collectionFactory: CollectionFactory | null;
 
 export type InitOptions = {
     /**
-     * @deprecated
+     * Only for tests: gives the collections that `getCollection()` returns, so that a test can simulate results and errors of the database.
+     * For a name with the answer `null`, it returns the real one.
+     *
+     * @deprecated Any version can remove it.
      * @experimental
-     * @description Only for testing purposes, this method can be removed in a future version of mongodash
-     * The method allows to configure the getCollection method to provide singletons, which can be used
-     * in automated test to control database query results and simulate exceptions
      */
     collectionFactory: CollectionFactory | null;
 };

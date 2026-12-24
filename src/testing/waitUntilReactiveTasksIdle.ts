@@ -10,8 +10,8 @@ const MAX_LOOK_AHEAD_MS = 1e13;
 
 export interface WaitUntilReactiveTasksIdleOptions extends Partial<WaitUntilOptions> {
     /**
-     * If provided, the function will only wait for tasks related to these specific entities.
-     * The workers may be busy with tasks of other tests, but the planner must have planned all its changes.
+     * Waits only for the tasks that these rules select. The workers may be busy with tasks of other tests, but the planner must have
+     * planned all its changes. Default: all tasks.
      */
     whitelist?: WhitelistRule[];
     /** How long everything must stay idle (ms). Default: 200. */
@@ -19,28 +19,16 @@ export interface WaitUntilReactiveTasksIdleOptions extends Partial<WaitUntilOpti
 }
 
 /**
- * Waits until the reactive task system is idle.
- * "Idle" means:
- * 1. No changes are buffered in the Planner.
- * 2. No workers are currently executing tasks (active count is 0).
- * 3. No tasks in the database are in a pending or processing state.
- *
- * This enables robust E2E testing by ensuring that all side effects and cascading tasks have finished.
- *
- * @remarks
- * Pending tasks scheduled far in the future (beyond `timeoutMs + stabilityDurationMs + 100ms`)
- * are treated as "future work" and ignored. This prevents long-running retries (e.g. exponential backoff
- * pushing `nextRunAt` hours ahead) from blocking the idle check forever.
- *
- * A task is due by the clock of the app or of the database. When a test sets `Date` to the past, planned tasks
- * do not run, and the wait ends with a timeout.
+ * Waits until every change is planned and no task runs or waits for its run, also a task that another one has caused. A task that is due
+ * later than the timeout, such as a retry with a long pause, does not count. When a test sets `Date` to the past, planned tasks do not run,
+ * and the wait ends with a timeout.
  */
 export async function waitUntilReactiveTasksIdle(customOptions: WaitUntilReactiveTasksIdleOptions = {}): Promise<void> {
     const { whitelist, ...waitOptions } = customOptions;
     const options = {
         timeoutMs: 10000,
         pollIntervalMs: 50,
-        stabilityDurationMs: 200, // Wait for silence to catch "in-flight" events
+        stabilityDurationMs: 200, // the event of the last write can still be on its way
         ...omitUndefined(waitOptions),
     };
     const lookAheadMs = Math.min(options.timeoutMs + options.stabilityDurationMs + 100, MAX_LOOK_AHEAD_MS);

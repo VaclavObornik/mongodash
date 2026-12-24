@@ -1,8 +1,6 @@
 import { CronTaskRecord as BackendCronTaskRecord } from '../cronTasks';
 import { ReactiveTaskRecord as BackendReactiveTaskRecord } from '../reactiveTasks/ReactiveTaskTypes';
 
-// --- Shared Entity Types (Derived for API) ---
-
 export type ReactiveTaskStatus = BackendReactiveTaskRecord['status'];
 
 type InternalFields = 'lastObservedValues' | 'nextRunAtByServer' | 'planning' | 'triggerSignature' | 'skippedValues' | 'yieldedSince';
@@ -19,10 +17,6 @@ export type CronTaskRecord = Omit<BackendCronTaskRecord, '_id'> & {
     _id: string;
 };
 
-// --- API Request/Response Interfaces ---
-
-// Reactive Tasks
-
 /** Selects the same task records in the list and in the retry. All fields are combined with AND. */
 export interface ReactiveTaskRecordFilter {
     task?: string | string[];
@@ -31,7 +25,8 @@ export interface ReactiveTaskRecordFilter {
     status?: string | string[];
     /** Plain text, case-insensitive. */
     errorMessage?: string;
-    hasError?: boolean | string; // 'true' or 'false' as query string
+    /** As a text, `'true'` or `'false'`. */
+    hasError?: boolean | string;
     sourceDocId?: string;
     /** Id of the task record. */
     _id?: string | string[];
@@ -64,7 +59,6 @@ export interface RetryReactiveTasksResponse {
     modifiedCount: number;
 }
 
-// Cron Tasks
 export interface GetCronTasksRequest {
     limit?: number;
     skip?: number;
@@ -86,7 +80,6 @@ export interface TriggerCronTaskResponse {
     success: boolean;
 }
 
-// System Info
 export interface GetInfoResponse {
     databaseName: string;
     reactiveTasks: {

@@ -66,9 +66,9 @@ export type TaskFunction = () => Promise<unknown> | void;
 export type ScalarInterval = number | string;
 export type StaticInterval = ScalarInterval | Date;
 /**
- * Called at the registration and after every run. When it fails, the task does not run: `onError` gets the reason, and the function is
- * called again after 5 seconds, then after longer and longer pauses of up to 5 minutes. When it gives the same past date again, the task
- * runs again after 5 seconds, and after a failed run after such growing pauses. To run it again at once, return `new Date()`.
+ * Called at the registration, where an error rejects `cronTask()`, and after every run. When it fails after a run, `onError` gets the
+ * reason, and it is called again after 5 seconds, then after longer and longer pauses of up to 5 minutes. When it gives the same past date
+ * again, the task runs again after 5 seconds, or after such growing pauses when the run failed. `new Date()` runs it again at once.
  */
 export type IntervalFunction = () => StaticInterval | Promise<StaticInterval>;
 export type Interval = ScalarInterval | IntervalFunction;
@@ -92,7 +92,8 @@ export interface CronTaskRecord {
     lastRun: CronTaskRun | null;
     /** At most 5 runs, the newest one first. */
     lastRuns: CronTaskRun[];
-    isRegistered: boolean; // True if the task is registered in this instance
+    /** Whether this process has registered the task. `getCronTasksList()` lists only such tasks. */
+    isRegistered: boolean;
 }
 
 export interface CronTaskQuery {
@@ -205,7 +206,6 @@ const state = {
 
     ensureIndexPromise: <Promise<unknown> | null>null,
 
-    // Config
     runCronTasks: false,
     cronExpressionParserOptions: <CronExpressionOptions>{},
     cronTaskCaller: <CronTaskCaller | null>null,
@@ -356,10 +356,7 @@ function ensureIndex() {
             },
         ];
         state.ensureIndexPromise = state.collection.createIndexes(indexes, replyWithin()).catch((err) => {
-            // Do not cache the rejection: a transient failure (e.g. a primary
-            // election during a rolling deploy) would otherwise permanently
-            // reject and stop the scheduler from ever starting. Clearing the
-            // memo lets the next registration retry once the DB recovers.
+            // A failure is not kept, so that the next registration tries again.
             state.ensureIndexPromise = null;
             throw err;
         });
@@ -447,9 +444,9 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Pollin
         ],
         {
             sort: {
-                runImmediately: -1, // prefer manual triggering
-                runSince: 1, // prefer more delayed tasks
-                'runLog.0.finishedAt': 1, // prefer tasks waiting longer
+                runImmediately: -1, // triggered by hand
+                runSince: 1, // due for the longest time
+                'runLog.0.finishedAt': 1, // not run for the longest time
             },
             projection: { _id: true, runImmediately: true, runSince: true, intervalRetry: true, pastDate: true },
             includeResultMetadata: true,
@@ -463,7 +460,6 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Pollin
         throw error;
     });
 
-    // Handle v4/v5+ compatibility
     const document = (result as unknown as CompatibleModifyResult).value;
 
     if (!document) {
@@ -568,7 +564,7 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
         try {
             const finishedAt = new Date();
             const nextRun = await planNextRun(run, { dueAt: run.dueAt, finishedAt, hasFailed: taskError !== null });
-            await stopContinuousLock(); // to avoid possibility of lock after the following document update
+            await stopContinuousLock(); // a renewal after the update below would lock the finished task again
 
             // The write may have been stored although its reply got lost.
             const alreadyFinished = { 'runLog.0.startedAt': run.startedAt, 'runLog.0.finishedAt': finishedAt, lockedTill: null };
@@ -614,7 +610,7 @@ function reportPollFailure(error: unknown, { isStopping }: Polling): void {
     onError(error as Error);
 }
 
-/** Can never throw. */
+/** Never rejects. */
 async function getWaitTimeByNextTask(polling: Polling): Promise<number> {
     try {
         const nextTask = await state.collection.findOne(getTasksToProcessFilter(), {
@@ -635,15 +631,7 @@ async function getWaitTimeByNextTask(polling: Polling): Promise<number> {
     }
 }
 
-// --- Scheduler ---------------------------------------------------------
-// One ConcurrentRunner-driven loop for all concurrencies. Each worker
-// polls the cron collection; `findATaskToRun` uses an atomic
-// findOneAndUpdate on `lockedTill` so a task is serialised against itself
-// regardless of how many workers are running. speedUp after a successful
-// run skips the runner's back-off so a burst of pending tasks drains
-// quickly; setNextRunAt on an empty poll defers the next tick to the
-// known runSince of the soonest task.
-
+/** One poll of one worker. The claim in the database keeps a task from running twice at once, however many workers there are. */
 async function runATask(poll: PollContext, polling: Polling): Promise<void> {
     const enforcedTask = state.enforcedTasks.shift() || null;
     let run: LockedRun | null = null;
@@ -656,8 +644,7 @@ async function runATask(poll: PollContext, polling: Polling): Promise<void> {
         const processing = run.missingNextTimeOf ? askForNextRun(run, run.missingNextTimeOf) : processTask(run, enforcedTask);
         state.runningTasks.add(processing);
         await processing.finally(() => state.runningTasks.delete(processing));
-        // A task just completed - there may be another ready right now, so
-        // poll again immediately instead of applying back-off.
+        // Another task can be due already.
         state.runner?.speedUp(CRON_SOURCE_NAME);
     } catch (error) {
         hasFailed = true;
@@ -681,7 +668,6 @@ async function runATask(poll: PollContext, polling: Polling): Promise<void> {
 
 function stopRunner(runner: ConcurrentRunner): void {
     state.polling.isStopping = true;
-    // ensureStarted chains on this promise if cron is restarted before the teardown completes.
     state.runnerStopPromise = drainRunner(runner).catch((err) => onError(err as Error));
 }
 
@@ -803,19 +789,12 @@ export async function cronTask(taskId: TaskId, interval: Interval, task: TaskFun
         state.idsInRegistration.delete(taskId);
     }
 
-    // Start the scheduler before (and independently of) index creation. The
-    // per-task `lockedTill` lock makes polling correct without the indexes -
-    // they only speed up the query - so a transient index-creation failure
-    // must never keep the scheduler from running (see ensureIndex reset).
+    // Before the indexes: they only make the polls faster, so the tasks must run also when their creation fails.
     if (state.runCronTasks) {
         ensureStarted();
     }
 
-    // Report an index failure rather than rejecting: by this point the task is
-    // registered and already being polled, so rejecting would tell the caller
-    // registration failed for a task that actually runs - and their retry would
-    // then fail with "taskId is already used". The memo reset means the next
-    // registration retries the index creation.
+    // Not a rejection, because the task is registered and runs. A repeated call would fail with "already used".
     await ensureIndex().catch((err) => onError(err as Error));
 }
 
@@ -833,9 +812,7 @@ function toCronTaskRun({ startedAt, finishedAt, error }: RunLogEntry): CronTaskR
     return { startedAt, finishedAt, error, durationMs };
 }
 
-/**
- * Lists cron tasks with pagination and sorting.
- */
+/** Lists the cron tasks that are registered in this process, 50 at a time by default. */
 export async function getCronTasksList(query: CronTaskQuery = {}): Promise<CronPagedResult<CronTaskRecord>> {
     const limit = query.limit ?? 50;
     const skip = query.skip ?? 0;
@@ -871,7 +848,6 @@ export async function getCronTasksList(query: CronTaskQuery = {}): Promise<CronP
         } else if (doc.runImmediately) {
             status = 'scheduled';
         } else if (lastRun?.error) {
-            // Only if the LATEST run failed and we are not currently running
             status = 'failed';
         }
 
@@ -895,9 +871,7 @@ export async function getCronTasksList(query: CronTaskQuery = {}): Promise<CronP
     };
 }
 
-/**
- * Returns IDs of all registered cron tasks in this instance.
- */
+/** Returns the ids of the cron tasks that are registered in this process. */
 export function getRegisteredCronTaskIds(): string[] {
     return Array.from(state.tasks.keys()).sort();
 }

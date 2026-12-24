@@ -7,30 +7,17 @@ const debug = _debug('mongodash:testing');
 const PAUSE_MS = 1000;
 
 export interface WaitUntilOptions {
-    /**
-     * Maximum time to wait for the condition to become true.
-     * Default: 10000ms
-     */
+    /** How long to wait before it throws (ms). Default: 10000. */
     timeoutMs?: number;
-    /**
-     * Interval between checks.
-     * Default: 50ms
-     */
+    /** The pause between two checks (ms). Default: 50. */
     pollIntervalMs?: number;
-    /**
-     * How long the condition must remain true to be considered stable.
-     * Default: 0 (no stability check)
-     */
+    /** How long the condition must stay true (ms). Default: 0. */
     stabilityDurationMs?: number;
 }
 
 /**
- * Waits until the provided condition function returns true.
- *
- * An error of the condition means "not yet". When the last check before the timeout failed, the timeout error
- * contains the message of that error and has it as its `cause`.
- *
- * A pause of the process between two checks (a breakpoint, a suspended machine) does not count as waiting.
+ * Waits until the condition returns `true`. An error of the condition means "not yet", and the timeout error has the one of the last check
+ * as its `cause`. A pause of the process between two checks (a breakpoint, a suspended machine) does not count as waiting.
  */
 export async function waitUntil(condition: () => boolean | Promise<boolean>, options: WaitUntilOptions = {}): Promise<void> {
     const { timeoutMs = 10000, pollIntervalMs = 50, stabilityDurationMs = 0 } = options;

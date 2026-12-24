@@ -2,7 +2,7 @@ import { ref, computed } from 'vue';
 import { api } from './api';
 import { useLoader } from './useLoader';
 
-// Version for local storage schema - increment when storage format changes
+// Increase it when the form of the stored preferences changes
 const STORAGE_VERSION = '2';
 const STORAGE_KEY = 'mongodash_prefs';
 
@@ -10,9 +10,9 @@ type TimezonePreference = 'local' | 'utc';
 
 interface StoredPrefs {
     version: string;
-    autoRefreshSeconds: number; // 0 = off, >0 = on with interval
+    autoRefreshSeconds: number; // 0 means off
     timezone: TimezonePreference;
-    locale: string; // 'auto' or specific locale like 'en-US', 'cs-CZ'
+    locale: string; // 'auto' or one such as 'cs-CZ'
 }
 
 
@@ -22,7 +22,6 @@ function loadPrefs(): StoredPrefs | null {
         if (!stored) return null;
         const prefs = JSON.parse(stored) as StoredPrefs;
         if (prefs.version !== STORAGE_VERSION) {
-            // Version mismatch - clear and return null
             localStorage.removeItem(STORAGE_KEY);
             return null;
         }
@@ -42,7 +41,6 @@ function savePrefs() {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
 }
 
-// Initialize from stored preferences
 const storedPrefs = loadPrefs();
 const initialAutoRefresh = storedPrefs?.autoRefreshSeconds ?? 0;
 const initialTimezone = storedPrefs?.timezone ?? 'local';
@@ -123,7 +121,6 @@ export function setLocale(l: string) {
     savePrefs();
 }
 
-// Keep for backward compatibility
 export function toggleAutoRefresh() {
     setAutoRefresh(refreshState.autoRefresh.value ? 0 : refreshState.intervalSeconds.value);
 }
@@ -132,9 +129,6 @@ export function setRefreshInterval(seconds: number) {
     setAutoRefresh(seconds);
 }
 
-/**
- * Format a date/time using browser locale settings and respecting timezone preference.
- */
 export function formatDateTime(date: Date | string | number): string {
     const d = new Date(date);
     const options: Intl.DateTimeFormatOptions = {
@@ -149,7 +143,7 @@ export function formatDateTime(date: Date | string | number): string {
     const localeToUse = refreshState.locale.value === 'auto' ? undefined : refreshState.locale.value;
     let result = d.toLocaleString(localeToUse, options);
 
-    // Fix for Czech formatting: remove spaces after dots (21. 12. -> 21.12.)
+    // 21. 12. 2026 -> 21.12.2026
     if (refreshState.locale.value === 'cs-CZ') {
         result = result.replace(/\. /g, '.');
     }
@@ -175,7 +169,6 @@ function stopTimer() {
     }
 }
 
-// Start the timer if auto-refresh was enabled from stored prefs
 if (initialAutoRefresh > 0) {
     startTimer();
 }

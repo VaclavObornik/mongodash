@@ -1,10 +1,9 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
-// We use dynamic imports for views
 const ReactiveView = () => import('../views/ReactiveView.vue')
 const CronView = () => import('../views/CronView.vue')
 
 const router = createRouter({
-    history: createWebHashHistory(), // Hash mode is better for relative file serving
+    history: createWebHashHistory(), // works under every path where an app serves the dashboard
     routes: [
         {
             path: '/',

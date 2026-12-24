@@ -98,7 +98,7 @@ export function readStoredFilter({ filter }: StoredTriggerConfig): Document {
 
 /**
  * Two instances have the same signature when they plan and check the documents of a task in the same way.
- * Without a filter that includes an instance of 2.12, so the text must stay the same as there.
+ * For a task without a filter, one of them can be an instance of 2.12, so the text must stay the same as there.
  */
 export function createTriggerSignature(config: TriggerConfig): string {
     const { filter, watchProjection } = toStoredConfig(config);

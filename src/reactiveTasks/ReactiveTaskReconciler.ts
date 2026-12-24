@@ -50,14 +50,7 @@ const CLEANUP_ROUND_MS = 3000;
 const CLEANUP_RETRY_MS = 5 * 60 * 1000;
 const CLEANUP_DOCS_URL = 'https://vaclavobornik.github.io/mongodash/reactive-tasks/policy-cleanup';
 
-/**
- * Responsible for reconciling reactive tasks when the Change Stream history is lost or on startup.
- *
- * Responsibilities:
- * - Scans source collections to identify tasks that should exist.
- * - Uses `ReactiveTaskOps` to generate and execute task operations.
- * - Tracks reconciliation status in the meta document.
- */
+/** Plans the documents whose changes the change stream does not show, with scans of whole collections, and runs the periodic cleanup. */
 export class ReactiveTaskReconciler {
     constructor(
         private instanceId: string,
@@ -147,7 +140,7 @@ export class ReactiveTaskReconciler {
         try {
             await this.updateState({ $set: { lastReconciledAt: new Date() } });
         } catch (e) {
-            // Ignore error, metrics are best-effort
+            // Only a metric needs this time.
             debug(`[Scheduler ${this.instanceId}] Failed to update reconciliation timestamp`, e);
         }
 
@@ -230,7 +223,7 @@ export class ReactiveTaskReconciler {
             );
 
         const [indexed, rest] = selectAll(filter);
-        const sort = { $sort: { _id: 1 } }; // Ensure stable sort for checkpointing
+        const sort = { $sort: { _id: 1 } }; // a checkpoint is a place in this order
         const plainConditions = [{ $match: getPlainConditions(filter) }, sort];
         const allDocuments = [sort];
         const scanWith = async (stages: Document[]): Promise<void> => {
@@ -362,7 +355,6 @@ export class ReactiveTaskReconciler {
 
     /** @param abandoned Gives the lock of the cleanup back also when the cleanup itself hangs. */
     public async performPeriodicCleanup(shouldStop: () => boolean, abandoned: Promise<void> = new Promise(() => {})): Promise<void> {
-        // Fast path: check in-memory cache first to avoid database query
         if (getRealTime() < this.cleanupRestsUntil || (this.nextCleanupTime !== null && Date.now() < this.nextCleanupTime)) {
             return;
         }
@@ -371,13 +363,13 @@ export class ReactiveTaskReconciler {
         }
 
         const cleanUp = async (): Promise<void> => {
-            // Double-check after acquiring lock
+            // Another instance can have done it while this one waited for the lock.
             const due = await this.loadDueCleanup(shouldStop);
             if (due && !shouldStop()) {
                 await this.runCleanupRound(due.progress, shouldStop);
             }
         };
-        // Acquire lock to prevent parallel runs during deployment transitions
+        // While the leader changes, two instances can get here at the same time.
         const lockKey = `${REACTIVE_TASK_META_DOC_ID}:cleanup`;
         try {
             await withLock(lockKey, () => Promise.race([cleanUp(), abandoned]), { maxWaitForLock: 1000, expireIn: 5 * 60 * 1000 });

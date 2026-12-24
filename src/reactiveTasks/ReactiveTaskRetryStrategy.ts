@@ -10,7 +10,6 @@ export class ReactiveTaskRetryStrategy {
         public readonly policy: RetryPolicy,
         private readonly taskName?: string,
     ) {
-        // Validate policy at construction time
         this.validatePolicy();
     }
 
@@ -21,7 +20,6 @@ export class ReactiveTaskRetryStrategy {
             throw new Error(`Invalid retry policy type: '${policy.type}'. Valid types: ${validTypes.join(', ')}`);
         }
 
-        // Validate duration strings based on policy type
         if (policy.type === 'fixed' || policy.type === 'linear') {
             this.validateDuration('interval', policy.interval);
         }
@@ -59,7 +57,6 @@ export class ReactiveTaskRetryStrategy {
             throw new Error(`Retry policy: 'maxAttempts' must be an integer, or -1 for no limit, got ${inspect(policy.maxAttempts)}.`);
         }
 
-        // Validate optional maxDuration if provided
         if (policy.maxDuration || Number.isNaN(policy.maxDuration)) {
             this.validateDuration('maxDuration', policy.maxDuration);
         }
@@ -72,10 +69,7 @@ export class ReactiveTaskRetryStrategy {
         readDuration(fieldName, value);
     }
 
-    /**
-     * When the next attempt starts, counted from now.
-     * @param attempts Number of attempts consumed so far (including the one that just failed)
-     */
+    /** @param attempts Of the task so far, including the one that has just failed. */
     public calculateNextRetry(attempts: number): Date {
         if (this.policy.type === 'cron') {
             return createCronFunction(this.policy.expression, { hashSeed: this.taskName })();
@@ -99,24 +93,22 @@ export class ReactiveTaskRetryStrategy {
                 // Failure number n waits for interval number n. After the last interval, the last one repeats.
                 return toMs(policy.intervals[Math.min(Math.max(0, attempts - 1), policy.intervals.length - 1)]);
             default:
-                // This should never happen since we validate in constructor
                 throw new Error(`Unknown retry policy type: ${(policy as { type: string }).type}`);
         }
     }
 
     /**
-     * Determines if the task should be marked as permanently failed.
-     * @param attempts Number of attempts consumed so far (including the one that just failed)
-     * @param firstErrorAt When the first error in this sequence occurred
+     * Whether the task has to stay failed.
+     *
+     * @param attempts Of the task so far, including the one that has just failed.
+     * @param firstErrorAt When the first of the current errors happened.
      */
     public shouldFail(attempts: number, firstErrorAt?: Date | null): boolean {
-        // Check Max Attempts
         const maxAttempts = Number(this.policy.maxAttempts ?? -1);
         if (maxAttempts !== -1 && attempts >= maxAttempts) {
             return true;
         }
 
-        // Check Max Duration
         if (this.policy.maxDuration && firstErrorAt) {
             const maxDurationMs = toMs(this.policy.maxDuration);
             const elapsed = Date.now() - firstErrorAt.getTime();

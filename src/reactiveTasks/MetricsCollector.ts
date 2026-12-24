@@ -13,10 +13,6 @@ import { ReactiveTaskRegistry, TaskMapEntry } from './ReactiveTaskRegistry';
 import { PLANNER_STATE_DOC_ID, PlannerState, PrometheusClient, PrometheusRegistry, ReactiveTaskSchedulerOptions, RegistryDocument } from './ReactiveTaskTypes';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
-// ============================================================================
-// Constants
-// ============================================================================
-
 const METRIC_NAMES = {
     DURATION: 'reactive_tasks_duration_seconds',
     RETRIES: 'reactive_tasks_retries_total',
@@ -64,7 +60,7 @@ const STALE_THRESHOLD_MULTIPLIER = 20;
 const GLOBAL_STATS_STALE_MULTIPLIER = 2;
 
 const REGISTRY_READ_OPTIONS = {
-    // Also from the primary, because a secondary that is behind would let the totals go back.
+    // From the primary, because a secondary that is behind would let the totals go back.
     ...OWN_COLLECTION_OPTIONS,
     // The saved times are of the server, so only its clock can tell their age.
     projection: { totals: 1, globalStats: 1, serverTime: '$$NOW' },
@@ -139,28 +135,11 @@ function getMissingParts(client: Partial<PromClientModule>): string[] {
         .map(([name]) => name);
 }
 
-// ============================================================================
-// MetricsCollector
-// ============================================================================
-
 /**
- * Collects and aggregates metrics for Reactive Tasks.
- *
- * Supports two scrape modes:
- * - **cluster**: Returns what ALL instances have counted together, from the database.
- *   Use when Prometheus scrapes a single endpoint (e.g., behind a load balancer).
- * - **local**: Returns metrics from THIS instance only.
- *   Use when Prometheus scrapes each pod individually (K8s Pod Monitors).
- *
- * Global stats (queue depth, lag, change-stream lag, reconciliation timestamp)
- * are computed by the Leader. In `cluster` mode the Leader also pushes these
- * values into the registry document on each push interval so a scrape that
- * lands on a Follower still returns a complete metrics view - bounded-stale
- * at `GLOBAL_STATS_STALE_MULTIPLIER * pushIntervalMs` (2x by default,
- * i.e. a single missed push is tolerated).
+ * In the `cluster` mode, a scrape gives what all instances have counted together, in the `local` mode only the counts of this instance.
+ * The leader alone computes the state of the queue. In the `cluster` mode it also saves it, so that a scrape of any instance is complete.
  */
 export class MetricsCollector {
-    // Configuration
     private enabled: boolean;
     private readonly options: Required<Pick<MonitoringOptions, 'enabled' | 'scrapeMode' | 'readPreference' | 'pushIntervalMs'>>;
     private readonly instanceId: string;
@@ -171,11 +150,9 @@ export class MetricsCollector {
 
     private promClientModule: PromClientModule | null = null;
 
-    // Registries
     private localPromRegistry?: Registry;
     private globalStatsRegistry?: Registry;
 
-    // Local Metrics
     private metricDuration?: Histogram;
     private metricRetries?: Counter;
     private metricLeaderElections?: Counter;
@@ -183,7 +160,6 @@ export class MetricsCollector {
     private metricStreamErrors?: Counter;
     private metricFlushFailures?: Counter;
 
-    // State
     private pushInterval?: NodeJS.Timeout;
     private pushInFlight: Promise<void> | null = null;
     private pushStartedAt = 0;
@@ -201,10 +177,6 @@ export class MetricsCollector {
     private queueMetricsPromise: Promise<void> | null = null;
     /** The last known values of each collection: a query that fails must not hide a backlog. */
     private readonly queueValues = new Map<TaskMapEntry, QueueValues>();
-
-    // ========================================================================
-    // Constructor
-    // ========================================================================
 
     constructor(
         instanceId: string,
@@ -226,10 +198,6 @@ export class MetricsCollector {
             this.initPrometheus(options?.client);
         }
     }
-
-    // ========================================================================
-    // Initialization
-    // ========================================================================
 
     private initPrometheus(client: PrometheusClient | undefined): void {
         const promClient = (client as unknown as PromClientModule | undefined) ?? loadInstalledClient();
@@ -277,7 +245,6 @@ export class MetricsCollector {
         const registry = this.globalStatsRegistry!;
         const promClient = this.promClientModule!;
 
-        // Queue Depth gauge (triggers collectQueueMetrics)
         new promClient.Gauge({
             name: METRIC_NAMES.QUEUE_DEPTH,
             help: 'Count of tasks in each state.',
@@ -286,7 +253,6 @@ export class MetricsCollector {
             collect: () => this.collectIfLeader(() => this.triggerQueueMetricsCollection()),
         });
 
-        // Global Lag gauge (shares collection with Queue Depth via deduplication)
         new promClient.Gauge({
             name: METRIC_NAMES.GLOBAL_LAG,
             help: 'Age of oldest pending task.',
@@ -295,7 +261,6 @@ export class MetricsCollector {
             collect: () => this.collectIfLeader(() => this.triggerQueueMetricsCollection()),
         });
 
-        // Reconciliation timestamp gauge
         const reconciliationGauge: Gauge = new promClient.Gauge({
             name: METRIC_NAMES.LAST_RECONCILIATION,
             help: 'Timestamp of last successful reconciliation.',
@@ -303,7 +268,6 @@ export class MetricsCollector {
             collect: () => this.collectIfLeader(() => this.collectReconciliationTime(reconciliationGauge)),
         });
 
-        // Change Stream Lag gauge
         const changeStreamLagGauge: Gauge = new promClient.Gauge({
             name: METRIC_NAMES.CHANGE_STREAM_LAG,
             help: 'Now - ResumeToken.ClusterTime.',
@@ -315,10 +279,6 @@ export class MetricsCollector {
         reconciliationGauge.remove();
         changeStreamLagGauge.remove();
     }
-
-    // ========================================================================
-    // Lifecycle
-    // ========================================================================
 
     public start(): void {
         if (!this.enabled || this.options.scrapeMode === 'local') return;
@@ -374,14 +334,9 @@ export class MetricsCollector {
         }
         this.stopped = true;
 
-        // Extra safety: Clear registries to release references to Metric objects
         this.localPromRegistry?.clear();
         this.globalStatsRegistry?.clear();
     }
-
-    // ========================================================================
-    // Public API: Recording Metrics
-    // ========================================================================
 
     public recordTaskExecution(task: string, status: 'success' | 'failed', durationMs: number): void {
         if (!this.enabled || !this.metricDuration) return;
@@ -413,19 +368,11 @@ export class MetricsCollector {
         this.metricFlushFailures.inc();
     }
 
-    // ========================================================================
-    // Public API: Scraping Metrics
-    // ========================================================================
-
     public async getPrometheusMetrics(): Promise<PrometheusRegistry | null> {
         if (!this.enabled || !this.promClientModule) return null;
 
         return this.options.scrapeMode === 'cluster' ? this.getClusterMetrics() : this.getLocalMetrics();
     }
-
-    // ========================================================================
-    // Scrape Mode Implementations
-    // ========================================================================
 
     /**
      * Any instance gives the same answer: the totals of the database, with its own counts added first. A sum of
@@ -445,10 +392,6 @@ export class MetricsCollector {
         }
     }
 
-    /**
-     * Returns metrics from THIS instance only.
-     * Leader also includes global stats.
-     */
     private async getLocalMetrics(): Promise<Registry | null> {
         const registries: Registry[] = [];
 
@@ -456,7 +399,6 @@ export class MetricsCollector {
             registries.push(this.localPromRegistry);
         }
 
-        // Leader adds global stats
         if (this.leaderElector.isLeader && this.globalStatsRegistry) {
             registries.push(this.globalStatsRegistry);
         }
@@ -466,10 +408,6 @@ export class MetricsCollector {
 
         return this.promClientModule!.Registry.merge(registries);
     }
-
-    // ========================================================================
-    // Metrics Data Fetching
-    // ========================================================================
 
     private async readSavedMetrics(): Promise<{ totals: MetricsJson; globalStats: MetricsJson }> {
         const doc = (await this.globalsCollection.findOne({ _id: REGISTRY_DOC_ID }, REGISTRY_READ_OPTIONS)) as (RegistryDocument & { serverTime: Date }) | null;
@@ -500,10 +438,6 @@ export class MetricsCollector {
             return null;
         }
     }
-
-    // ========================================================================
-    // Push to Global Registry (Cluster Mode)
-    // ========================================================================
 
     /**
      * Never rejects. The leader saves its stats also when the counts cannot be saved, because the
@@ -588,10 +522,6 @@ export class MetricsCollector {
         if (this.pushInterval && !this.hangReported) this.onError(error);
     }
 
-    // ========================================================================
-    // Global Stats Collection (Leader Only)
-    // ========================================================================
-
     private async collectGlobalStatsForPush(): Promise<MetricsJson | null> {
         this.collectingForPush = true;
         try {
@@ -617,10 +547,7 @@ export class MetricsCollector {
         }
     }
 
-    /**
-     * Triggers queue metrics collection with deduplication.
-     * Both QUEUE_DEPTH and GLOBAL_LAG share the same aggregation query.
-     */
+    /** Both gauges of the queue call this, and one query gives the values of both. */
     private async triggerQueueMetricsCollection(): Promise<void> {
         if (!this.globalStatsRegistry) return;
 

@@ -153,7 +153,6 @@ export class ReactiveTaskManager {
                 }
                 taskStats[task].statuses.push({ _id: status as ReactiveTaskStatus, count: s.count });
             }
-            // Extract per-task error counts from errorCounts array
             if (res.errorCounts) {
                 for (const ec of res.errorCounts) {
                     const task = ec._id;
@@ -186,7 +185,6 @@ export class ReactiveTaskManager {
         for (const res of results) {
             errorCount += res.errorCount || 0;
             for (const s of res.statuses) {
-                // When groupByTask is false, _id is string (status)
                 const status = s._id as string;
                 const current = statusMap.get(status) || 0;
                 statusMap.set(status, current + s.count);
@@ -256,7 +254,6 @@ export class ReactiveTaskManager {
     private resolveTaskNames(taskInput?: string | string[]): string[] {
         if (taskInput !== undefined) {
             const inputs = [...new Set(Array.isArray(taskInput) ? taskInput : [taskInput])];
-            // Validate exist
             for (const t of inputs) {
                 if (!this.registry.getTask(t)) {
                     throw clientError(400, `Task '${t}' not found in registry.`);
@@ -264,7 +261,6 @@ export class ReactiveTaskManager {
             }
             return inputs;
         }
-        // If no task specified, target ALL tasks
         return this.registry.getAllTasks().map((t) => t.task);
     }
 
@@ -289,8 +285,7 @@ export class ReactiveTaskManager {
             return [];
         }
 
-        // Group tasks by collection
-        const groups = new Map<string, string[]>(); // collectionName -> taskNames[]
+        const groups = new Map<string, string[]>(); // the names of the tasks, by their tasks collection
 
         for (const tName of taskNames) {
             const t = this.registry.getTask(tName)!;
@@ -305,14 +300,11 @@ export class ReactiveTaskManager {
         const result: TaskGroup[] = [];
 
         for (const [, groupTaskNames] of groups) {
-            // We need to find the entry associated with this collection.
-            // Since we grouped by tasksCollection name, any task in the group points to the same entry (collection-wise).
+            // All tasks of a group have the same entry.
             const firstTaskInGroup = groupTaskNames[0];
             const t = this.registry.getTask(firstTaskInGroup)!;
             const entry = this.registry.getEntry(t.sourceCollection.collectionName);
 
-            // Build query for this group
-            // We must filter by the tasks in this group
             const mongoQuery = this.buildDirectQuery({ ...query, task: groupTaskNames });
 
             result.push({ collection: entry, mongoQuery });
@@ -351,14 +343,14 @@ export class ReactiveTaskManager {
             }
         }
 
-        // Should be simple filter here
+        // A filter with other fields never gets here, see isComplexSourceFilter().
         const sourceDocId = query.sourceDocFilter?._id;
         if (sourceDocId !== undefined && sourceDocId !== null) {
             mongoQuery.sourceDocId = sourceDocId;
         }
 
         if (query._id !== undefined) {
-            // Convert string _id to ObjectId if it's a valid 24-char hex string
+            // From JSON, an ObjectId comes as a text.
             const id = query._id;
             if (typeof id === 'string' && /^[a-fA-F0-9]{24}$/.test(id)) {
                 mongoQuery._id = new ObjectId(id);
@@ -386,7 +378,6 @@ export class ReactiveTaskManager {
 
     private isComplexSourceFilter(filter?: Filter<Document>): boolean {
         if (!filter) return false;
-        // Simple if ONLY _id is present
         const keys = Object.keys(filter);
         if (keys.length === 0) return false;
         if (keys.length === 1 && keys[0] === '_id') return false;
