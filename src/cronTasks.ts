@@ -35,6 +35,8 @@ export interface InitOptions {
      * Tasks with the same id are always serialised via the per-task lock
      * (`lockedTill`), so raising this does not cause a single task to run
      * twice in parallel.
+     *
+     * From 1 up. For an instance that should run no cron tasks, use `runCronTasks: false`.
      */
     cronTaskConcurrency: number;
     /** `tz` also counts for `reactiveTaskCleanupInterval` and for the retry policy of the type `cron`. */
@@ -54,15 +56,10 @@ export function init(options: InitOptions): void {
     }
 
     state.runCronTasks = state.runCronTasks && options.runCronTasks;
-    // endDate is rejected earlier by init()'s validatePureOptions.
     state.cronExpressionParserOptions = options.cronExpressionParserOptions;
     state.cronTaskCaller = options.cronTaskCaller;
     state.cronTaskFilter = options.cronTaskFilter;
-
-    // Floor to a safe integer rather than bitwise truncation (which wraps at 32 bits).
-    const requested = Number(options.cronTaskConcurrency);
-    const concurrency = Math.max(1, Number.isFinite(requested) ? Math.floor(requested) : 1);
-    state.runner = new ConcurrentRunner({ concurrency }, (error) => onError(error));
+    state.runner = new ConcurrentRunner({ concurrency: options.cronTaskConcurrency }, (error) => onError(error));
 
     if (state.runCronTasks) {
         onInfo({ message: 'Cron tasks processing started', code: CODE_CRON_TASK_STARTED });

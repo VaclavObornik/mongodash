@@ -15,12 +15,7 @@ describe('assertNoReactiveTaskErrors', () => {
     beforeEach(async () => {
         instance = getNewInstance();
         instance.setOnError(noop);
-        await instance.initInstance({
-            globalsCollection: 'globals',
-            reactiveTaskConcurrency: 2,
-            minBatchIntervalMs: 10,
-            minPollMs: 10,
-        } as any);
+        await instance.initInstance({ globalsCollection: 'globals', reactiveTaskConcurrency: 2 });
 
         const mongodash = instance.mongodash;
         reactiveTask = mongodash.reactiveTask;

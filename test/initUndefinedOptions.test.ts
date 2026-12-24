@@ -6,7 +6,7 @@ jest.setTimeout(20_000);
 
 const METRICS_DOC_ID = 'reactive_tasks_metrics_registry';
 
-describe('init - options passed as undefined', () => {
+describe('init - options passed as undefined or null', () => {
     let instance: ReturnType<typeof getNewInstance>;
 
     beforeEach(async () => {
@@ -90,26 +90,27 @@ describe('init - options passed as undefined', () => {
         await expect(init({ uri: undefined })).rejects.toThrow('The `mongoClient` or the connection `uri` parameter has to be specified.');
     });
 
-    it('runs cron and reactive tasks when every other option is undefined', async () => {
+    it.each([undefined, null])('runs cron and reactive tasks when every other option is %s', async (missing) => {
         await init({
-            clientOptions: undefined,
-            mongoClient: undefined,
-            onError: undefined,
-            taskCaller: undefined,
-            collectionFactory: undefined,
-            globalsCollection: undefined,
-            runCronTasks: undefined,
-            cronTaskConcurrency: undefined,
-            cronExpressionParserOptions: undefined,
-            cronTaskCaller: undefined,
-            cronTaskFilter: undefined,
-            instanceId: undefined,
-            reactiveTaskConcurrency: undefined,
-            reactiveTaskCaller: undefined,
-            reactiveTaskFilter: undefined,
-            reactiveTaskCleanupInterval: undefined,
-            visibilityTimeoutMs: undefined,
-            monitoring: undefined,
+            clientOptions: missing,
+            mongoClient: missing,
+            onError: missing,
+            onInfo: missing,
+            taskCaller: missing,
+            collectionFactory: missing,
+            globalsCollection: missing,
+            runCronTasks: missing,
+            cronTaskConcurrency: missing,
+            cronExpressionParserOptions: missing,
+            cronTaskCaller: missing,
+            cronTaskFilter: missing,
+            instanceId: missing,
+            reactiveTaskConcurrency: missing,
+            reactiveTaskCaller: missing,
+            reactiveTaskFilter: missing,
+            reactiveTaskCleanupInterval: missing,
+            visibilityTimeoutMs: missing,
+            monitoring: missing,
         });
         const { cronTask, getCollection, reactiveTask, scheduleCronTaskImmediately, startReactiveTasks } = instance.mongodash;
         const ran = new Set<string>();

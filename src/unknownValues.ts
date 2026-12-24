@@ -42,6 +42,21 @@ export function describeUnknownNames(names: readonly string[], known: readonly s
     });
 }
 
+export const isPlainObject = (value: object): boolean => [Object.prototype, null].includes(Object.getPrototypeOf(value));
+
+/** An instance of a class can have fields of its own, such as an injected service. Only a likely typo of an option is a mistake there. */
+export function isMistakenOption(options: object, name: string, known: readonly string[]): boolean {
+    if (known.includes(name)) return false;
+    return isPlainObject(options) || (!name.startsWith('_') && findSimilarName(name, known) !== undefined);
+}
+
+export function findUnknownOptions(options: unknown, known: object, prefix = ''): string[] {
+    if (typeof options !== 'object' || options === null) return [];
+    const knownNames = Object.keys(known);
+    const names = Object.entries(options).flatMap(([name, value]) => (value !== undefined && isMistakenOption(options, name, knownNames) ? name : []));
+    return describeUnknownNames(names, knownNames).map((description) => prefix + description);
+}
+
 /** An ignored field, such as a misspelled filter, would select more tasks than the caller wrote down. */
 export function refuseUnknownFields(input: object, known: readonly string[]): void {
     const unknown = describeUnknownNames(Object.keys(input), known);

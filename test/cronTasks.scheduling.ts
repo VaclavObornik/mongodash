@@ -163,7 +163,7 @@ describe('cronTasks - scheduling semantics', () => {
                 // not drop it as a side effect of this rejection test.
                 await assert.rejects(
                     () => instance.initInstance({ cronExpressionParserOptions: { endDate: new Date('2000-01-01') } }, true),
-                    /The 'endDate' parameter of the cron-parser package is not supported yet\./,
+                    /'cronExpressionParserOptions\.endDate' must be left out, because it is not supported yet/,
                 );
             } finally {
                 // initInstance() opens the Mongo client before the cron init throws,

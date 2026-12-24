@@ -6,7 +6,8 @@ import { GlobalsCollection } from './globalsCollection';
 import { rejectInitPromise, resolveInitPromise } from './initPromise';
 import { defaultOnError, OnError, setGlobalOnError } from './OnError';
 import { defaultOnInfo, OnInfo, setGlobalOnInfo } from './OnInfo';
-import { createIntervalFunction, setCronTimeZone } from './parseInterval';
+import { setCronTimeZone } from './parseInterval';
+import { readInitOptions } from './readInitOptions';
 import { init as initReactiveTasks, InitOptions as ReactiveTasksInitOptions } from './reactiveTasks';
 import { reset as withLockReset } from './withLock';
 export {
@@ -144,24 +145,10 @@ export async function init(options: InitOptions): Promise<void> {
     }
 }
 
-/** Before any sub-system is configured: after that, init() cannot be repeated. */
-function validatePureOptions(options: InitOptions): void {
-    if (options.cronExpressionParserOptions?.endDate) {
-        throw new Error("The 'endDate' parameter of the cron-parser package is not supported yet.");
-    }
-    if (options.reactiveTaskCleanupInterval !== undefined) {
-        // Throws for a non-positive / unparsable interval.
-        createIntervalFunction(options.reactiveTaskCleanupInterval);
-    }
-    if (options.monitoring && (options.monitoring.enabled ?? null) === null) {
-        throw new Error("The option 'monitoring' needs 'enabled: true' or 'enabled: false'. Monitoring is off by default since version 3.0.");
-    }
-}
+async function initInternal(givenOptions: InitOptions): Promise<void> {
+    const options = readInitOptions(givenOptions);
 
-async function initInternal(options: InitOptions): Promise<void> {
     setCronTimeZone(options.cronExpressionParserOptions?.tz);
-    validatePureOptions(options);
-
     setGlobalOnError(options.onError || defaultOnError);
     setGlobalOnInfo(options.onInfo || defaultOnInfo);
 
@@ -174,7 +161,7 @@ async function initInternal(options: InitOptions): Promise<void> {
 
     let globalsCollection: GlobalsCollection;
     if (!options.globalsCollection || typeof options.globalsCollection === 'string') {
-        globalsCollection = getOwnCollection(options.globalsCollection ?? '_mongodash_globals') as unknown as GlobalsCollection;
+        globalsCollection = getOwnCollection(options.globalsCollection || '_mongodash_globals') as unknown as GlobalsCollection;
     } else {
         globalsCollection = options.globalsCollection as unknown as GlobalsCollection;
     }

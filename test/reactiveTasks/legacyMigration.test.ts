@@ -49,11 +49,7 @@ describe('legacy (pre-2.3.1) task record migration', () => {
     beforeEach(async () => {
         handlerCalls = [];
         instance = getNewInstance();
-        await instance.initInstance({
-            reactiveTaskConcurrency: 2,
-            minBatchIntervalMs: 10,
-            minPollMs: 10,
-        } as never);
+        await instance.initInstance({ reactiveTaskConcurrency: 2 });
         API = instance.mongodash;
 
         await API.reactiveTask({
@@ -215,11 +211,7 @@ describe('claim guard for terminal records with a dated nextRunAt', () => {
     beforeEach(async () => {
         handlerCalls = [];
         instance = getNewInstance();
-        await instance.initInstance({
-            reactiveTaskConcurrency: 2,
-            minBatchIntervalMs: 10,
-            minPollMs: 10,
-        } as never);
+        await instance.initInstance({ reactiveTaskConcurrency: 2 });
         API = instance.mongodash;
 
         await API.reactiveTask({
@@ -305,11 +297,7 @@ describe('legacy straggler self-heal via the planning pipeline', () => {
     beforeEach(async () => {
         handlerCalls = [];
         instance = getNewInstance();
-        await instance.initInstance({
-            reactiveTaskConcurrency: 2,
-            minBatchIntervalMs: 10,
-            minPollMs: 10,
-        } as never);
+        await instance.initInstance({ reactiveTaskConcurrency: 2 });
         API = instance.mongodash;
 
         await API.reactiveTask({
