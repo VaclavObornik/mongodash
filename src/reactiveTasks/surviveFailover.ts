@@ -5,6 +5,6 @@ import { Collection } from 'mongodb';
  * so a failover must not undo the answer to them. With `w: 1` it can, and nobody would read the change again.
  */
 export function surviveFailover({ writeConcern }: Pick<Collection, 'writeConcern'>): { writeConcern?: { w: 'majority' } } {
-    // The app has chosen a text itself, maybe with a limit.
-    return typeof writeConcern?.w === 'string' ? {} : { writeConcern: { w: 'majority' } };
+    // The app can have a limit with it. Another text is a custom write concern, which can be less than a majority.
+    return writeConcern?.w === 'majority' ? {} : { writeConcern: { w: 'majority' } };
 }

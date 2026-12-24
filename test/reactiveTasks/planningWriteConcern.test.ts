@@ -1,5 +1,6 @@
-import { CommandStartedEvent, Document, MongoClientOptions, Timestamp } from 'mongodb';
+import { Collection, CommandStartedEvent, Document, MongoClientOptions, Timestamp } from 'mongodb';
 import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
+import { surviveFailover } from '../../src/reactiveTasks/surviveFailover';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 type Item = { _id: string; tags?: string[] };
@@ -76,6 +77,10 @@ describe('Write concern of the planner', () => {
 
         await waitUntil(() => getWriteConcerns(PLANNER_STATE_DOC_ID, REQUIRE_SCAN).length > 0);
         expect(getWriteConcerns(PLANNER_STATE_DOC_ID, REQUIRE_SCAN)).toEqual([{ w: 'majority' }]);
+    });
+
+    it.each([undefined, { w: 1 }, { w: 'oneDataCenter' }])('is the majority for a client with %j', (writeConcern) => {
+        expect(surviveFailover({ writeConcern } as Pick<Collection, 'writeConcern'>)).toEqual({ writeConcern: { w: 'majority' } });
     });
 
     it('keeps the limit of the app', async () => {
