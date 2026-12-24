@@ -54,6 +54,20 @@ describe('withTransaction - post-commit hook contract', () => {
         expect(errors).toEqual([syncError, asyncError]);
     });
 
+    it.each([[undefined], [null], [''], [0], [false]])('reports an error when a hook rejects with %p', async (value) => {
+        const { withTransaction, registerPostCommitHook } = mongodash;
+
+        await withTransaction(async (session: ClientSession) => {
+            await collection.insertOne({}, { session });
+            registerPostCommitHook(session, () => Promise.reject(value));
+            registerPostCommitHook(session, hook('last'));
+        });
+
+        expect(await collection.countDocuments()).toBe(1);
+        expect(hookCalls).toEqual(['last']);
+        expect(errors).toEqual([new Error('A post-commit hook rejected without an error.')]);
+    });
+
     it('does not run the hooks when the callback aborted the transaction and returned', async () => {
         const { withTransaction, registerPostCommitHook } = mongodash;
 

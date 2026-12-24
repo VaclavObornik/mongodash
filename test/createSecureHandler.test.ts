@@ -1,36 +1,51 @@
 import { createSecureHandler } from '../src/createSecureHandler';
 
 describe('createSecureHandler', () => {
+    const boom = new Error('boom');
+    const throwing = () => {
+        throw boom;
+    };
+    const rejecting = async () => {
+        throw boom;
+    };
+    const thenableWithoutCatch = () => ({ then: (_resolve: unknown, reject: (reason: unknown) => void) => reject(boom) });
+    let onFailure: jest.Mock;
+
+    beforeEach(() => {
+        onFailure = jest.fn();
+    });
+
     it('returns the value of a successful sync handler', () => {
-        const wrapped = createSecureHandler((a: number, b: number) => a + b);
+        const wrapped = createSecureHandler((a: number, b: number) => a + b, onFailure);
         expect(wrapped(2, 3)).toBe(5);
-    });
-
-    it('suppresses a synchronous throw', () => {
-        const wrapped = createSecureHandler(() => {
-            throw new Error('boom');
-        });
-        expect(() => wrapped()).not.toThrow();
-        expect(wrapped()).toBeUndefined();
-    });
-
-    it('suppresses an async rejection (no unhandled rejection)', async () => {
-        const wrapped = createSecureHandler(async () => {
-            throw new Error('async boom');
-        });
-        await expect(wrapped()).resolves.toBeUndefined();
+        expect(onFailure).not.toHaveBeenCalled();
     });
 
     it('resolves the value of a successful async handler', async () => {
-        const wrapped = createSecureHandler(async () => 'ok');
+        const wrapped = createSecureHandler(async () => 'ok', onFailure);
         await expect(wrapped()).resolves.toBe('ok');
+        expect(onFailure).not.toHaveBeenCalled();
     });
 
-    it('safely handles a thenable without a catch method', async () => {
-        // A minimal thenable that rejects and has no .catch must not throw.
-        const wrapped = createSecureHandler(() => ({
-            then: (_resolve: (v: unknown) => void, reject: (e: unknown) => void) => reject(new Error('thenable boom')),
-        }));
-        await expect(wrapped()).resolves.toBeUndefined();
+    describe.each([
+        ['throws', throwing],
+        ['rejects', rejecting],
+        ['returns a rejected thenable without a catch method', thenableWithoutCatch],
+    ])('a handler that %s', (_name, handler: (...args: unknown[]) => unknown) => {
+        it('gives the reason and the arguments to onFailure', async () => {
+            const wrapped = createSecureHandler(handler, onFailure);
+
+            expect(await wrapped('first', 2)).toBeUndefined();
+
+            expect(onFailure.mock.calls).toEqual([[boom, ['first', 2]]]);
+        });
+
+        it('does not throw or reject when onFailure throws, too', async () => {
+            onFailure.mockImplementation(throwing);
+
+            expect(await createSecureHandler(handler, onFailure)()).toBeUndefined();
+
+            expect(onFailure).toHaveBeenCalledTimes(1);
+        });
     });
 });

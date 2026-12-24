@@ -4,7 +4,7 @@ import { getNewInstance, Instance, waitUntil } from './testHelpers';
 const NO_ERROR_TEXT = 'The handler rejected without an error.';
 const distantFuture = () => new Date('2100-01-01');
 
-describe('cronTasks - handlers that reject without an error', () => {
+describe('cronTasks - handlers that reject with something else than an error', () => {
     let instance: Instance;
     let mongodash: Instance['mongodash'];
     let errors: Error[];
@@ -23,6 +23,19 @@ describe('cronTasks - handlers that reject without an error', () => {
     });
 
     afterEach(() => instance.cleanUpInstance());
+
+    async function runOnceBySchedule(handler: () => Promise<void>) {
+        let runs = 0;
+        await mongodash.cronTask(
+            'task',
+            () => (runs ? distantFuture() : new Date()),
+            () => {
+                runs++;
+                return handler();
+            },
+        );
+        await waitUntil(() => errors.length > 0, { intervalMs: 10, message: 'onError is called' });
+    }
 
     async function expectRecordedFailure() {
         const { runLog } = (await mongodash.getCollection<any>('cronTasks').findOne({ _id: 'task' }))!;
@@ -46,20 +59,30 @@ describe('cronTasks - handlers that reject without an error', () => {
 
         it('reports a scheduled run to onError', async () => {
             await init({ runCronTasks: true });
-            let runs = 0;
-            await mongodash.cronTask(
-                'task',
-                () => (runs ? distantFuture() : new Date()),
-                () => {
-                    runs++;
-                    return Promise.reject(value);
-                },
-            );
-
-            await waitUntil(() => errors.length > 0, { intervalMs: 10, message: 'onError is called' });
+            await runOnceBySchedule(() => Promise.reject(value));
 
             expect(errors.map((error) => error?.message)).toEqual([NO_ERROR_TEXT]);
             await expectRecordedFailure();
+        });
+    });
+
+    describe.each([
+        ['a text', 'boom', 'boom'],
+        ['an object', { code: 5 }, '{ code: 5 }'],
+    ])('rejecting with %s', (_name, value, message) => {
+        it('rejects runCronTask with the original value', async () => {
+            await init();
+            await mongodash.cronTask('task', distantFuture, () => Promise.reject(value));
+
+            await expect(mongodash.runCronTask('task')).rejects.toBe(value);
+        });
+
+        it('gives onError an error with the original value as its cause', async () => {
+            await init({ runCronTasks: true });
+            await runOnceBySchedule(() => Promise.reject(value));
+
+            expect(errors).toEqual([expect.any(Error)]);
+            expect(errors[0]).toMatchObject({ message, cause: value });
         });
     });
 

@@ -4,6 +4,7 @@ import { ClientSession } from 'mongodb';
 import { getMongoClient } from './getMongoClient';
 import { getCurrentTransaction, isTransactionAborted, watchForAbort } from './mongoCompatibility';
 import { onError } from './OnError';
+import { toFailure } from './toFailure';
 
 export type PostCommitHook = () => void | Promise<void>;
 
@@ -59,7 +60,7 @@ export async function withTransaction<T>(callback: (session: ClientSession) => P
         const results = await Promise.allSettled(committedHooks.map(async ({ hook }) => hook()));
         results.forEach((result) => {
             if (result.status === 'rejected') {
-                onError(result.reason);
+                onError(toFailure(result.reason, 'A post-commit hook'));
             }
         });
 

@@ -13,6 +13,7 @@ import { onInfo } from './OnInfo';
 import { createIntervalFunction } from './parseInterval';
 import { isClientClosedError } from './reactiveTasks/ReactiveTaskTypes';
 import { waitForInFlight } from './reactiveTasks/waitForInFlight';
+import { toFailure } from './toFailure';
 
 export interface InitOptions {
     runCronTasks: boolean;
@@ -352,11 +353,6 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Pollin
     }
 
     return run;
-}
-
-/** An empty value means "no error" further on, so a rejection with one needs a real error. */
-function toFailure(reason: unknown): Error {
-    return (reason || new Error('The handler rejected without an error.')) as Error;
 }
 
 async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
