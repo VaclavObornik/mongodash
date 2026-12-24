@@ -64,7 +64,7 @@ Every task record has one of these states:
 | `pending` | The task waits for its time or for a free worker. |
 | `processing` | A worker runs the task and holds its lock. |
 | `processing_dirty` | The document has changed, or somebody has retried the task, while it was running. The task returns to `pending` when the run finishes, and runs once more. |
-| `completed` | The handler finished, or `getDocument()` found out that the document has changed, is gone or no longer matches the filter. |
+| `completed` | The handler finished, or the run was [skipped](./guides.md#getdocument-safety-checks), because the document is gone or no longer matches the filter. |
 | `failed` | The task has used up all its attempts or its `maxDuration`, see [Retry Policy](./policy-retry.md). It runs again only when its document changes or when you [retry it](./management.md#retrying-tasks). |
 
 ## Task Schema

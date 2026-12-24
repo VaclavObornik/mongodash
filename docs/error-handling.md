@@ -82,7 +82,7 @@ When your `onInfo` throws or rejects, Mongodash goes on and prints only the firs
 | `CODE_REACTIVE_TASK_FAILED` | reactive | A run has failed, or the task was [abandoned](./reactive-tasks/policy-retry.md#runs-that-never-finish). The field `status` says [what happens next](#a-failed-run). `onError` gets the same error, a moment earlier. |
 | `CODE_REACTIVE_TASK_LOCK_LOST` | reactive | A run could not renew its lock in time, so another worker can take the task. The result of this run is not stored. |
 | `CODE_REACTIVE_TASK_RUN_LOST` | reactive | A task runs again, because its last run [never finished](./reactive-tasks/policy-retry.md#runs-that-never-finish). |
-| `CODE_REACTIVE_TASK_YIELDED` | reactive | A task was left to an instance with the same `filter` and `watchProjection` as the leader. Normal during a [rolling deploy](./reactive-tasks/evolution.md#rolling-deploys). |
+| `CODE_REACTIVE_TASK_YIELDED` | reactive | A task was left to an instance with the same `filter`, `watchProjection` and `handlerVersion` as the leader. Normal during a [rolling deploy](./reactive-tasks/evolution.md#rolling-deploys). |
 | `CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION` | reactive | The handler threw after `markCompleted()`. The task stays completed. |
 | `CODE_REACTIVE_TASK_DEFER_IGNORED` | reactive | The handler called `deferCurrent()` after `markCompleted()`. The task stays completed. |
 | `CODE_REACTIVE_TASK_LEGACY_MIGRATION` | reactive | Task records from a version older than 2.3.1 were converted. |

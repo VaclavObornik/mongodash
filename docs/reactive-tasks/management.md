@@ -44,7 +44,7 @@ The second argument:
 - `sort` is `{ field: 'nextRunAt', direction: 1 }` by default. Records without a value in this field come last, in both directions. So you see the tasks that wait for a run first, then the finished ones.
 - Records with the same value of the sorted field are ordered by their `_id`, so no record is repeated or missing between the pages.
 
-A record also has internal fields, such as `nextRunAtByServer`, `lastObservedValues`, `planning`, `triggerSignature`, `skippedValues` and `yieldedSince`. They can change in any version, so do not use or change them. The other fields are described in [Task Schema](./core-concepts.md#task-schema).
+A record also has internal fields, such as `nextRunAtByServer`, `lastObservedValues`, `planning`, `triggerSignature`, `handlerUpgrade` and `yieldedSince`. They can change in any version, so do not use or change them. The other fields are described in [Task Schema](./core-concepts.md#task-schema).
 
 ## Selecting Tasks
 
