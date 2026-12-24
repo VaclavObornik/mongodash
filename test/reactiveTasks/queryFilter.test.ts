@@ -50,22 +50,41 @@ describe('assertQueryFilter', () => {
             { $expr: { $in: ['admin', '$$USER_ROLES.role'] } },
             "'$$USER_ROLES' cannot be used in the filter of a task. It describes the connection, not the document.",
         ],
+        [{ v: { $elemMatch: { $jsonSchema: {} } } }, "'$jsonSchema' cannot be used inside $elemMatch. Put it at the top level of the filter."],
+        [
+            { v: { $not: { $elemMatch: { a: 1, $nor: [{ $jsonSchema: { maxProperties: 3 } }] } } } },
+            "'$jsonSchema' cannot be used inside $elemMatch. Put it at the top level of the filter.",
+        ],
+        [
+            { v: { $all: [{ $elemMatch: { w: { $elemMatch: { $jsonSchema: {} } } } }] } },
+            "'$jsonSchema' cannot be used inside $elemMatch. Put it at the top level of the filter.",
+        ],
+        [{ $expr: { status: 'paid' } }, "{ status: 'paid' } inside $expr would always be true. A query belongs next to $expr, not into it."],
+        [
+            { $expr: { $or: [{ $gt: ['$n', 7] }, { $and: [{ status: 'paid' }] }] } },
+            "{ status: 'paid' } inside $expr would always be true. A query belongs next to $expr, not into it.",
+        ],
+        [{ $expr: { $not: { n: { $gt: 7 } } } }, "{ n: { '$gt': 7 } } inside $expr would always be true. A query belongs next to $expr, not into it."],
+        [{ $and: [{ $expr: 'status' }] }, "'status' inside $expr would always be true. A query belongs next to $expr, not into it."],
+        [{ $expr: { $not: [['$paid']] } }, "[ '$paid' ] inside $expr would always be true. A query belongs next to $expr, not into it."],
     ])('refuses %j', (filter, reason) => {
         expect(getError(filter)).toBe(`Task 'orders': Invalid filter. ${reason}`);
     });
 
-    it.each<[string, string, Document]>([
-        ['$$NOW', 'dueAt', { dueAt: { $lte: '$$NOW' } }],
-        ['$budget', 'spent', { spent: '$budget' }],
-        ['$a', 'code', { code: { $in: ['x', '$a'] } }],
-        ['$a', 'item', { item: { code: ['$a'] } }],
-        ['$a', 'items', { $nor: [{ items: { $elemMatch: { code: { $not: { $eq: '$a' } } } } }] }],
-        ['$', 'code', { code: '$' }],
-    ])('refuses the text %j for %j and says how to write both meanings', (text, field, filter) => {
+    it.each<[string, string, string, Document]>([
+        ['$$NOW', 'dueAt', '/^\\$\\$NOW$/', { dueAt: { $lte: '$$NOW' } }],
+        ['$budget', 'spent', '/^\\$budget$/', { spent: '$budget' }],
+        ['$a', 'code', '/^\\$a$/', { code: { $in: ['x', '$a'] } }],
+        ['$a', 'item.code', '/^\\$a$/', { item: { code: ['$a'] } }],
+        ['$a', 'code', '/^\\$a$/', { $nor: [{ items: { $elemMatch: { code: { $not: { $eq: '$a' } } } } }] }],
+        ['$', 'code', '/^\\$$/', { code: '$' }],
+        ['$u.s/d (x)', 'currency', '/^\\$u\\.s\\/d \\(x\\)$/', { currency: '$u.s/d (x)' }],
+    ])('refuses the text %j for %j and says how to write both meanings', (text, field, pattern, filter) => {
         expect(getError(filter)).toBe(
             `Task 'orders': Invalid filter. The text '${text}' for '${field}' is not a field or a variable in a query. ` +
                 `To compare with a field or a variable, use an expression, such as { $expr: { $lte: ['$dueAt', '$$NOW'] } }. ` +
-                `To match the text itself, use { $expr: { $eq: ['$${field}', { $literal: '${text}' }] } }.`,
+                `To match the text itself, use a regular expression: { '${field}': ${pattern} } or { '${field}': { $not: ${pattern} } }. ` +
+                `You can also put it into $in, $nin and $all.`,
         );
     });
 
@@ -74,12 +93,24 @@ describe('assertQueryFilter', () => {
         ['$literal', 'currency', { currency: { $eq: { $literal: '$usd' } } }],
         ['$toDate', 'at', { at: { $exists: true, $gt: { $toDate: '2001-01-01' } } }],
         ['$abs', 'n', { $or: [{ n: { $not: { $lte: { $abs: -3 } } } }] }],
-        ['$literal', 'items', { items: { $elemMatch: { status: { $in: ['new', { $literal: 'paid' }] } } } }],
+        ['$literal', 'status', { items: { $elemMatch: { status: { $in: ['new', { $literal: 'paid' }] } } } }],
         ['$date', 'at', { at: { $nin: [{ $date: '2001-01-01' }] } }],
-    ])('refuses the expression %j in the place of a value of %j', (operator, field, filter) => {
+        ['$gt', 'address.zip', { address: { zip: { $gt: 1 } } }],
+        ['$gt', 'address.zip', { address: { $eq: { zip: { $gt: 1 } } } }],
+        ['$in', 'address.country', { $nor: [{ address: { country: { $in: ['XX'] } } }] }],
+        ['$literal', 'owner.type', { owner: { type: { $literal: 'shop' } } }],
+        ['$exists', 'a.b', { a: { b: [{ $exists: true }] } }],
+        ['$gt', 'size', { size: { w: 1, $gt: 2 } }],
+        ['$gt', 'product.price', { items: { $elemMatch: { product: { price: { $gt: 5 } } } } }],
+        ['$gt', 'items.price', { items: { $elemMatch: { $eq: { price: { $gt: 5 } } } } }],
+        ['$gt', 'items.price', { items: { $all: [{ price: { $gt: 5 } }] } }],
+        ['$literal', 'tags', { tags: { $all: ['new', { $literal: 'paid' }] } }],
+        ['$in', 'owners.$id', { owners: { $elemMatch: { $ref: 'users', $id: { $in: [5, 6] } } } }],
+    ])('refuses the operator %j in the place of a value of %j', (operator, field, filter) => {
         expect(getError(filter)).toBe(
-            `Task 'orders': Invalid filter. '${field}' is compared with the expression '${operator}', but a query knows only plain values here. ` +
-                `Write the value itself, or put the whole comparison into $expr, such as { $expr: { $eq: ['$${field}', { ${operator}: ... }] } }.`,
+            `Task 'orders': Invalid filter. '${field}' is compared with the object { ${operator}: ... }, because a query knows only plain values here. ` +
+                `Write the value itself. If ${operator} is a condition, put it directly on the field: { '${field}': { ${operator}: ... } }. ` +
+                `An expression belongs inside $expr.`,
         );
     });
 
@@ -88,15 +119,26 @@ describe('assertQueryFilter', () => {
         [{ owner: { $eq: { $ref: 'users', $id: 5, $db: 'app' } } }],
         [{ owner: { $in: [{ $ref: 'users', $id: 5 }] } }],
         [{ size: { $gte: { w: 1, h: 2 } } }],
-        [{ tags: { $all: [{ $elemMatch: { name: 'a' } }] } }],
+        [{ size: { w: 1, h: { cm: 2 } } }],
+        [{ order: { owner: { $ref: 'users', $id: 5 } } }],
+        [{ items: { $elemMatch: { price: { $gt: 1 }, $or: [{ a: { $gt: 1 } }, { b: 1 }] } } }],
+        [{ items: { $not: { $elemMatch: { $or: [{ price: { $gt: 1 } }] } } } }],
+        [{ items: { $all: [{ $elemMatch: { price: { $gt: 1 } } }] } }],
+        [{ owners: { $elemMatch: { name: { $gt: 'a' }, $nor: [{ $id: 5 }] } } }],
+        [{ owners: { $elemMatch: { $id: 5, name: { $gt: 'a' } } } }],
         [{ place: { $geoWithin: { $centerSphere: [[1, 1], 1] } } }],
+        [{ place: { $not: { $geoIntersects: { $geometry: { type: 'Point', coordinates: [1, 1] } } } } }],
+        [{ address: { $cache: { $size: 1 }, toBSON: () => ({ city: 'Praha' }) } }],
         [{}],
         [Object.create(null)],
         [{ $expr: { $eq: ['$a', '$b'] } }],
         [{ $expr: { $eq: ['$a', { $literal: { $rand: '$$USER_ROLES' } }] } }],
         [{ $expr: { $gt: ['$rand', 5] } }],
+        [{ $expr: { $and: ['$paid', { $or: [] }, { $not: ['$$ROOT.free'] }, { $not: '$free' }, { $eq: [{ status: 'paid' }, '$last'] }, {}, true, 1, null] } }],
+        [{ $expr: { $literal: true } }],
         [{ price: { $regex: '$', $options: 'i' } }],
         [{ $comment: '$a', $jsonSchema: { properties: { price: { enum: ['$5'] } } } }],
+        [{ $or: [{ $jsonSchema: {} }, { $nor: [{ $and: [{ $jsonSchema: { required: ['v'] } }] }] }] }],
         [{ 'owner.$id': 5 }],
         [{ at: new Date(), code: /^\$/ }],
     ])('accepts %j', (filter) => {
@@ -185,6 +227,7 @@ describe('Filters that only MongoDB can check', () => {
         [{ $expr: { $gt: ['$$x', 1] } }, /undefined variable: x/],
         [{ $expr: { $gt: [{ $meta: 'textScore' }, 1] } }, /text score/],
         [{ $jsonSchema: { foo: 1 } }, /foo/],
+        [{ $and: [], $expr: { $gt: ['$n', 1] } }, /\$and.* must be a non-?empty array/],
     ])(
         'refuses %j at registration and keeps the other tasks running',
         async (filter, reason) => {
@@ -335,6 +378,61 @@ describe('Filters that only MongoDB can check', () => {
             await expect(register('wrong', { status: 'new syntax' })).rejects.toThrow(`Task 'wrong': MongoDB cannot run the filter: ${stageName} refuses this`);
         },
         30000,
+    );
+
+    it.each<[Document, (pattern: RegExp) => Document]>([
+        [{ currency: '$u.s' }, (pattern) => ({ currency: pattern })],
+        [{ currency: { $ne: '$u.s' } }, (pattern) => ({ currency: { $not: pattern } })],
+        [{ currency: { $in: ['eur', '$u.s'] } }, (pattern) => ({ currency: { $in: ['eur', pattern] } })],
+        [{ currency: { $nin: ['$u.s'] } }, (pattern) => ({ currency: { $nin: [pattern] } })],
+        [{ tags: '$u.s' }, (pattern) => ({ tags: pattern })],
+        [{ tags: { $all: ['x', '$u.s'] } }, (pattern) => ({ tags: { $all: ['x', pattern] } })],
+        [{ owner: { code: '$u.s' } }, (pattern) => ({ 'owner.code': pattern })],
+    ])('advises a regular expression that selects what find() selects with %j', async (refused, followAdvice) => {
+        await source.insertMany([
+            { _id: 1, currency: '$u.s', tags: ['$u.s', 'x'], owner: { code: '$u.s' } },
+            { _id: 2, currency: '$uxs', tags: ['$uxs', 'x'], owner: { code: '$u.s.' } },
+            { _id: 3, currency: 'eur' },
+            { _id: 4 },
+        ]);
+        const select = async (filter: Document) => (await source.find(filter).sort({ _id: 1 }).toArray()).map(({ _id }) => _id);
+        const error: Error = await register('refused', refused).then(
+            () => new Error('accepted'),
+            (e) => e,
+        );
+        const [, pattern] = /use a regular expression: \{ '[\w.]+': \/(.+?)\/ \} or/.exec(error.message)!;
+        const advised = followAdvice(new RegExp(pattern));
+
+        await register('advised', advised);
+        expect(await select(advised)).toEqual(await select(refused));
+    });
+
+    const nest = (depth: number, wrap: (filter: Document) => Document, filter: Document): Document =>
+        depth === 0 ? filter : nest(depth - 1, wrap, wrap(filter));
+
+    it.each<[string, number[], (filter: Document) => Document, Document]>([
+        ['$and', [95, 96, 97, 98], (filter) => ({ $and: [filter] }), { n: 1 }],
+        ['$or and $and around an expression', [15, 16, 17, 18, 25], (filter) => ({ $or: [{ x: 1 }, { y: 1, $and: [filter] }] }), { $expr: { $eq: ['$n', 1] } }],
+    ])(
+        'refuses a filter that is nested deeper than MongoDB allows in the planning: %s',
+        async (_, depths, wrap, innermost) => {
+            const accepted: string[] = [];
+            for (const depth of depths) {
+                const task = `depth ${depth}`;
+                await register(task, nest(depth, wrap, innermost)).then(
+                    () => accepted.push(task),
+                    (error) => expect(error.message).toMatch(/^Task 'depth \d+': MongoDB cannot run the filter: .*exceeds maximum nested object depth/),
+                );
+            }
+            expect(accepted).not.toHaveLength(0);
+            expect(accepted).not.toHaveLength(depths.length);
+            await mongodash.startReactiveTasks();
+            await source.insertOne({ _id: 1, n: 1, y: 1 });
+
+            for (const task of accepted) await waitForRecord(task, 1);
+            expect(errors).toEqual([]);
+        },
+        60000,
     );
 
     it('keeps planning after events without the document when the expression needs a field', async () => {
