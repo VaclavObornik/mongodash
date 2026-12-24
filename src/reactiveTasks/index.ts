@@ -392,14 +392,14 @@ export class ReactiveTaskScheduler {
 
         // Start Leader Election
         await leaderElector.start();
+        if (run.stopped) return;
+
+        // Before the first scan, which can take long: other instances report only what the leader has saved.
+        this.metricsCollector.start();
+
         // The first reconciliation is part of the start.
         await taskPlanner.waitForBackgroundWork();
         if (run.stopped) return;
-
-        // Start Metrics Collector
-        if (this.metricsCollector) {
-            this.metricsCollector.start();
-        }
 
         // Start Workers
         concurrentRunner.start((collectionName) => this.worker!.tryRunATask(collectionName));

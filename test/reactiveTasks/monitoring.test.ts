@@ -1,9 +1,12 @@
 import _debug from 'debug';
 import { find, noop, some } from 'lodash';
 import { Document } from 'mongodb';
+import type { Registry } from 'prom-client';
 import * as sinon from 'sinon';
 import { createSandbox } from 'sinon';
+import { MetricsCollector } from '../../src/reactiveTasks/MetricsCollector';
 import { createReusableWaitableStub, getNewInstance, waitUntil } from '../testHelpers';
+import { shiftClientClock } from '../testHelpersClock';
 import { assertMetricValue, getMetric, getMetricValue, GlobalsRegistryDoc } from '../testHelpersReactive';
 
 const debug = _debug('mongodash:reactiveTasks:monitoring:test');
@@ -331,6 +334,19 @@ describe('Reactive Task Monitoring', () => {
         expect(metrics).toContain('reactive_tasks_global_lag_seconds');
     });
 
+    it('reads the queue only once for a scrape of the leader in local mode', async () => {
+        await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, scrapeMode: 'local' } });
+        await instance.mongodash.reactiveTask({ collection: 'k8sTask', task: 'k8sTask', handler: async () => {} });
+        await instance.mongodash.startReactiveTasks();
+        const [{ repository }] = (instance.mongodash as any)._scheduler.getRegistry().getAllEntries();
+        const readQueue = sandbox.spy(repository, 'getStatistics');
+
+        const registry = await instance.mongodash.getPrometheusMetrics();
+        expect(await registry!.metrics()).toContain('reactive_tasks_queue_depth');
+
+        expect(readQueue.callCount).toBe(1);
+    });
+
     // --- SCENARIO: K8s / Follower Local Stats ---
     // Follower scraping 'instance' should NOT include Global Stats.
     it('should NOT include Global Stats for Follower in instance mode', async () => {
@@ -371,6 +387,35 @@ describe('Reactive Task Monitoring', () => {
         expect(val.value).toBeLessThanOrEqual(reconciledBefore / 1000);
 
         await instance.mongodash.stopReactiveTasks();
+    });
+
+    it('does not report the last reconciliation and the change stream lag while they are not known', async () => {
+        let readPlannerState: () => Promise<object | null> = () => Promise.reject(new Error('no primary'));
+        const collector = new MetricsCollector(
+            'leader',
+            { getAllEntries: () => [] } as any,
+            { findOne: () => readPlannerState() } as any,
+            { isLeader: true } as any,
+            { enabled: true, scrapeMode: 'local' },
+            noop,
+        );
+        const readGauges = async () => {
+            const registry = (await collector.getPrometheusMetrics()) as Registry;
+            const json = await registry.getMetricsAsJSON();
+            const names = ['reactive_tasks_last_reconciliation_timestamp_seconds', 'reactive_tasks_change_stream_lag_seconds'];
+            return names.map((name) => getMetric(json, name).values.map(({ value }) => value));
+        };
+
+        expect(await readGauges()).toEqual([[], []]);
+
+        readPlannerState = async () => null;
+        expect(await readGauges()).toEqual([[], []]);
+
+        readPlannerState = async () => ({ lastReconciledAt: new Date(5000), streamState: { lastClusterTime: new Date(Date.now() + 60_000) } });
+        expect(await readGauges()).toEqual([[5], [0]]);
+
+        readPlannerState = async () => ({});
+        expect(await readGauges()).toEqual([[], []]);
     });
 
     it('should handle mixed task statuses correctly', async () => {
@@ -755,6 +800,24 @@ describe('Reactive Task Monitoring', () => {
         expect(find(json, { name: 'reactive_tasks_duration_seconds' })).toBeDefined();
 
         await instance.mongodash.stopReactiveTasks();
+    });
+
+    it('a follower with a fast clock reports what the leader and the other instances saved', async () => {
+        const pushIntervalMs = 5000;
+        await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, pushIntervalMs } });
+        await instance.mongodash.startReactiveTasks();
+        const globals = instance.mongodash.getCollection<GlobalsRegistryDoc>(GLOBAL_COLLECTION_NAME);
+        await waitUntil(async () => (await globals.findOne({ _id: 'reactive_tasks_metrics_registry' }))?.globalStats, { message: 'the leader saved' });
+
+        const follower = getNewInstance();
+        otherInstances.push(follower);
+        await follower.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, pushIntervalMs } }, true);
+        await follower.mongodash.startReactiveTasks();
+        shiftClientClock(sandbox, 21 * pushIntervalMs);
+
+        const json = await scrape(follower);
+        expect(find(json, { name: 'reactive_tasks_queue_depth' })).toBeDefined();
+        assertMetricValue(json, 'reactive_tasks_leader_elections_total', {}, 1);
     });
 
     it('should calculate global lag based on initialScheduledAt for deferred tasks', async () => {
