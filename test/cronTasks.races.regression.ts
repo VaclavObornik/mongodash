@@ -1,7 +1,6 @@
 import * as assert from 'assert';
 import * as _debug from 'debug';
 // @ts-ignore
-import { paths } from 'deepdash/standalone';
 import { isEmpty, isEqual, matches, noop, pick, times, uniqueId } from 'lodash';
 import { Collection, UpdateFilter } from 'mongodb';
 import * as sinon from 'sinon';
@@ -113,15 +112,7 @@ describe('cronTasks - regressions / internal invariants', () => {
         // @ts-ignore
         finishTaskStub = updateOneStub.withArgs(
             sinon.match.any,
-            sinon.match((update: UpdateFilter<TaskDocument>) =>
-                isEqual(paths(update), [
-                    '$set.runSince',
-                    '$set.lockedTill',
-                    '$set["runLog.0.error"]',
-                    '$set["runLog.0.finishedAt"]',
-                    '$unset.lockedTillByServer',
-                ]),
-            ),
+            sinon.match((update: UpdateFilter<TaskDocument>) => 'runLog.0.finishedAt' in (update.$set ?? {})),
         );
         finishTaskStub.wrappedMethod = updateOneStub.wrappedMethod;
 

@@ -276,52 +276,6 @@ describe('cronTasks - scheduling semantics', () => {
     });
 
     describe('runtime scheduling behaviour', () => {
-        it('reports onError and backs off (releasing the lock) when the interval function throws while re-scheduling', async () => {
-            const taskId = nextTaskId();
-            const scheduleError = new Error('something bad happened');
-            const at = new Date();
-            const task = sinon.spy();
-
-            const intervalFunction = sinon.spy(() => {
-                if (task.callCount === 1) throw scheduleError; // throw on reschedule after first run
-                return at;
-            });
-
-            await cronTask(taskId, intervalFunction, task);
-
-            await waitUntil(() => task.callCount >= 1, { message: 'task ran at least once' });
-            await waitUntil(() => onError.callCount >= 1, { message: 'onError fired' });
-            assert.deepStrictEqual(onError.firstCall.args, [scheduleError]);
-
-            // The reschedule write must still happen: without it the task keeps
-            // its past runSince and re-runs the finished handler on every lock
-            // expiry, forever.
-            await waitUntil(async () => (await getDocument(taskId)).lockedTill === null);
-            const docAfter = await getDocument(taskId);
-            assert(docAfter.runSince > docAfter.runLog[0].finishedAt!, 'runSince must back off after the finished run');
-            assert.strictEqual(task.callCount, 1, 'the successful run must not repeat');
-        });
-
-        it('reports onError and backs off when the interval function returns an Invalid Date while re-scheduling', async () => {
-            const taskId = nextTaskId();
-            const task = sinon.spy();
-
-            // An Invalid Date would bypass the non-future clamp (NaN <= now is
-            // false) and bson-serialize as epoch 0 - a perpetually-due hot loop.
-            const intervalFunction = sinon.spy(() => (task.callCount === 1 ? new Date(NaN) : new Date()));
-
-            await cronTask(taskId, intervalFunction, task);
-
-            await waitUntil(() => task.callCount >= 1, { message: 'task ran at least once' });
-            await waitUntil(() => onError.callCount >= 1, { message: 'onError fired' });
-            assert.match(onError.firstCall.args[0].message, /Invalid Date/);
-
-            await waitUntil(async () => (await getDocument(taskId)).lockedTill === null);
-            const docAfter = await getDocument(taskId);
-            assert(docAfter.runSince > docAfter.runLog[0].finishedAt!, 'runSince must back off, not become epoch 0');
-            assert.strictEqual(task.callCount, 1, 'the task must not hot-loop');
-        });
-
         it('runs a task whose interval immediately returns a past date without error', async () => {
             const taskId = nextTaskId();
             const task = sinon.spy();

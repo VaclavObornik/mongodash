@@ -1,5 +1,5 @@
 import { CronExpressionOptions } from 'cron-parser';
-import { Collection, Document, Filter } from 'mongodb';
+import { Collection, Document, Filter, UpdateFilter } from 'mongodb';
 import { clientError } from './clientError';
 import { ConcurrentRunner, PollContext } from './ConcurrentRunner';
 import { createContinuousLock } from './createContinuousLock';
@@ -11,8 +11,11 @@ import { isCalledByCronHandler, runCronHandler, runOutsideOfCronHandler } from '
 import { onError } from './OnError';
 import { onInfo } from './OnInfo';
 import { createIntervalFunction, isCronExpression } from './parseInterval';
+import { getErrorText } from './reactiveTasks/getErrorText';
 import { isClientClosedError } from './reactiveTasks/ReactiveTaskTypes';
+import { RepeatedFailures } from './reactiveTasks/RepeatedFailures';
 import { waitForInFlight } from './reactiveTasks/waitForInFlight';
+import { repeatWrite } from './repeatWrite';
 import { toFailure } from './toFailure';
 
 export interface InitOptions {
@@ -109,7 +112,18 @@ export interface CronPagedResult<T> {
     offset: number;
 }
 
-type Task = { taskId: TaskId; task: TaskFunction; intervalFunction: IntervalFunction };
+type Task = { taskId: TaskId; task: TaskFunction; intervalFunction: IntervalFunction; intervalFailures: RepeatedFailures };
+
+/** What the next time is counted from. */
+type EndedRun = {
+    /** The time that the run was planned for, or its start when it was started earlier. */
+    dueAt: Date;
+    finishedAt: Date;
+    hasFailed: boolean;
+};
+
+/** A date that was over when the interval function gave it. `since` is the end of the first run after which it came. */
+type PastDate = { value: Date; since: Date };
 
 type RunLogEntry = {
     startedAt: Date;
@@ -124,6 +138,12 @@ class TaskDocument implements Document {
 
     public lockedTill: Date | null = null;
 
+    /** The interval function gave no time after this run. While `at` equals `runSince`, only that function is due, not the task. */
+    public intervalRetry?: EndedRun & { at: Date };
+
+    /** Only while the last date of the interval function was a past one. Without it, that date is the time that the run was planned for. */
+    public pastDate?: PastDate | null;
+
     constructor(
         public _id: TaskId,
         public runSince: Date,
@@ -132,13 +152,18 @@ class TaskDocument implements Document {
 
 type LockedRun = {
     task: Task;
+    polling: Polling;
     startedAt: Date;
-    /** The time that the run was planned for, or its start when it was started earlier. */
     dueAt: Date;
+    /** The last run, when this one has to ask only for the next time after it. */
+    missingNextTimeOf: EndedRun | null;
+    pastDate?: PastDate | null;
 };
 
+type NextRun = Pick<TaskDocument, 'runSince' | 'intervalRetry' | 'pastDate'>;
+
 /** One start of the runner. The database can answer a poll long after the stop, when nobody waits for it any more. */
-type Polling = { isGivenUp: boolean };
+type Polling = { isStopping: boolean; isGivenUp: boolean };
 
 type EnforcedTask = {
     taskId: TaskId;
@@ -153,7 +178,7 @@ const state = {
 
     runner: <ConcurrentRunner | null>null,
     runnerStarted: false,
-    polling: <Polling>{ isGivenUp: false },
+    polling: <Polling>{ isStopping: false, isGivenUp: false },
     runningTasks: new Set<Promise<void>>(),
     // Not null while a stop is in progress. A new start waits for it, or more tasks than cronTaskConcurrency would run at once.
     runnerStopPromise: <Promise<void> | null>null,
@@ -190,58 +215,68 @@ export interface CronTaskFilter {
     ({ taskId }: { taskId: TaskId }): boolean;
 }
 
-function getNextTime(taskId: TaskId, interval: ScalarInterval, lastDueAt?: Date): Date {
-    const getNext = createIntervalFunction(interval, { cronOptions: state.cronExpressionParserOptions, hashSeed: `${taskId}` });
-    if (!lastDueAt || !isCronExpression(interval)) return getNext();
-    // When the clocks go back during a run, the time that it was planned for comes again after its end.
-    const next = getNext(lastDueAt);
-    return next > new Date() ? next : getNext();
-}
-
-// Gap applied when a computed next run is not in the future. Such a date would
-// be perpetually due and, together with the post-run speedUp(), busy-loop a
-// worker. Only the non-future case is adjusted: a legitimately near occurrence
-// (e.g. a per-second CRON finishing late in the second) must not be pushed out,
-// which would make it drift.
+/** The pause before a run whose time is over already. Without one, a task that is always due would keep a worker busy. */
 const minNextRunMs = 200;
 
-/**
- * @param recoverFromInvalid When the interval function throws or returns an
- * unusable value (including an Invalid Date), report it and back off instead of
- * throwing. Used for the RESCHEDULE after a run: a throw there would skip the
- * write that follows, leaving a past `runSince` that re-runs the task on every
- * lock expiry. At registration the default (throw) applies, failing fast.
- */
-async function getNextRunDate(
-    taskId: TaskId,
-    intervalFunction: IntervalFunction,
-    { recoverFromInvalid = false, lastDueAt }: { recoverFromInvalid?: boolean; lastDueAt?: Date } = {},
-): Promise<Date> {
-    const computeNext = async (): Promise<Date> => {
-        const maybeDate: StaticInterval = await intervalFunction();
-        const next = maybeDate instanceof Date ? maybeDate : getNextTime(taskId, maybeDate, lastDueAt);
-        // An Invalid Date would pass the non-future clamp below (NaN <= now is
-        // false) and bson serializes it as epoch 0 - a perpetually-due hot loop.
-        if (Number.isNaN(next.getTime())) {
-            throw new Error('The interval function returned an Invalid Date.');
-        }
-        return next;
-    };
-
-    let next: Date;
-    if (!recoverFromInvalid) {
-        next = await computeNext();
-    } else {
-        try {
-            next = await computeNext();
-        } catch (err) {
-            onError(err as Error);
-            next = new Date(Date.now() + noTaskWaitTime);
-        }
+function getNextTime(taskId: TaskId, interval: ScalarInterval, lastRun?: EndedRun): Date {
+    const getNext = createIntervalFunction(interval, { cronOptions: state.cronExpressionParserOptions, hashSeed: `${taskId}` });
+    if (lastRun && isCronExpression(interval)) {
+        // When the clocks go back during a run, the time that it was planned for comes again after its end.
+        const next = getNext(lastRun.dueAt);
+        if (next > lastRun.finishedAt) return next;
     }
+    return getNext(lastRun?.finishedAt);
+}
 
+async function getNextDate({ taskId, intervalFunction }: Task, lastRun?: EndedRun): Promise<Date> {
+    const value: StaticInterval = await intervalFunction();
+    const next = value instanceof Date ? value : getNextTime(taskId, value, lastRun);
+    // The driver stores an Invalid Date as 1970.
+    if (Number.isNaN(next.getTime())) throw new Error('The interval function returned an Invalid Date.');
+    return next;
+}
+
+async function planFirstRun(task: Task): Promise<NextRun> {
+    const date = await getNextDate(task);
+    const now = new Date();
+    return date > now ? { runSince: date } : { runSince: new Date(now.getTime() + minNextRunMs), pastDate: { value: date, since: now } };
+}
+
+const longestPauseMs = 5 * 60 * 1000;
+
+/** The pause doubles with every try, because it is as long as the time that has passed. */
+function getNextTryAfter(time: Date): Date {
     const now = Date.now();
-    return next.getTime() <= now ? new Date(now + minNextRunMs) : next;
+    return new Date(now + Math.min(Math.max(now - time.getTime(), noTaskWaitTime), longestPauseMs));
+}
+
+/** Never throws, because the outcome of the run has to be stored in any case. */
+async function planNextRun({ task, pastDate: lastPastDate }: LockedRun, lastRun: EndedRun): Promise<NextRun> {
+    let pastDate: PastDate | undefined;
+    try {
+        const date = await runCronHandler(() => getNextDate(task, lastRun));
+        if (date > new Date()) {
+            task.intervalFailures.reset();
+            return { runSince: date, ...(lastPastDate && { pastDate: null }) };
+        }
+
+        const isSameAgain = date.getTime() === (lastPastDate?.value ?? lastRun.dueAt).getTime();
+        pastDate = isSameAgain && lastPastDate ? lastPastDate : { value: date, since: lastRun.finishedAt };
+        if (isSameAgain && !lastRun.hasFailed) {
+            throw new Error(
+                `The interval function of the cron task '${task.taskId}' gave the same date again after a successful run: ${date.toISOString()}. ` +
+                    `The task does not run until the function gives a later date.`,
+            );
+        }
+        task.intervalFailures.reset();
+        // The same date after a failed run means "try again": many functions read it from a record that only a successful run changes.
+        return { runSince: isSameAgain ? getNextTryAfter(pastDate.since) : new Date(Date.now() + minNextRunMs), pastDate };
+    } catch (reason) {
+        const error = toFailure(reason, 'The interval function');
+        if (task.intervalFailures.shouldReport({ message: getErrorText(error) })) onError(error);
+        const at = getNextTryAfter(lastRun.finishedAt);
+        return { runSince: at, intervalRetry: { ...lastRun, at }, ...(pastDate && { pastDate }) };
+    }
 }
 
 export async function runCronTask(taskId: TaskId): Promise<void> {
@@ -334,7 +369,7 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Pollin
                 runSince: 1, // prefer more delayed tasks
                 'runLog.0.finishedAt': 1, // prefer tasks waiting longer
             },
-            projection: { _id: true, runImmediately: true, runSince: true },
+            projection: { _id: true, runImmediately: true, runSince: true, intervalRetry: true, pastDate: true },
             includeResultMetadata: true,
         } as CompatibleFindOneAndUpdateOptions,
     );
@@ -349,29 +384,68 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Pollin
         return null;
     }
 
+    const { runImmediately, runSince, intervalRetry, pastDate } = document;
+    const isOnlyIntervalDue = !enforcedTask && !runImmediately && intervalRetry?.at.getTime() === runSince.getTime();
     const run: LockedRun = {
         task: state.tasks.get(document._id)!,
+        polling,
         startedAt,
-        dueAt: document.runSince < startedAt ? document.runSince : startedAt,
+        dueAt: runSince < startedAt ? runSince : startedAt,
+        missingNextTimeOf: isOnlyIntervalDue ? intervalRetry : null,
+        pastDate,
     };
 
     if (polling.isGivenUp || (!enforcedTask && !state.runCronTasks)) {
         // the stopCronTasks has been called during finding a task, rollback the lock
         // we restore the order only if there was one: a new one can have come meanwhile
-        const { runImmediately, runSince } = document;
-        await state.collection.updateOne(getOwnRunFilter(run), {
+        const giveBack: UpdateFilter<TaskDocument> = {
             $set: {
                 lockedTill: null,
                 ...(runImmediately && { runImmediately, runSince }),
             },
             $unset: { [serverFieldOf('lockedTill')]: '' },
             $pop: { runLog: -1 }, // remove last runLog entry (0 index)
-        });
+        };
+        await repeatWrite(() => state.collection.updateOne(getOwnRunFilter(run), giveBack), untilLockExpires());
         enforcedTask?.reject(new Error(`The cron tasks were stopped before the task '${run.task.taskId}' could start.`));
         return null;
     }
 
     return run;
+}
+
+function reportNextRun(taskId: TaskId, nextRunDate: Date): void {
+    onInfo({
+        message: `Cron task '${taskId}' scheduled to ${nextRunDate.toISOString()}.`,
+        taskId,
+        code: CODE_CRON_TASK_SCHEDULED,
+        nextRunDate: new Date(nextRunDate),
+    });
+}
+
+/** Later, another run may have started. */
+function untilLockExpires(): () => boolean {
+    const end = Date.now() + lockTime;
+    return () => Date.now() < end;
+}
+
+/** Stores the outcome of a run. A stop does not wait until the database is back. */
+function finish(run: LockedRun, filter: Filter<TaskDocument>, update: UpdateFilter<TaskDocument>) {
+    const isLockLeft = untilLockExpires();
+    return repeatWrite(
+        () => state.collection.updateOne(filter, update),
+        () => isLockLeft() && !run.polling.isStopping,
+    );
+}
+
+async function askForNextRun(run: LockedRun, lastRun: EndedRun): Promise<void> {
+    const nextRun = await planNextRun(run, lastRun);
+    const { matchedCount } = await finish(run, getOwnRunFilter(run), {
+        $set: { ...nextRun, lockedTill: null },
+        $unset: { [serverFieldOf('lockedTill')]: '', ...(!nextRun.intervalRetry && { intervalRetry: '' }) },
+        $pop: { runLog: -1 }, // the task did not run
+    });
+    if (matchedCount > 0 && !nextRun.intervalRetry) reportNextRun(run.task.taskId, nextRun.runSince);
 }
 
 async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
@@ -395,8 +469,7 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
         isStarted = true;
         debug(`processing task ${task.taskId} `);
         let taskError: Error | null = null;
-        let nextRunDate: Date;
-        let nextRunScheduled = false;
+        let nextRunDate: Date | null = null;
 
         const start = new Date();
         try {
@@ -413,28 +486,28 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
         }
 
         try {
+            const finishedAt = new Date();
+            const nextRun = await planNextRun(run, { dueAt: run.dueAt, finishedAt, hasFailed: taskError !== null });
             await stopContinuousLock(); // to avoid possibility of lock after the following document update
 
-            // Reschedule path: never throw here (see getNextRunDate) - the write
-            // below must happen or the task re-runs on every lock expiry.
-            nextRunDate = await getNextRunDate(task.taskId, () => runCronHandler(task.intervalFunction), {
-                recoverFromInvalid: true,
-                lastDueAt: run.dueAt,
-            });
-            debug(`scheduling task ${task.taskId} to run in ${nextRunDate.getTime() - Date.now()} ms`);
-
-            const { matchedCount } = await state.collection.updateOne(ownerFilter, {
-                $set: {
-                    runSince: nextRunDate,
-                    lockedTill: null,
-                    'runLog.0.error': taskError ? `${taskError} ` : null,
-                    'runLog.0.finishedAt': new Date(),
+            // The write may have been stored although its reply got lost.
+            const alreadyFinished = { 'runLog.0.startedAt': run.startedAt, 'runLog.0.finishedAt': finishedAt, lockedTill: null };
+            const { matchedCount } = await finish(
+                run,
+                { _id: task.taskId, $or: [ownerFilter, alreadyFinished] },
+                {
+                    $set: {
+                        ...nextRun,
+                        lockedTill: null,
+                        'runLog.0.error': taskError ? `${taskError} ` : null,
+                        'runLog.0.finishedAt': finishedAt,
+                    },
+                    $unset: { [serverFieldOf('lockedTill')]: '' },
                 },
-                $unset: { [serverFieldOf('lockedTill')]: '' },
-            });
+            );
 
-            nextRunScheduled = matchedCount > 0;
-            if (!nextRunScheduled) onLockLost();
+            if (matchedCount === 0) onLockLost();
+            else if (!nextRun.intervalRetry) nextRunDate = nextRun.runSince;
         } finally {
             if (enforcedTask) {
                 if (taskError) {
@@ -446,14 +519,7 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
                 onError(taskError);
             }
 
-            if (nextRunScheduled) {
-                onInfo({
-                    message: `Cron task '${task.taskId}' scheduled to ${nextRunDate!.toISOString()}.`,
-                    taskId: task.taskId,
-                    code: CODE_CRON_TASK_SCHEDULED,
-                    nextRunDate: new Date(nextRunDate!.toISOString()),
-                });
-            }
+            if (nextRunDate) reportNextRun(task.taskId, nextRunDate);
         }
     };
 
@@ -509,7 +575,7 @@ async function runATask(poll: PollContext, polling: Polling): Promise<void> {
             return;
         }
 
-        const processing = processTask(run, enforcedTask);
+        const processing = run.missingNextTimeOf ? askForNextRun(run, run.missingNextTimeOf) : processTask(run, enforcedTask);
         state.runningTasks.add(processing);
         await processing.finally(() => state.runningTasks.delete(processing));
         // A task just completed - there may be another ready right now, so
@@ -585,7 +651,7 @@ function ensureStarted(): void {
     if (!state.runnerStarted) {
         debug('STARTING RUNNER');
         state.runnerStarted = true;
-        const polling = { isGivenUp: false };
+        const polling = { isStopping: false, isGivenUp: false };
         state.polling = polling;
         state.runner!.start((_sourceName, poll) => runATask(poll, polling));
     } else {
@@ -600,6 +666,7 @@ function ensureStarted(): void {
 export function stopCronTasks(): Promise<void> {
     debug('STOPPING CRON TASKS');
     state.runCronTasks = false;
+    state.polling.isStopping = true;
     state.restartAfterStop = false;
     if (state.runner && state.runnerStarted) {
         stopRunner(state.runner);
@@ -642,18 +709,17 @@ export async function cronTask(taskId: TaskId, interval: Interval, task: TaskFun
         throw new Error(`The taskId '${taskId}' is already used.`);
     }
 
-    const intervalFunction = typeof interval === 'function' ? interval : () => interval;
-    const nextRun = await getNextRunDate(taskId, intervalFunction);
-
-    const document = new TaskDocument(taskId, nextRun);
-    const { _id, ...documentWithoutId } = document;
-    await state.collection.updateOne({ _id: document._id }, { $setOnInsert: documentWithoutId }, { upsert: true });
-
-    state.tasks.set(taskId, {
+    const registeredTask: Task = {
         taskId,
         task,
-        intervalFunction,
-    });
+        intervalFunction: typeof interval === 'function' ? interval : () => interval,
+        intervalFailures: new RepeatedFailures(),
+    };
+    const firstRun = await planFirstRun(registeredTask);
+    const { _id, ...documentWithoutId } = new TaskDocument(taskId, firstRun.runSince);
+    await state.collection.updateOne({ _id }, { $setOnInsert: { ...documentWithoutId, ...firstRun } }, { upsert: true });
+
+    state.tasks.set(taskId, registeredTask);
     debug(`task ${taskId} has been registered`);
 
     // Start the scheduler before (and independently of) index creation. The
