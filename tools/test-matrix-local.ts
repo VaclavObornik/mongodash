@@ -47,7 +47,7 @@ function describeAll(combinations: Combination[]): string {
 
 async function cleanupContainers() {
     try {
-        await exec(`docker rm -f ${MONGO_CONTAINER_NAME} ${NODE_CONTAINER_NAME}`);
+        await exec(`docker rm -fv ${MONGO_CONTAINER_NAME} ${NODE_CONTAINER_NAME}`);
     } catch {
         // Ignore errors if they don't exist
     }
@@ -58,6 +58,18 @@ async function cleanupContainers() {
     }
 }
 
+async function waitForMongo() {
+    for (let attempt = 0; attempt < 30; attempt++) {
+        try {
+            await exec(`docker exec ${MONGO_CONTAINER_NAME} mongosh --eval "db.adminCommand('ping')" --quiet`);
+            return;
+        } catch {
+            await sleep(1000);
+        }
+    }
+    throw new Error('MongoDB failed to start or is unreachable');
+}
+
 async function runTest(combination: Combination) {
     const { 'node-version': nodeVersion, 'mongodb-version': mongoVersion, 'mongodb-driver-version': driverVersion } = combination;
     console.log(`\n>>> Running test with: ${describe(combination)}`);
@@ -65,80 +77,33 @@ async function runTest(combination: Combination) {
     try {
         await cleanupContainers();
 
-        // 1. Create Network
         console.log('Creating Docker network...');
         await exec(`docker network create ${NETWORK_NAME}`);
 
-        // 2. Start MongoDB
         console.log(`Starting MongoDB ${mongoVersion}...`);
-        // Use mongo:version tag. For 4.x/5.x/6.x/7.x usually just number works or number.0
-        // Matrix has "7", "8".
-        const mongoImage = `mongo:${mongoVersion}`;
-        await exec(`docker run -d --name ${MONGO_CONTAINER_NAME} --network ${NETWORK_NAME} ${mongoImage} mongod --replSet rs0`);
+        await exec(`docker run -d --name ${MONGO_CONTAINER_NAME} --network ${NETWORK_NAME} mongo:${mongoVersion} mongod --replSet rs0`);
 
-        // Wait for Mongo to be ready
         console.log('Waiting for MongoDB to accept connections...');
-        let retries = 30;
-        let connected = false;
-        while (retries > 0) {
-            try {
-                // Try simple eval inside container
-                await exec(`docker exec ${MONGO_CONTAINER_NAME} mongosh --eval "db.adminCommand('ping')" --quiet`);
-                connected = true;
-                break;
-            } catch {
-                // Try legacy mongo shell if mongosh missing (older versions)
-                try {
-                    await exec(`docker exec ${MONGO_CONTAINER_NAME} mongo --eval "db.adminCommand('ping')" --quiet`);
-                    connected = true;
-                    break;
-                } catch {
-                    await sleep(1000);
-                    retries--;
-                }
-            }
-        }
-        if (!connected) throw new Error('MongoDB failed to start or is unreachable');
+        await waitForMongo();
 
-        // Initiate Replica Set
         console.log('Initiating Replica Set...');
-        // Try mongosh first, then mongo
-        try {
-            await exec(
-                `docker exec ${MONGO_CONTAINER_NAME} mongosh --eval "try { rs.initiate(); } catch(e) { if (e.codeName !== 'AlreadyInitialized') throw e; }" --quiet`,
-            );
-        } catch {
-            await exec(
-                `docker exec ${MONGO_CONTAINER_NAME} mongo --eval "try { rs.initiate(); } catch(e) { if (e.codeName !== 'AlreadyInitialized') throw e; }" --quiet`,
-            );
-        }
+        await exec(`docker exec ${MONGO_CONTAINER_NAME} mongosh --eval "rs.initiate()" --quiet`);
 
-        // Wait for Primary
         console.log('Waiting for Primary...');
-        await sleep(2000); // Give it a moment to elect
+        await sleep(2000);
 
-        // 3. Run Node Tests
         console.log(`Starting Node.js ${nodeVersion} test runner...`);
         const projectRoot = path.resolve(__dirname, '..');
-
-        // We mount the project root.
-        // WARNING: node_modules might be architecture dependent if using native addons (snappy, etc).
-        // While mongodash dependencies seem mostly pure JS, `mongodb` driver might have optional deps.
-        // Best practice is to install deps INSIDE container.
-        // We will mount to /app, but use a separate internal /app/node_modules if we assume host is mac (arm64) and container might be linux/amd64 or similar.
-        // However, standard node image is usually same arch as host.
-        // To be safe and clean, we should run `npm ci` inside.
-
-        // Command script
         const testScript = [
             'echo ">>> Inside Container Setup"',
+            // The installs below change package.json and node_modules, so they run in a copy.
+            'mkdir /app',
+            'tar -C /src --exclude=node_modules --exclude=./.git --exclude=./.claude -cf - . | tar -C /app -xf -',
+            'cd /app',
             'npm install -g npm@11', // Same npm as CI; newer majors do not support every Node.js version in the matrix
             'npm ci',
             `npm install mongodb@${driverVersion}`,
-            // package.json test:simple runs jest directly (ts-jest)
             'echo ">>> Running Tests"',
-            // We need to point to the mongo container.
-            // In CI we might use explicit hostname. in docker network it is the container name.
             `export MONGODB_URI="mongodb://${MONGO_CONTAINER_NAME}:27017/mongodashTesting?replicaSet=rs0&directConnection=true"`,
             // With MONGODB_URI set, all Jest workers share one database.
             'npm run test:simple -- --runInBand',
@@ -152,10 +117,7 @@ async function runTest(combination: Combination) {
             '--network',
             NETWORK_NAME,
             '-v',
-            `${projectRoot}:/app`,
-            '-w',
-            '/app',
-            // '-e', 'CI=true', // Maybe?
+            `${projectRoot}:/src:ro`,
             `node:${nodeVersion}`,
             '/bin/sh',
             '-c',

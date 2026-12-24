@@ -31,7 +31,7 @@ describe('Dashboard Build Verification', () => {
         fs.rmSync(outDir, { recursive: true, force: true });
     });
 
-    it('should build the dashboard successfully and leave dist untouched', async () => {
+    it('should build the dashboard and write neither to dist nor next to the vite config', async () => {
         const distDir = path.join(rootDir, 'dist');
         const before = snapshot(distDir);
 
@@ -47,5 +47,7 @@ describe('Dashboard Build Verification', () => {
         expect(page).toContain('<div id="app">');
         expect(page).toContain('<title>Mongodash Task Management</title>');
         expect(snapshot(distDir)).toEqual(before);
+        // Vite takes a .js config before the .ts one, so a copy would hide every later change.
+        expect(fs.existsSync(path.join(rootDir, 'dashboard/vite.config.js'))).toBe(false);
     }, 60000);
 });
