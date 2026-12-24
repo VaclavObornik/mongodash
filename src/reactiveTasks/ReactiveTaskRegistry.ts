@@ -45,7 +45,8 @@ function readDuration(task: string, option: string, duration: number | string): 
  * - Ensures task uniqueness and validates configuration.
  */
 export class ReactiveTaskRegistry {
-    private map = new Map<string, TaskMapEntry>();
+    /** By the names of the source collections. */
+    private entries = new Map<string, TaskMapEntry>();
     private tasksByIdentifiers = new Map<string, ReactiveTaskInternal<Document>>();
     private onInfo: OnInfo;
     private onError: OnError;
@@ -165,7 +166,7 @@ export class ReactiveTaskRegistry {
             throw new Error(`Task '${taskDef.task}': MongoDB cannot store the filter or the watchProjection: ${(e as Error).message}`);
         }
 
-        if (!this.map.has(sourceCollectionName)) {
+        if (!this.entries.has(sourceCollectionName)) {
             const tasksCollection = getOwnCollection<ReactiveTaskRecord<Document>>(tasksCollectionName);
             const repository = new ReactiveTaskRepository(tasksCollection, this.onInfo, this.onError);
             const entry: TaskMapEntry = {
@@ -174,12 +175,10 @@ export class ReactiveTaskRegistry {
                 tasksCollection,
                 repository,
             };
-            // store in both directions for easy lookup
-            this.map.set(sourceCollectionName, entry);
-            this.map.set(tasksCollectionName, entry);
+            this.entries.set(sourceCollectionName, entry);
         }
 
-        const collectionsMapEntry = this.map.get(sourceCollectionName)!;
+        const collectionsMapEntry = this.entries.get(sourceCollectionName)!;
 
         const internalTask: ReactiveTaskInternal<Document> = {
             ...taskDef,
@@ -238,21 +237,25 @@ export class ReactiveTaskRegistry {
         return Array.from(this.tasksByIdentifiers.values());
     }
 
-    public getEntry(collectionName: string): TaskMapEntry {
-        const entry = this.map.get(collectionName);
+    public getEntry(sourceCollectionName: string): TaskMapEntry {
+        const entry = this.entries.get(sourceCollectionName);
         if (!entry) {
-            throw new Error(`Entry for collection '${collectionName}' not found.`);
+            throw new Error(`Entry for collection '${sourceCollectionName}' not found.`);
+        }
+        return entry;
+    }
+
+    /** getEntry() with this name can be another entry: a task can also watch the records of other tasks. */
+    public getEntryOfTasksCollection(tasksCollectionName: string): TaskMapEntry {
+        const entry = this.getAllEntries().find(({ tasksCollection }) => tasksCollection.collectionName === tasksCollectionName);
+        if (!entry) {
+            throw new Error(`Entry for the tasks collection '${tasksCollectionName}' not found.`);
         }
         return entry;
     }
 
     public getAllEntries(): TaskMapEntry[] {
-        // The map has every entry twice, under the names of both collections.
-        const uniqueEntries = new Set<TaskMapEntry>();
-        for (const entry of this.map.values()) {
-            uniqueEntries.add(entry);
-        }
-        return Array.from(uniqueEntries);
+        return Array.from(this.entries.values());
     }
 
     /** Such a pair would share one state: the filter, the handler version and the reconciliation of one hide those of the other. */
@@ -299,8 +302,7 @@ export class ReactiveTaskRegistry {
         entry.tasks.delete(taskName);
         this.tasksByIdentifiers.delete(taskName);
         if (entry.tasks.size === 0) {
-            this.map.delete(entry.sourceCollection.collectionName);
-            this.map.delete(entry.tasksCollection.collectionName);
+            this.entries.delete(entry.sourceCollection.collectionName);
         }
     }
 

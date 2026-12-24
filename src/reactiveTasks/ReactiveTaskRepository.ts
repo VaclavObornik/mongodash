@@ -1,5 +1,6 @@
 import { Collection, Document, Filter, FindOptions, UpdateFilter } from 'mongodb';
-import { isLockExpired, lockExpirationFields, serverFieldOf } from '../lockExpiration';
+import { createClaim } from '../createClaim';
+import { isLockExpired, serverFieldOf } from '../lockExpiration';
 import {
     CompatibleBulkWriteOptions,
     CompatibleFindOneAndUpdateOptions,
@@ -13,6 +14,7 @@ import {
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { processIdsInBatches } from '../processInBatches';
+import { repeatWrite } from '../repeatWrite';
 import { cutText, getErrorText } from './getErrorText';
 import { findRefusedIds, MAX_REFUSED_DOCUMENTS, splitIds } from './idBatches';
 import { FILTER_COLLATION, isEmptyFilter, selectByIds } from './queryFilter';
@@ -27,11 +29,18 @@ import {
     ReactiveTaskStatsResult,
     ReactiveTaskStatus,
 } from './ReactiveTaskTypes';
-import { isRefusedByServer } from './serverErrors';
+import { getErrorCode, isRefusedByServer } from './serverErrors';
 import { getEndOfYieldedTimes, toYieldedTime } from './yieldedTime';
 
 /** Characters of all errors in one execution history. Together with the other fields it stays far below the 16 MB of a document. */
 const MAX_HISTORY_TEXT = 1_000_000;
+const MAX_DOCUMENT_BYTES = 16 * 1024 * 1024;
+const VALIDATION_FAILURE_CODE = 121;
+
+/** The planner may have set the attempts to 0 since the claim. */
+const ATTEMPTS_BEFORE_CLAIM = { $max: [0, { $subtract: ['$attempts', 1] }] };
+
+const isTooLarge = (error: unknown): boolean => isDocumentRefused(error) && getErrorCode(error) !== VALIDATION_FAILURE_CODE;
 
 /** With another `previousStatus` than `pending`, the last run ended without an outcome, e.g. because its process stopped. */
 export type ClaimedTaskRecord<T extends Document> = ReactiveTaskRecord<T> & { previousStatus: ReactiveTaskStatus };
@@ -40,6 +49,8 @@ export type ClaimedTaskRecord<T extends Document> = ReactiveTaskRecord<T> & { pr
 export class ReactiveTaskRepository<T extends Document> {
     private indexesPromise: Promise<void> | null = null;
     private indexesExist = false;
+    /** The transaction of a killed process can hold the record of a lost run for more than a minute. Only one claim may wait for it. */
+    private isTakingLostRun = false;
 
     constructor(
         private tasksCollection: Collection<ReactiveTaskRecord<T>>,
@@ -111,39 +122,87 @@ export class ReactiveTaskRepository<T extends Document> {
         options: { visibilityTimeoutMs: number; isStopped?: () => boolean; skipsYielded?: boolean },
     ): Promise<ClaimedTaskRecord<T> | null> {
         const now = new Date();
+        const tasks = taskDefs.map((c) => c.task);
+        const takesLostRuns = !this.isTakingLostRun;
 
         const filter: Filter<ReactiveTaskRecord<T>> = {
-            task: { $in: taskDefs.map((c) => c.task) },
+            task: { $in: tasks },
             nextRunAt: { $lte: now, $type: 'date', ...(options.skipsYielded ? { $gt: getEndOfYieldedTimes(now) } : {}) },
             // Terminal records can carry a dated nextRunAt in a mixed-version
             // window (a pre-2.3.1 finalize cannot null it) - never re-claim them.
-            status: { $nin: ['completed', 'failed'] },
+            status: takesLostRuns ? { $nin: ['completed', 'failed'] } : 'pending',
             // While a task is processed, nextRunAt is the expiration of its lock.
             $or: [{ status: { $nin: ['processing', 'processing_dirty'] } }, { $expr: isLockExpired('nextRunAt') }],
         };
 
-        const { nextRunAt, ...serverFields } = lockExpirationFields('nextRunAt', options.visibilityTimeoutMs);
-        const claim = { status: 'processing' as const, nextRunAt, startedAt: now };
-        const update: Document[] = [{ $set: { ...claim, ...serverFields, attempts: { $add: [{ $ifNull: ['$attempts', 0] }, 1] } } }];
-
-        try {
-            const result = await this.tasksCollection.findOneAndUpdate(filter, update, {
+        const claim = createClaim('nextRunAt', options.visibilityTimeoutMs, { status: '$status', nextRunAt: '$nextRunAt', startedAt: '$startedAt' });
+        const claimed = { status: 'processing' as const, nextRunAt: claim.lockFields.nextRunAt, startedAt: now };
+        const update: Document[] = [{ $set: { ...claim.lockFields, ...claimed, attempts: { $add: [{ $ifNull: ['$attempts', 0] }, 1] } } }];
+        const claimFirst = async (condition: Filter<ReactiveTaskRecord<T>>, change: Document[]) => {
+            const result = await this.tasksCollection.findOneAndUpdate(condition, change, {
                 sort: { nextRunAt: 1 },
                 returnDocument: 'before',
                 includeResultMetadata: true,
                 ...getNumberOptions(taskDefs[0].sourceCollection),
                 ...EXACT_IDS,
+                ...claim.options,
             } as CompatibleFindOneAndUpdateOptions);
+            return (result as unknown as CompatibleModifyResult<ReactiveTaskRecord<T>>).value;
+        };
+        // As the first one in line, a record without room for the claim would stop all the tasks of the collection.
+        let droppedFields = {};
+        const makeRoomAndClaim = async (error: unknown) => {
+            if (!isTooLarge(error)) throw error;
+            droppedFields = { lastObservedValues: null, executionHistory: [] };
+            const hasNoRoom = { $expr: { $gt: [{ $bsonSize: '$$ROOT' }, MAX_DOCUMENT_BYTES - 1024] } };
+            return claimFirst({ $and: [filter, hasNoRoom] } as Filter<ReactiveTaskRecord<T>>, [...update, { $set: droppedFields }]);
+        };
 
-            const previous = (result as unknown as CompatibleModifyResult<ReactiveTaskRecord<T>>).value;
+        if (takesLostRuns) this.isTakingLostRun = true;
+        try {
+            const previous = await claimFirst(filter, update)
+                .catch(makeRoomAndClaim)
+                .finally(() => {
+                    if (takesLostRuns) this.isTakingLostRun = false;
+                });
             if (!previous) return null;
-            return { ...previous, ...claim, attempts: Number(previous.attempts ?? 0) + 1, previousStatus: previous.status };
-        } catch (error) {
-            if (!(options.isStopped?.() && isClientClosedError(error))) {
-                this.onError(error as Error);
-            }
+            return { ...previous, ...droppedFields, ...claimed, attempts: Number(previous.attempts ?? 0) + 1, previousStatus: previous.status };
+        } catch (claimError) {
+            const isStopped = () => Boolean(options.isStopped?.());
+            const report = (error: unknown) => {
+                if (!(isStopped() && isClientClosedError(error))) this.onError(error as Error);
+            };
+            report(claimError);
+            await repeatWrite(
+                () => this.undoClaim(tasks, claim.filter),
+                () => !isStopped(),
+            ).catch(report);
             return null;
         }
+    }
+
+    /** Leaves the claimed task as if nobody had claimed it. Otherwise the claim would count as a run that did not finish. */
+    private async undoClaim(tasks: string[], claimFilter: Document): Promise<void> {
+        const replaced = `$${serverFieldOf('nextRunAt')}.claim`;
+        const wasPending = { $eq: [`${replaced}.status`, 'pending'] };
+        const hasChanged = { $eq: ['$status', 'processing_dirty'] };
+
+        await this.tasksCollection.updateOne(
+            // The partial index needs the type.
+            { task: { $in: tasks }, $and: [claimFilter, { nextRunAt: { $type: 'date' } }] } as Filter<ReactiveTaskRecord<T>>,
+            [
+                {
+                    $set: {
+                        status: { $cond: [{ $and: [hasChanged, { $not: [wasPending] }] }, 'processing_dirty', `${replaced}.status`] },
+                        nextRunAt: { $cond: [{ $and: [hasChanged, wasPending] }, '$dueAt', `${replaced}.nextRunAt`] },
+                        startedAt: { $ifNull: [`${replaced}.startedAt`, '$$REMOVE'] },
+                        attempts: ATTEMPTS_BEFORE_CLAIM,
+                    },
+                },
+                { $unset: serverFieldOf('nextRunAt') },
+            ],
+            replyWithin(),
+        );
     }
 
     /** Stores the outcome of a run. Returns `false`, and changes nothing, when the run does not own the record any more. */
@@ -269,11 +328,10 @@ export class ReactiveTaskRepository<T extends Document> {
         const unlock = { $unset: serverFieldOf('nextRunAt') };
 
         try {
-            const result = await this.tasksCollection.updateOne(
-                finalizeFilter,
-                [{ $set: updateSet }, { $set: { executionHistory } }, unlock],
-                session ? { session } : {},
-            );
+            const result = await this.tasksCollection.updateOne(finalizeFilter, [{ $set: updateSet }, { $set: { executionHistory } }, unlock], {
+                session,
+                ...replyWithin(),
+            });
             return result.matchedCount > 0;
         } catch (writeError) {
             if (session || !isDocumentRefused(writeError)) {
@@ -284,7 +342,11 @@ export class ReactiveTaskRepository<T extends Document> {
             // Without a stored outcome the task would run again after every visibility timeout, whatever maxAttempts says.
             const reason = cutText(getErrorText(writeError), 200);
             const lastError = getLastErrorUpdate(`The result of the run could not be stored: ${reason}`);
-            const result = await this.tasksCollection.updateOne(finalizeFilter, [{ $set: { ...updateSet, lastError, executionHistory: [] } }, unlock]);
+            const result = await this.tasksCollection.updateOne(
+                finalizeFilter,
+                [{ $set: { ...updateSet, lastError, ...(isTooLarge(writeError) ? { lastObservedValues: null } : {}), executionHistory: [] } }, unlock],
+                replyWithin(),
+            );
             return result.matchedCount > 0;
         }
     }
@@ -298,7 +360,7 @@ export class ReactiveTaskRepository<T extends Document> {
     public async addLostRun({ _id, startedAt }: ReactiveTaskRecord<T>, error: string, executionHistoryLimit: number): Promise<void> {
         const entry = { at: new Date(), status: 'failed', durationMs: 0, error };
         const executionHistory = { $slice: [{ $concatArrays: [{ $ifNull: ['$executionHistory', []] }, [{ $literal: entry }]] }, -executionHistoryLimit] };
-        await this.tasksCollection.updateOne({ _id, startedAt } as Filter<ReactiveTaskRecord<T>>, [{ $set: { executionHistory } }]);
+        await this.tasksCollection.updateOne({ _id, startedAt } as Filter<ReactiveTaskRecord<T>>, [{ $set: { executionHistory } }], replyWithin());
     }
 
     /** Returns `false`, and changes nothing, when the run does not own the record any more. */
@@ -309,7 +371,7 @@ export class ReactiveTaskRepository<T extends Document> {
             ? ({ _id: taskRecord._id, startedAt: taskRecord.startedAt, status: { $in: ['processing', 'processing_dirty'] } } as Filter<ReactiveTaskRecord<T>>)
             : ({ _id: taskRecord._id, status: { $in: ['processing', 'processing_dirty'] } } as Filter<ReactiveTaskRecord<T>>);
 
-        const result = await this.tasksCollection.updateOne(deferFilter, {
+        const update = {
             $set: {
                 status: 'pending',
                 nextRunAt: nextRunAt,
@@ -317,7 +379,8 @@ export class ReactiveTaskRepository<T extends Document> {
                 attempts: 0,
             },
             $unset: { [serverFieldOf('nextRunAt')]: '', ...(taskRecord.yieldedSince ? { yieldedSince: '' } : {}) },
-        } as UpdateFilter<ReactiveTaskRecord<T>>);
+        } as UpdateFilter<ReactiveTaskRecord<T>>;
+        const result = await this.tasksCollection.updateOne(deferFilter, update, replyWithin());
 
         return result.matchedCount > 0;
     }
@@ -392,20 +455,23 @@ export class ReactiveTaskRepository<T extends Document> {
     private async giveBack(taskRecord: ReactiveTaskRecord<T>, nextRunAt: Date, yieldedSince: unknown): Promise<boolean> {
         const ifUnchanged = (value: unknown, otherwise: string) => ({ $cond: [{ $eq: ['$status', 'processing'] }, value, otherwise] });
 
-        const result = await this.tasksCollection.updateOne(
-            { _id: taskRecord._id, startedAt: taskRecord.startedAt, status: { $in: ['processing', 'processing_dirty'] } } as Filter<ReactiveTaskRecord<T>>,
-            [
-                {
-                    $set: {
-                        status: 'pending',
-                        // The planner may have set it to 0 since the claim.
-                        attempts: { $max: [0, { $subtract: ['$attempts', 1] }] },
-                        nextRunAt: ifUnchanged(nextRunAt, '$dueAt'),
-                        yieldedSince: ifUnchanged(yieldedSince, '$$REMOVE'),
-                    },
+        const { _id, startedAt, nextRunAt: lockedTill } = taskRecord;
+        const ownRun = { _id, startedAt, status: { $in: ['processing', 'processing_dirty'] } } as Filter<ReactiveTaskRecord<T>>;
+        const update = [
+            {
+                $set: {
+                    status: 'pending',
+                    attempts: ATTEMPTS_BEFORE_CLAIM,
+                    nextRunAt: ifUnchanged(nextRunAt, '$dueAt'),
+                    yieldedSince: ifUnchanged(yieldedSince, '$$REMOVE'),
                 },
-                { $unset: serverFieldOf('nextRunAt') },
-            ],
+            },
+            { $unset: serverFieldOf('nextRunAt') },
+        ];
+
+        const result = await repeatWrite(
+            () => this.tasksCollection.updateOne(ownRun, update, replyWithin()),
+            () => Date.now() < lockedTill!.getTime(),
         );
         return result.matchedCount > 0;
     }
@@ -451,21 +517,21 @@ export class ReactiveTaskRepository<T extends Document> {
         const expired = this.getExpiredFilter(taskName, keepForMs);
         const requiredFilter = deleteWhen === 'sourceDocumentDeletedOrNoLongerMatching' ? taskFilter : undefined;
 
-        await processIdsInBatches(
-            this.tasksCollection,
-            [{ $match: { ...expired, sourceDocId: { $in: sourceIds } } }],
-            'sourceDocId',
-            async (ids) => {
-                const deletedCount = await this.deleteOrphans(expired, ids, sourceCollection, requiredFilter, shouldStop);
-                if (deletedCount === 0) return;
-                this.onInfo({
-                    message: `Cleaned up ${deletedCount} orphaned tasks for '${taskName}'`,
-                    code: CODE_REACTIVE_TASK_CLEANUP,
-                    meta: { count: deletedCount },
-                });
-            },
-            { batchSize: 1000, shouldStop },
-        );
+        const deleteBatch = async (ids: unknown[]): Promise<void> => {
+            const deletedCount = await this.deleteOrphans(expired, ids, sourceCollection, requiredFilter, shouldStop);
+            if (deletedCount === 0) return;
+            this.onInfo({
+                message: `Cleaned up ${deletedCount} orphaned tasks for '${taskName}'`,
+                code: CODE_REACTIVE_TASK_CLEANUP,
+                meta: { count: deletedCount },
+            });
+        };
+
+        for (const ids of splitIds(sourceIds)) {
+            if (shouldStop()) return;
+            const pipeline = [{ $match: { ...expired, sourceDocId: { $in: ids } } }];
+            await processIdsInBatches(this.tasksCollection, pipeline, 'sourceDocId', deleteBatch, { batchSize: 1000, shouldStop });
+        }
     }
 
     /**

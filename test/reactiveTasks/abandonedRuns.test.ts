@@ -138,6 +138,25 @@ describe('Reactive tasks - runs that never finished', () => {
         expect(errors.map(({ message }) => message)).toEqual(['no primary']);
     });
 
+    it('runs a task with only one attempt when the reply to its claim is lost', async () => {
+        const findOneAndUpdate = getTasks().findOneAndUpdate.bind(getTasks()) as any;
+        let isLost = false;
+        sinon.stub(getTasks(), 'findOneAndUpdate').callsFake((async (...args: any[]) => {
+            const result = await findOneAndUpdate(...args);
+            if (!result?.value || isLost) return result;
+            isLost = true;
+            throw new Error('the reply is lost');
+        }) as any);
+        await start({ maxAttempts: 1 }, { status: 'pending', attempts: 0 });
+
+        const { attempts, executionHistory } = await waitForStatus('completed');
+
+        expect(runs).toBe(1);
+        expect(attempts).toBe(1);
+        expect(executionHistory).toMatchObject([{ status: 'completed' }]);
+        expect(errors.map(({ message }) => message)).toEqual(['the reply is lost']);
+    });
+
     it('reports a lost lock when another worker takes the task before it is marked as failed', async () => {
         const updateOne = getTasks().updateOne.bind(getTasks());
         sinon.stub(getTasks(), 'updateOne').callsFake((async (...args: Parameters<typeof updateOne>) => {

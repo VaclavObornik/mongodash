@@ -1,5 +1,6 @@
 import { ClientSession, Collection, Document, FindOptions } from 'mongodb';
 import { NEWEST_VERSION } from '../getCollection';
+import { replyWithin } from '../mongoCompatibility';
 import { FILTER_COLLATION, isContainer } from './queryFilter';
 
 /** They mean the same in `aggregate()`. Every other option needs a `find()`. */
@@ -44,7 +45,7 @@ export async function readDocument(
 ): Promise<Document | undefined> {
     const { projection = {}, ...callOptions } = pick(findOptions, (name) => !IGNORED_OPTIONS.includes(name));
     const options = { ...callOptions, ...getView(callOptions.session) };
-    const commonOptions = { ...pick(options, (name) => COMMON_OPTIONS.includes(name)), collation: FILTER_COLLATION };
+    const commonOptions = { ...pick(options, (name) => COMMON_OPTIONS.includes(name)), collation: FILTER_COLLATION, ...replyWithin() };
     const read = async (project: Document): Promise<Document | undefined> => {
         const projectStages = Object.keys(project).length > 0 ? [{ $project: project }] : [];
         return (await collection.aggregate([...stages, ...projectStages], commonOptions).toArray())[0];
@@ -54,7 +55,7 @@ export async function readDocument(
         return read(projection as Document);
     }
 
-    const found = await collection.find({ _id: id } as Document, { projection, ...options, limit: 2 }).toArray();
+    const found = await collection.find({ _id: id } as Document, { projection, ...options, limit: 2, ...replyWithin() }).toArray();
     // Checked after the read. Another version gets through only when the document changes and changes back in the meantime.
     if (!(await read({ _id: 1 }))) return undefined;
     if (found.length !== 1) {

@@ -308,7 +308,8 @@ describe('Reactive tasks - storing the outcome of a run', () => {
                 .createCollection('stored_tasks', { validator: { 'executionHistory.status': { $ne: 'completed' } } });
             await start(async () => {});
 
-            expect(await waitForEnd()).toMatchObject({ status: 'completed', attempts: 1, lastError: null, executionHistory: [] });
+            const stored = { status: 'completed', attempts: 1, lastError: null, executionHistory: [], lastObservedValues: { _id: 'doc' } };
+            expect(await waitForEnd()).toMatchObject(stored);
             expect(runs).toBe(1);
             expect(errors.map(({ code }) => code)).toEqual([121]);
         });
