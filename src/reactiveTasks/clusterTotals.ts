@@ -1,5 +1,5 @@
 import { randomInt } from 'crypto';
-import { sortBy } from 'lodash';
+import { isPlainObject, partition, sortBy } from 'lodash';
 
 /** The values of `Registry.getMetricsAsJSON()`. A histogram has a `metricName` for each of them. */
 export type MetricValue = { value: number; labels: Partial<Record<string, string | number>>; metricName?: string };
@@ -36,6 +36,30 @@ export class NewCounts {
         }
         return Object.keys(increments).length > 0 ? { id: randomInt(2 ** 47), increments } : null;
     }
+}
+
+const OTHER_PARTS = ['', '_sum', '_count', '+Inf'];
+
+function isSeries(key: string, parts: unknown): boolean {
+    const isPart = (part: unknown) => typeof part === 'string' && (OTHER_PARTS.includes(part) || Number.isFinite(Number(part)));
+    try {
+        const [name, labels] = JSON.parse(key);
+        const isNamed = typeof name === 'string' && isPlainObject(labels) && isPlainObject(parts);
+        return isNamed && Object.entries(parts as object).every(([part, value]) => isPart(JSON.parse(part)) && Number.isFinite(value));
+    } catch {
+        return false;
+    }
+}
+
+/** A part of the document that is not in the form of `Totals`. */
+export type DamagedPart = { path: string; value: unknown };
+
+/** One damaged series must not hide the others. */
+export function splitTotals(stored: unknown): { totals: Totals; damaged: DamagedPart[] } {
+    if (stored === undefined) return { totals: {}, damaged: [] };
+    if (!isPlainObject(stored)) return { totals: {}, damaged: [{ path: 'totals', value: stored }] };
+    const [readable, damaged] = partition(Object.entries(stored as object), ([key, parts]) => isSeries(key, parts));
+    return { totals: Object.fromEntries(readable), damaged: damaged.map(([key, value]) => ({ path: `totals.${key}`, value })) };
 }
 
 export function toMetricValues(totals: Totals, metric: string): MetricValue[] {

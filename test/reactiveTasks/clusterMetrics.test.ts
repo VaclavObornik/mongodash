@@ -187,6 +187,51 @@ describe('Metrics of several instances', () => {
             expect(await scrape(collector)).toBe(5);
         });
 
+        describe('with a damaged total', () => {
+            const pathOf = (task: string) => `totals.${JSON.stringify([RETRIES, { task_name: task }])}`;
+            const damage = (path: string, value: unknown) => globals().updateOne({ _id: REGISTRY_DOC_ID }, { $set: { [path]: value } }, { upsert: true });
+            const reportOf = (path: string) => `Damaged metrics in '${REGISTRY_DOC_ID}' do not count, and the next save tries to remove them: ${path}`;
+
+            it.each<[string, unknown]>([
+                ['totals.damaged', 1],
+                [pathOf('other'), null],
+                [pathOf('other'), { '""': 'many' }],
+            ])('leave out %s: %j, report it once and remove it with the next save', async (path, value) => {
+                const collector = startCollector('a');
+                recordRetries(collector, 5);
+                await scrape(collector);
+                const { totals } = await getStored();
+                await damage(path, value);
+
+                expect([await scrape(collector), await scrape(collector)]).toEqual([5, 5]);
+
+                expect(errors.map(({ message }) => message)).toEqual([reportOf(path)]);
+                expect((await getStored()).totals).toEqual(totals);
+            });
+
+            it('leave out the names that an update cannot use', async () => {
+                await damage('totals', { 'a.b': 1, '$[]': 1 });
+                const collector = startCollector('a');
+                recordRetries(collector, 5);
+
+                expect([await scrape(collector), await scrape(collector)]).toEqual([5, 5]);
+                expect(errors.map(({ message }) => message)).toEqual([reportOf('totals.a.b, totals.$[]')]);
+            });
+
+            it.each([
+                ['totals', null],
+                [pathOf('t'), 'text'],
+            ])('count again when MongoDB refused the saves because of %s: %j', async (path, value) => {
+                const [a, b] = [startCollector('a'), startCollector('b')];
+                await Promise.all([a, b].map(scrape));
+                await damage(path, value);
+                recordRetries(a, 2);
+                await Promise.all([a, b].map(scrape));
+
+                expect([await scrape(a), await scrape(b)]).toEqual([2, 2]);
+            });
+        });
+
         it('have the saved totals when a save gets no answer', async () => {
             const collector = startCollector('a');
             recordRetries(collector, 5);

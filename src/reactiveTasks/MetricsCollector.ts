@@ -7,7 +7,7 @@ import { GlobalsCollection } from '../globalsCollection';
 import { replyWithin } from '../mongoCompatibility';
 import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
-import { NewCounts, Save, toMetricValues } from './clusterTotals';
+import { DamagedPart, NewCounts, Save, splitTotals, toMetricValues } from './clusterTotals';
 import { LeaderElector } from './LeaderElector';
 import { ReactiveTaskRegistry, TaskMapEntry } from './ReactiveTaskRegistry';
 import { PLANNER_STATE_DOC_ID, PlannerState, PrometheusClient, PrometheusRegistry, ReactiveTaskSchedulerOptions, RegistryDocument } from './ReactiveTaskTypes';
@@ -73,6 +73,9 @@ const REGISTRY_READ_OPTIONS = {
 
 /** A save whose reply was lost is sent again with the next push, so only the last ones can come twice. */
 const REMEMBERED_SAVES = 200;
+
+/** An update cannot name the other damaged totals. They stay, but no save ever needs them. */
+const UPDATABLE_PATH = /^totals(\.[^.$][^.]*)?$/;
 
 const DEFAULT_PUSH_INTERVAL = 60000;
 
@@ -193,6 +196,8 @@ export class MetricsCollector {
     private runningSave: Promise<void> = Promise.resolve();
     private queuedSave: Promise<void> | null = null;
     private unfinishedSave: Save | null = null;
+    private damagedTotals: DamagedPart[] = [];
+    private readonly reportedDamage = new Set<string>();
     private queueMetricsPromise: Promise<void> | null = null;
     /** The last known values of each collection: a query that fails must not hide a backlog. */
     private readonly queueValues = new Map<TaskMapEntry, QueueValues>();
@@ -469,10 +474,20 @@ export class MetricsCollector {
     private async readSavedMetrics(): Promise<{ totals: MetricsJson; globalStats: MetricsJson }> {
         const doc = (await this.globalsCollection.findOne({ _id: REGISTRY_DOC_ID }, REGISTRY_READ_OPTIONS)) as (RegistryDocument & { serverTime: Date }) | null;
 
-        const totals = COUNTED_METRICS.map((metric) => ({ ...metric, aggregator: 'sum', values: toMetricValues(doc?.totals ?? {}, metric.name) }));
+        const { totals: savedTotals, damaged } = splitTotals(doc?.totals);
+        this.noteDamagedTotals(damaged);
+        const totals = COUNTED_METRICS.map((metric) => ({ ...metric, aggregator: 'sum', values: toMetricValues(savedTotals, metric.name) }));
         const maxAge = GLOBAL_STATS_STALE_MULTIPLIER * this.options.pushIntervalMs;
         const isRecent = doc?.globalStats && doc.serverTime.getTime() - new Date(doc.globalStats.updatedAt).getTime() <= maxAge;
         return { totals: totals as unknown as MetricsJson, globalStats: isRecent ? (doc.globalStats!.metrics as MetricsJson) : [] };
+    }
+
+    private noteDamagedTotals(damaged: DamagedPart[]): void {
+        this.damagedTotals = damaged;
+        const newPaths = damaged.map(({ path }) => path).filter((path) => !this.reportedDamage.has(path));
+        if (newPaths.length === 0) return;
+        newPaths.forEach((path) => this.reportedDamage.add(path));
+        this.onError(new Error(`Damaged metrics in '${REGISTRY_DOC_ID}' do not count, and the next save tries to remove them: ${newPaths.join(', ')}`));
     }
 
     private async getGlobalStatsAsJson(): Promise<MetricsJson | null> {
@@ -514,9 +529,22 @@ export class MetricsCollector {
 
     /** A save that failed may have been written. It is repeated with its old id before newer counts are saved. */
     private async saveNewCounts(): Promise<void> {
+        await this.removeDamagedTotals();
         if (this.unfinishedSave) await this.addToTotals(this.unfinishedSave);
         this.unfinishedSave = this.newCounts.take(await this.localPromRegistry!.getMetricsAsJSON());
         if (this.unfinishedSave) await this.addToTotals(this.unfinishedSave);
+    }
+
+    /** MongoDB would refuse every save that adds to them. Another instance may have removed them and counted there again. */
+    private async removeDamagedTotals(): Promise<void> {
+        const removable = this.damagedTotals.filter(({ path }) => UPDATABLE_PATH.test(path));
+        this.damagedTotals = [];
+        if (removable.length === 0 || this.stopped) return;
+
+        const operations = removable.map(({ path, value }) => ({
+            updateOne: { filter: { _id: REGISTRY_DOC_ID, [path]: { $eq: value } }, update: { $unset: { [path]: true as const } } },
+        }));
+        await this.globalsCollection.bulkWrite(operations, { maxTimeMS: this.maxWriteMs, ...replyWithin() });
     }
 
     private async addToTotals({ id, increments }: Save): Promise<void> {

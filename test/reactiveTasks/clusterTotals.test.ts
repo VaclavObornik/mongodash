@@ -1,5 +1,5 @@
 import { omit, set, sortBy } from 'lodash';
-import { MetricValue, NewCounts, Save, toMetricValues, Totals } from '../../src/reactiveTasks/clusterTotals';
+import { MetricValue, NewCounts, Save, splitTotals, toMetricValues, Totals } from '../../src/reactiveTasks/clusterTotals';
 
 const RETRIES = 'retries_total';
 const DURATION = 'duration_seconds';
@@ -62,5 +62,36 @@ describe.each(['prom-client', '@prometheus-io/client'])('totals of the metrics o
         new Counter({ name: 'errors_total', help: 'h', registers: [registry] });
 
         expect(toMetricValues(store(await take()), 'errors_total')).toEqual([{ value: 0, labels: {} }]);
+    });
+});
+
+describe('splitTotals', () => {
+    const readable = {
+        '["runs_seconds",{"task_name":"a"}]': { '"0\\u002e5"': 1, '"+Inf"': 2, '"_sum"': 3.5, '"_count"': 2 },
+        '["errors_total",{}]': { '""': 0 },
+    };
+
+    it.each<[string, unknown]>([
+        ['damaged', { '""': 1 }],
+        ['"errors_total"', { '""': 1 }],
+        ['[5,{}]', { '""': 1 }],
+        ['["errors_total"]', { '""': 1 }],
+        ['["errors_total",{"a":"b"}]', 1],
+        ['["errors_total",{"a":"b"}]', [1]],
+        ['["errors_total",{"a":"b"}]', { damaged: 1 }],
+        ['["errors_total",{"a":"b"}]', { '"damaged"': 1 }],
+        ['["errors_total",{"a":"b"}]', { null: 1 }],
+        ['["errors_total",{"a":"b"}]', { '""': NaN }],
+        ['["errors_total",{"a":"b"}]', { '""': '1' }],
+    ])('leaves out %s: %j', (key, value) => {
+        expect(splitTotals({ ...readable, [key]: value })).toEqual({ totals: readable, damaged: [{ path: `totals.${key}`, value }] });
+    });
+
+    it.each<unknown>([null, 5, [], 'text'])('reads %j as damaged totals', (stored) => {
+        expect(splitTotals(stored)).toEqual({ totals: {}, damaged: [{ path: 'totals', value: stored }] });
+    });
+
+    it('reads a document without totals', () => {
+        expect(splitTotals(undefined)).toEqual({ totals: {}, damaged: [] });
     });
 });

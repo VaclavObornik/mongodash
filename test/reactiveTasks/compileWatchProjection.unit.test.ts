@@ -59,11 +59,19 @@ describe('compileWatchProjection', () => {
     });
 
     it.each([
-        [{ customer: 1, 'customer.email': 1 }, 'customer.email'],
-        [{ 'customer.email': 1, customer: 1 }, 'customer.email'],
-        [{ a: { b: '$x' }, 'a.c.d': 1 }, 'a.c.d'],
-    ])('refuses %j, because one field is a part of the other', (projection, innerKey) => {
-        expect(() => compileWatchProjection(projection)).toThrow(`'${innerKey}' in the watchProjection is a part of another field there`);
+        [{ customer: 1, 'customer.email': 1 }, `'customer.email' in the watchProjection is a part of 'customer' there. Keep only one of them.`],
+        [{ 'customer.email': 1, customer: '$customer' }, `'customer.email' in the watchProjection is a part of 'customer' there. Keep only one of them.`],
+        [{ a: { b: '$a.b' }, 'a.c.d': 1 }, `'a.c.d' in the watchProjection is a part of 'a' there. Put both into one object, or write both with dots.`],
+        [{ sum: { $add: ['$a', '$b'] }, 'sum.tax': 1 }, `'sum.tax' in the watchProjection is a part of 'sum' there. Give one of them another name.`],
+    ])('refuses %j, because one field is a part of the other', (projection, message) => {
+        expect(() => compileWatchProjection(projection)).toThrow(message);
+    });
+
+    it.each([
+        ['in one object', { a: { b: '$a.b', c: { d: '$a.c.d' } } }],
+        ['with dots', { 'a.b': 1, 'a.c.d': 1 }],
+    ])('accepts two parts of a field %s', (_, projection) => {
+        expect(compileWatchProjection(projection)).toEqual({ a: { b: '$a.b', c: { d: '$a.c.d' } } });
     });
 
     it.each<[string, object]>([
