@@ -77,9 +77,15 @@ describe('Reactive tasks - runs that never finished', () => {
             executionHistory: [{ status: 'failed', durationMs: 0, error: record.lastError }],
         });
         expect(errors.map(({ message }) => message)).toEqual([record.lastError]);
+        await waitUntil(() => infos.some(({ code }) => code === mongodash.CODE_REACTIVE_TASK_FAILED), { message: 'the failure is reported' });
         const codes = [mongodash.CODE_REACTIVE_TASK_STARTED, mongodash.CODE_REACTIVE_TASK_FAILED];
         expect(infos.filter(({ code }) => codes.includes(code as any))).toEqual([
-            expect.objectContaining({ code: mongodash.CODE_REACTIVE_TASK_FAILED, reason: record.lastError, taskId: record._id.toString() }),
+            expect.objectContaining({
+                code: mongodash.CODE_REACTIVE_TASK_FAILED,
+                status: 'failed',
+                reason: record.lastError,
+                taskId: record._id.toString(),
+            }),
         ]);
         const metrics = await (await mongodash.getPrometheusMetrics())!.getMetricsAsJSON();
         assertMetricValue(metrics as any, 'reactive_tasks_duration_seconds', { task_name: TASK, status: 'failed', le: '+Inf' }, 1);
@@ -158,12 +164,12 @@ describe('Reactive tasks - runs that never finished', () => {
     });
 
     it('reports a lost lock when another worker takes the task before it is marked as failed', async () => {
-        const updateOne = getTasks().updateOne.bind(getTasks());
-        sinon.stub(getTasks(), 'updateOne').callsFake((async (...args: Parameters<typeof updateOne>) => {
+        const findOneAndUpdate = getTasks().findOneAndUpdate.bind(getTasks()) as any;
+        sinon.stub(getTasks(), 'findOneAndUpdate').callsFake((async (...args: any[]) => {
             if (JSON.stringify(args[1]).includes('Abandoned')) {
-                await updateOne({}, { $set: { startedAt: new Date(), nextRunAt: new Date(Date.now() + 60000) } });
+                await getTasks().updateOne({}, { $set: { startedAt: new Date(), nextRunAt: new Date(Date.now() + 60000) } });
             }
-            return updateOne(...args);
+            return findOneAndUpdate(...args);
         }) as any);
         await start({ maxAttempts: 1 }, { attempts: 1 });
 

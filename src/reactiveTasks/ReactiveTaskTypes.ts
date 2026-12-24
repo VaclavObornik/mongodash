@@ -512,6 +512,10 @@ export interface ReactiveTaskCaller {
 
 export const CODE_REACTIVE_TASK_STARTED = 'reactiveTaskStarted';
 export const CODE_REACTIVE_TASK_FINISHED = 'reactiveTaskFinished';
+/**
+ * Sent once for every failed run, after its outcome is stored. `status` is `pending` when the task runs again, `failed` when no attempt
+ * is left, and `completed` after `markCompleted()`. It is missing when this run could not store an outcome, as after a lost lock.
+ */
 export const CODE_REACTIVE_TASK_FAILED = 'reactiveTaskFailed';
 export const CODE_REACTIVE_TASK_LOCK_LOST = 'reactiveTaskLockLost';
 /** Emitted when a task runs again after a run that ended without an outcome. */

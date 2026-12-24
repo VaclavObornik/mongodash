@@ -63,6 +63,11 @@ interface Completion {
     isUncertain: boolean;
 }
 
+interface Failure {
+    error: Error;
+    durationMs: number;
+}
+
 /** What is known about one run of a task. */
 interface TaskRun {
     taskRecord: ReactiveTaskRecord<Document>;
@@ -75,9 +80,13 @@ interface TaskRun {
     isOver: boolean;
     /** The last getDocument() has found no document. */
     wasSkipped: boolean;
-    isFailureReported: boolean;
+    /** Of the handler or the caller, without their events yet. */
+    failures: Failure[];
     deferredTo?: Date;
     completion?: Completion;
+    hasEnded: boolean;
+    /** The status that this run has stored. */
+    outcome?: ReactiveTaskStatus;
 }
 
 /** Not with `Date`, which can be set back during a run. */
@@ -94,8 +103,11 @@ const createRun = (taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTa
     isLockLost: false,
     isOver: false,
     wasSkipped: false,
-    isFailureReported: false,
+    failures: [],
+    hasEnded: false,
 });
+
+const identify = ({ _id, task }: ReactiveTaskRecord<Document>) => ({ taskId: _id.toString(), task });
 
 const describeTask = ({ task, sourceDocId }: ReactiveTaskRecord<Document>): string =>
     `the reactive task '${task}' for the document ${inspect(sourceDocId, { breakLength: Infinity })}`;
@@ -251,7 +263,7 @@ export class ReactiveTaskWorker {
         const { task, attempts } = taskRecord;
         onInfo({
             message: `Reactive task '${task}' runs again, because its last run did not finish.`,
-            taskId: taskRecord._id.toString(),
+            ...identify(taskRecord),
             code: CODE_REACTIVE_TASK_RUN_LOST,
             attempt: attempts,
         });
@@ -265,15 +277,9 @@ export class ReactiveTaskWorker {
                 `(its process probably stopped), and no attempt is left (maxAttempts: ${taskDef.retryStrategy.policy.maxAttempts}).`,
         );
 
-        onError(error);
-        onInfo({
-            message: `Reactive task '${taskRecord.task}' failed without a run.`,
-            taskId: taskRecord._id.toString(),
-            code: CODE_REACTIVE_TASK_FAILED,
-            reason: error.message,
-            duration: 0,
-        });
-        await this.endRun(createRun(taskRecord, taskDef), 0, error);
+        const run = createRun(taskRecord, taskDef);
+        this.noteFailure(run, error, 0);
+        await this.endRun(run, 0, error);
     }
 
     /**
@@ -315,7 +321,7 @@ export class ReactiveTaskWorker {
         if (await taskDef.repository.yieldTask(taskRecord)) {
             onInfo({
                 message: `Reactive task '${taskRecord.task}' left to an instance with the filter and watchProjection of the leader.`,
-                taskId: taskRecord._id.toString(),
+                ...identify(taskRecord),
                 code: CODE_REACTIVE_TASK_YIELDED,
             });
         }
@@ -449,10 +455,9 @@ export class ReactiveTaskWorker {
         run.isOver = true;
         const durationMs = run.getDurationMs();
         // The caller failed itself. One that wraps the error of the handler does not count.
-        if (error && !run.isFailureReported) this.reportFailedRun(taskRecord, error, durationMs);
+        if (error && run.failures.length === 0) this.noteFailure(run, error, durationMs);
         await run.stopLock();
-        // The new owner of the task stores its own outcome.
-        if (!run.isLockLost) await this.endRun(run, durationMs, error);
+        await this.endRun(run, durationMs, error);
     }
 
     private createContext(run: TaskRun): ReactiveTaskContext<Document> {
@@ -480,7 +485,7 @@ export class ReactiveTaskWorker {
         if (run.completion && !run.completion.isUncertain) return;
         // The driver repeats a transaction after a temporary error. The first completion is
         // rolled back then, and another worker may have taken the task meanwhile.
-        const isStored = !!run.completion && (await this.isOutcomeStored(run, session));
+        const isStored = !!run.completion && !!(await this.readStoredOutcome(run, session));
         if (run.isOver && session) {
             // The stored outcome can be a failure, and the task runs again after it.
             throw new Error(
@@ -528,14 +533,13 @@ export class ReactiveTaskWorker {
     private async runHandler(run: TaskRun, context: ReactiveTaskContext<Document>): Promise<void> {
         const { taskRecord, taskDef } = run;
         const { task } = taskRecord;
-        const taskId = taskRecord._id.toString();
         // A caller can repeat the task, and only its last call counts.
+        this.announceFailures(run, 'pending');
         run.wasSkipped = false;
-        run.isFailureReported = false;
         run.deferredTo = undefined;
         // Without the time that the `reactiveTaskCaller` needs before it calls the handler.
         const getDurationMs = measureDuration();
-        onInfo({ message: `Reactive task '${task}' started.`, taskId, code: CODE_REACTIVE_TASK_STARTED });
+        onInfo({ message: `Reactive task '${task}' started.`, ...identify(taskRecord), code: CODE_REACTIVE_TASK_STARTED });
 
         let note = '';
         try {
@@ -543,97 +547,118 @@ export class ReactiveTaskWorker {
         } catch (rejection) {
             const error = toFailure(rejection);
             if (!(error instanceof TaskConditionFailedError)) {
-                run.isFailureReported = true;
-                this.reportFailedRun(taskRecord, error, getDurationMs());
+                this.noteFailure(run, error, getDurationMs());
                 throw error;
             }
-            debug(`[Scheduler ${this.instanceId}] Source document ${taskRecord.sourceDocId} not found or does not match filter for task ${taskId}.`);
+            debug(`[Scheduler ${this.instanceId}] Source document ${taskRecord.sourceDocId} not found or does not match filter for task ${taskRecord._id}.`);
             note = ' (skipped - filter mismatch)';
         }
         const duration = getDurationMs();
-        onInfo({ message: `Reactive task '${task}' finished in ${duration}ms${note}.`, taskId, code: CODE_REACTIVE_TASK_FINISHED, duration });
+        onInfo({ message: `Reactive task '${task}' finished in ${duration}ms${note}.`, ...identify(taskRecord), code: CODE_REACTIVE_TASK_FINISHED, duration });
     }
 
-    private reportFailedRun({ _id, task }: ReactiveTaskRecord<Document>, error: Error, duration: number): void {
+    /** Its event needs the outcome of the run. Only a handler that its caller did not wait for can fail after that. */
+    private noteFailure(run: TaskRun, error: Error, durationMs: number): void {
         onError(error);
-        const reason = getErrorText(error);
-        onInfo({ message: `Reactive task '${task}' failed in ${duration}ms.`, taskId: _id.toString(), code: CODE_REACTIVE_TASK_FAILED, reason, duration });
+        run.failures.push({ error, durationMs });
+        if (run.hasEnded) this.announceFailures(run, run.outcome);
+    }
+
+    private announceFailures({ taskRecord, failures }: TaskRun, status?: ReactiveTaskStatus): void {
+        for (const { error, durationMs } of failures.splice(0)) {
+            onInfo({
+                message: `Reactive task '${taskRecord.task}' failed in ${durationMs}ms.`,
+                ...identify(taskRecord),
+                code: CODE_REACTIVE_TASK_FAILED,
+                ...(status && { status }),
+                reason: getErrorText(error),
+                duration: durationMs,
+            });
+        }
     }
 
     private async endRun(run: TaskRun, durationMs: number, error?: Error): Promise<void> {
         try {
-            await this.storeOutcome(run, durationMs, error);
+            // The new owner of the task stores its own outcome.
+            if (!run.isLockLost) await this.storeOutcome(run, durationMs, error);
         } catch (reason) {
             // The lock ends without an outcome then. A failure would be wrong: the handler may have done its work.
             const message = `The outcome of ${describeTask(run.taskRecord)} could not be stored, so the run counts as lost: ${getErrorText(reason)}`;
             throw Object.assign(new Error(message), { cause: reason });
+        } finally {
+            run.hasEnded = true;
+            this.announceFailures(run, run.outcome);
         }
     }
 
     private async storeOutcome(run: TaskRun, durationMs: number, handlerError?: Error): Promise<void> {
         const { taskRecord, taskDef, completion, deferredTo } = run;
 
-        const isCompleted = completion && !(completion.isUncertain && isOpen(await this.repeatWhileLocked(() => this.readOwnStatus(run))));
-        if (isCompleted) {
+        const status = completion?.isUncertain ? await this.repeatWhileLocked(() => this.readOwnStatus(run)) : 'completed';
+        if (completion && !isOpen(status)) {
+            // Without a status, another run has already begun, so nobody knows whether the completion was rolled back.
+            run.outcome = status && 'completed';
             this.reportCompletion(run, completion, handlerError);
             return;
         }
 
-        let store: () => Promise<boolean>;
+        let store: () => Promise<ReactiveTaskStatus | undefined>;
         if (deferredTo && !handlerError) {
-            store = () => taskDef.repository.deferTask(taskRecord, deferredTo);
+            store = async () => ((await taskDef.repository.deferTask(taskRecord, deferredTo)) ? 'pending' : undefined);
         } else {
             const error = handlerError ?? this.reportRollback(run, durationMs);
             // Before the write, so that a scrape in between sees the run.
             this.metricsCollector?.recordTaskExecution(taskRecord.task, error ? 'failed' : 'success', durationMs);
             store = () => this.finalizeTask(run, durationMs, error);
         }
-        if (!(await this.repeatUntilStored(run, store))) this.loseLock(run);
+        run.outcome = await this.repeatUntilStored(run, store);
+        if (!run.outcome) this.loseLock(run);
     }
 
     /** Returns the reported error when the work of the handler was rolled back together with its completion. */
-    private reportRollback({ taskRecord, completion, wasSkipped }: TaskRun, durationMs: number): Error | undefined {
+    private reportRollback(run: TaskRun, durationMs: number): Error | undefined {
+        const { taskRecord, completion, wasSkipped } = run;
         if (!completion?.isInTransaction || wasSkipped) return undefined;
         const error = new Error(
             `Reactive task '${taskRecord.task}': markCompleted() was called in a transaction that was rolled back, but the handler ended without an error.`,
         );
-        this.reportFailedRun(taskRecord, error, durationMs);
+        this.noteFailure(run, error, durationMs);
         return error;
     }
 
     private reportCompletion({ taskRecord, deferredTo }: TaskRun, { durationMs }: Completion, error?: Error): void {
-        const { task } = taskRecord;
-        const taskId = taskRecord._id.toString();
+        const { task, _id } = taskRecord;
         this.metricsCollector?.recordTaskExecution(task, 'success', durationMs);
 
         if (error) {
             onInfo({
                 message: `Reactive task '${task}' threw after markCompleted(); the task stays completed and is not retried.`,
-                taskId,
+                ...identify(taskRecord),
                 code: CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION,
                 reason: getErrorText(error),
             });
         } else if (deferredTo) {
             onInfo({
-                message: `[ReactiveTask] Task '${task}' (ID: ${taskId}) was manually marked as completed, but deferCurrent() was also called. Ignoring defer request.`,
+                message: `[ReactiveTask] Task '${task}' (ID: ${_id}) was manually marked as completed, but deferCurrent() was also called. Ignoring defer request.`,
                 code: CODE_REACTIVE_TASK_DEFER_IGNORED,
-                taskId,
+                ...identify(taskRecord),
             });
         }
     }
 
-    private finalizeTask(run: TaskRun, durationMs: number, error?: Error, session?: ClientSession): Promise<boolean> {
+    private finalizeTask(run: TaskRun, durationMs: number, error?: Error, session?: ClientSession): Promise<ReactiveTaskStatus | undefined> {
         const { repository, retryStrategy, executionHistoryLimit, triggerSignature } = run.taskDef;
         const skippedWith = run.wasSkipped && !error ? triggerSignature : undefined;
         return repository.finalizeTask(run.taskRecord, retryStrategy, error, { durationMs }, executionHistoryLimit, { session, skippedWith });
     }
 
-    /** Returns `false` when another worker has taken the task. */
-    private repeatUntilStored(run: TaskRun, store: () => Promise<boolean>): Promise<boolean> {
+    /** Undefined when another worker has taken the task. */
+    private repeatUntilStored(run: TaskRun, store: () => Promise<ReactiveTaskStatus | undefined>): Promise<ReactiveTaskStatus | undefined> {
         let isRepeated = false;
         return this.repeatWhileLocked(async () => {
             // The write that failed can still have been stored.
-            if (isRepeated && (await this.isOutcomeStored(run))) return true;
+            const stored = isRepeated && (await this.readStoredOutcome(run));
+            if (stored) return stored;
             isRepeated = true;
             return store();
         });
@@ -649,9 +674,9 @@ export class ReactiveTaskWorker {
         return repeatWrite(request, () => getElapsedMs() < (this.isRefusingTasks ? STOP_WAIT_MS : visibilityTimeoutMs));
     }
 
-    private async isOutcomeStored(run: TaskRun, session?: ClientSession): Promise<boolean> {
+    private async readStoredOutcome(run: TaskRun, session?: ClientSession): Promise<ReactiveTaskStatus | undefined> {
         const status = await this.readOwnStatus(run, session);
-        return status !== undefined && !isOpen(status);
+        return isOpen(status) ? undefined : status;
     }
 
     /** Undefined when another worker has taken the task meanwhile. */
@@ -662,12 +687,12 @@ export class ReactiveTaskWorker {
     }
 
     private loseLock(run: TaskRun): void {
-        const { _id, task } = run.taskRecord;
+        const { task } = run.taskRecord;
         run.isLockLost = true;
         this.metricsCollector?.recordLockLost(task);
         onInfo({
             message: `Reactive task '${task}' lost its lock. The task does not belong to this run any more, so its outcome is not stored.`,
-            taskId: _id.toString(),
+            ...identify(run.taskRecord),
             code: CODE_REACTIVE_TASK_LOCK_LOST,
         });
     }

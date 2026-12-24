@@ -40,6 +40,17 @@ export async function insertInvalidText(source: Collection<any>, document: Docum
     expect(deserialize(reply.subarray(21))).toMatchObject({ n: 1, ok: 1 });
 }
 
+/** `replace` gets every write to a task record, except the claims. Those are the calls of findOneAndUpdate() without a projection. */
+export function interceptWrites(records: Collection<any>, replace: (write: () => Promise<any>) => Promise<any>): void {
+    for (const method of ['updateOne', 'findOneAndUpdate'] as const) {
+        const original = records[method].bind(records) as (...args: any[]) => Promise<any>;
+        jest.spyOn(records, method).mockImplementation((async (...args: any[]) => {
+            const isClaim = method === 'findOneAndUpdate' && !args[2].projection;
+            return isClaim ? original(...args) : replace(() => original(...args));
+        }) as any);
+    }
+}
+
 /** Tells the update that numbers a run of the leader election from the election itself. */
 export const isLeaderRunNumbering = (update: unknown): boolean => JSON.stringify(update).includes('leaderRunCounter');
 

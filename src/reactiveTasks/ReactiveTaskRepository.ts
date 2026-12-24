@@ -235,7 +235,10 @@ export class ReactiveTaskRepository<T extends Document> {
         );
     }
 
-    /** Stores the outcome of a run. Returns `false`, and changes nothing, when the run does not own the record any more. */
+    /**
+     * Stores the outcome of a run and returns it: `completed`, `failed`, or `pending` when the task runs again after an error.
+     * Returns undefined, and changes nothing, when the run does not own the record any more.
+     */
     public async finalizeTask(
         taskRecord: ReactiveTaskRecord<T>,
         strategy: ReactiveTaskRetryStrategy,
@@ -243,7 +246,7 @@ export class ReactiveTaskRepository<T extends Document> {
         executionStats?: { durationMs: number },
         executionHistoryLimit = 5,
         { session, skippedWith }: { session?: import('mongodb').ClientSession; skippedWith?: string } = {},
-    ): Promise<boolean> {
+    ): Promise<ReactiveTaskStatus | undefined> {
         const isError = !!error;
         const errorMessage = getErrorText(error);
         // A message may start with "$", which means a field path in the update below.
@@ -351,13 +354,21 @@ export class ReactiveTaskRepository<T extends Document> {
         };
 
         const unlock = { $unset: serverFieldOf('nextRunAt') };
+        const store = async (update: Document[]): Promise<ReactiveTaskStatus | undefined> => {
+            const options = { session, ...replyWithin() };
+            if (!isError) return (await this.tasksCollection.updateOne(finalizeFilter, update, options)).matchedCount > 0 ? 'completed' : undefined;
+            // Only the server knows whether the document has changed during the run, so that the task runs again.
+            const result = await this.tasksCollection.findOneAndUpdate(finalizeFilter, update, {
+                ...options,
+                projection: { status: 1 },
+                returnDocument: 'after',
+                includeResultMetadata: true,
+            } as CompatibleFindOneAndUpdateOptions);
+            return (result as unknown as CompatibleModifyResult<ReactiveTaskRecord<T>>).value?.status;
+        };
 
         try {
-            const result = await this.tasksCollection.updateOne(finalizeFilter, [{ $set: updateSet }, { $set: { executionHistory } }, unlock], {
-                session,
-                ...replyWithin(),
-            });
-            return result.matchedCount > 0;
+            return await store([{ $set: updateSet }, { $set: { executionHistory } }, unlock]);
         } catch (writeError) {
             if (session || !isDocumentRefused(writeError)) {
                 throw writeError;
@@ -367,12 +378,10 @@ export class ReactiveTaskRepository<T extends Document> {
             // Without a stored outcome the task would run again after every visibility timeout, whatever maxAttempts says.
             const reason = cutText(getErrorText(writeError), 200);
             const lastError = getLastErrorUpdate(`The result of the run could not be stored: ${reason}`);
-            const result = await this.tasksCollection.updateOne(
-                finalizeFilter,
-                [{ $set: { ...updateSet, lastError, ...(isTooLarge(writeError) ? { lastObservedValues: null } : {}), executionHistory: [] } }, unlock],
-                replyWithin(),
-            );
-            return result.matchedCount > 0;
+            return store([
+                { $set: { ...updateSet, lastError, ...(isTooLarge(writeError) ? { lastObservedValues: null } : {}), executionHistory: [] } },
+                unlock,
+            ]);
         }
     }
 

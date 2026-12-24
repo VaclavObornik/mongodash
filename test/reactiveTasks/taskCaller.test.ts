@@ -41,7 +41,12 @@ describe('Reactive tasks - the task caller', () => {
         await mongodash.startReactiveTasks();
         await mongodash.getCollection<{ _id: string }>('orders').insertOne({ _id: 'order' });
         const records: Collection = mongodash.getCollection('orders_tasks');
-        return waitUntil(() => records.findOne({ status: { $in: ['completed', 'failed'] } }), { intervalMs: 10, message: 'the run has an outcome' });
+        const record = await waitUntil(() => records.findOne({ status: { $in: ['completed', 'failed'] } }), {
+            intervalMs: 10,
+            message: 'the run has an outcome',
+        });
+        await mongodash.stopReactiveTasks();
+        return record;
     }
 
     const succeed = async () => undefined;

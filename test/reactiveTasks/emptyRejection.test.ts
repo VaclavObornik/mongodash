@@ -60,6 +60,7 @@ describe('Reactive tasks - handlers that reject with something else than an erro
             ['failed', NO_ERROR_TEXT],
         ]);
         expect(errors.map((error) => error.message)).toEqual([NO_ERROR_TEXT, NO_ERROR_TEXT]);
+        await waitUntil(() => failures.length === 2, { message: 'both failures are reported' });
         expect(failures.map(({ reason }) => reason)).toEqual([NO_ERROR_TEXT, NO_ERROR_TEXT]);
         const metrics = await (await mongodash.getPrometheusMetrics())!.getMetricsAsJSON();
         assertMetricValue(metrics as any, 'reactive_tasks_duration_seconds', { task_name: 'rejecting', status: 'failed', le: '+Inf' }, 2);

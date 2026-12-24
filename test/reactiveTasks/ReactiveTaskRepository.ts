@@ -264,7 +264,7 @@ describe('ReactiveTaskRepository', () => {
             await insertFull({ status: 'processing', attempts: 1, startedAt }, 20);
             const record = (await tasksCollection.findOne({}, { projection: { lastObservedValues: 0 } }))!;
 
-            expect(await repository.finalizeTask(record, createTaskDef().retryStrategy)).toBe(true);
+            expect(await repository.finalizeTask(record, createTaskDef().retryStrategy)).toBe('completed');
 
             expect(await tasksCollection.findOne()).toMatchObject({ status: 'completed', lastObservedValues: null });
         });
@@ -453,7 +453,7 @@ describe('ReactiveTaskRepository', () => {
             expect(finalTask!.attempts).toBe(1);
         });
 
-        it.each<[string, (record: ReactiveTaskRecord<any>) => Promise<boolean>]>([
+        it.each<[string, (record: ReactiveTaskRecord<any>) => Promise<unknown>]>([
             ['a success', (record) => repository.finalizeTask(record, createTaskDef().retryStrategy)],
             ['an error', (record) => repository.finalizeTask(record, createTaskDef().retryStrategy, new Error('failure'))],
             ['a deferral', (record) => repository.deferTask(record, 60 * 60 * 1000)],

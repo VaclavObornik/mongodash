@@ -2,6 +2,7 @@ import { Collection, MongoClient } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { getNewInstance, wait, waitUntil } from '../testHelpers';
 import { FaultyProxy } from '../testHelpersProxy';
+import { interceptWrites } from '../testHelpersReactive';
 const { getConnectionString } = require('../../tools/testingDatabase');
 
 jest.setTimeout(60_000);
@@ -127,12 +128,11 @@ describe('Reactive Tasks - a stop while the server does not answer', () => {
 
         beforeEach(() => {
             slowWrites = 0;
-            const { updateOne } = tasks;
-            sandbox.stub(tasks, 'updateOne').callsFake((async (...args: any[]) => {
+            interceptWrites(tasks, async (write) => {
                 slowWrites++;
                 await wait(WRITE_MS);
-                return (updateOne as any).apply(tasks, args);
-            }) as any);
+                return write();
+            });
         });
 
         it.each<[string, Record<string, string>]>([

@@ -18,7 +18,6 @@ import { ReactiveTaskPlanner } from './ReactiveTaskPlanner';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import {
     CODE_REACTIVE_TASK_LEADER_LOCK_LOST,
-    CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
     PagedResult,
     PaginationOptions,
     PrometheusRegistry,
@@ -426,10 +425,6 @@ export class ReactiveTaskScheduler {
             this.registry,
             {
                 onStreamError: () => {
-                    onInfo({
-                        message: `Change Stream error.`,
-                        code: CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR,
-                    });
                     this.metricsCollector?.recordStreamError();
                 },
                 onTaskPlanned: (tasksCollectionName, debounceMs) => this.plannedSpeedUpTimers.add(tasksCollectionName, debounceMs),
