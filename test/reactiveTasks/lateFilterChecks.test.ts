@@ -1,6 +1,7 @@
 import { Document } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { CODE_REACTIVE_TASK_PLANNER_STARTED, CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR } from '../../src';
+import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 jest.setTimeout(30_000);
@@ -114,6 +115,23 @@ describe('reactiveTasks - filter checks that the database cannot run at first', 
         await waitUntil(() => processed.length > 0, { timeoutMs: 15000, message: 'the healthy task ran' });
 
         expect(processed).toEqual(['healthy-doc']);
+    });
+
+    it('does not run for the lead any more when the last task was taken out', async () => {
+        await register('broken', { a: { $eqq: 1 } });
+        await instance.mongodash.startReactiveTasks();
+        answerCheck = async () => {};
+        await waitUntil(() => registry().getAllTasks().length === 0, { timeoutMs: 15000, message: 'the task was taken out' });
+
+        const { leaderElector } = instance.mongodash._scheduler as any;
+        const globals = instance.mongodash.getCollection<any>('_mongodash_globals');
+        const rounds = sandbox.spy(leaderElector, 'runElectionRound');
+        await waitUntil(() => rounds.callCount === 2, { message: 'the first round without a task is over' });
+        const acquisitions = sandbox.spy(leaderElector.globalsCollection, 'findOneAndUpdate');
+        await waitUntil(() => rounds.callCount === 4, { message: 'two more rounds' });
+
+        expect([leaderElector.isLeader, acquisitions.callCount]).toEqual([false, 0]);
+        expect(await globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID })).not.toHaveProperty('lock');
     });
 
     it('misses no change below the checkpoint of an unfinished scan, made while no stream could open', async () => {

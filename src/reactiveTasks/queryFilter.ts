@@ -2,6 +2,7 @@ import { Collection, Document } from 'mongodb';
 import { inspect } from 'util';
 import { escapeRegExp } from '../escapeRegExp';
 import { getMongoClient } from '../getMongoClient';
+import { commandReplyWithin, replyWithin } from '../mongoCompatibility';
 import { getServerReason, isRefusedByServer } from './serverErrors';
 
 /**
@@ -330,7 +331,8 @@ async function findRefusal<T>(parse: (value: T) => Promise<unknown>, value: T, h
 /** Asks MongoDB about the filter in every form and at every depth in which it is used, without reading any document. */
 export async function findFilterRefusal(collection: Collection<Document>, filter: Document): Promise<string | null> {
     const from = collection.collectionName;
-    const database = getMongoClient().db(collection.dbName);
+    const client = getMongoClient();
+    const database = client.db(collection.dbName);
     // Together with a `$project`, the server refuses names of fields such as '' and '$x'.
     const projection = { $project: { _id: 1 } };
 
@@ -338,18 +340,20 @@ export async function findFilterRefusal(collection: Collection<Document>, filter
         const planned = [...selectByIds([], query), projection];
         // An empty `$and` next to an expression is missing in the planned form, but a scan sends it.
         const pipeline = [...selectByIds([], undefined), { $match: query }, projection, { $unionWith: { coll: from, pipeline: planned } }];
-        await collection.aggregate(pipeline).toArray();
+        await collection.aggregate(pipeline, replyWithin()).toArray();
     };
     const parseForChangeStream = async (query: Document): Promise<void> => {
         const condition = { 'ns.coll': from, $or: [toChangeStreamFilter(query), { operationType: 'delete' }] };
         const pipeline = [{ $changeStream: {} }, { $match: { $or: [condition] } }];
-        const { cursor } = await database.command({ aggregate: from, pipeline, cursor: { batchSize: 0 } }, { promoteLongs: false });
-        await database.command({ killCursors: from, cursors: [cursor.id] });
+        const options = { promoteLongs: false, ...commandReplyWithin(client) };
+        const { cursor } = await database.command({ aggregate: from, pipeline, cursor: { batchSize: 0 } }, options);
+        await database.command({ killCursors: from, cursors: [cursor.id] }, commandReplyWithin(client));
     };
     return (await findRefusal(parseForCollection, filter, {})) ?? (await findRefusal(parseForChangeStream, filter, {}));
 }
 
 export function findWatchProjectionRefusal(collection: Collection<Document>, watchExpression: Document | string): Promise<string | null> {
-    const parse = (expression: unknown) => collection.aggregate([{ $match: { _id: { $in: [] } } }, { $project: { parsed: [expression] } }]).toArray();
+    const parse = (expression: unknown) =>
+        collection.aggregate([{ $match: { _id: { $in: [] } } }, { $project: { parsed: [expression] } }], replyWithin()).toArray();
     return findRefusal<unknown>(parse, watchExpression, true);
 }

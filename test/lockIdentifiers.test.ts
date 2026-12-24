@@ -24,7 +24,7 @@ describe.each(['$name', '$name.part', '$$NOW', '$$name', '$', 'name.part'])('loc
         const elector = new LeaderElector(
             globalsCollection,
             identifier,
-            { lockTtlMs: 30000, lockHeartbeatMs: 10000 },
+            { lockTtlMs: 30000, lockHeartbeatMs: 10000, getTaskNames: () => ['task'] },
             { onBecomeLeader: callback, onLoseLeader: callback, onHeartbeat: callback },
             () => undefined,
             (error) => errors.push(error),

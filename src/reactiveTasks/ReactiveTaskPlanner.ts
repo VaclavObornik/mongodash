@@ -62,8 +62,8 @@ export interface PlannerCallbacks {
     onFlushFailure?: () => void;
     /** Fired when the planner cannot go on without a new start. Callers should trigger a leader-election cycle. */
     onRequestRestart?: () => void;
-    /** Fired when the start failed. Callers should let another instance become the leader. */
-    onStartFailed?: () => void;
+    /** Fired when the start failed or a failure came back. Callers should let another instance become the leader. */
+    onCannotPlan?: () => void;
 }
 
 /** The server cannot continue from the saved resume token: ChangeStreamFatalError (token not found) and ChangeStreamHistoryLost. */
@@ -140,6 +140,7 @@ export class ReactiveTaskPlanner {
     /** An event that cannot be processed fails every time, however well the stream works in between. */
     private eventFailures = new RepeatedFailures();
     private lostPositions = new RepeatedFailures();
+    private failedFlushesInARow = 0;
     private lastClusterTime: number | null = null;
 
     /** Of the running check of all tasks, by the collection and both filters. */
@@ -208,7 +209,7 @@ export class ReactiveTaskPlanner {
 
                 await this.openStreamAndScan(run);
             },
-            () => this.callbacks.onStartFailed?.(),
+            () => this.callbacks.onCannotPlan?.(),
         );
     }
 
@@ -378,7 +379,7 @@ export class ReactiveTaskPlanner {
             if (run.stopped) return;
             this.callbacks.onStreamError();
             this.reportRepeatedFailure(error as Error);
-            this.callbacks.onRequestRestart?.();
+            this.restartAfterStreamFailure();
         }
     }
 
@@ -408,7 +409,7 @@ export class ReactiveTaskPlanner {
             }
             if (closesInARow === MAX_CLOSES_IN_A_ROW) {
                 this.reportStreamFailure(new Error('The change stream is interrupted every time it is resumed.'));
-                this.callbacks.onRequestRestart?.();
+                this.restartAfterStreamFailure();
             }
         });
         stream.on('resumeTokenChanged', () => {
@@ -459,13 +460,29 @@ export class ReactiveTaskPlanner {
 
     private reportRepeatedFailure(error: Error & { code?: unknown }): void {
         this.lastFailureCause = getCause(error);
-        const failures = this.streamProgress.holdsEvent ? this.eventFailures : this.streamFailures;
-        if (!failures.shouldReport(error)) return;
+        if (!this.currentFailures.shouldReport(error)) return;
         this.onError(
             Object.assign(new Error(`The change stream keeps failing, so reactive tasks do not see new changes. Original error: ${error.message}`), {
                 cause: error,
             }),
         );
+    }
+
+    private get currentFailures(): RepeatedFailures {
+        return this.streamProgress.holdsEvent ? this.eventFailures : this.streamFailures;
+    }
+
+    private restartAfterStreamFailure(): void {
+        this.restartAfter(this.currentFailures.failuresInARow);
+    }
+
+    /** A new start here is the quickest way out of a single failure. One that comes back can be a problem of this instance alone. */
+    private restartAfter(failuresInARow: number): void {
+        if (failuresInARow > 1) {
+            this.callbacks.onCannotPlan?.();
+        } else {
+            this.callbacks.onRequestRestart?.();
+        }
     }
 
     private async stopChangeStream(): Promise<void> {
@@ -662,6 +679,8 @@ export class ReactiveTaskPlanner {
             if (lastToken && !progress.flushFailed && !this.isAbandoned) {
                 await this.saveResumeToken(lastToken, lastClusterTime);
             }
+            // The last flush after a failed one says nothing about the changes that failed.
+            if (!progress.flushFailed) this.failedFlushesInARow = 0;
         } catch (error) {
             progress.flushFailed = true;
             // The next leader reads these events again, and a restart would hit the run after this one.
@@ -670,7 +689,8 @@ export class ReactiveTaskPlanner {
             this.callbacks.onFlushFailure?.();
             // A newer stream already replays these events.
             if (progress === this.streamProgress) {
-                this.callbacks.onRequestRestart?.();
+                this.failedFlushesInARow += 1;
+                this.restartAfter(this.failedFlushesInARow);
             }
         } finally {
             this.isFlushing = false;
@@ -835,7 +855,7 @@ export class ReactiveTaskPlanner {
             // The restart stops a running scan, which does not need the stream: when it never opens, the scan is all that works.
             await waitForInFlight(this.backgroundWork);
             if (!run.stopped) {
-                this.callbacks.onRequestRestart?.();
+                this.restartAfterStreamFailure();
             }
             return;
         }
@@ -864,7 +884,7 @@ export class ReactiveTaskPlanner {
                 }
                 await this.openStreamAndScan(run, startTime);
             },
-            () => this.callbacks.onStartFailed?.(),
+            () => this.callbacks.onCannotPlan?.(),
         );
         await this.waitForBackgroundWork();
     }

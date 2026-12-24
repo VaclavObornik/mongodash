@@ -6,6 +6,7 @@ import { getRealTime } from '../getRealTime';
 import { GlobalsCollection } from '../globalsCollection';
 import { initPromise } from '../initPromise';
 import { omitUndefined } from '../omitUndefined';
+import { commandReplyWithin } from '../mongoCompatibility';
 import { createIntervalFunction } from '../parseInterval';
 import { LeaderElector } from './LeaderElector';
 import { loadLeaderState, noteYieldedRun } from './leaderState';
@@ -26,6 +27,7 @@ import {
     ReactiveTaskSchedulerOptions,
 } from './ReactiveTaskTypes';
 import { ReactiveTaskWorker } from './ReactiveTaskWorker';
+import { UnplannedTasks } from './UnplannedTasks';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 const debug = _debug('mongodash:reactiveTasks');
@@ -133,6 +135,7 @@ export class ReactiveTaskScheduler {
     private taskPlanner: ReactiveTaskPlanner | undefined;
     private worker: ReactiveTaskWorker | undefined;
     private metricsCollector: MetricsCollector | undefined;
+    private unplannedTasks = new UnplannedTasks(onError);
     private taskManager: ReactiveTaskManager;
 
     /** The defaults. Users can change only the visibility timeout and the cleanup interval, tests can change everything. */
@@ -141,6 +144,8 @@ export class ReactiveTaskScheduler {
         lockHeartbeatMs: 10000,
         /** Much longer than any reply should take, because nobody can tell a slow operation from a lost reply. */
         hangLimitMs: 5 * 60 * 1000,
+        /** Longer than an ordinary rolling deploy, in which the leader does not know the new tasks yet. */
+        unplannedLimitMs: 15 * 60 * 1000,
         minPollMs: 200,
         maxPollMs: 10000,
         jitterMs: 100,
@@ -289,7 +294,8 @@ export class ReactiveTaskScheduler {
         await initPromise; // Ensure init is complete
         if (run.stopped) return;
 
-        const helloResult = await getMongoClient().db().command({ hello: 1 });
+        const client = getMongoClient();
+        const helloResult = await client.db().command({ hello: 1 }, commandReplyWithin(client));
         if (!helloResult.setName) {
             throw new Error('Reactive tasks can only be started when connected to a MongoDB Replica Set.');
         }
@@ -320,6 +326,8 @@ export class ReactiveTaskScheduler {
         this.taskPlanner = taskPlanner;
         let { hangLimitMs } = this.internalOptions;
         let leadsSince = 0;
+        const getTaskNames = () => this.registry.getAllTasks().map(({ task }) => task);
+        this.unplannedTasks.reset();
 
         const leaderElector = new LeaderElector(
             globalsCollection,
@@ -328,16 +336,13 @@ export class ReactiveTaskScheduler {
                 lockTtlMs: this.internalOptions.lockTtlMs,
                 lockHeartbeatMs: this.internalOptions.lockHeartbeatMs,
                 metaDocId: REACTIVE_TASK_META_DOC_ID,
+                getTaskNames,
             },
             {
                 onBecomeLeader: async () => {
                     // Counted also when the start fails: the metric shows how often the lead changes.
                     this.metricsCollector?.recordLeaderElection();
-                    const tasks = this.registry.getAllTasks();
-                    if (tasks.length === 0) {
-                        debug(`[Scheduler ${this.instanceId}] Became leader, but no tasks registered. Skipping planner start.`);
-                        return;
-                    }
+                    this.unplannedTasks.reset();
                     debug(`[Scheduler ${this.instanceId}] Became leader, starting planner.`);
                     if (taskPlanner.isAbandoned) {
                         taskPlanner = this.createPlanner();
@@ -364,6 +369,7 @@ export class ReactiveTaskScheduler {
                     taskPlanner.abandon();
                     leaderElector.resign().catch((error) => onError(error as Error));
                 },
+                onFollow: (plannedTasks) => this.unplannedTasks.check(getTaskNames(), plannedTasks, this.internalOptions.unplannedLimitMs),
             },
             onInfo,
             onError,
@@ -438,7 +444,7 @@ export class ReactiveTaskScheduler {
                 onRequestRestart: () => {
                     this.leaderElector?.forceLoseLeader();
                 },
-                onStartFailed: () => {
+                onCannotPlan: () => {
                     this.leaderElector?.resign().catch((error) => onError(error as Error));
                 },
             },

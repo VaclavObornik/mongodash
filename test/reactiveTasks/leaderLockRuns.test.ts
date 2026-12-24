@@ -35,7 +35,7 @@ describe('LeaderElector - runs of the same instance', () => {
         const elector = new LeaderElector(
             collection,
             INSTANCE_ID,
-            { lockTtlMs: 30000, lockHeartbeatMs },
+            { lockTtlMs: 30000, lockHeartbeatMs, getTaskNames: () => ['task'] },
             { onBecomeLeader: callback, onLoseLeader: callback, onHeartbeat: callback },
             () => undefined,
             (error) => errors.push(error),

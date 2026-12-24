@@ -139,6 +139,8 @@ export interface SharedDocument {
         instanceId: string;
         /** Which start of the instance took the lock. Versions without the server time in locks do not write it. */
         runId?: number;
+        /** The names of the tasks that the leader plans. 2.x does not write them. */
+        tasks?: string[];
     };
     /** The last `runId` given to a starting instance. */
     leaderRunCounter?: number;

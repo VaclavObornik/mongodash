@@ -265,6 +265,7 @@ describe('Reactive tasks - names with special characters in the meta document', 
         const instance = getNewInstance();
         instances.push(instance);
         await instance.initInstance({ globalsCollection: GLOBALS_COLLECTION, runCronTasks: false, instanceId: '$pod', monitoring: { enabled: true } }, true);
+        await instance.mongodash.reactiveTask({ collection: 'dummy', task: 'dummy', handler: async () => undefined });
         await instance.mongodash.startReactiveTasks();
 
         const readRegistry = () => db.collection<GlobalsRegistryDoc>(GLOBALS_COLLECTION).findOne({ _id: 'reactive_tasks_metrics_registry' });

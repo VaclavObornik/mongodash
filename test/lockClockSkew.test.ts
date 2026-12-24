@@ -120,7 +120,7 @@ describe('locks and the clocks of the instances', () => {
                 const elector = new LeaderElector(
                     getCollection('_mongodash_globals') as GlobalsCollection,
                     new ObjectId().toHexString(),
-                    { lockTtlMs: 30 * 1000, lockHeartbeatMs: 10 * 1000 },
+                    { lockTtlMs: 30 * 1000, lockHeartbeatMs: 10 * 1000, getTaskNames: () => ['task'] },
                     { onBecomeLeader: callback, onLoseLeader: callback, onHeartbeat: callback },
                 );
                 cleanUps.push(() => elector.stop());

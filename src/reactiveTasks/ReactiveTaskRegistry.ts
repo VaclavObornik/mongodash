@@ -2,7 +2,7 @@ import * as _debug from 'debug';
 import { Collection, Document } from 'mongodb';
 import { getOwnCollection, getPrimaryCollection } from '../getCollection';
 import { getMongoClient } from '../getMongoClient';
-import { assertClientOfSameDriver } from '../mongoCompatibility';
+import { assertClientOfSameDriver, replyWithin } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { compileWatchProjection } from './compileWatchProjection';
@@ -301,7 +301,8 @@ export class ReactiveTaskRegistry {
 
     /** MongoDB sends no changes of a view or a time-series collection, so the task would handle only the documents of the first scan. */
     private async checkCollectionType(taskName: string, { dbName, collectionName }: Collection<Document>): Promise<void> {
-        const findCollection = async () => getMongoClient().db(dbName).listCollections({ name: collectionName }, { nameOnly: true }).toArray();
+        const options = { nameOnly: true, ...replyWithin() };
+        const findCollection = async () => getMongoClient().db(dbName).listCollections({ name: collectionName }, options).toArray();
         const [found] = await findCollection().catch((error) => {
             // A user without the privilege to list them can still have a good collection.
             if (isRefusedByServer(error)) return [];

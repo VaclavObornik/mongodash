@@ -73,9 +73,16 @@ export class FaultyProxy {
         await waitUntil(() => this.cuts > cuts, { intervalMs: 5, message: `a connection was cut by ${command}` });
     }
 
-    public cutEvery(command: string | null): void {
+    public cutEvery(command: string | Matcher | null): void {
         this.shouldCut = command === null ? null : toMatcher(command);
         this.keepCutting = command !== null;
+    }
+
+    /** Cuts all connections, and every new one until the returned function is called. */
+    public goAway(): () => void {
+        this.cutEvery(() => true);
+        this.sockets.forEach((socket) => socket.destroy());
+        return () => this.cutEvery(null);
     }
 
     /** Nothing gets through the connection that sends this command, until wake(). Resolves when that has happened. */
