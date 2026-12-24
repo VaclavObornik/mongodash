@@ -5,7 +5,7 @@ import { ReactiveTaskRecord as BackendReactiveTaskRecord } from '../reactiveTask
 
 export type ReactiveTaskStatus = BackendReactiveTaskRecord['status'];
 
-type InternalFields = 'lastObservedValues' | 'nextRunAtByServer' | 'triggerSignature' | 'skippedValues' | 'yieldedSince';
+type InternalFields = 'lastObservedValues' | 'nextRunAtByServer' | 'planning' | 'triggerSignature' | 'skippedValues' | 'yieldedSince';
 
 /** A task record as the API returns it. The dashboard gets it as JSON, so there every Date is a text. */
 export type ReactiveTaskRecord<T = unknown> = Omit<BackendReactiveTaskRecord<T>, '_id' | 'sourceDocId' | InternalFields> & {
