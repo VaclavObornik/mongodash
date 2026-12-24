@@ -17,9 +17,9 @@ import { EJSON, getTimestampSeconds } from '../mongoCompatibility';
 import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
-import { isPlainObject, prefixFilterKeys } from '../prefixFilterKeys';
 import { getTokenTime } from './getTokenTime';
 import { buildUnescapedStateMigration, toMetaKey } from './metaDocumentKeys';
+import { getExpressions, isContainer, toChangeStreamFilter } from './queryFilter';
 import { ReactiveTaskOps } from './ReactiveTaskOps';
 import { ReactiveTaskReconciler } from './ReactiveTaskReconciler';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
@@ -458,9 +458,9 @@ export class ReactiveTaskPlanner {
         if (message.includes('$changeStream')) return '';
         const operators: string[] = message.match(/\$[a-z]\w*/gi) ?? [];
         const usesOperator = (value: unknown): boolean =>
-            (Array.isArray(value) || isPlainObject(value)) &&
+            (Array.isArray(value) || isContainer(value)) &&
             Object.entries(value as object).some(([key, item]) => operators.includes(key) || usesOperator(item));
-        const tasks = this.registry.getAllTasks().filter(({ filter }) => usesOperator(filter));
+        const tasks = this.registry.getAllTasks().filter(({ filter }) => usesOperator(getExpressions(filter)));
         return tasks.length > 0 ? ` (used in the filter of: ${tasks.map(({ task }) => task).join(', ')})` : '';
     }
 
@@ -493,9 +493,7 @@ export class ReactiveTaskPlanner {
             if (!acc.has(collectionName)) {
                 acc.set(collectionName, { 'ns.coll': collectionName, $or: [] });
             }
-            const { $expr: filter } = prefixFilterKeys({ $expr: taskDef.filter || {} }, 'fullDocument');
-            // An expression that needs a field fails the whole stream on an event without the document (delete, or update of a deleted document).
-            acc.get(collectionName)!.$or.push({ $expr: { $cond: [{ $eq: [{ $type: '$fullDocument' }, 'object'] }, filter, false] } });
+            acc.get(collectionName)!.$or.push(toChangeStreamFilter(taskDef.filter));
             return acc;
         }, new Map<string, Document>());
 

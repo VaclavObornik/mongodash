@@ -19,7 +19,7 @@ you can use the following options:
 | `task` | `string` | **Required**. Primary Unique Identifier. <br/> **⚠️ Do NOT change** after deployment, otherwise all existing tasks will be re-executed as new tasks (Double Execution risk). |
 | `collection` | `string \| Collection` | **Required**. The MongoDB collection to watch. It must be in the default database of the connection. |
 | `handler` | `(context) => Promise<void>` | **Required**. Async function to process the task. Use `context.getDocument()` to get the document. |
-| `filter` | `Document` | Standard Query (e.g., `{ status: 'pending' }`) OR Aggregation Expression (e.g., `{ $eq: ['$status', 'pending'] }`). Not every query operator is supported, and some behave differently than in `find()`. See [Filter syntax](./guides.md#filter-syntax). |
+| `filter` | `Document` | Query as in `find()`, e.g. `{ status: 'pending' }`. An aggregation expression goes inside `$expr`, e.g. `{ $expr: { $lte: ['$dueAt', '$$NOW'] } }`. See [Filters](./guides.md#filters). |
 | `watchProjection` | `Document` | MongoDB Projection. Task only re-triggers if the projected result changes. If you change the order of the fields, the task can run once more for each document at its next change. Supports inclusion `{ a: 1 }` and computed fields. Exclusion style (`{ a: 0 }`) is rejected, as are keys with `__proto__`, `constructor` or `prototype` path segments. |
 | `debounce` | `number \| string` | How long to wait after a change (ms or duration string). Every further change starts the wait again. Default: `1000`. Useful to group rapid updates. |
 | `retryPolicy` | `RetryPolicy` | Configuration for retries on failure. See [Retry Policy](./policy-retry.md). |

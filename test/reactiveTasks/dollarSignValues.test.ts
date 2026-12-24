@@ -1,19 +1,6 @@
 import { Collection, Document } from 'mongodb';
-import { prefixFilterKeys } from '../../src/prefixFilterKeys';
 import { getNewInstance, waitUntil } from '../testHelpers';
 import { createPlanningProbe } from '../testHelpersReactive';
-
-describe('prefixFilterKeys', () => {
-    it('leaves the content of $literal alone', () => {
-        const filter = { $expr: { $and: [{ $eq: ['$currency', { $literal: '$usd' }] }, { $in: ['$unit', { $literal: ['$a', { b: '$c' }] }] }] } };
-
-        expect(prefixFilterKeys(filter, 'fullDocument')).toEqual({
-            $expr: {
-                $and: [{ $eq: ['$fullDocument.currency', { $literal: '$usd' }] }, { $in: ['$fullDocument.unit', { $literal: ['$a', { b: '$c' }] }] }],
-            },
-        });
-    });
-});
 
 describe('Reactive tasks - values that start with "$"', () => {
     let instance: ReturnType<typeof getNewInstance>;
@@ -103,7 +90,7 @@ describe('Reactive tasks - values that start with "$"', () => {
             task: 'filtered',
             collection: 'dollars',
             debounce: 0,
-            filter: { $eq: ['$currency', { $literal: '$usd' }] } as Document,
+            filter: { $expr: { $eq: ['$currency', { $literal: '$usd' }] } },
             handler: async () => {},
         });
         const { waitUntilPlanned } = await createPlanningProbe(mongodash);

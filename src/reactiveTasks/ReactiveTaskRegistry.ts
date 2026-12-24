@@ -3,10 +3,9 @@ import { Collection, Document } from 'mongodb';
 import { getPrimaryCollection } from '../getCollection';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
-import { prefixFilterKeys } from '../prefixFilterKeys';
 import { compileWatchProjection } from './compileWatchProjection';
-import { OnMistake } from './filterMistakes';
 import { findMetaKeyCollision } from './metaDocumentKeys';
+import { assertQueryFilter, findFilterRefusal, findWatchProjectionRefusal, isEmptyFilter, ServerCheckUnavailableError } from './queryFilter';
 import { ReactiveTaskRepository } from './ReactiveTaskRepository';
 import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 import {
@@ -19,8 +18,7 @@ import {
     RetryPolicy,
 } from './ReactiveTaskTypes';
 import { createTriggerSignature } from './triggerSignature';
-import { findUnknownOptions, toHistoryLimit, validateTaskDefinition } from './validateTaskDefinition';
-import { ExpressionCheckUnavailableError, FilterForm, findInvalidExpressionError, TranslatedFilter, translateTaskFilter } from './validateTaskFilter';
+import { findUnknownOptions, OnMistake, toHistoryLimit, validateTaskDefinition } from './validateTaskDefinition';
 const debug = _debug('mongodash:ReactiveTaskRegistry');
 
 const { Duration } = require('@sapphire/duration');
@@ -69,7 +67,7 @@ export class ReactiveTaskRegistry {
      * Matters for registrations that nobody awaited, or that ran without a connection to the database.
      * The calls run one after another, so a start waits for the checks that an earlier, stopped one has left behind.
      *
-     * @returns Whether a task was taken out or got another filter.
+     * @returns Whether a task was taken out.
      */
     public finishExpressionChecks(): Promise<boolean> {
         const run = () => this.runSkippedChecks();
@@ -82,19 +80,18 @@ export class ReactiveTaskRegistry {
         await Promise.allSettled(this.expressionChecks);
         const changes = await Promise.all(
             Array.from(this.skippedChecks, async ([taskName, check]) => {
-                const task = this.tasksByIdentifiers.get(taskName)!;
-                const { filter, sourceCollection } = task;
+                const { sourceCollection } = this.tasksByIdentifiers.get(taskName)!;
                 try {
                     await check();
                 } catch (error) {
-                    if (error instanceof ExpressionCheckUnavailableError) return false;
+                    if (error instanceof ServerCheckUnavailableError) return false;
                     // The entry of the collection stays, because running workers and the planner can still ask for it.
                     this.tasksByIdentifiers.delete(taskName);
                     this.getEntry(sourceCollection.collectionName).tasks.delete(taskName);
                     this.onError(error as Error);
                 }
                 this.skippedChecks.delete(taskName);
-                return !this.tasksByIdentifiers.has(taskName) || task.filter !== filter;
+                return !this.tasksByIdentifiers.has(taskName);
             }),
         );
         return changes.includes(true);
@@ -109,7 +106,7 @@ export class ReactiveTaskRegistry {
         const onMistake: OnMistake = (mistake) => this.reportMistake(`Task '${taskDef.task}': ${mistake}`);
         validateTaskDefinition(taskDef, onMistake);
 
-        const translatedFilter = translateTaskFilter(taskDef.filter, taskDef.task);
+        assertQueryFilter(taskDef.filter, taskDef.task);
         let watchExpression: Document | string;
         try {
             watchExpression = compileWatchProjection(taskDef.watchProjection);
@@ -199,14 +196,12 @@ export class ReactiveTaskRegistry {
 
         const collectionsMapEntry = this.map.get(sourceCollectionName)!;
 
-        const { filter } = (translatedFilter.established ?? translatedFilter.corrected)!;
         const internalTask: ReactiveTaskInternal<Document> = {
             ...taskDef,
-            filter,
             debounceMs,
             executionHistoryLimit: toHistoryLimit(taskDef.executionHistoryLimit),
             retryStrategy,
-            triggerSignature: createTriggerSignature({ filter, watchProjection: taskDef.watchProjection as Document | undefined }),
+            triggerSignature: createTriggerSignature(taskDef),
             sourceCollection: collectionsMapEntry.sourceCollection,
             tasksCollection: collectionsMapEntry.tasksCollection,
             initPromise: collectionsMapEntry.repository.initPromise,
@@ -232,9 +227,9 @@ export class ReactiveTaskRegistry {
         }
 
         // The task is already stored: an app can call startReactiveTasks() without awaiting its registrations.
-        const check = () => this.checkExpressions(internalTask, translatedFilter, watchExpression);
+        const check = () => this.checkExpressions(internalTask, watchExpression);
         const expressionCheck = check().catch((error) => {
-            if (error instanceof ExpressionCheckUnavailableError) {
+            if (error instanceof ServerCheckUnavailableError) {
                 this.skippedChecks.set(internalTask.task, check);
                 return;
             }
@@ -292,41 +287,19 @@ export class ReactiveTaskRegistry {
         this.onError(new Error(`${mistake} Version 3.0 will refuse it.`));
     }
 
-    /** A released version runs the established form, so another one is used only when MongoDB cannot run it. Version 3.0 reads filters as find() does. */
-    private async chooseFilter(
-        { established, corrected, problem }: TranslatedFilter,
-        findRefusal: (filter: Document | undefined) => Promise<Error | null>,
-    ): Promise<FilterForm> {
-        if (established && !(await findRefusal(established.filter))) {
-            return established;
-        }
-        const refusal = (corrected && (await findRefusal(corrected.filter))) || problem;
-        if (refusal) {
-            throw refusal;
-        }
-        return corrected!;
-    }
-
-    private async checkExpressions(task: ReactiveTaskInternal<Document>, translated: TranslatedFilter, watchExpression: Document | string): Promise<void> {
-        const findRefusal = async (subject: string, expression: unknown): Promise<Error | null> => {
-            const error = await findInvalidExpressionError(task.sourceCollection, expression);
-            const reason = error?.message.split(' :: caused by :: ').pop();
-            return error && new Error(`Task '${task.task}': MongoDB cannot run the ${subject}: ${reason}`);
-        };
-
-        const watchRefusal = task.watchProjection ? await findRefusal('watchProjection', watchExpression) : null;
-        if (watchRefusal) {
-            throw watchRefusal;
-        }
-
-        const { filter, mistakes } = await this.chooseFilter(translated, async (form) =>
-            // The change stream reads the same filter one level deeper.
-            form ? findRefusal('filter', [form, prefixFilterKeys({ $expr: form }, 'fullDocument').$expr]) : null,
-        );
-        task.filter = filter;
-        task.triggerSignature = createTriggerSignature({ filter, watchProjection: task.watchProjection as Document | undefined });
-        for (const mistake of mistakes) {
-            this.onError(new Error(`Task '${task.task}': ${mistake} This stays so in 2.x. Version 3.0 will read filters exactly as find() does.`));
+    /** One expression that MongoDB refuses would stop the change stream or the planning of all tasks. */
+    private async checkExpressions(
+        { task, sourceCollection, filter, watchProjection }: ReactiveTaskInternal<Document>,
+        watchExpression: Document | string,
+    ): Promise<void> {
+        const refusals = [
+            { subject: 'watchProjection', reason: watchProjection ? await findWatchProjectionRefusal(sourceCollection, watchExpression) : null },
+            { subject: 'filter', reason: isEmptyFilter(filter) ? null : await findFilterRefusal(sourceCollection, filter as Document) },
+        ];
+        for (const { subject, reason } of refusals) {
+            if (reason !== null) {
+                throw new Error(`Task '${task}': MongoDB cannot run the ${subject}: ${reason}`);
+            }
         }
     }
 

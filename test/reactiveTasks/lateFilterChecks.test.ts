@@ -1,7 +1,6 @@
 import { Document } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { CODE_REACTIVE_TASK_PLANNER_STARTED, CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR } from '../../src';
-import { createTriggerSignature } from '../../src/reactiveTasks/triggerSignature';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 jest.setTimeout(30_000);
@@ -54,7 +53,8 @@ describe('reactiveTasks - filter checks that the database cannot run at first', 
         sandbox.stub(source, 'aggregate').callsFake((pipeline: any, options: any) => {
             if (planningFails(pipeline[0].$match?._id?.$in ?? [])) throw new Error('planning failed');
             const cursor = aggregate(pipeline, options);
-            if (!pipeline[1]?.$project?.parsed) return cursor;
+            const isCheck = pipeline[0].$match?._id?.$in?.length === 0 && !pipeline.some((stage: Document) => stage.$merge);
+            if (!isCheck) return cursor;
             return { toArray: () => answerCheck().then(() => cursor.toArray()) } as any;
         });
         const handler = async ({ docId }: { docId: unknown }) => {
@@ -81,8 +81,7 @@ describe('reactiveTasks - filter checks that the database cannot run at first', 
     });
 
     it('repeats the check after the start, takes a wrong filter out and runs the other tasks', async () => {
-        await register('broken', { $eqq: ['$a', 1] });
-        await register('corrected', { $nor: [{ a: 1 }] });
+        await register('broken', { a: { $eqq: 1 } });
         await register('healthy', { a: 1 });
         await instance.mongodash.startReactiveTasks();
         await waitUntil(() => infoCodes.includes(CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR), { timeoutMs: 15000, message: 'the filter stopped the stream' });
@@ -90,25 +89,16 @@ describe('reactiveTasks - filter checks that the database cannot run at first', 
         answerCheck = async () => {};
         await waitUntil(() => !registry().hasSkippedChecks, { timeoutMs: 15000, message: 'all the checks have run' });
         await instance.mongodash.getCollection<any>('healthySource').insertOne({ _id: 'doc', a: 1 });
-        await instance.mongodash.getCollection<any>('correctedSource').insertOne({ _id: 'doc', a: 2 });
-        await waitUntil(() => processed.length === 2, { timeoutMs: 15000, message: 'the other tasks ran' });
+        await waitUntil(() => processed.length === 1, { timeoutMs: 15000, message: 'the other task ran' });
 
-        expect(processed.sort()).toEqual(['corrected-doc', 'healthy-doc']);
-        const { triggerSignature } = registry().getTask('corrected')!;
-        const { tasks } = (await instance.mongodash.getCollection<any>('_mongodash_globals').findOne({ 'tasks.corrected': { $exists: true } }))!;
-        expect(createTriggerSignature(tasks.corrected.triggerConfig)).toBe(triggerSignature);
-        expect(triggerSignature).toBe(createTriggerSignature({ filter: registry().getTask('corrected')!.filter as Document }));
         expect(registry().getTask('broken')).toBeUndefined();
         expect(errors.filter((error) => error.startsWith(`Task 'broken'`))).toEqual([expect.stringContaining('$eqq')]);
         // The running workers still ask for it.
         expect(registry().getEntry('brokenSource').tasks.size).toBe(0);
     });
 
-    it.each<[string, Document, string[]]>([
-        ['was taken out', { $eqq: ['$a', 1] }, ['healthy-doc']],
-        ['got another filter', { $nor: [{ a: 1 }] }, ['healthy-doc', 'late-doc']],
-    ])('runs the tasks at once after a task %s, without waiting for the next leader election', async (_name, filter, expected) => {
-        await register('late', filter);
+    it('runs the other tasks at once after a task was taken out, without waiting for the next leader election', async () => {
+        await register('broken', { a: { $eqq: 1 } });
         await register('healthy', { a: 1 });
         const { internalOptions } = instance.mongodash._scheduler as any;
         internalOptions.lockHeartbeatMs = 60_000;
@@ -119,16 +109,15 @@ describe('reactiveTasks - filter checks that the database cannot run at first', 
         await instance.mongodash.startReactiveTasks();
         await waitUntil(() => infoCodes.includes(CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR), { timeoutMs: 15000, message: 'the filter stopped the stream' });
         await instance.mongodash.getCollection<any>('healthySource').insertOne({ _id: 'doc', a: 1 });
-        await instance.mongodash.getCollection<any>('lateSource').insertOne({ _id: 'doc', a: 2 });
 
         answerCheck = async () => {};
-        await waitUntil(() => processed.length === expected.length, { timeoutMs: 15000, message: 'the tasks ran' });
+        await waitUntil(() => processed.length > 0, { timeoutMs: 15000, message: 'the healthy task ran' });
 
-        expect(processed.sort()).toEqual(expected);
+        expect(processed).toEqual(['healthy-doc']);
     });
 
     it('misses no change below the checkpoint of an unfinished scan, made while no stream could open', async () => {
-        await register('broken', { $eqq: ['$a', 1] });
+        await register('broken', { a: { $eqq: 1 } });
         await register('healthy', { a: 1 });
         const { internalOptions } = instance.mongodash._scheduler as any;
         internalOptions.batchSize = 1;
@@ -166,7 +155,7 @@ describe('reactiveTasks - filter checks that the database cannot run at first', 
     });
 
     it('lets a new start wait for the check that a stopped start has left behind', async () => {
-        await register('broken', { $eqq: ['$a', 1] });
+        await register('broken', { a: { $eqq: 1 } });
         await register('healthy', { a: 1 });
         const checks = sandbox.spy(registry(), 'finishExpressionChecks');
         let finishCheck = () => {};
@@ -180,7 +169,7 @@ describe('reactiveTasks - filter checks that the database cannot run at first', 
         await waitUntil(() => isPending, { message: 'the first start checks the filters' });
         await instance.mongodash.stopReactiveTasks();
         answerCheck = unavailable;
-        await register('late', { $eqqq: ['$a', 1] });
+        await register('late', { a: { $eqqq: 1 } });
         answerCheck = async () => {};
 
         const tasksOfPlanner: string[][] = [];

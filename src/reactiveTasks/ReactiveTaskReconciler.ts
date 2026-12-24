@@ -6,6 +6,7 @@ import { OnInfo } from '../OnInfo';
 import { processInBatches } from '../processInBatches';
 import { withLock } from '../withLock';
 import { toMetaKey } from './metaDocumentKeys';
+import { isEmptyFilter } from './queryFilter';
 import { ReactiveTaskOps } from './ReactiveTaskOps';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import {
@@ -114,6 +115,12 @@ export class ReactiveTaskReconciler {
                 { $sort: { _id: 1 } }, // Ensure stable sort for checkpointing
                 { $project: { _id: 1 } },
             ];
+
+            // With the filter in its own query, the scan can use an index and reads only documents to plan.
+            const filters = Array.from(tasksToReconcile, (taskName) => entry.tasks.get(taskName)?.filter);
+            if (!filters.some(isEmptyFilter)) {
+                pipeline.unshift({ $match: { $or: filters } });
+            }
 
             if (resume) {
                 // Only $expr compares ids of different types in the order of the sort. It uses the index, too.

@@ -86,7 +86,7 @@ describe('reactiveTasks', () => {
         await instance.mongodash.reactiveTask({
             collection,
             task: 'filteredTask',
-            filter: { $eq: ['$status', 'active'] },
+            filter: { status: 'active' },
             handler,
             debounce: 0,
         });
@@ -136,7 +136,7 @@ describe('reactiveTasks', () => {
         await instance.mongodash.reactiveTask({
             collection,
             task: 'taskA',
-            filter: { $eq: ['$type', 'A'] },
+            filter: { type: 'A' },
             handler: handlerA,
             debounce: 0,
         });
@@ -144,7 +144,7 @@ describe('reactiveTasks', () => {
         await instance.mongodash.reactiveTask({
             collection,
             task: 'taskB',
-            filter: { $eq: ['$type', 'B'] },
+            filter: { type: 'B' },
             handler: handlerB,
             debounce: 0,
         });

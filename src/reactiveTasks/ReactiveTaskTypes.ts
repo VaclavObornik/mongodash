@@ -325,8 +325,8 @@ export interface ReactiveTask<T extends Document> {
     task: string;
     watchProjection?: NonNullable<Parameters<Collection<T>['find']>[1]>['projection'];
     /**
-     * Aggregation Expression (e.g. { $eq: ['$status', 'active'] }) OR Standard Query (e.g. { status: 'active' }).
-     * Standard queries are automatically converted to Aggregation Expressions.
+     * A query as in `find()`, e.g. `{ status: 'active' }`. An aggregation expression goes inside `$expr`,
+     * e.g. `{ $expr: { $gt: ['$spent', '$budget'] } }`.
      */
     filter?: DocumentFilter<T>;
     handler: ReactiveTaskHandler<T>;

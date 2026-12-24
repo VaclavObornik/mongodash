@@ -268,6 +268,15 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
     the metrics have their own option, and the change stream may read from a
     secondary, because it delivers only changes that the primary has.
 
+13. **`$$NOW` and `$$CLUSTER_TIME` stand still in a change stream**: they keep
+    the time when the stream was opened. So `toChangeStreamFilter` leaves out
+    every condition that uses them, and planning evaluates the whole filter.
+
+14. **Planning uses several pipelines per batch**, each with its own `$merge`
+    (`ReactiveTaskOps`). `executePlanningPipeline` runs all of them and rejects
+    when any fails, so the flush fails as a whole and invariant 5 replays it.
+    A replay is safe: a record whose watched values did not change stays as it is.
+
 ## Public API surface
 
 Keep this list in sync when adding/removing exports:
@@ -512,25 +521,17 @@ Flaky CI jobs: `gh run rerun <run-id> --failed` is the friend.
 
 ## Non-obvious code locations
 
-- **Task filter preprocessing**: `src/reactiveTasks/validateTaskFilter.ts`
-  normalises user filters; `queryToExpression.ts` translates MongoDB
-  query operators (`$in`, `$eq`, etc.) into aggregation expressions. The
-  server then parses the result (`findInvalidExpressionError`), so there is
-  no list of known operators to keep up to date. `prefixFilterKeys.ts` adapts
-  the expression for the change stream. An expression that fails at run time
-  stops the stream for all tasks.
+- **Task filter**: `src/reactiveTasks/queryFilter.ts`. The filter is a find()
+  query that MongoDB evaluates in every place: change stream `$match`,
+  planning, `getDocument`, cleanup, reconciliation. Nothing may interpret or
+  translate it. Only the change stream needs another form of it
+  (`toChangeStreamFilter`), and that form may let more events through, never
+  fewer. `test/reactiveTasks/filterTruthTable.test.ts` compares every path
+  with a real `find()`; `FULL_FILTER_TABLE=1` runs the full table.
 - **Task option checks**: `validateTaskDefinition.ts`. A new task option does
   not compile until it is listed there. A 2.x release refuses only what stops
   all the tasks. Other mistakes go to `reportMistake` in
   `ReactiveTaskRegistry.ts`: throw there in 3.0.
-- **The meaning of a filter is frozen in 2.x**, also when it is wrong: a change
-  would change the matching documents, and the stored form too, which causes a
-  scan on every upgrade and rollback. `translateLikeAlways` gives the form that
-  a released version runs, `chooseFilter` prefers it, and
-  `simplifyCondition.ts` finds out whether it means what the filter says. A
-  correction is possible only for a filter that never worked, and its
-  translated query must not be able to fail (`findFalliblePart`). The texts of
-  all reports are in `filterMistakes.ts`.
 - **Watch projection compilation**: `src/reactiveTasks/compileWatchProjection.ts`
   turns `{ foo: 1, 'bar.baz': 1 }` into `$project`-friendly paths. Memoised
   via `WeakMap` keyed on the projection object — reuse the same projection

@@ -1,6 +1,8 @@
 import { Collection } from 'mongodb';
 import { ReactiveTaskOps } from '../../src/reactiveTasks/ReactiveTaskOps';
 
+const generatePipeline = (ops: any, entry: any) => ops.generatePlanningPipeline(entry, [Array.from(entry.tasks.values())], ['doc']);
+
 describe('ReactiveTaskOps', () => {
     describe('generatePlanningPipeline', () => {
         it('should ensure the planned task document matches the expected shape (no extra fields)', () => {
@@ -33,7 +35,7 @@ describe('ReactiveTaskOps', () => {
             const ops = new ReactiveTaskOps(mockRegistry, jest.fn());
 
             // Access private method
-            const pipeline = (ops as any).generatePlanningPipeline(mockRegistry.getEntry('source_coll'), {});
+            const pipeline = generatePipeline(ops, mockRegistry.getEntry('source_coll'));
 
             // Find the $project stage that prepares the document for $merge
             // It should be the one after $unwind
@@ -84,7 +86,7 @@ describe('ReactiveTaskOps', () => {
                 }),
             };
             const ops = new ReactiveTaskOps(mockRegistry, jest.fn());
-            const pipeline = (ops as any).generatePlanningPipeline(mockRegistry.getEntry('source_coll'), {});
+            const pipeline = generatePipeline(ops, mockRegistry.getEntry('source_coll'));
 
             // Find the $merge stage
             const mergeStage = pipeline.find((stage: any) => stage.$merge);
