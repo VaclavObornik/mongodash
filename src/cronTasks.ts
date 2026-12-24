@@ -175,12 +175,14 @@ type EnforcedTask = {
     taskId: TaskId;
     resolve: () => void;
     reject: (reason: Error) => void;
+    ignoreRejection: () => void;
 };
 
 const noTaskWaitTime = 5 * 1000;
 
 const state = {
     tasks: new Map<string, Task>(),
+    idsInRegistration: new Set<TaskId>(),
 
     runner: <ConcurrentRunner | null>null,
     runnerStarted: false,
@@ -289,19 +291,34 @@ async function planNextRun({ task, pastDate: lastPastDate }: LockedRun, lastRun:
     }
 }
 
-export async function runCronTask(taskId: TaskId): Promise<void> {
-    if (isCalledByCronHandler()) {
-        throw new Error('It is not possible to call runCronTask inside another running task. Use the scheduleCronTaskImmediately() function instead.');
-    }
+/**
+ * Runs the task as soon as a worker is free and waits for its end. Rejects when the task fails, when it runs already, or when
+ * `stopCronTasks()` is called before it has started. A call after the stop works.
+ */
+export function runCronTask(taskId: TaskId): Promise<void> {
+    const call = new Promise<void>((resolve, reject) => {
+        if (isCalledByCronHandler()) {
+            throw new Error('It is not possible to call runCronTask inside another running task. Use the scheduleCronTaskImmediately() function instead.');
+        }
 
-    debug(`runCronTask called for ${taskId}`);
-    if (!state.tasks.has(taskId)) {
-        throw new Error(`Cannot run unknown task '${taskId}'.`);
-    }
-    return new Promise((resolve, reject) => {
-        state.enforcedTasks.push({ taskId, resolve, reject });
+        debug(`runCronTask called for ${taskId}`);
+        if (!state.tasks.has(taskId)) {
+            throw new Error(`Cannot run unknown task '${taskId}'.`);
+        }
+        state.enforcedTasks.push({ taskId, resolve, reject, ignoreRejection: () => call.catch(() => undefined) });
         ensureStarted();
     });
+    return call;
+}
+
+/** During a stop, a call that the app does not wait for must not end the process, because other tasks may still run. */
+function rejectBeforeStart({ reject, ignoreRejection }: EnforcedTask, reason: Error, { isStopping }: Polling): void {
+    if (isStopping) ignoreRejection();
+    reject(reason);
+}
+
+function createStoppedError(taskId: TaskId): Error {
+    return new Error(`The cron tasks were stopped before the task '${taskId}' could start.`);
 }
 
 function ensureIndex() {
@@ -415,7 +432,7 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Pollin
         } as CompatibleFindOneAndUpdateOptions,
     );
     const result = await claiming.catch(async (error) => {
-        enforcedTask?.reject(error);
+        if (enforcedTask) rejectBeforeStart(enforcedTask, error, polling);
         // The claim may have been stored all the same. When this fails too, it has the same reason.
         await giveBack(claim.filter).catch(() => undefined);
         throw error;
@@ -426,7 +443,7 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Pollin
 
     if (!document) {
         if (enforcedTask) {
-            enforcedTask.reject(new Error('The task document not found or is locked right now.'));
+            rejectBeforeStart(enforcedTask, new Error('The task document not found or is locked right now.'), polling);
         }
         return null;
     }
@@ -444,7 +461,7 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Pollin
 
     if (polling.isGivenUp || (!enforcedTask && !state.runCronTasks)) {
         await giveBack(claim.filter);
-        enforcedTask?.reject(new Error(`The cron tasks were stopped before the task '${run.task.taskId}' could start.`));
+        if (enforcedTask) rejectBeforeStart(enforcedTask, createStoppedError(enforcedTask.taskId), polling);
         return null;
     }
 
@@ -573,8 +590,14 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
     }
 }
 
+/** After a stop, the app can close the client while a poll still waits for its answer. */
+function reportPollFailure(error: unknown, { isStopping, isGivenUp }: Polling): void {
+    if ((isStopping || isGivenUp) && isClientClosedError(error)) return;
+    onError(error as Error);
+}
+
 /** Can never throw. */
-async function getWaitTimeByNextTask(): Promise<number> {
+async function getWaitTimeByNextTask(polling: Polling): Promise<number> {
     try {
         const nextTask = await state.collection.findOne(getTasksToProcessFilter(), {
             projection: { runSince: 1 },
@@ -589,7 +612,7 @@ async function getWaitTimeByNextTask(): Promise<number> {
         const timeToNext = nextTask.runSince.getTime() - Date.now();
         return Math.min(Math.max(timeToNext, 0), noTaskWaitTime);
     } catch (error) {
-        onError(error as Error);
+        reportPollFailure(error, polling);
         return noTaskWaitTime;
     }
 }
@@ -609,7 +632,7 @@ async function runATask(poll: PollContext, polling: Polling): Promise<void> {
     let run: LockedRun | null = null;
 
     try {
-        run = await findATaskToRun(enforcedTask, polling);
+        if (enforcedTask || state.runCronTasks) run = await findATaskToRun(enforcedTask, polling);
         if (!run) {
             debug('no pending task found');
             return;
@@ -624,23 +647,17 @@ async function runATask(poll: PollContext, polling: Polling): Promise<void> {
     } catch (error) {
         debug(`Catch error ${error}`);
         if (enforcedTask) {
-            enforcedTask.reject(error as Error);
-        } else if (!((polling.isStopping || polling.isGivenUp) && isClientClosedError(error))) {
-            onError(error as Error);
+            rejectBeforeStart(enforcedTask, error as Error, polling);
+        } else {
+            reportPollFailure(error, polling);
         }
     } finally {
         if (!run && !polling.isGivenUp && state.runner && state.runnerStarted && state.enforcedTasks.length === 0) {
             if (state.runCronTasks) {
-                const waitMs = await getWaitTimeByNextTask();
+                const waitMs = await getWaitTimeByNextTask(polling);
                 poll.setNextRunAt(Date.now() + waitMs);
-            } else {
-                // Once runCronTasks has been turned off and there is no
-                // enforced task to run we stop polling entirely. A later
-                // runCronTask() / startCronTasks() will re-enter
-                // ensureStarted which restarts the runner.
-                // The stop promise is tracked here too, so a rapid runCronTask()
-                // call that arrives mid-drain chains on it in ensureStarted
-                // (see the same race covered by stopCronTasks).
+            } else if (state.runner.activeWorkers === 1) {
+                // The next runCronTask() starts the runner again. While another worker is busy, it would have to wait for its end.
                 stopRunner(state.runner);
             }
         }
@@ -700,20 +717,22 @@ function ensureStarted(): void {
 }
 
 /**
- * Stops starting cron tasks. The returned promise resolves when the running ones have finished; it never rejects.
- * Inside a cron task it resolves at once, because the task would wait for itself.
+ * Stops starting cron tasks and rejects every `runCronTask()` that has not started. The returned promise resolves when the
+ * running tasks have finished; it never rejects. Inside a cron task it resolves at once, because the task would wait for itself.
  */
 export function stopCronTasks(): Promise<void> {
     debug('STOPPING CRON TASKS');
     state.runCronTasks = false;
     state.polling.isStopping = true;
     state.restartAfterStop = false;
+    state.enforcedTasks.splice(0).forEach((call) => rejectBeforeStart(call, createStoppedError(call.taskId), state.polling));
     if (state.runner && state.runnerStarted) {
         stopRunner(state.runner);
     }
     return isCalledByCronHandler() ? Promise.resolve() : (state.runnerStopPromise ?? Promise.resolve());
 }
 
+/** After `stopCronTasks()`, new tasks start only when the running ones have finished. */
 export function startCronTasks(): void {
     state.runCronTasks = true;
     if (state.tasks.size) {
@@ -735,6 +754,13 @@ export async function scheduleCronTaskImmediately(taskId: TaskId): Promise<void>
     }
 }
 
+/** Changes nothing when the task is stored already. */
+async function insertTask(task: Task): Promise<void> {
+    const firstRun = await planFirstRun(task);
+    const { _id, ...documentWithoutId } = new TaskDocument(task.taskId, firstRun.runSince);
+    await state.collection.updateOne({ _id }, { $setOnInsert: { ...documentWithoutId, ...firstRun } }, { upsert: true, ...replyWithin() });
+}
+
 export async function cronTask(taskId: TaskId, interval: Interval, task: TaskFunction): Promise<void> {
     // Numbers and booleans pass: they work for untyped callers. Other ids come back from the database changed.
     if (!['string', 'number', 'boolean'].includes(typeof taskId)) {
@@ -745,21 +771,22 @@ export async function cronTask(taskId: TaskId, interval: Interval, task: TaskFun
     }
     await initPromise;
 
-    if (state.tasks.has(taskId)) {
+    if (state.tasks.has(taskId) || state.idsInRegistration.has(taskId)) {
         throw new Error(`The taskId '${taskId}' is already used.`);
     }
-
-    const registeredTask: Task = {
-        taskId,
-        task,
-        intervalFunction: typeof interval === 'function' ? interval : () => interval,
-        intervalFailures: new RepeatedFailures(),
-    };
-    const firstRun = await planFirstRun(registeredTask);
-    const { _id, ...documentWithoutId } = new TaskDocument(taskId, firstRun.runSince);
-    await state.collection.updateOne({ _id }, { $setOnInsert: { ...documentWithoutId, ...firstRun } }, { upsert: true, ...replyWithin() });
-
-    state.tasks.set(taskId, registeredTask);
+    state.idsInRegistration.add(taskId);
+    try {
+        const registeredTask: Task = {
+            taskId,
+            task,
+            intervalFunction: typeof interval === 'function' ? interval : () => interval,
+            intervalFailures: new RepeatedFailures(),
+        };
+        await insertTask(registeredTask);
+        state.tasks.set(taskId, registeredTask);
+    } finally {
+        state.idsInRegistration.delete(taskId);
+    }
     debug(`task ${taskId} has been registered`);
 
     // Start the scheduler before (and independently of) index creation. The

@@ -64,6 +64,45 @@ describe('cronTask - arguments', () => {
         await expect(notInitialized.cronTask(undefined as any, distantFuture, handler)).rejects.toThrow('must be a string');
     });
 
+    describe('for an id that is registered twice without await', () => {
+        let runs: string[];
+        const register = (task: string) => instance.mongodash.cronTask('task', distantFuture, async () => void runs.push(task));
+        const registerTwice = () => Promise.allSettled([register('first'), register('second')]);
+
+        beforeEach(() => {
+            runs = [];
+        });
+
+        async function expectOnlyFirst([first, second]: PromiseSettledResult<void>[]) {
+            expect(first.status).toBe('fulfilled');
+            expect(second).toEqual({ status: 'rejected', reason: new Error("The taskId 'task' is already used.") });
+            await instance.mongodash.runCronTask('task');
+            expect(runs).toEqual(['first']);
+        }
+
+        it('refuses the second task', async () => {
+            await expectOnlyFirst(await registerTwice());
+        });
+
+        it('refuses the second task also before init()', async () => {
+            await instance.cleanUpInstance();
+            instance = getNewInstance();
+
+            const registrations = registerTwice();
+            await instance.initInstance({ runCronTasks: false });
+
+            await expectOnlyFirst(await registrations);
+        });
+    });
+
+    it('a registration that failed can be repeated with the same id', async () => {
+        await expect(mongodash.cronTask('task', 'every now and then', handler)).rejects.toThrow('Invalid interval');
+
+        await mongodash.cronTask('task', distantFuture, handler);
+
+        expect(mongodash.getRegisteredCronTaskIds()).toEqual(['task']);
+    });
+
     it('an interval longer than the longest timer of Node.js does not make the scheduler spin', async () => {
         const setTimeoutSpy = jest.spyOn(globalThis, 'setTimeout');
         try {

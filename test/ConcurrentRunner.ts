@@ -224,6 +224,25 @@ describe('ConcurrentRunner', () => {
         await runner.stop(); // Should be safe
     });
 
+    it.each([
+        ['an hour', 60 * 60 * 1000],
+        ['30 days', 30 * 24 * 60 * 60 * 1000],
+    ])('goes on polling when the clock is set back by %s', async (_name, correction) => {
+        let polls = 0;
+        runner = new ConcurrentRunner({ concurrency: 2 });
+        runner.registerSource('col1', { minPollMs: 100, maxPollMs: 100, jitterMs: 0 });
+        runner.start(async () => void polls++);
+        await advance(50);
+        const setTimeoutSpy = jest.spyOn(globalThis, 'setTimeout');
+
+        jest.setSystemTime(Date.now() - correction);
+        await advance(1000);
+
+        expect(polls).toBeGreaterThanOrEqual(10);
+        expect(polls).toBeLessThanOrEqual(13);
+        setTimeoutSpy.mock.calls.forEach(([, ms]) => expect(ms).toBeLessThanOrEqual(100));
+    });
+
     // ------------------------------------------------------------------
     // Scheduler-race regressions. Each `it` pins a specific behaviour
     // introduced by the "close three scheduler races" refactor.

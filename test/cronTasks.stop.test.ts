@@ -27,11 +27,21 @@ function makeBlockedTask(outcome: () => void = noop) {
     return task;
 }
 
+const throwClosedClientError = () => {
+    throw Object.assign(new Error('Client was closed'), { name: 'MongoClientClosedError' });
+};
+
 const inAnHour = () => new Date(Date.now() + 60 * 60 * 1000);
 
 describe('the promise returned by stopCronTasks', () => {
     let instance: Instance;
     let errors: Error[];
+    const unhandledRejection = jest.fn();
+
+    beforeEach(() => {
+        unhandledRejection.mockClear();
+        process.on('unhandledRejection', unhandledRejection);
+    });
 
     const start = async (cronTaskConcurrency = 1, options: Parameters<Instance['initInstance']>[0] = {}) => {
         errors = [];
@@ -52,7 +62,10 @@ describe('the promise returned by stopCronTasks', () => {
         return tracked;
     };
 
-    afterEach(() => instance.cleanUpInstance());
+    afterEach(async () => {
+        await instance.cleanUpInstance();
+        process.off('unhandledRejection', unhandledRejection);
+    });
 
     it('waits for the running task and its database write', async () => {
         await start();
@@ -160,25 +173,82 @@ describe('the promise returned by stopCronTasks', () => {
         expect(errors).toEqual([]);
     });
 
-    it('keeps a queued runCronTask waiting when cron is stopped again during the drain', async () => {
-        await start();
-        const running = makeBlockedTask();
-        const queued = makeBlockedTask();
-        queued.release();
-        await instance.mongodash.cronTask(queued.id, inAnHour, queued.handler);
-        await runNow(running);
+    describe('with a runCronTask() that waits for a free worker', () => {
+        let running: ReturnType<typeof makeBlockedTask>;
+        let waiting: ReturnType<typeof makeBlockedTask>;
+        let stoppedError: Error;
 
-        instance.mongodash.stopCronTasks();
-        const queuedRun = instance.mongodash.runCronTask(queued.id);
-        const stopped = instance.mongodash.stopCronTasks();
-        running.release();
-        await stopped;
-        for (let i = 0; i < 10; i++) await getDocuments();
-        expect(queued.runs).toBe(0);
+        beforeEach(async () => {
+            await start();
+            running = makeBlockedTask();
+            waiting = makeBlockedTask();
+            waiting.release();
+            stoppedError = new Error(`The cron tasks were stopped before the task '${waiting.id}' could start.`);
+            await instance.mongodash.cronTask(waiting.id, inAnHour, waiting.handler);
+            await runNow(running);
+        });
 
-        instance.mongodash.startCronTasks();
-        await queuedRun;
-        expect(queued.runs).toBe(1);
+        afterEach(() => running.release());
+
+        it('rejects the call, and a call after the stop works', async () => {
+            const { mongodash } = instance;
+            const before = mongodash.runCronTask(waiting.id);
+
+            const stopped = mongodash.stopCronTasks();
+            await expect(before).rejects.toEqual(stoppedError);
+            const after = mongodash.runCronTask(waiting.id);
+            running.release();
+            await stopped;
+            await after;
+
+            expect(waiting.runs).toBe(1);
+        });
+
+        it('rejects a call that came after the first stop when cron is stopped again', async () => {
+            const { mongodash } = instance;
+            const firstStop = mongodash.stopCronTasks();
+            const call = mongodash.runCronTask(waiting.id);
+
+            const secondStop = mongodash.stopCronTasks();
+
+            await expect(call).rejects.toEqual(stoppedError);
+            running.release();
+            await Promise.all([firstStop, secondStop]);
+            expect(waiting.runs).toBe(0);
+        });
+
+        it('finishes the running task also when the app does not wait for the call', async () => {
+            void instance.mongodash.runCronTask(waiting.id);
+
+            const stopped = instance.mongodash.stopCronTasks();
+            await getDocuments();
+            running.release();
+            await stopped;
+
+            expect(running.finished).toBe(1);
+            expect(unhandledRejection).not.toHaveBeenCalled();
+        });
+
+        it('does not block the stop of a reactive task that waits for the call', async () => {
+            const { mongodash } = instance;
+            let call: Promise<void> | undefined;
+            await mongodash.reactiveTask({
+                task: 'reactive-task',
+                collection: 'documents',
+                debounce: 0,
+                handler: () => (call = mongodash.runCronTask(waiting.id)),
+            });
+            await mongodash.startReactiveTasks();
+            await mongodash.getCollection('documents').insertOne({});
+            await waitUntil(() => call !== undefined, { timeoutMs: 10_000, message: 'the reactive task waits for the cron task' });
+
+            const stopped = Promise.all([mongodash.stopReactiveTasks(), mongodash.stopCronTasks()]);
+            running.release();
+            await stopped;
+
+            await expect(call).rejects.toEqual(stoppedError);
+            expect(waiting.runs).toBe(0);
+        });
     });
 
     it('waits for the new run when cron was restarted before the drain ended', async () => {
@@ -241,21 +311,21 @@ describe('the promise returned by stopCronTasks', () => {
     describe('with a database that does not answer', () => {
         const LIMIT_MS = 2000;
 
-        /** The next claim reaches the server, but its answer comes only after the release. */
-        async function holdNextClaim(outcome: () => void = noop) {
-            const collection = instance.mongodash.getCollection<CronDocument>('cronTasks');
-            const { findOneAndUpdate } = collection;
+        /** The next request of this kind reaches the server, but its answer comes only after the release. */
+        async function holdNext(method: 'findOneAndUpdate' | 'findOne', outcome: () => void = noop) {
+            const collection = instance.mongodash.getCollection<CronDocument>('cronTasks') as any;
+            const original = collection[method];
             let release: () => void = noop;
             const released = new Promise<void>((resolve) => (release = resolve));
             const held = { isWaiting: false, release };
-            collection.findOneAndUpdate = (async (...args: Parameters<typeof findOneAndUpdate>) => {
-                collection.findOneAndUpdate = findOneAndUpdate;
-                const result = await findOneAndUpdate.apply(collection, args);
+            collection[method] = async (...args: unknown[]) => {
+                collection[method] = original;
+                const result = await original.apply(collection, args);
                 held.isWaiting = true;
                 await released;
                 outcome();
                 return result;
-            }) as any;
+            };
             return held;
         }
 
@@ -265,7 +335,7 @@ describe('the promise returned by stopCronTasks', () => {
             const task = makeBlockedTask();
             task.release();
             await mongodash.cronTask(task.id, inAnHour, task.handler);
-            const claim = await holdNextClaim();
+            const claim = await holdNext('findOneAndUpdate');
             await mongodash.scheduleCronTaskImmediately(task.id);
             await waitUntil(() => claim.isWaiting, { message: 'the claim waits for the answer' });
 
@@ -289,7 +359,7 @@ describe('the promise returned by stopCronTasks', () => {
             const { mongodash } = instance;
             const task = makeBlockedTask();
             await mongodash.cronTask(task.id, inAnHour, task.handler);
-            const claim = await holdNextClaim();
+            const claim = await holdNext('findOneAndUpdate');
             const run = mongodash.runCronTask(task.id).catch((error) => error.message);
             await waitUntil(() => claim.isWaiting, { message: 'the claim waits for the answer' });
 
@@ -300,15 +370,32 @@ describe('the promise returned by stopCronTasks', () => {
             expect(task.runs).toBe(0);
         });
 
-        it('waits for a running task however long a poll hangs, and does not report the late error of a closed client', async () => {
+        it('does not end the process when nobody waits for such a call and the client is closed after the stop', async () => {
+            await start();
+            const { mongodash } = instance;
+            const task = makeBlockedTask();
+            await mongodash.cronTask(task.id, inAnHour, task.handler);
+            const claim = await holdNext('findOneAndUpdate', throwClosedClientError);
+            void mongodash.runCronTask(task.id);
+            await waitUntil(() => claim.isWaiting, { message: 'the claim waits for the answer' });
+
+            await mongodash.stopCronTasks();
+            claim.release();
+            await waitUntil(async () => (await getDocuments())[0].lockedTill === null, { message: 'the claim is taken back' });
+
+            expect(unhandledRejection).not.toHaveBeenCalled();
+        });
+
+        it.each([
+            ['claim', 'findOneAndUpdate'],
+            ['question for the next due time', 'findOne'],
+        ] as const)('waits for a running task however long a %s hangs, and does not report the late error of a closed client', async (_name, method) => {
             await start(2);
             const { mongodash } = instance;
             const running = makeBlockedTask();
             await runNow(running);
-            const claim = await holdNextClaim(() => {
-                throw Object.assign(new Error('Client was closed'), { name: 'MongoClientClosedError' });
-            });
-            await waitUntil(() => claim.isWaiting, { timeoutMs: 10_000, message: 'the other worker polls' });
+            const answer = await holdNext(method, throwClosedClientError);
+            await waitUntil(() => answer.isWaiting, { timeoutMs: 10_000, message: 'the other worker polls' });
 
             const stopped = mongodash.stopCronTasks();
             const tracked = trackResolution(stopped);
@@ -316,7 +403,7 @@ describe('the promise returned by stopCronTasks', () => {
             expect(tracked.resolved).toBe(false);
             running.release();
             await stopped;
-            claim.release();
+            answer.release();
             await getDocuments();
 
             expect(running.finished).toBe(1);
