@@ -159,15 +159,13 @@ export class ReactiveTaskRepository<T extends Document> {
                             $switch: {
                                 branches: [
                                     { case: { $in: ['$status', ['completed', 'failed']] }, then: null },
-                                    // In-flight records keep the old visibility deadline: a
-                                    // pre-2.3.1 worker may still own them during a rolling
-                                    // upgrade; a past nextRunAt would double-run the task.
+                                    // An old worker can still be running the task, so its lock has to stay.
                                     { case: { $in: ['$status', ['processing', 'processing_dirty']] }, then: { $ifNull: ['$lockExpiresAt', '$scheduledAt'] } },
                                 ],
                                 default: '$scheduledAt',
                             },
                         },
-                        // Baseline mirrors pre-2.3.1: initialScheduledAt was only written on defer/retry.
+                        // Those versions wrote `initialScheduledAt` only after a deferral or a retry.
                         dueAt: { $ifNull: ['$initialScheduledAt', '$scheduledAt'] },
                     },
                 },
@@ -188,8 +186,7 @@ export class ReactiveTaskRepository<T extends Document> {
         const filter: Filter<ReactiveTaskRecord<T>> = {
             task: { $in: tasks },
             nextRunAt: { $lte: now, $type: 'date', ...(options.skipsYielded ? { $gt: getEndOfYieldedTimes(now) } : {}) },
-            // Terminal records can carry a dated nextRunAt in a mixed-version
-            // window (a pre-2.3.1 finalize cannot null it) - never re-claim them.
+            // Versions before 2.3.1 leave a date in the `nextRunAt` of a finished task, which must not run again.
             status: takesLostRuns ? { $nin: ['completed', 'failed'] } : 'pending',
             // While a task is processed, nextRunAt is the expiration of its lock.
             $or: [{ status: { $nin: ['processing', 'processing_dirty'] } }, { $expr: isLockExpired('nextRunAt') }],
@@ -400,7 +397,7 @@ export class ReactiveTaskRepository<T extends Document> {
                 {
                     $concatArrays: [{ $ifNull: ['$executionHistory', []] }, [{ $literal: historyEntry }]],
                 },
-                -executionHistoryLimit, // Keep last N
+                -executionHistoryLimit,
             ],
         };
 
@@ -626,7 +623,7 @@ export class ReactiveTaskRepository<T extends Document> {
         );
         if (isStopped()) return;
 
-        // Unique index to ensure one task per task definition per source document
+        // The `$merge` of the planning needs it for its `on` fields, and no document gets two records of one task.
         await this.tasksCollection.createIndex({ sourceDocId: 1, task: 1 }, { unique: true });
         this.indexesExist = true;
     }

@@ -137,17 +137,7 @@ function toTime(taskName: string, method: string, delay: unknown): Date {
 
 const isOpen = (status?: ReactiveTaskStatus): boolean => status === 'processing' || status === 'processing_dirty';
 
-/**
- * Responsible for executing reactive tasks.
- *
- * Responsibilities:
- * - Polls for pending tasks from the database.
- * - Applies filtering to restrict which tasks this worker processes.
- * - Locks tasks during execution to prevent concurrent processing.
- * - Fetches the source document and executes the user-defined handler.
- * - Handles task completion, failure, retries, and dead-letter queueing.
- * - Manages the visibility timeout lock extension.
- */
+/** Claims due tasks, runs their handlers while it renews the locks, and stores the outcomes. */
 export class ReactiveTaskWorker {
     private taskCaller: ReactiveTaskCaller;
     private throttledUntil = new Map<string, number>();
@@ -219,7 +209,6 @@ export class ReactiveTaskWorker {
             return;
         }
 
-        // Filter out throttled tasks
         const now = getRealTime();
         tasks = tasks.filter((t) => {
             const until = this.throttledUntil.get(t.task);
@@ -227,7 +216,7 @@ export class ReactiveTaskWorker {
                 return false;
             }
             if (until) {
-                this.throttledUntil.delete(t.task); // Cleanup expired throttle
+                this.throttledUntil.delete(t.task);
             }
             return true;
         });

@@ -29,35 +29,26 @@ export type DocumentFilter<T> =
                 : AnyIdDocumentFilter<T>
             : never);
 
-/**
- * Represents the status of a task in the database.
- */
+/** The status of a task record. `processing_dirty`: the task runs now and once more afterwards. */
 export type ReactiveTaskStatus = (typeof reactiveTaskStatuses)[number];
 
 export const reactiveTaskStatuses = [
-    'pending', // Waiting for processing
-    'processing', // Currently being processed by a worker
-    'processing_dirty', // Being processed, but new data arrived in the meantime
-    'completed', // Successfully completed
-    'failed', // Failed after all attempts (Dead Letter Queue)
+    'pending', // Waits for its next run
+    'processing', // Runs now
+    'processing_dirty', // Runs now and once more afterwards, because of a change, a retry by hand or a new handler
+    'completed', // The last run was successful
+    'failed', // All attempts failed
 ] as const;
 
-/**
- * Defines when orphaned task records should be deleted.
- */
+/** When the record of a task may be deleted. */
 export type CleanupDeleteWhen =
-    | 'sourceDocumentDeleted' // Delete when source doc is deleted (default)
-    | 'sourceDocumentDeletedOrNoLongerMatching' // Delete when source deleted OR filter no longer matches
-    | 'never'; // Never auto-delete
+    | 'sourceDocumentDeleted' // The document is deleted (default)
+    | 'sourceDocumentDeletedOrNoLongerMatching' // It is deleted or does not match the filter any more
+    | 'never';
 
-/**
- * Configuration for automatic cleanup of orphaned task records.
- */
+/** Which records of a task the library deletes on its own. */
 export interface CleanupPolicy {
-    /**
-     * When to delete orphaned task records.
-     * Default: 'sourceDocumentDeleted'
-     */
+    /** Default: `'sourceDocumentDeleted'`. */
     deleteWhen?: CleanupDeleteWhen;
     /**
      * How long to keep a record after its last change, run or retry by hand. It does not count from the deletion of the document.
@@ -67,21 +58,16 @@ export interface CleanupPolicy {
     keepFor?: string | number;
 }
 
-/**
- * Structure of the task document stored in the `_tasks` collection.
- */
+/** The record of one task for one source document, in the collection `<source collection>_tasks`. */
 export interface ReactiveTaskRecord<T = Document> {
     _id: string | ObjectId; // An ObjectId
-    task: string; // Name of the task (worker)
+    task: string; // Name of the task
     sourceDocId: WithId<T>['_id']; // ID of the original document
     status: ReactiveTaskStatus;
     attempts: number; // Runs since the last change of the document, retry by hand or deferral
 
     /**
-     * The effective time used for polling.
-     * - Pending: Time when the task becomes eligible to run.
-     * - Processing: Time when the lock expires (zombie recovery).
-     * - Completed/Failed: NULL (not indexed, not polled).
+     * When a waiting task can run, or when the lock of a running one expires. `null` when no run is planned.
      * In the database, a task that was left to other instances (`yieldedSince`) has a date decades ago.
      */
     nextRunAt: Date | null;
@@ -93,13 +79,13 @@ export interface ReactiveTaskRecord<T = Document> {
     dueAt: Date;
 
     createdAt: Date; // When the task was first created
-    updatedAt: Date; // When the task was last updated (new data)
+    updatedAt: Date; // When the task was last planned because of a change, a retry by hand or a new handler
     startedAt?: Date | null; // When the last run was claimed. The outcome of a run is stored only while this is unchanged
-    completedAt?: Date | null; // When the task was completed
+    completedAt?: Date | null; // When the task became `completed` last
 
     firstErrorAt?: Date | null; // When the first failure of the current series happened
-    lastError?: string | null; // Last error that occurred
-    lastFinalizedAt?: Date | null; // When the task was last finalized (completed or failed)
+    lastError?: string | null; // The error of the last run, null after a success
+    lastFinalizedAt?: Date | null; // When the last run ended with a success or an error. A deferral does not count
     /** Internal: the watched values that the task was planned with; null after a run that found no matching document. */
     lastObservedValues?: Record<string, unknown> | null;
     /** Internal: a planning that saw every write up to this cluster time has confirmed the values. One with an earlier time must not replace them. */
@@ -242,23 +228,17 @@ export class TaskConditionFailedError extends Error {
     }
 }
 
-/**
- * Context passed to the task handler.
- * It provides access to the source document ID, snapshot data, fetching logic, and flow control.
- */
+/** What a handler gets. */
 export interface ReactiveTaskContext<T = Document> {
-    // --- Identity & Data ---
     /** The ID of the source document to process. */
     docId: WithId<T>['_id'];
 
     /**
-     * The snapshot of fields that were observed when the task was triggered.
-     * Useful for debugging or decision logic without fetching the full document.
-     * When one of them is a regular expression that JavaScript does not know, such as `(?i)a`, all regular expressions here are `BSONRegExp` objects.
+     * The watched values that the task was planned for, to decide without reading the document. When one of them is a regular expression that
+     * JavaScript does not know, such as `(?i)a`, all regular expressions here are `BSONRegExp` objects.
      */
     watchedValues: Record<string, unknown> | null;
 
-    // --- Retrieval ---
     /**
      * Reads the document from the primary and checks it again.
      *
@@ -273,43 +253,32 @@ export interface ReactiveTaskContext<T = Document> {
      */
     getDocument(options?: FindOptions): Promise<T>;
 
-    // --- Flow Control ---
     /**
-     * Defers the task execution to a later time.
-     * The task runs again at that time, or earlier: a change of a watched field or a retry by hand ends the wait.
-     * Use this for temporary external failures (e.g. rate limits) or to postpone processing.
-     * This preserves the original baseline `dueAt` for global lag calculation.
+     * Runs the task again at a later time, for example because of a rate limit, and counts its attempts from 0 again. A change of a watched
+     * field or a retry by hand ends the wait earlier. `dueAt` stays, so the lag metric counts the wait. When the handler throws, it has no effect.
      *
      * @param delay A number of milliseconds, or a Date as a point in time. Any other value throws a TypeError.
      */
     deferCurrent(delay: number | Date): void;
     /**
-     * Pauses ALL tasks of this type (on this instance only).
-     * Useful for instance-local backoff (e.g. rate limits), but note that other instances will continue processing.
-     * The pause starts at once and also holds when the handler throws. The last call counts.
-     *
-     * The current task will be marked as successful unless you also call `deferCurrent()` or throw an error.
+     * Starts no further run of this task on this instance until the pause is over. Other instances go on. The pause also holds when the
+     * handler throws, and the last call counts. The current run ends as usual: call `deferCurrent()` as well when it has to be repeated.
      *
      * @param delay A number of milliseconds, or a Date as a point in time. Any other value throws a TypeError.
      */
     throttleAll(delay: number | Date): void;
 
-    // --- Transaction Support ---
     /**
-     * Atomically marks the task as completed within the provided MongoDB Transaction.
-     * Use this to ensure that the task status update is committed atomically with your business logic.
+     * Stores now that the task is completed, not after the end of the handler. With the session of a transaction, the work of the handler and
+     * this are committed together or not at all.
      *
-     * If you call this method, the library will NOT perform the automatic finalization step.
-     *
-     * @param options.session The MongoDB ClientSession where the transaction is active.
+     * @param options.session The session in which the transaction is active.
      * @throws with a session, when the run does not own the task any more, for example because its caller gave it up. The transaction must not commit then.
      */
     markCompleted(options?: { session?: import('mongodb').ClientSession }): Promise<void>;
 }
 
-/**
- * Worker function provided by the user.
- */
+/** Does the work for one document. When it throws, the task runs again as its `retryPolicy` says. */
 export type ReactiveTaskHandler<T = Document> = (context: ReactiveTaskContext<T>) => Promise<void>;
 
 export type RetryPolicy = {
@@ -393,14 +362,9 @@ export interface ReactiveTask<T extends Document> {
      * Default: 5
      */
     executionHistoryLimit?: number;
-    /**
-     * Evolution configuration for handling changes to task definitions across deployments.
-     */
+    /** What happens with the stored tasks when a deploy changes the filter, the watched fields or the handler. */
     evolution?: EvolutionConfig;
-    /**
-     * Cleanup policy for orphaned task records.
-     * Controls when and how task records are automatically deleted.
-     */
+    /** When the records of the task are deleted. Default: 24 hours after the last activity, once the document is deleted. */
     cleanupPolicy?: CleanupPolicy;
 }
 
@@ -420,15 +384,10 @@ export type ReactiveTaskInternal<T extends Document> = Omit<ReactiveTask<T>, 'co
     repository: import('./ReactiveTaskRepository').ReactiveTaskRepository<T>;
 };
 
-/**
- * Configuration options for the scheduler.
- */
 export interface ReactiveTaskSchedulerOptions {
     /**
-     * Optional unique identifier for this scheduler instance.
-     * Used for leader election, metrics aggregation, and debugging.
-     * If not provided, a random ObjectId hex string will be generated.
-     * Every running process needs a different value: a new process takes the lead away from a running one with the same value.
+     * The name of this instance in the election of the leader. Every running process needs a different one: a new process takes the lead away
+     * from a running one with the same value. Default: a random text.
      */
     instanceId?: string;
     /** How many reactive tasks this instance runs at the same time. With `0` it runs none, but it can still plan them. Default: 5. */
@@ -437,9 +396,6 @@ export interface ReactiveTaskSchedulerOptions {
     reactiveTaskCaller?: ReactiveTaskCaller;
     /** Returns `false` for a task that must not run on this instance. The leader plans it anyway. */
     reactiveTaskFilter?: ReactiveTaskFilter;
-    /**
-     * Monitoring configuration options.
-     */
     monitoring?: {
         /**
          * Enable/disable metrics collection. Needs `@prometheus-io/client` or `prom-client`, see `client`.
@@ -543,12 +499,8 @@ export const CODE_REACTIVE_TASK_DEFER_IGNORED = 'reactiveTaskDeferIgnored';
 const CLIENT_CLOSED_ERRORS = ['MongoClientClosedError', 'MongoNotConnectedError', 'MongoExpiredSessionError', 'MongoPoolClosedError'];
 
 /**
- * Detects the driver's client-already-closed error without referencing the
- * MongoClientClosedError class: it does not exist on driver <6.6, where an
- * `instanceof undefined` check would itself throw. Driver 4.x-5.x surface the
- * same condition as a MongoError with a "Topology is closed" message, or as a
- * MongoNotConnectedError when the operation begins after the close. An operation
- * that was waiting during the close can also fail with its session or its pool.
+ * By the name, because older drivers do not have all these classes. Drivers 4 and 5 say only "Topology is closed", and an operation
+ * that was waiting during the close can fail with its session or its pool.
  */
 export function isClientClosedError(error: unknown): boolean {
     return error instanceof Error && (CLIENT_CLOSED_ERRORS.includes(error.name) || /topology is closed/i.test(error.message));
@@ -593,14 +545,7 @@ export interface ReactiveTaskQuery<T = unknown> {
     /** Filter by task status */
     status?: ReactiveTaskStatus | ReactiveTaskStatus[];
 
-    /**
-     * Filter by Source Document fields.
-     * This allows finding tasks based on the state of the original document.
-     *
-     * Examples:
-     * - `{ _id: 'user-123' }` -> Find tasks for specific doc.
-     * - `{ region: 'EU', active: true }` -> Find tasks for all active EU docs. Only `retryReactiveTasks()` accepts other fields than `_id`.
-     */
+    /** A query for the source documents, such as `{ _id: 'user-123' }`. Only `retryReactiveTasks()` accepts other fields than `_id`. */
     sourceDocFilter?: DocumentFilter<T>;
 
     /** Selects tasks by their last error. A text is a regular expression that ignores upper and lower case. */
@@ -626,9 +571,6 @@ export interface PagedResult<T> {
     offset: number;
 }
 
-/**
- * Statistical summary of tasks matching a filter.
- */
 export interface ReactiveTaskStatsOptions {
     readPreference?: import('mongodb').ReadPreferenceLike;
     groupByTask?: boolean;

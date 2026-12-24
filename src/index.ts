@@ -7,8 +7,8 @@ import { rejectInitPromise, resolveInitPromise } from './initPromise';
 import { defaultOnError, OnError, setGlobalOnError } from './OnError';
 import { defaultOnInfo, OnInfo, setGlobalOnInfo } from './OnInfo';
 import { setCronTimeZone } from './parseInterval';
-import { readInitOptions } from './readInitOptions';
 import { init as initReactiveTasks, InitOptions as ReactiveTasksInitOptions } from './reactiveTasks';
+import { readInitOptions } from './readInitOptions';
 import { reset as withLockReset } from './withLock';
 export {
     CODE_CRON_TASK_FAILED,
@@ -99,10 +99,7 @@ export { isLockAlreadyAcquiredError, LockAlreadyAcquiredError, LockCallback, Loc
 export { PostCommitHook, registerPostCommitHook, withTransaction } from './withTransaction';
 
 let initCalled = false;
-/**
- * Set once init() has started configuring the one-shot sub-systems (cron,
- * reactive tasks). Past this point a failed init() cannot be retried cleanly.
- */
+/** The cron and the reactive tasks can be configured only once, so a failure after that is final. */
 let subsystemsConfigured = false;
 
 type PackageOptions = {
@@ -162,7 +159,7 @@ async function initInternal(givenOptions: InitOptions): Promise<void> {
 
     await initMongoClient(options);
 
-    getCollectionReset(); // Ensure clean state
+    getCollectionReset();
     initGetCollection({ collectionFactory: options.collectionFactory ?? null });
 
     let globalsCollection: GlobalsCollection;
