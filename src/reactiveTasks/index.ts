@@ -59,6 +59,7 @@ export {
     EvolutionConfig,
     PagedResult,
     PaginationOptions,
+    PLANNER_STATE_DOC_ID,
     REACTIVE_TASK_META_DOC_ID,
     ReactiveTask,
     ReactiveTaskCaller,
@@ -350,7 +351,7 @@ export class ReactiveTaskScheduler {
                         this.taskPlanner = taskPlanner;
                     }
                     leadsSince = getRealTime();
-                    taskPlanner.start();
+                    taskPlanner.start(leaderElector.runId);
                 },
                 onLoseLeader: async () => {
                     debug(`[Scheduler ${this.instanceId}] Lost leader, stopping planner.`);
@@ -444,7 +445,6 @@ export class ReactiveTaskScheduler {
                 onRequestRestart: () => {
                     this.leaderElector?.forceLoseLeader();
                 },
-                getLockFilter: () => this.leaderElector!.lockFilter,
                 onStartFailed: () => {
                     this.leaderElector?.resign().catch((error) => onError(error as Error));
                 },

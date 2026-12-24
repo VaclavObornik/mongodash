@@ -1,5 +1,5 @@
 import { noop } from 'lodash';
-import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
+import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { createReusableWaitableStub, getNewInstance, Instance, waitUntil } from '../testHelpers';
 
 describe('Reactive Tasks Reconciliation', () => {
@@ -55,7 +55,7 @@ describe('Reactive Tasks Reconciliation', () => {
 
         // Verify meta document status
         const globalsCollection = instance.mongodash.getCollection('_mongodash_globals');
-        const metaDoc = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
+        const metaDoc = await globalsCollection.findOne({ _id: PLANNER_STATE_DOC_ID } as any);
         expect(metaDoc?.reconciliation?.startupTask).toBe(true);
 
         await instance.mongodash.stopReactiveTasks();
@@ -79,7 +79,7 @@ describe('Reactive Tasks Reconciliation', () => {
         await globalsCollection.insertOne({ _id: 'a later write' as any });
         const { operationTime } = await instance.mongodash.getMongoClient().db().command({ hello: 1 });
         await globalsCollection.updateOne(
-            { _id: REACTIVE_TASK_META_DOC_ID as any },
+            { _id: PLANNER_STATE_DOC_ID as any },
             {
                 $set: {
                     'streamState.startOperationTime': operationTime,
@@ -114,7 +114,7 @@ describe('Reactive Tasks Reconciliation', () => {
         expect(sourceIds[24]).toBe(49);
 
         // 5. Verify checkpoint cleared
-        const metaDoc = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
+        const metaDoc = await globalsCollection.findOne({ _id: PLANNER_STATE_DOC_ID } as any);
         expect(metaDoc?.reconciliation?.[taskName]).toBe(true);
         expect(metaDoc?.reconciliationState?.[collection.collectionName]).toBeUndefined();
 
@@ -154,7 +154,7 @@ describe('Reactive Tasks Reconciliation', () => {
             planningSpy.mockRestore();
         }
 
-        const metaDoc = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
+        const metaDoc = await globalsCollection.findOne({ _id: PLANNER_STATE_DOC_ID } as any);
         expect(metaDoc?.reconciliationState?.[collection.collectionName]).toMatchObject({ taskNames: [taskName], lastId: 2 * batchSize - 1 });
         expect(metaDoc?.reconciliation?.[taskName]).toBeUndefined();
         expect(await tasksCollection.countDocuments()).toBe(2 * batchSize);
@@ -171,7 +171,7 @@ describe('Reactive Tasks Reconciliation', () => {
 
         // 2. Create INVALID checkpoint (different taskName)
         await globalsCollection.updateOne(
-            { _id: REACTIVE_TASK_META_DOC_ID as any },
+            { _id: PLANNER_STATE_DOC_ID as any },
             {
                 $set: {
                     [`reconciliationState.${collection.collectionName}`]: {
@@ -200,7 +200,7 @@ describe('Reactive Tasks Reconciliation', () => {
         expect(count).toBe(20);
 
         // 6. Verify checkpoint cleared
-        const metaDoc = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
+        const metaDoc = await globalsCollection.findOne({ _id: PLANNER_STATE_DOC_ID } as any);
         expect(metaDoc?.reconciliationState?.[collection.collectionName]).toBeUndefined();
 
         await instance.mongodash.stopReactiveTasks();
@@ -248,7 +248,7 @@ describe('Reactive Tasks Reconciliation', () => {
 
         // 4. Verify reconciliation is triggered
         const globalsCollection = instance.mongodash.getCollection('_mongodash_globals');
-        const metaDoc = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
+        const metaDoc = await globalsCollection.findOne({ _id: PLANNER_STATE_DOC_ID } as any);
 
         expect(metaDoc?.reconciliation?.error280Task).toBe(true);
 
@@ -310,10 +310,7 @@ describe('Reactive Tasks Reconciliation', () => {
         // 5. Restart scheduler -> Should trigger reconciliation and delete orphaned task
         // Clear reconciliation status to force run, and the resume token so that the delete event is not replayed
         const globalsCollection = instance.mongodash.getCollection('_mongodash_globals');
-        await globalsCollection.updateOne(
-            { _id: REACTIVE_TASK_META_DOC_ID as any },
-            { $unset: { 'reconciliation.orphanTask': '', 'streamState.resumeToken': '' } },
-        );
+        await globalsCollection.updateOne({ _id: PLANNER_STATE_DOC_ID as any }, { $unset: { 'reconciliation.orphanTask': '', 'streamState.resumeToken': '' } });
 
         await instance.mongodash.startReactiveTasks();
 
@@ -352,11 +349,11 @@ describe('Reactive Tasks Reconciliation', () => {
 
         // Clear reconciliation status to force run
         const globalsCollection = instance.mongodash.getCollection('_mongodash_globals');
-        await globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID as any }, { $unset: { 'reconciliation.historyTask': '' } });
+        await globalsCollection.updateOne({ _id: PLANNER_STATE_DOC_ID as any }, { $unset: { 'reconciliation.historyTask': '' } });
 
         await instance.mongodash.startReactiveTasks();
 
-        const metaDoc = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
+        const metaDoc = await globalsCollection.findOne({ _id: PLANNER_STATE_DOC_ID } as any);
         expect(metaDoc?.reconciliation?.historyTask).toBe(true);
 
         // 5. Verify task STILL EXISTS (History preserved)

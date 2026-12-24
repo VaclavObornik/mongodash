@@ -1,5 +1,5 @@
 import * as _debug from 'debug';
-import { Document, ModifyResult } from 'mongodb';
+import { ModifyResult } from 'mongodb';
 import { GlobalsCollection } from '../globalsCollection';
 import { isLockExpired, lockExpirationFields } from '../lockExpiration';
 import { defaultOnError, OnError } from '../OnError';
@@ -37,7 +37,7 @@ export class LeaderElector {
     private holdsLock = false;
     // Grows with every run, so an election write of a stopped run that lands late cannot take the lock from a newer run.
     // Null until the first election round that reaches the database.
-    private runId: number | null = null;
+    public runId: number | null = null;
     private leaderTimer: NodeJS.Timeout | null = null;
     private metaDocId = REACTIVE_TASK_META_DOC_ID;
     // The election round currently in flight (if any). stop() awaits it so a
@@ -59,11 +59,6 @@ export class LeaderElector {
 
     public get isLeader(): boolean {
         return this._isLeader;
-    }
-
-    /** Matches the document of the planner only while this instance holds the lock. */
-    public get lockFilter(): Document {
-        return { 'lock.instanceId': this.instanceId, 'lock.runId': this.runId };
     }
 
     public async start(): Promise<void> {

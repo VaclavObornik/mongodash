@@ -52,6 +52,7 @@ export default defineConfig({
             {
                 text: 'Utilities',
                 items: [
+                    { text: 'Upgrading to 3.0', link: '/upgrade-3' },
                     { text: 'Process In Batches', link: '/process-in-batches' },
                     { text: 'Getters', link: '/getters' },
                     { text: 'Error Handling', link: '/error-handling' }

@@ -2,7 +2,7 @@ import { Collection, Document, MongoClient, Timestamp } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { ReactiveTask } from '../../src';
 import { getTokenTime } from '../../src/reactiveTasks/getTokenTime';
-import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
+import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
 const { getConnectionString } = require('../../tools/testingDatabase');
 
@@ -41,8 +41,8 @@ describe('Reactive Tasks - a deploy after which MongoDB does not accept the save
     });
 
     const insert = (collection: string, _id: string, n = 200) => client.db().collection<Document & { _id: string }>(collection).insertOne({ _id, n });
-    const readStreamState = async () => (await globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))?.streamState;
-    const saveStreamState = (streamState: Document) => globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { streamState } });
+    const readStreamState = async () => (await globals.findOne({ _id: PLANNER_STATE_DOC_ID }))?.streamState;
+    const saveStreamState = (streamState: Document) => globals.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $set: { streamState } });
 
     /** The planner of an idle stream would replace the token of the last event with one that every pipeline accepts. */
     const keepTokenOfLastEvent = ({ planner }: Classes) => void sandbox.stub(planner, 'saveIdlePosition').resolves();

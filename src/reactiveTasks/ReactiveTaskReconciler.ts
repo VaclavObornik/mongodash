@@ -13,6 +13,7 @@ import {
     CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_FINISHED,
     CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED,
     isClientClosedError,
+    PLANNER_STATE_DOC_ID,
     REACTIVE_TASK_META_DOC_ID,
 } from './ReactiveTaskTypes';
 import { readMetaDocument } from './readMetaDocument';
@@ -53,7 +54,7 @@ export class ReactiveTaskReconciler {
             taskCount: this.registry.getAllTasks().length,
         });
 
-        const metaDoc = await readMetaDocument(this.globalsCollection);
+        const metaDoc = await readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
         debug(`[Scheduler ${this.instanceId}] Meta doc loaded:`, metaDoc);
 
         // Iterate over all tasks and reconcile
@@ -209,7 +210,7 @@ export class ReactiveTaskReconciler {
         debug(`[Scheduler ${this.instanceId}] Reconciliation complete.`);
 
         try {
-            await this.globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { lastReconciledAt: new Date() } }, { upsert: true });
+            await this.updateState({ $set: { lastReconciledAt: new Date() } });
         } catch (e) {
             // Ignore error, metrics are best-effort
             debug(`[Scheduler ${this.instanceId}] Failed to update reconciliation timestamp`, e);
@@ -247,7 +248,7 @@ export class ReactiveTaskReconciler {
         }
 
         // Slow path: query database to get accurate lastCleanupAt
-        const metaDoc = await readMetaDocument(this.globalsCollection);
+        const metaDoc = await readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
         if (shouldStop()) return;
         const lastCleanupDate = metaDoc?.lastCleanupAt ? new Date(metaDoc.lastCleanupAt) : undefined;
 
@@ -271,7 +272,7 @@ export class ReactiveTaskReconciler {
 
     private async cleanUp(now: number, shouldStop: () => boolean): Promise<void> {
         // Double-check after acquiring lock
-        const freshMetaDoc = await readMetaDocument(this.globalsCollection);
+        const freshMetaDoc = await readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
         const freshLastCleanupDate = freshMetaDoc?.lastCleanupAt ? new Date(freshMetaDoc.lastCleanupAt) : undefined;
 
         const freshNextRun = this.internalOptions.getNextCleanupDate(freshLastCleanupDate);
@@ -300,7 +301,7 @@ export class ReactiveTaskReconciler {
         if (shouldStop()) return;
         // Update lastCleanupAt in meta document
         const cleanupTime = new Date();
-        await this.globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { lastCleanupAt: cleanupTime } }, { upsert: true });
+        await this.updateState({ $set: { lastCleanupAt: cleanupTime } });
 
         // Update in-memory cache with next cleanup time
         this.nextCleanupTime = this.internalOptions.getNextCleanupDate(cleanupTime).getTime();

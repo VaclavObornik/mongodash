@@ -1,6 +1,6 @@
 import { Collection } from 'mongodb';
 import { createSandbox, SinonStub } from 'sinon';
-import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
+import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 jest.setTimeout(30_000);
@@ -113,7 +113,7 @@ describe('Reactive Tasks - reading faster than planning', () => {
         await insertMany(0, BACKLOG);
         await fillWaitingBatch();
         const firstIds = planStub.firstCall.args[1] as number[];
-        const { streamState } = await instance.mongodash.getCollection<any>('_mongodash_globals').findOne({ _id: REACTIVE_TASK_META_DOC_ID });
+        const { streamState } = await instance.mongodash.getCollection<any>('_mongodash_globals').findOne({ _id: PLANNER_STATE_DOC_ID });
 
         settleFirstPlanning(new Error('planning failed'));
         await waitUntil(() => planned.size === BACKLOG, { timeoutMs: 15000, message: 'the backlog was planned' });

@@ -268,14 +268,26 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
     the metrics have their own option, and the change stream may read from a
     secondary, because it delivers only changes that the primary has.
 
-13. **`$$NOW` and `$$CLUSTER_TIME` stand still in a change stream**: they keep
+20. **`$$NOW` and `$$CLUSTER_TIME` stand still in a change stream**: they keep
     the time when the stream was opened. So `toChangeStreamFilter` leaves out
     every condition that uses them, and planning evaluates the whole filter.
 
-14. **Planning uses several pipelines per batch**, each with its own `$merge`
+21. **Planning uses several pipelines per batch**, each with its own `$merge`
     (`ReactiveTaskOps`). `executePlanningPipeline` runs all of them and rejects
     when any fails, so the flush fails as a whole and invariant 5 replays it.
     A replay is safe: a record whose watched values did not change stays as it is.
+
+22. **2.x and 3.x do not share the planner state.** 3.x keeps it in
+    `_mongodash_planner_state`; `adoptStateOf2x` copies the 2.x state
+    (`_mongodash_planner_meta`) once and only reads it. Both versions select
+    other documents with the same filter, so with a shared resume token each
+    would skip what only the other one leaves out. Only the leader lock is
+    shared: it stays in `_mongodash_planner_meta`.
+
+23. **A changed filter needs a scan only when it selects a document that the
+    previous one did not** (`selectsMoreDocuments`). This holds because the
+    change stream has no gap: everything both filters select was planned at its
+    last change. A new `watchProjection` always scans.
 
 ## Public API surface
 

@@ -340,9 +340,9 @@ describe(`Task filters against find(): ${filters.length} filters, ${VALUE_IDS.le
         await start(0, () => async () => {});
         await writeRecords({ status: 'completed', createdAt: OLD, updatedAt: OLD, lastFinalizedAt: OLD, nextRunAt: null, dueAt: OLD });
         const metaDocs = db.collection<{ _id: string } & Document>('_mongodash_globals');
-        await metaDocs.updateOne({ _id: '_mongodash_planner_meta' }, { $set: { lastCleanupAt: OLD } });
+        await metaDocs.updateOne({ _id: '_mongodash_planner_state' }, { $set: { lastCleanupAt: OLD } });
         await instance.mongodash.startReactiveTasks();
-        await waitUntil(() => metaDocs.findOne({ _id: '_mongodash_planner_meta', lastCleanupAt: { $gt: OLD } }), { timeoutMs: 300000 });
+        await waitUntil(() => metaDocs.findOne({ _id: '_mongodash_planner_state', lastCleanupAt: { $gt: OLD } }), { timeoutMs: 300000 });
 
         expect(await getDifferences('scan', getRecords)).toEqual([]);
         expect(errors).toEqual([]);

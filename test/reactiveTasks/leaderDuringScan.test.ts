@@ -1,6 +1,6 @@
 import { Collection } from 'mongodb';
 import { createSandbox } from 'sinon';
-import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
+import { PLANNER_STATE_DOC_ID, REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
 
 jest.setTimeout(30_000);
@@ -271,6 +271,6 @@ describe('Reactive Tasks - leadership during a long scan', () => {
         gate.open();
         await starting;
 
-        expect((await readMeta(globals)).streamState?.resumeToken).toBeTruthy();
+        expect((await globals.findOne({ _id: PLANNER_STATE_DOC_ID } as any))?.streamState?.resumeToken).toBeTruthy();
     });
 });
