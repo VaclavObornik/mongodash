@@ -7,17 +7,10 @@ export type ReactiveTaskStatus = BackendReactiveTaskRecord['status'];
 
 type InternalFields = 'lastObservedValues' | 'nextRunAtByServer' | 'triggerSignature' | 'skippedValues' | 'yieldedSince';
 
-/**
- * Frontend-optimized ReactiveTaskRecord.
- * - _id is always string.
- * - sourceDocId is generic, typically string for display.
- * - Dates remain Date objects (assuming JSON parser handles them or they are strings on wire).
- *   Note: In standard JSON, Dates are strings. The FE likely constructs Date objects.
- *   But existing types said Date. We'll keep Date for TS compatibility assuming transformation or simple casting for now.
- */
+/** A task record as the API returns it. The dashboard gets it as JSON, so there every Date is a text. */
 export type ReactiveTaskRecord<T = unknown> = Omit<BackendReactiveTaskRecord<T>, '_id' | 'sourceDocId' | InternalFields> & {
-    _id: string; // Enforce string for API usage
-    sourceDocId: string | number | unknown; // Allow any for FE flexibility, typically string/ObjectId
+    _id: string;
+    sourceDocId: unknown;
 };
 
 export type CronTaskStatus = BackendCronTaskRecord['status'];

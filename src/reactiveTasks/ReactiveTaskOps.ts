@@ -68,12 +68,7 @@ function isMissingIndexError(error: unknown): boolean {
     return (error as { code?: unknown })?.code === 51183;
 }
 
-/**
- * True only for the expected duplicate-key race on the `{ sourceDocId, task }`
- * index that `$merge` relies on. Any other unique-index violation (an
- * application-created index, an `_id` collision) is a real error and must
- * surface rather than be retried and swallowed.
- */
+/** The expected race on the index that `$merge` needs. Any other unique index, such as one of the application, is a real error. */
 export function isDuplicateKeyError(error: unknown): boolean {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const err = error as any;
@@ -83,15 +78,7 @@ export function isDuplicateKeyError(error: unknown): boolean {
     return false;
 }
 
-/**
- * Helper class for generating and executing reactive task operations.
- *
- * Responsibilities:
- * - Generates upsert operations for tasks based on source documents and task definitions.
- * - Executes bulk write operations to the task collections.
- * - Handles duplicate key errors gracefully (which can occur during reconciliation).
- * - Manages debouncing logic by tracking the minimum debounce time for planned tasks.
- */
+/** Plans the tasks of changed documents with `$merge` pipelines, which create the records or update the existing ones. */
 export class ReactiveTaskOps {
     constructor(
         private registry: ReactiveTaskRegistry,
@@ -180,13 +167,8 @@ export class ReactiveTaskOps {
     }
 
     private async executePipeline({ sourceCollection, repository }: TaskMapEntry, pipeline: Document[], shouldStop: () => boolean): Promise<void> {
-        // The $merge (whenNotMatched:'insert') is not atomic between its
-        // match-check and insert. When the live change stream and a reconcile
-        // scan plan the same freshly-inserted (task, sourceDocId) concurrently,
-        // one $merge collides with the unique index and throws E11000. That is a
-        // benign race - the unique index preserved correctness and the task
-        // exists - so retry: the colliding document now takes the whenMatched
-        // path, which is a no-op when nothing changed.
+        // $merge looks for a record and inserts it in two steps. When the change stream and a scan plan the same
+        // new document at once, one of them fails with a duplicate key. The next attempt finds the record.
         const maxAttempts = 3;
         for (let attempt = 1; ; attempt++) {
             try {
@@ -206,10 +188,7 @@ export class ReactiveTaskOps {
                         debug(`Duplicate key during planning for ${sourceCollection.collectionName} (benign race), retry ${attempt}.`);
                         continue;
                     }
-                    // Past the retries this is no longer benign: $merge is not
-                    // atomic, so swallowing would advance the resume token past
-                    // unplanned documents (silent loss). Fail the flush - the
-                    // token stays put and the batch replays.
+                    // Ignored, this would move the resume token past documents that are not planned.
                     throw new Error(
                         `ReactiveTasks: planning for '${sourceCollection.collectionName}' still hit a duplicate key after ${attempt} attempts; ` +
                             `not all tasks in this batch could be planned. Original: ${(error as Error)?.message}`,
@@ -261,6 +240,7 @@ export class ReactiveTaskOps {
                     updatedAt: '$$NOW',
                     nextRunAt: { $add: ['$$NOW', '$tasks.debounceMs'] },
                     dueAt: { $add: ['$$NOW', '$tasks.debounceMs'] },
+                    // For the update below. A new record keeps it, but nobody reads it there.
                     resetRetriesOnDataChange: { $ifNull: ['$tasks.resetRetriesOnDataChange', true] },
                     triggerSignature: '$tasks.triggerSignature',
                 },

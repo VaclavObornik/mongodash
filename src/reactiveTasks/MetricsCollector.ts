@@ -44,23 +44,10 @@ const REGISTRY_DOC_ID = 'reactive_tasks_metrics_registry';
  */
 const REACTIVE_TASK_STATUSES: ReactiveTaskStatus[] = ['pending', 'processing', 'processing_dirty', 'completed', 'failed'];
 
-/**
- * Instance entries older than this many push intervals are ignored
- * during scrape aggregation and pruned by the leader's next push.
- * Generous because an instance could be briefly unreachable but still
- * alive; its counters are cumulative anyway.
- */
+/** Entries of instances older than this many push intervals are not in a scrape any more, and the leader removes them. */
 const STALE_THRESHOLD_MULTIPLIER = 20;
 
-/**
- * The leader-pushed `globalStats` blob is treated as stale sooner than
- * per-instance local metrics: it reflects a point-in-time DB query
- * (queue depth / lag) and is meaningless once the leader stops pushing.
- * With `2 * pushIntervalMs`, a single missed push (e.g. slow DB on the
- * leader) still serves the last known value; two missed pushes in a
- * row stop serving the gauge. Cluster-mode follower gauges are thus
- * bounded-stale at `GLOBAL_STATS_STALE_MULTIPLIER * pushIntervalMs`.
- */
+/** The same for the stats of the leader. They get old sooner, because they describe one moment. One missed push is tolerated. */
 const GLOBAL_STATS_STALE_MULTIPLIER = 2;
 
 const DEFAULT_PUSH_INTERVAL = 60000;
@@ -595,10 +582,6 @@ export class MetricsCollector {
 
         try {
             const localMetrics = await this.localPromRegistry.getMetricsAsJSON();
-            // Leader bundles the freshly computed global stats into the
-            // registry document so follower-served scrapes in cluster
-            // mode return a complete metrics view. Non-leaders write
-            // only their local metrics.
             const globalStatsToPush = this.leaderElector.isLeader ? await this.collectGlobalStatsForPush() : null;
             await this.publishMetricsToGlobalRegistry(localMetrics, globalStatsToPush);
         } catch (e) {
@@ -613,10 +596,7 @@ export class MetricsCollector {
         try {
             const threshold = STALE_THRESHOLD_MULTIPLIER * this.options.pushIntervalMs;
 
-            // Re-check leadership immediately before emitting the pipeline
-            // so a transition that happened during `getGlobalStatsAsJson()`
-            // doesn't let a former leader overwrite the shared globalStats
-            // blob after stepping down.
+            // The lead can have changed while the stats were collected.
             const stillLeader = this.leaderElector.isLeader;
 
             // Instance ids and task names (in metric labels) may start with "$", which means a field path here.
@@ -733,13 +713,8 @@ export class MetricsCollector {
                     return;
                 }
 
-                // Clear only THIS collection's series before writing the fresh
-                // ones. getStatistics' $group emits no row for a zero count, so
-                // without clearing, a drained (task,status) would keep its last
-                // non-zero value for the process lifetime - a permanent false
-                // backlog alert and runaway HPA scaling. Scoping the clear to
-                // the collection we just queried means a collection that keeps
-                // failing cannot freeze the gauges of healthy ones.
+                // The query returns no row for a count of zero, so old values would stay for ever.
+                // Only those of this collection: the query of another one may have failed.
                 for (const task of entry.tasks.values()) {
                     globalLag?.remove({ task_name: task.task });
                     for (const status of REACTIVE_TASK_STATUSES) {

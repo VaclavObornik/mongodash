@@ -34,17 +34,7 @@ const MAX_HISTORY_TEXT = 1_000_000;
 /** With another `previousStatus` than `pending`, the last run ended without an outcome, e.g. because its process stopped. */
 export type ClaimedTaskRecord<T extends Document> = ReactiveTaskRecord<T> & { previousStatus: ReactiveTaskStatus };
 
-/**
- * Handles all database interactions for reactive tasks.
- *
- * Responsibilities:
- * - Generates MongoDB operations for creating, updating, and deleting tasks.
- * - Manages task state transitions (pending -> processing -> completed/failed).
- * - Implements the locking mechanism for task execution.
- * - Handles task finalization (retries, completion, failure).
- * - Manages database indexes for performance.
- * - Cleans up orphaned tasks.
- */
+/** Claims, finishes, lists and deletes the task records of one collection. ReactiveTaskOps creates them. */
 export class ReactiveTaskRepository<T extends Document> {
     private indexesPromise: Promise<void> | null = null;
     private indexesExist = false;
@@ -83,11 +73,8 @@ export class ReactiveTaskRepository<T extends Document> {
     }
 
     /**
-     * Heals pre-2.3.1 records (`scheduledAt` schema): without `nextRunAt` the
-     * polling query never sees them. The mapping is status-aware - a verbatim
-     * copy would re-run every historical record (see the 2.9.0 upgrade notes in
-     * CHANGELOG.md). Run once per cluster by the leader via
-     * ReactiveTaskPlanner.migrateLegacyTaskRecords (the query is a collection scan).
+     * Records of versions before 2.3.1 have `scheduledAt` and no `nextRunAt`, so nobody polls them. Finished ones must not run again.
+     * It reads the whole collection, so only the leader calls it, once per collection.
      */
     public async migrateLegacyScheduledFields(): Promise<number> {
         const result = await this.tasksCollection.updateMany(
@@ -145,13 +132,6 @@ export class ReactiveTaskRepository<T extends Document> {
                 ...EXACT_IDS,
             } as CompatibleFindOneAndUpdateOptions);
 
-            // In MongoDB v4, findOneAndUpdate returns { value: T } by default.
-            // In MongoDB v6+, if includeResultMetadata: true, it returns { value: T }.
-            // If we cast options to any, TS might infer return type as Document or ModifyResult depending on library version.
-            // We treat 'result' as any or check strictly.
-            // result is derived from findOneAndUpdate which is generic.
-
-            // Should be safe to access .value if runtime behaves as expected.
             const previous = (result as unknown as CompatibleModifyResult<ReactiveTaskRecord<T>>).value;
             if (!previous) return null;
             return { ...previous, ...claim, attempts: Number(previous.attempts ?? 0) + 1, previousStatus: previous.status };
@@ -163,15 +143,7 @@ export class ReactiveTaskRepository<T extends Document> {
         }
     }
 
-    /**
-     * Finalize a task record (success or failure). Returns `true` when the
-     * update matched the record, `false` when it did not - which in
-     * practice means another worker has since re-claimed the task (its
-     * startedAt no longer matches) and this call was a no-op.
-     *
-     * Callers that care about the distinction (e.g. to suppress success /
-     * failure metrics for a stolen task) should inspect the return value.
-     */
+    /** Stores the outcome of a run. Returns `false`, and changes nothing, when the run does not own the record any more. */
     public async finalizeTask(
         taskRecord: ReactiveTaskRecord<T>,
         strategy: ReactiveTaskRetryStrategy,
@@ -275,18 +247,8 @@ export class ReactiveTaskRepository<T extends Document> {
             };
         }
 
-        // CAS on startedAt: if another worker has since re-claimed this task
-        // (visibility timeout expired and a new claim set its own startedAt),
-        // the filter does not match and we leave the new claimant's state
-        // alone. A task without startedAt (shouldn't happen once claimed) falls
-        // back to _id-only matching to preserve BC.
-        //
-        // The status guard ensures finalize only ever transitions a task that is
-        // still being processed. Without it, a handler that calls markCompleted()
-        // (durably writing status='completed') and then throws would have its
-        // error-finalize revert the completed record to pending/failed and
-        // re-run the whole handler. An aborted transaction rolls the status back
-        // to 'processing', so that legitimate retry path still matches.
+        // Matches only while this run owns the record: every claim sets a new startedAt, and a finished task is not active any more.
+        // So a run that lost its lock changes nothing, and a throw after a durable markCompleted() does not reopen the task.
         const activeStatuses = ['processing', 'processing_dirty'];
         const finalizeFilter: Filter<ReactiveTaskRecord<T>> = taskRecord.startedAt
             ? ({ _id: taskRecord._id, startedAt: taskRecord.startedAt, status: { $in: activeStatuses } } as Filter<ReactiveTaskRecord<T>>)
@@ -336,36 +298,19 @@ export class ReactiveTaskRepository<T extends Document> {
         await this.tasksCollection.updateOne({ _id, startedAt } as Filter<ReactiveTaskRecord<T>>, [{ $set: { executionHistory } }]);
     }
 
-    /**
-     * Defer the task. Returns `false` when the CAS did not match, i.e. this
-     * worker no longer owns the record (its lock was stolen or it already
-     * finished) - the caller should surface that, like the finalize path does.
-     */
+    /** Returns `false`, and changes nothing, when the run does not own the record any more. */
     public async deferTask(taskRecord: ReactiveTaskRecord<T>, delay: number | Date): Promise<boolean> {
         const now = Date.now();
         const nextRunAt = typeof delay === 'number' ? new Date(now + delay) : delay;
-        // Keeping dueAt unchanged (it shouldn't change on deferral if we want to track original intent,
-        // but if we want 'lag' to be reset, we would update it.
-        // Based on plan: "Never changes" -> so we don't update dueAt here.
-        // Wait, if we defer, we are explicitly saying "don't run yet".
-        // In clean slate, dueAt is set at creation and never changes (unless strictly needed for lag reset).
-
-        // CAS on startedAt + active status, like finalizeTask: if this worker's
-        // visibility lock was stolen (another worker re-claimed with a new
-        // startedAt, or already completed the task), the defer must be a no-op
-        // rather than reviving the record and causing a double execution.
         const deferFilter: Filter<ReactiveTaskRecord<T>> = taskRecord.startedAt
             ? ({ _id: taskRecord._id, startedAt: taskRecord.startedAt, status: { $in: ['processing', 'processing_dirty'] } } as Filter<ReactiveTaskRecord<T>>)
-            : // Keep the status guard on the no-startedAt fallback too (as
-              // finalizeTask does), so a stale defer cannot revive a record that
-              // is no longer being processed.
-              ({ _id: taskRecord._id, status: { $in: ['processing', 'processing_dirty'] } } as Filter<ReactiveTaskRecord<T>>);
+            : ({ _id: taskRecord._id, status: { $in: ['processing', 'processing_dirty'] } } as Filter<ReactiveTaskRecord<T>>);
 
         const result = await this.tasksCollection.updateOne(deferFilter, {
             $set: {
                 status: 'pending',
                 nextRunAt: nextRunAt,
-                // dueAt: not changed
+                // dueAt stays, so the lag counts the time of the deferral.
                 attempts: 0,
             },
             $unset: { [serverFieldOf('nextRunAt')]: '', ...(taskRecord.yieldedSince ? { yieldedSince: '' } : {}) },
@@ -416,17 +361,13 @@ export class ReactiveTaskRepository<T extends Document> {
                         },
                     },
                     nextRunAt: {
-                        // If it was processing, keep it running (don't break lock) - wait, resetTasks usually implies "fix stuff".
-                        // Logic: if processing/dirty -> keep nextRunAt (lock), else -> $$NOW.
-                        // If we reset a stuck task, we want it to run NOW.
-                        // If we reset a completed/failed task, we want it to run NOW.
+                        // While a task is processed, nextRunAt is the expiration of its lock.
                         $cond: {
                             if: { $in: ['$status', ['processing', 'processing_dirty']] },
-                            then: '$nextRunAt', // Keep current timeout
-                            else: '$$NOW', // Run immediately
+                            then: '$nextRunAt',
+                            else: '$$NOW',
                         },
                     },
-                    // Preserve dueAt
                 },
             },
         ];
@@ -472,17 +413,12 @@ export class ReactiveTaskRepository<T extends Document> {
     public async resetTasksForUpgrade(taskName: string, mode: 'failed' | 'all'): Promise<{ modifiedCount: number }> {
         const filter = { task: taskName, status: mode === 'failed' ? 'failed' : { $in: ['failed', 'completed'] } } as Filter<ReactiveTaskRecord<T>>;
 
-        // Use safe reset logic
         const result = await this.resetTasks(filter);
         return { modifiedCount: result.modifiedCount };
     }
 
     private async ensureIndexes(isStopped: () => boolean): Promise<void> {
-        // Optimized index for findAndLockNextTask (ESR Rule Compliance)
-        // 1. Equality: task (via $in)
-        // 2. Sort: nextRunAt
-        // 3. Range: nextRunAt ($lte)
-        // Partial Index: only index tasks that are eligible to run (nextRunAt != null)
+        // For findAndLockNextTask(). Finished tasks have no nextRunAt, so they are not in it.
         await this.tasksCollection.createIndex(
             {
                 task: 1,

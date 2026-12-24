@@ -1,7 +1,5 @@
 'use strict';
 
-// import { ClientSession, TransactionOptions } from 'mongodb'; // TransactionOptions is unused?
-// If TransactionOptions is unused, I should remove it.
 import { ClientSession } from 'mongodb';
 import { getMongoClient } from './getMongoClient';
 import { getCurrentTransaction, isTransactionAborted, watchForAbort } from './mongoCompatibility';

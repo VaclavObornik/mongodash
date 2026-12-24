@@ -45,7 +45,6 @@ const SKIP_YIELDED_MS = 10 * 1000;
 /** Longer than a usual rolling deploy. */
 const MAX_YIELD_MS = 60 * 60 * 1000;
 const NOTE_YIELDED_RUN_MS = 60 * 1000;
-/** Only within a pipeline, so it must not hide a field of the document. */
 const LOST_RUN_ERROR = 'The run did not finish. Its process probably stopped.';
 
 /** A rejection without an error must still count as a failure: an empty value means "no error" further on. */

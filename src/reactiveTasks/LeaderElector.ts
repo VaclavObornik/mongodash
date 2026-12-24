@@ -93,10 +93,7 @@ export class LeaderElector {
             this.leaderTimer = null;
         }
 
-        // Wait (bounded) for an in-flight election round: a mid-round acquire
-        // could otherwise finish after stop() and leave the DB lock held for a
-        // full TTL. Giving up early is safe - tryAcquireLock re-checks
-        // isRunning after its write and releases the lock itself.
+        // A round that is still running can take the lock. One that ends later than this wait releases the lock on its own.
         await waitForInFlight(this.currentLoopPromise, limit);
 
         // The app can close the client after the stop, and a release that is still on its way would get lost.
@@ -105,22 +102,11 @@ export class LeaderElector {
     }
 
     /**
-     * Give up leadership locally. The DB lock is NOT released - the next
-     * heartbeat will likely re-acquire it (unless another instance raced
-     * in). onLoseLeader is fired asynchronously so callers (e.g. the
-     * scheduler wiring this to a flush-failure path) get a clean
-     * planner.stop() before the next heartbeat restarts it, rather than
-     * starting a new planner on top of a live one.
-     *
-     * Note: the follow-up onBecomeLeader that fires after a forced loss
-     * looks identical to a real leader election and will increment
-     * reactive_tasks_leader_elections_total; see the event codes
-     * CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR and the flush-failure
-     * counter to disambiguate "real" flapping from restart-driven ones.
+     * Gives up the leadership, but not the lock: the next heartbeat usually takes it again and starts the planner anew.
+     * It counts as an election in the metrics, see invariant 6 in CLAUDE.md.
      */
     public forceLoseLeader(): void {
         if (!this._isLeader) return;
-        // Fire-and-forget: we are sync and the caller does not await.
         void this.loseLeadership();
     }
 
@@ -217,11 +203,7 @@ export class LeaderElector {
             // The planner must not start again while it is still stopping.
             if (!this._isLeader) await this.losing;
 
-            // stop() may have run while this findOneAndUpdate was in flight. Do
-            // not transition into leadership during shutdown (that would start
-            // the planner as it is being torn down); release the lock if this
-            // round just wrote it so it is not held for a full TTL. The same goes
-            // for a late answer to a round that began before resign().
+            // A stop() or a resign() can come during the write. Then the lock that this round has taken must go again.
             if (!this.isRunning || this.runId !== runId) {
                 await this.releaseLock(runId);
                 return;
@@ -234,12 +216,7 @@ export class LeaderElector {
                     try {
                         await this.callbacks.onBecomeLeader();
                     } catch (err) {
-                        // onBecomeLeader (planner start / reconcile) failed. Do NOT
-                        // keep renewing the lock every heartbeat while never running
-                        // the planner - that monopolizes leadership and halts task
-                        // planning cluster-wide. Release the lock so another instance
-                        // can take over, clean up any partial start, and surface the
-                        // error. The next heartbeat re-attempts acquisition fresh.
+                        // An instance that cannot start its planner must not keep the lead, or nobody plans.
                         await this.loseLeadership();
                         await this.releaseLock();
                         throw err;

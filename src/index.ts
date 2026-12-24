@@ -130,10 +130,8 @@ export async function init(options: InitOptions): Promise<void> {
         await initInternal(options);
         resolveInitPromise();
     } catch (err) {
-        // Before the one-shot sub-system config: reset the guard so the caller
-        // can retry init() (typical: app up before MongoDB is reachable). After
-        // it a clean retry is impossible, so keep the guard and reject the
-        // initPromise - awaiting registrations get the real error, never a hang.
+        // Until the sub-systems are configured, the app can call init() again, e.g. when MongoDB was not reachable yet.
+        // After that it cannot, so the waiting registrations get the error.
         if (!subsystemsConfigured) {
             initCalled = false;
         } else {
@@ -143,13 +141,7 @@ export async function init(options: InitOptions): Promise<void> {
     }
 }
 
-/**
- * Validate the options that are pure configuration - no I/O, no side effects -
- * BEFORE any sub-system is handed its one-shot config. A typo here would
- * otherwise throw from deep inside initReactiveTasks, past the point where
- * init() can still be retried, leaving `initPromise` pending forever and every
- * task registration hanging silently.
- */
+/** Before any sub-system is configured: after that, init() cannot be repeated. */
 function validatePureOptions(options: InitOptions): void {
     if (options.cronExpressionParserOptions?.endDate) {
         throw new Error("The 'endDate' parameter of the cron-parser package is not supported yet.");
@@ -166,15 +158,8 @@ function validatePureOptions(options: InitOptions): void {
 async function initInternal(options: InitOptions): Promise<void> {
     validatePureOptions(options);
 
-    // effective default handling is inside setters (or logic below)
-    // Actually, secureWrap is handled in setters now.
     setGlobalOnError(options.onError || defaultOnError);
     setGlobalOnInfo(options.onInfo || defaultOnInfo);
-
-    // We still need local variables for some init functions that expect them?
-    // Or we refactor init functions too? Plan says "refactor consumers".
-    // For now, let's keep passing `onError` variables but initialized from globals?
-    // NO, the plan says "remove passing if feasible".
 
     const taskCaller = options.taskCaller || ((task) => task());
 

@@ -71,7 +71,7 @@ export interface CleanupPolicy {
  * Structure of the task document stored in the `_tasks` collection.
  */
 export interface ReactiveTaskRecord<T = Document> {
-    _id: string | ObjectId; // Deterministic ID (e.g. "task_TASK-NAME_DOCUMENT-ID") or ObjectId
+    _id: string | ObjectId; // An ObjectId
     task: string; // Name of the task (worker)
     sourceDocId: WithId<T>['_id']; // ID of the original document
     status: ReactiveTaskStatus;
@@ -82,27 +82,25 @@ export interface ReactiveTaskRecord<T = Document> {
      * - Pending: Time when the task becomes eligible to run.
      * - Processing: Time when the lock expires (zombie recovery).
      * - Completed/Failed: NULL (not indexed, not polled).
+     * In the database, a task that was left to other instances (`yieldedSince`) has a date decades ago.
      */
     nextRunAt: Date | null;
 
     /** Internal bookkeeping of the lock, only while the task is processed. */
     nextRunAtByServer?: { value: Date; serverTime: Date };
 
-    /**
-     * The original time the task was first scheduled to run.
-     * This preserves the original baseline for global lag calculation.
-     */
+    /** When the task should have run for the latest change of the document. Retries and deferrals do not change it. The lag metric counts from it. */
     dueAt: Date;
 
     createdAt: Date; // When the task was first created
     updatedAt: Date; // When the task was last updated (new data)
-    startedAt?: Date | null; // When the worker started processing
+    startedAt?: Date | null; // When the last run was claimed. The outcome of a run is stored only while this is unchanged
     completedAt?: Date | null; // When the task was completed
 
-    firstErrorAt?: Date | null; // When the finding frequency started (first error in sequence)
+    firstErrorAt?: Date | null; // When the first failure of the current series happened
     lastError?: string | null; // Last error that occurred
     lastFinalizedAt?: Date | null; // When the task was last finalized (completed or failed)
-    lastObservedValues?: Record<string, unknown> | null; // Values of watched fields from the last run; null when no run has seen them
+    lastObservedValues?: Record<string, unknown> | null; // The watched values that the task was planned with; null after a run that found no matching document
     triggerSignature?: string; // Identifies the filter and watchProjection the task was planned with
     skippedValues?: Record<string, unknown> | null; // The values of a task that was finished without a run, while it can still be taken back
     yieldedSince?: Date; // Since when instances with another filter or watchProjection have been leaving the task to others
@@ -178,13 +176,8 @@ export interface MetaDocument {
     /** Where an unfinished periodic cleanup continues: after the record `lastId`, or at the start of the collection. */
     cleanupProgress?: { tasksCollection: string; lastId: ReactiveTaskRecord['_id'] | null };
     /**
-     * Task collections whose pre-2.3.1 `scheduledAt`/`initialScheduledAt` records
-     * have been migrated to `nextRunAt`/`dueAt`. Gates a query that cannot use an
-     * index, so it must not run on every startup - but it is tracked per
-     * collection rather than globally, because the leader only ever sees the
-     * tasks registered on ITS instance: a heterogeneous deployment, or a task
-     * added after the first upgraded leader started, would otherwise be skipped
-     * forever behind a single cluster-wide flag.
+     * Task collections whose records of versions before 2.3.1 are migrated, see migrateLegacyScheduledFields().
+     * One mark per collection, because a leader knows only the tasks of its own instance.
      */
     legacyMigratedCollections?: string[];
 }
@@ -200,12 +193,8 @@ export interface RegistryDocument {
         metrics: unknown; // MetricObjectWithValues[]
     }>;
     /**
-     * Cluster-wide stats (queue depth, global lag, change-stream lag,
-     * last reconciliation). Written only by the current Leader on each
-     * push; non-leaders read it so that a follower-served scrape in
-     * `cluster` mode can return a complete metrics view. A single field
-     * (not per-instance) prevents double-counting across leader
-     * transitions - the next leader overwrites on its first push.
+     * Stats of the whole cluster, written only by the leader, so that a scrape of any instance is complete.
+     * Not per instance: after a change of the leader they would count twice.
      */
     globalStats?: {
         updatedAt: Date | string; // Date or $$NOW

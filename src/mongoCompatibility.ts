@@ -1,25 +1,12 @@
 import * as mongodb from 'mongodb';
 import { BSONSerializeOptions, BulkWriteOptions, ClientSession, Collection, Document, FindOneAndUpdateOptions, MongoError } from 'mongodb';
 
-/**
- * Compatible options for findOneAndUpdate across MongoDB drivers v4, v5, v6, v7.
- * v5+ requires 'includeResultMetadata' to return the full result object.
- * v4 ignores this property.
- * Using Omit ensures we don't conflict with existing definition if it exists,
- * and explicitly adding it ensures it's allowed even if the base type lacks it.
- */
+/** Without `includeResultMetadata`, drivers 6 and newer reply with the document alone, and the older ones always with `{ value }`. */
 export interface CompatibleFindOneAndUpdateOptions extends Omit<FindOneAndUpdateOptions, 'includeResultMetadata'> {
     includeResultMetadata?: boolean;
 }
 
-/**
- * Compatible result for findOneAndUpdate.
- * Wraps the potential return shapes.
- * v4: { value: T, ok: 1, ... }
- * v7 (with includeResultMetadata): { value: T, ok: 1, ... }
- *
- * Accessing .value on this interface is safe.
- */
+/** The reply of every driver with `includeResultMetadata: true`. */
 export interface CompatibleModifyResult<T extends Document = Document> {
     value?: T | null;
     ok?: number;

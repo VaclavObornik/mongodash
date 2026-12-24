@@ -99,9 +99,6 @@ let globalsCollection: GlobalsCollection;
 type SchedulerRun = { stopped: boolean; launching: Promise<void> | null; checkTimer?: NodeJS.Timeout; checking: Promise<void> | null };
 
 /**
- * Main scheduler class implementing the described logic.
- */
-/**
  * Main entry point for the Reactive Tasks system.
  *
  * Responsibilities:
@@ -138,7 +135,7 @@ export class ReactiveTaskScheduler {
     private metricsCollector: MetricsCollector | undefined;
     private taskManager: ReactiveTaskManager;
 
-    // Internal options for testing
+    /** The defaults. Users can change only the visibility timeout and the cleanup interval, tests can change everything. */
     private internalOptions = {
         lockTtlMs: 30000,
         lockHeartbeatMs: 10000,
@@ -212,10 +209,6 @@ export class ReactiveTaskScheduler {
                 jitterMs: options.jitterMs,
             });
         }
-        // Planner options (batching) are harder to update dynamically without restart,
-        // but batch intervals are read from internalOptions reference by Planner if passed by reference?
-        // Actually Planner gets a copy or config object in constructor.
-        // Checking Planner constructor: it takes ReactiveTaskPlannerOptions.
         if (this.taskPlanner) {
             this.taskPlanner.updateOptions({
                 batchSize: options.batchSize,
@@ -300,12 +293,12 @@ export class ReactiveTaskScheduler {
         if (!helloResult.setName) {
             throw new Error('Reactive tasks can only be started when connected to a MongoDB Replica Set.');
         }
-        // Reading initPromise creates the indexes again when the registration failed to.
         if (run.stopped) return;
 
         await this.registry.finishExpressionChecks();
         if (run.stopped) return;
 
+        // Reading initPromise creates the indexes again when the registration failed to.
         await Promise.all(this.registry.getAllEntries().map(({ repository }) => repository.initPromise));
         if (run.stopped) return;
 
@@ -338,11 +331,7 @@ export class ReactiveTaskScheduler {
             },
             {
                 onBecomeLeader: async () => {
-                    // Counted on acquisition, not after a successful start: the
-                    // metric measures how often this instance took leadership,
-                    // and its whole purpose is to expose flapping. A start that
-                    // fails releases the lock and hands over - counting only
-                    // successful starts would hide exactly that churn.
+                    // Counted also when the start fails: the metric shows how often the lead changes.
                     this.metricsCollector?.recordLeaderElection();
                     const tasks = this.registry.getAllTasks();
                     if (tasks.length === 0) {
@@ -523,10 +512,7 @@ export class ReactiveTaskScheduler {
         // A cleanup that hangs would renew its lock for ever.
         this.taskPlanner?.abandon();
 
-        // Clear outstanding debounce timers AFTER the planner's final flush,
-        // which can itself schedule one via onTaskPlanned. They are unref'd so
-        // they never keep the loop alive, but clearing here guarantees none
-        // survives stop().
+        // After the last flush of the planner, which can set new timers.
         for (const timer of this.plannedSpeedUpTimers) {
             clearTimeout(timer);
         }
