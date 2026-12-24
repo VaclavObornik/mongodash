@@ -131,6 +131,23 @@ server.listen(3000);
 
 A body parser can run before the dashboard, but it is not needed. The dashboard uses the parsed body from `req.body`, where `express.json()` puts it. If your framework keeps the body somewhere else, copy it to `req.body` of the native request, as in the Koa example. If the body was read and `req.body` is missing, the dashboard answers `500`, and your [`onError`](./error-handling.md#onerror) handler gets an error that says so.
 
+### API Without the UI
+
+If you have your own UI, or want only the HTTP API for your scripts, set `ui: false`:
+
+```typescript
+app.use('/tasks', requireAdmin, async (req, res, next) => {
+    const handled = await serveDashboard(req, res, { ui: false });
+    if (!handled) {
+        next();
+    }
+});
+```
+
+The API works the same as with the UI. For any other request, `serveDashboard` returns `false`, so your application can answer it.
+
+The package also exports the class `OperationalTaskController`, which does the work behind the API. Prefer the HTTP API. If you call the class directly, you lose the checks that belong to HTTP requests: the [rules for requests from other sites](#requests-from-other-sites), the refusal of unknown fields and the refusal of a retry without a filter.
+
 ### Bundled Applications
 
 The dashboard page is a file in the package, in `node_modules/mongodash/dist/dashboard`. Bundlers such as esbuild, webpack or Rollup do not copy it. Then the API works, but the page is not found, and your [`onError`](./error-handling.md#onerror) handler gets one error about it. You can fix it in two ways:
@@ -165,19 +182,48 @@ app.use('/dashboard', helmet({ contentSecurityPolicy: { directives: { scriptSrc:
 
 If you cannot use `'unsafe-inline'`, allow the script by its hash (`'sha256-...'`). The browser console shows the hash when it blocks the script. The hash changes with new versions of mongodash.
 
-### Framing and Other Headers
+### Embedding in Another Page
 
-A page on another site can show the dashboard in an invisible `<iframe>` and make your logged-in user click a button in it, for example **Retry All** (clickjacking). The [rules for requests from other sites](#requests-from-other-sites) do not stop this, because the click happens in the dashboard itself. mongodash does not set a protection for you, so set one in your application, before you call `serveDashboard`. If you use helmet with its defaults, you already have it.
+A page on another site could show the dashboard in an invisible `<iframe>` and make your logged-in user click a button in it, for example **Retry All** (clickjacking). The [rules for requests from other sites](#requests-from-other-sites) do not stop this, because the click happens in the dashboard itself. So by default, only a page on the same origin can embed the dashboard: every response has the header `X-Frame-Options: SAMEORIGIN`.
+
+To embed it in a page on another origin, list that origin in the `frameAncestors` option. This example lets an admin page on another subdomain show the dashboard:
 
 ```typescript
-// Only pages on the same origin can embed the dashboard
-res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
-
-// Also your admin page on another origin can embed it
-res.setHeader('Content-Security-Policy', "frame-ancestors 'self' https://admin.example.com");
+app.use('/dashboard', requireAdmin, async (req, res, next) => {
+    const handled = await serveDashboard(req, res, { frameAncestors: ['https://admin.example.com'] });
+    if (!handled) {
+        next();
+    }
+});
 ```
 
-If you already send a policy, add `frame-ancestors` to it.
+```html
+<!-- https://admin.example.com -->
+<iframe src="https://api.example.com/dashboard"></iframe>
+```
+
+| `frameAncestors` | Pages that can embed the dashboard |
+| --- | --- |
+| not set, or `[]` | only the same origin |
+| `['https://admin.example.com']` | the same origin and the listed origins. `https://*.example.com` means every subdomain, `http://localhost:*` means every port |
+| `'any'` | every page. Then nothing protects your users against clickjacking |
+
+An origin has only a scheme, a host and a port, without a path or a slash at the end. With any other value, the page answers `500`, and your [`onError`](./error-handling.md#onerror) handler gets one error that names the value, at the first request. The API keeps working, and only the same origin can embed its answers. So open the dashboard once after you change this option.
+
+The login cookie works in the frame when both pages are on the same site, such as `admin.example.com` and `api.example.com`. For a page on a completely different site, the cookie also needs `SameSite=None; Secure`, and some browsers block such cookies anyway.
+
+If your application sets its own rule before it calls `serveDashboard`, **that rule wins** and the dashboard ignores the option. A rule is the header `X-Frame-Options`, or a `Content-Security-Policy` with `frame-ancestors`. By default, `helmet()` sets both, so with helmet, allow your admin page in helmet instead:
+
+```typescript
+app.use('/dashboard', helmet({
+    frameguard: false,
+    contentSecurityPolicy: { directives: { scriptSrc: ["'self'", "'unsafe-inline'"], frameAncestors: ["'self'", 'https://admin.example.com'] } },
+}));
+```
+
+A `Content-Security-Policy` of your application without `frame-ancestors` stays as it is. The dashboard sends its rule next to it, as a second policy.
+
+### Other Headers
 
 Every response has `X-Content-Type-Options: nosniff`. API responses have `Cache-Control: no-store`. Files have `Cache-Control: no-cache`, unless your application sets another value.
 

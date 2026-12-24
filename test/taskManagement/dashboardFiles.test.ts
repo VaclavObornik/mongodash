@@ -155,12 +155,6 @@ describe('dashboard files', () => {
             expect(await dashboardHeaders('/dashboard/api/info')).toEqual(['application/json', 'no-store', 'nosniff']);
         });
 
-        it('leave framing to the application', async () => {
-            expect((await send('/dashboard')).headers).not.toHaveProperty('x-frame-options');
-            appHeaders = { 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "frame-ancestors 'none'" };
-            expect((await send('/dashboard')).headers).toMatchObject({ 'x-frame-options': 'DENY', 'content-security-policy': "frame-ancestors 'none'" });
-        });
-
         it('are not added to a request left to the application', async () => {
             expect(await dashboardHeaders('/dashboard/missing.png')).toEqual([undefined, undefined, undefined]);
         });

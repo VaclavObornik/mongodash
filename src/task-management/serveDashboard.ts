@@ -21,8 +21,15 @@ const mimeTypes: Record<string, string> = {
 };
 
 export interface ServeDashboardOptions {
+    /** `false` serves only the HTTP API. Default: `true`. */
+    ui?: boolean;
     /** Directory with the dashboard files. Needed when your application is bundled. Default: `dist/dashboard` of this package. */
     dashboardPath?: string;
+    /**
+     * Origins of the pages that can embed the dashboard in a frame, such as `https://admin.example.com` or `https://*.example.com`.
+     * The same origin is always allowed. `'any'` allows every page. Default: only the same origin.
+     */
+    frameAncestors?: readonly string[] | 'any';
     scheduler?: ReactiveTaskScheduler;
 }
 
@@ -34,6 +41,9 @@ export interface ServeDashboardOptions {
 export async function serveDashboard(req: IncomingMessage, res: ServerResponse, options: ServeDashboardOptions = {}): Promise<boolean> {
     const scheduler = options.scheduler || defaultScheduler;
     const controller = new OperationalTaskController(scheduler);
+    const frameMistake = findFrameMistake(options.frameAncestors);
+    if (frameMistake) reportFrameMistake(frameMistake);
+    const frameRule = getFrameRule(frameMistake ? undefined : options.frameAncestors);
 
     const { pathname, query } = parseRequestUrl(req.url || '');
     const requestMethod = (req.method || 'GET').toUpperCase();
@@ -49,7 +59,7 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
             if (method === 'GET' && apiPath === '/api/reactive/list') {
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any
                 const result = await controller.getReactiveTasks(query as Record<string, any>);
-                return sendJson(res, result);
+                return sendJson(res, frameRule, result);
             }
 
             if (method === 'POST' && apiPath === '/api/reactive/retry') {
@@ -58,39 +68,40 @@ export async function serveDashboard(req: IncomingMessage, res: ServerResponse, 
                 requireKnownFields(body);
                 requireFilterOrAll(scheduler, body);
                 const result = await controller.retryReactiveTasks(body);
-                return sendJson(res, result);
+                return sendJson(res, frameRule, result);
             }
 
             if (method === 'GET' && apiPath === '/api/cron/list') {
                 // eslint-disable-next-line @typescript-eslint/no-explicit-any
                 const result = await controller.getCronTasks(query as Record<string, any>);
-                return sendJson(res, result);
+                return sendJson(res, frameRule, result);
             }
 
             if (method === 'POST' && apiPath === '/api/cron/trigger') {
                 refuseForgedRequest(req, res);
                 const body = await getBody(req);
                 const result = await controller.triggerCronTask(body as { taskId: string });
-                return sendJson(res, result);
+                return sendJson(res, frameRule, result);
             }
 
             if (method === 'GET' && apiPath === '/api/info') {
                 const result = await controller.getInfo();
-                return sendJson(res, result);
+                return sendJson(res, frameRule, result);
             }
 
             // If it matched /api/ but no handler, we continue to check for static files
             // (e.g. if the base path itself contains /api/)
             // return false;
         } catch (err) {
-            return sendError(res, err);
+            return sendError(res, frameRule, err);
         }
     }
 
-    if (method === 'GET') {
+    if (method === 'GET' && options.ui !== false) {
         const dashboardPath = options.dashboardPath || (await getDefaultDashboardPath());
         const file = dashboardPath && (await findDashboardFile(path.resolve(dashboardPath), pathname));
-        if (file) return pipeFile(res, file);
+        if (file && frameMistake) return sendJson(res, frameRule, { error: 'Internal server error' }, 500);
+        if (file) return pipeFile(res, frameRule, file);
         if (isPage(pathname)) reportMissingFiles(dashboardPath);
     }
 
@@ -274,34 +285,74 @@ async function getBody(req: IncomingMessage): Promise<Record<string, unknown>> {
     });
 }
 
-function setCommonHeaders(res: ServerResponse, contentType: string): void {
+type FrameRule = { name: 'Content-Security-Policy' | 'X-Frame-Options'; value: string };
+
+const FRAME_ORIGIN = /^https?:\/\/(\*\.)?[a-z\d-]+(\.[a-z\d-]+)*(:(\d+|\*))?$/i;
+
+function findFrameMistake(frameAncestors: unknown): string | undefined {
+    if (frameAncestors === undefined || frameAncestors === 'any') return undefined;
+    if (!Array.isArray(frameAncestors)) return 'frameAncestors must be a list of origins or "any".';
+
+    const wrong = frameAncestors.findIndex((origin) => typeof origin !== 'string' || !FRAME_ORIGIN.test(origin));
+    if (wrong === -1) return undefined;
+    return (
+        `frameAncestors: ${JSON.stringify(frameAncestors[wrong])} is not an origin. ` +
+        'Use only a scheme, a host and a port, such as "https://admin.example.com" or "https://*.example.com". To allow every page, use "any" instead of the list.'
+    );
+}
+
+const reportedFrameMistakes = new Set<string>();
+
+/** Not thrown: the option comes with a request, and a rejected request handler ends the process of many applications. */
+function reportFrameMistake(mistake: string): void {
+    if (reportedFrameMistakes.has(mistake)) return;
+    reportedFrameMistakes.add(mistake);
+    onError(new TypeError(`${mistake} serveDashboard does not serve the page until you correct it.`));
+}
+
+function getFrameRule(frameAncestors: ServeDashboardOptions['frameAncestors']): FrameRule | undefined {
+    if (frameAncestors === undefined) return { name: 'X-Frame-Options', value: 'SAMEORIGIN' };
+    if (frameAncestors === 'any') return undefined;
+    return { name: 'Content-Security-Policy', value: ["frame-ancestors 'self'", ...frameAncestors].join(' ') };
+}
+
+/** Browsers obey every policy they get, so a second one does not change the policy of the application. */
+function setFrameRule(res: ServerResponse, rule: FrameRule | undefined): void {
+    const policies = [res.getHeader('Content-Security-Policy') ?? []].flat().map(String);
+    const hasOwnRule = res.hasHeader('X-Frame-Options') || /(^|[;,])\s*frame-ancestors(\s|[;,]|$)/i.test(policies.join(';'));
+    if (!rule || hasOwnRule) return;
+    res.setHeader(rule.name, rule.name === 'Content-Security-Policy' && policies.length > 0 ? [...policies, rule.value] : rule.value);
+}
+
+function setCommonHeaders(res: ServerResponse, frameRule: FrameRule | undefined, contentType: string): void {
     res.setHeader('Content-Type', contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    setFrameRule(res, frameRule);
 }
 
 const isHeadRequest = (res: ServerResponse): boolean => res.req?.method === 'HEAD';
 
-function sendJson(res: ServerResponse, data: unknown, statusCode = 200): boolean {
+function sendJson(res: ServerResponse, frameRule: FrameRule | undefined, data: unknown, statusCode = 200): boolean {
     const body = JSON.stringify(data);
     res.statusCode = statusCode;
-    setCommonHeaders(res, 'application/json');
+    setCommonHeaders(res, frameRule, 'application/json');
     res.setHeader('Cache-Control', 'no-store');
     res.end(isHeadRequest(res) ? undefined : body);
     return true;
 }
 
-function sendError(res: ServerResponse, err: unknown): boolean {
+function sendError(res: ServerResponse, frameRule: FrameRule | undefined, err: unknown): boolean {
     const statusCode = (err as { statusCode?: unknown })?.statusCode;
     const isClientError = err instanceof Error && typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500;
     if (!isClientError) {
         onError(err as Error);
     }
-    return sendJson(res, { error: isClientError ? err.message : 'Internal server error' }, isClientError ? statusCode : 500);
+    return sendJson(res, frameRule, { error: isClientError ? err.message : 'Internal server error' }, isClientError ? statusCode : 500);
 }
 
-function pipeFile(res: ServerResponse, filePath: string): boolean {
+function pipeFile(res: ServerResponse, frameRule: FrameRule | undefined, filePath: string): boolean {
     res.statusCode = 200;
-    setCommonHeaders(res, mimeTypes[path.extname(filePath).toLowerCase()] || 'application/octet-stream');
+    setCommonHeaders(res, frameRule, mimeTypes[path.extname(filePath).toLowerCase()] || 'application/octet-stream');
     if (!res.hasHeader('Cache-Control')) res.setHeader('Cache-Control', 'no-cache');
     if (isHeadRequest(res)) {
         res.end();
