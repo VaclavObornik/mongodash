@@ -53,6 +53,11 @@ describe('cronTask - arguments', () => {
         await expectNothingRegistered();
     });
 
+    it('refuses null as the id', async () => {
+        await expect(mongodash.cronTask(null as any, distantFuture, handler)).rejects.toThrow('The id of a cron task must be a string, not null.');
+        await expectNothingRegistered();
+    });
+
     it('refuses them also before init()', async () => {
         const { mongodash: notInitialized } = getNewInstance();
 
@@ -80,7 +85,6 @@ describe('cronTask - arguments', () => {
         ['a number', 5],
         ['zero', 0],
         ['a boolean', true],
-        ['null', null],
     ])('still runs a task whose id is %s', async (_name, taskId) => {
         let runs = 0;
         await mongodash.cronTask(taskId as string, distantFuture, async () => void runs++);
