@@ -11,41 +11,39 @@ import { getNewInstance, Instance } from '../testHelpers';
 
 type AnyFn = jest.Mock;
 
-function makeEntry(aggregateImpl?: () => unknown) {
+function makeEntry(aggregateImpl?: () => unknown, taskNames = ['t1']) {
     return {
         sourceCollection: {
             collectionName: 'sourceColl',
             aggregate: jest.fn(aggregateImpl as any),
         },
         tasksCollection: { collectionName: 'tasksColl' },
-        tasks: new Map([['t1', { task: 't1', filter: {} }]]),
-        repository: { deleteOrphanedTasks: jest.fn() },
+        tasks: new Map(taskNames.map((task) => [task, { task, filter: { [task]: 1 }, storedConfig: { filter: task, watchProjection: '{}' } }])),
+        repository: { deleteOrphanedTasks: jest.fn().mockResolvedValue([]) },
     };
 }
 
 function buildReconciler(options: {
     entries?: ReturnType<typeof makeEntry>[];
     findOne?: AnyFn;
-    updateOne?: AnyFn;
+    updateState?: AnyFn;
     getNextCleanupDate?: (date?: Date) => Date;
     ReconcilerClass?: typeof ReactiveTaskReconciler;
 }) {
     const findOne = options.findOne ?? jest.fn().mockResolvedValue(null);
-    const updateOne = options.updateOne ?? jest.fn().mockResolvedValue({});
-    const globals = { findOne, updateOne };
+    const updateState = options.updateState ?? jest.fn().mockResolvedValue(undefined);
     const entries = options.entries ?? [];
     const registry = {
         getAllTasks: () => [],
         getAllEntries: jest.fn(() => entries),
     };
-    const ops = { executePlanningPipeline: jest.fn() };
+    const ops = { executePlanningPipeline: jest.fn().mockResolvedValue({ refusedDocuments: [], unfinishedTasks: [] }) };
     const onInfo = jest.fn();
     const onError = jest.fn();
-    const updateState = jest.fn().mockResolvedValue(undefined);
     const ReconcilerClass = options.ReconcilerClass ?? ReactiveTaskReconciler;
     const reconciler = new ReconcilerClass(
         'unit-instance',
-        globals as any,
+        { findOne } as any,
         registry as any,
         ops as any,
         onInfo,
@@ -58,7 +56,7 @@ function buildReconciler(options: {
         updateState,
         onError,
     );
-    return { reconciler, globals, registry, ops, onInfo, onError, findOne, updateOne, updateState };
+    return { reconciler, registry, ops, onInfo, onError, findOne, updateState };
 }
 
 const finishedEmitted = (onInfo: AnyFn) => onInfo.mock.calls.some((call) => call[0]?.code === CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_FINISHED);
@@ -84,13 +82,13 @@ describe('ReactiveTaskReconciler (unit)', () => {
                 err.name = 'MongoClientClosedError';
                 throw err;
             });
-            const { reconciler, onInfo, onError, updateOne } = buildReconciler({ entries: [entry] });
+            const { reconciler, onInfo, onError, updateState } = buildReconciler({ entries: [entry] });
 
             await reconciler.reconcile(() => stopRequested);
 
             expect(onError).not.toHaveBeenCalled();
             expect(finishedEmitted(onInfo)).toBe(false);
-            expect(updateOne).not.toHaveBeenCalled();
+            expect(updateState).not.toHaveBeenCalled();
         });
 
         it('surfaces a scan error once and does not say that the run is complete', async () => {
@@ -131,19 +129,66 @@ describe('ReactiveTaskReconciler (unit)', () => {
                     return false;
                 }),
             }));
-            const { reconciler, onInfo, onError, updateOne } = buildReconciler({ entries: [entry] });
+            const { reconciler, onInfo, onError, updateState } = buildReconciler({ entries: [entry] });
 
             await reconciler.reconcile(() => stopRequested);
 
             expect(entry.repository.deleteOrphanedTasks).not.toHaveBeenCalled();
-            expect(updateOne).not.toHaveBeenCalled();
+            expect(updateState).not.toHaveBeenCalled();
             expect(finishedEmitted(onInfo)).toBe(false);
             expect(onError).not.toHaveBeenCalled();
         });
 
+        describe('when the first reply takes longer than the client waits', () => {
+            const timeout = Object.assign(new Error('connection 5 to 127.0.0.1:27017 timed out'), { name: 'MongoNetworkTimeoutError' });
+            const createCursor = (...results: (number | Error)[]) => ({
+                hasNext: async () => {
+                    if (results[0] instanceof Error) throw results[0];
+                    return results.length > 0;
+                },
+                next: async () => ({ _id: results.shift() }),
+                close: async () => {},
+            });
+            const getStages = (entry: ReturnType<typeof makeEntry>) =>
+                entry.sourceCollection.aggregate.mock.calls.map(([pipeline]) => pipeline.map((stage: object) => Object.keys(stage)[0]).join());
+
+            it('reads the ids of all the documents, and planning checks the filter', async () => {
+                const entry = makeEntry();
+                entry.sourceCollection.aggregate.mockReturnValueOnce(createCursor(timeout)).mockReturnValueOnce(createCursor(1, 2));
+                const { reconciler, ops, onError } = buildReconciler({ entries: [entry] });
+
+                await expect(reconciler.reconcile(() => false)).resolves.toBe(true);
+
+                expect(getStages(entry)).toEqual(['$match,$sort,$project', '$sort,$project']);
+                expect(ops.executePlanningPipeline.mock.calls.map(([, ids]) => ids)).toEqual([[1, 2]]);
+                expect(onError).not.toHaveBeenCalled();
+            });
+
+            it('goes on later from the checkpoint when some documents were planned already', async () => {
+                const entry = makeEntry();
+                entry.sourceCollection.aggregate.mockReturnValueOnce(createCursor(1, 2, 3, 4, 5, timeout));
+                const { reconciler, onError } = buildReconciler({ entries: [entry] });
+
+                await expect(reconciler.reconcile(() => false)).resolves.toBe(false);
+
+                expect(getStages(entry)).toEqual(['$match,$sort,$project']);
+                expect(onError.mock.calls).toEqual([[timeout]]);
+            });
+
+            it('tries it once per scan', async () => {
+                const entry = makeEntry(() => createCursor(timeout));
+                const { reconciler, onError } = buildReconciler({ entries: [entry] });
+
+                await expect(reconciler.reconcile(() => false)).resolves.toBe(false);
+
+                expect(getStages(entry)).toEqual(['$match,$sort,$project', '$sort,$project']);
+                expect(onError.mock.calls).toEqual([[timeout]]);
+            });
+        });
+
         it('still reports completion when the lastReconciledAt write fails (best effort)', async () => {
-            const updateOne = jest.fn().mockRejectedValue(new Error('meta write failed'));
-            const { reconciler, onInfo, onError } = buildReconciler({ entries: [], updateOne });
+            const updateState = jest.fn().mockRejectedValue(new Error('meta write failed'));
+            const { reconciler, onInfo, onError } = buildReconciler({ entries: [], updateState });
 
             await expect(reconciler.reconcile(() => false)).resolves.toBe(true);
 
@@ -167,26 +212,130 @@ describe('ReactiveTaskReconciler (unit)', () => {
         });
     });
 
-    it('waits longer than a refused scan took before the next one', async () => {
-        const entry = makeEntry();
-        const { reconciler, onError } = buildReconciler({ entries: [entry] });
-        const now = jest.spyOn(Date, 'now').mockReturnValue(0);
-        entry.sourceCollection.aggregate.mockImplementation(() => {
-            now.mockReturnValue(200);
-            throw Object.assign(new Error('refused'), { code: 2 });
-        });
-        try {
-            expect(reconciler.isScanDue).toBe(false);
-            expect(await reconciler.reconcile(() => false)).toBe(false);
-            expect(onError).toHaveBeenCalledTimes(1);
+    describe('with a task that MongoDB refuses for many documents', () => {
+        const FAILURE = { task: 't1', error: Object.assign(new Error('refused'), { code: 2 }) };
+        const SECOND = 1000;
+        const createCursor = () => {
+            const documents = [{ _id: 1 }];
+            return { hasNext: async () => documents.length > 0, next: async () => documents.shift(), close: async () => {} };
+        };
+        let now: jest.SpyInstance<number>;
 
-            now.mockReturnValue(200 + 1999);
-            expect(reconciler.isScanDue).toBe(false);
-            now.mockReturnValue(200 + 2000);
-            expect(reconciler.isScanDue).toBe(true);
-        } finally {
-            now.mockRestore();
+        beforeEach(() => {
+            now = jest.spyOn(Date, 'now').mockReturnValue(0);
+        });
+        afterEach(() => now.mockRestore());
+
+        function build(durationMs: number) {
+            const entries = [makeEntry(createCursor, ['t1', 't2'])];
+            const reconciled: Record<string, boolean> = {};
+            const updateState = jest.fn(async ({ $set = {}, $unset = {} }: Record<string, object>) => {
+                Object.keys($set).forEach((key) => key.startsWith('reconciliation.') && (reconciled[key.split('.')[1]] = true));
+                Object.keys($unset).forEach((key) => delete reconciled[key.replace('reconciliation.', '')]);
+            });
+            const built = buildReconciler({ entries, updateState, findOne: jest.fn(async () => ({ reconciliation: reconciled })) });
+            const scans: string[] = [];
+            built.ops.executePlanningPipeline.mockImplementation(async (_: string, __: unknown[], { allowedTaskNames, isPatient }: any) => {
+                const [task] = allowedTaskNames;
+                scans.push(`${task}${isPatient ? ' patiently' : ''}`);
+                if (isPatient) now.mockReturnValue(Date.now() + durationMs);
+                return { refusedDocuments: [], unfinishedTasks: task === 't1' && !isPatient ? [FAILURE] : [] };
+            });
+            return { ...built, scans, reconcile: () => built.reconciler.reconcile(() => false), reconciled };
         }
+
+        it('scans for the other tasks first, and then patiently for this one', async () => {
+            const { reconciler, reconcile, scans, reconciled } = build(SECOND);
+
+            expect(await reconcile()).toBe(false);
+            expect(scans).toEqual(['t1', 't2']);
+            expect(reconciled).toEqual({ t2: true });
+            expect(reconciler.isScanDue).toBe(true);
+
+            await reconciler.markAsUnreconciled(['t2']);
+            expect(await reconcile()).toBe(true);
+            expect(scans.slice(2)).toEqual(['t2', 't1 patiently']);
+            expect(reconciler.isScanDue).toBe(false);
+        });
+
+        it.each([
+            [SECOND, 10 * SECOND],
+            [600 * SECOND, 600 * SECOND],
+        ])('rests after a scan of %i ms for %i ms, and scans for the other tasks meanwhile', async (durationMs, restMs) => {
+            const { reconciler, reconcile, scans, reconciled } = build(durationMs);
+            await reconcile();
+            await reconcile();
+            const scannedAt = Date.now();
+
+            await reconciler.requireScan([FAILURE]);
+            await reconciler.markAsUnreconciled(['t2']);
+            expect(reconciler.isScanDue).toBe(false);
+            scans.length = 0;
+            expect(await reconcile()).toBe(false);
+            expect(scans).toEqual(['t2']);
+            expect(reconciled).toEqual({ t2: true });
+
+            now.mockReturnValue(scannedAt + restMs - 1);
+            expect(reconciler.isScanDue).toBe(false);
+            now.mockReturnValue(scannedAt + restMs);
+            expect(reconciler.isScanDue).toBe(true);
+            expect(await reconcile()).toBe(true);
+            expect(scans).toEqual(['t2', 't1 patiently']);
+        });
+
+        it('reports each cause once an hour until a scan meets no such document', async () => {
+            const { reconciler, reconcile, onError, ops } = build(SECOND);
+            await reconcile();
+            await reconciler.requireScan([FAILURE]);
+            await reconciler.noteRefusedDocuments([{ ...FAILURE, docId: 5 }]);
+            expect(onError.mock.calls.map(([error]) => error.message)).toEqual([expect.stringMatching(/^MongoDB refuses many documents .* 't1' \(refused\)/)]);
+
+            now.mockReturnValue(3600 * SECOND);
+            await reconciler.noteRefusedDocuments([{ ...FAILURE, docId: { a: 5 } }]);
+            expect(onError.mock.calls[1][0].message).toMatch(/^MongoDB refuses some documents .* 't1' \(document { a: 5 }: refused\)/);
+
+            ops.executePlanningPipeline.mockResolvedValue({ refusedDocuments: [], unfinishedTasks: [] });
+            await reconciler.markAsUnreconciled(['t1']);
+            now.mockReturnValue(3700 * SECOND);
+            await reconcile();
+            await reconciler.noteRefusedDocuments([{ ...FAILURE, docId: 5 }]);
+            expect(onError).toHaveBeenCalledTimes(3);
+        });
+
+        it('removes the mark of the scan only after the progress of a running scan is stored', async () => {
+            const writes: string[] = [];
+            let finishProgress = () => {};
+            const { reconciler, reconcile, updateState } = build(SECOND);
+            updateState.mockImplementation((update: any) => {
+                writes.push(Object.keys(update)[0]);
+                return writes.length === 1 ? new Promise<any>((resolve) => (finishProgress = () => resolve({}))) : Promise.resolve({});
+            });
+            const scanning = reconcile();
+            while (writes.length === 0) await new Promise(setImmediate);
+
+            const marking = reconciler.requireScan([{ ...FAILURE, task: 't2' }]);
+            await new Promise(setImmediate);
+            expect(writes).toEqual(['$set']);
+            finishProgress();
+            await marking;
+            expect(writes[1]).toBe('$unset');
+            await scanning;
+        });
+
+        it('does not use a checkpoint that was read before the scan became missing again', async () => {
+            const { reconciler, findOne } = build(SECOND);
+            const entry = makeEntry(createCursor);
+            const { reconciler: single } = buildReconciler({ entries: [entry], findOne });
+            findOne.mockResolvedValue({ reconciliationState: { t1: { lastId: 5, updatedAt: new Date() } } } as any);
+            const getFirstStage = () => (entry.sourceCollection.aggregate.mock.lastCall as any)[0][0];
+
+            await single.reconcile(() => false);
+            expect(getFirstStage()).toEqual({ $match: { $expr: { $gt: ['$_id', { $literal: 5 }] } } });
+            await single.markAsUnreconciled(['t1']);
+            await single.reconcile(() => false);
+            expect(getFirstStage()).toEqual({ $match: { t1: 1 } });
+            expect(reconciler.isScanDue).toBe(false);
+        });
     });
 
     describe('performPeriodicCleanup (uses real withLock)', () => {
@@ -213,12 +362,12 @@ describe('ReactiveTaskReconciler (unit)', () => {
                 // Fresh read under the lock: cleaned up moments ago.
                 .mockResolvedValueOnce({ lastCleanupAt: new Date() });
             const getNextCleanupDate = (date?: Date) => (date ? new Date(Date.now() + 3_600_000) : new Date(0));
-            const { reconciler, registry, updateOne } = buildReconciler({ findOne, getNextCleanupDate, ReconcilerClass });
+            const { reconciler, registry, updateState } = buildReconciler({ findOne, getNextCleanupDate, ReconcilerClass });
 
             await reconciler.performPeriodicCleanup(() => false);
 
             expect(registry.getAllEntries).not.toHaveBeenCalled();
-            expect(updateOne).not.toHaveBeenCalled();
+            expect(updateState).not.toHaveBeenCalled();
 
             // The fresh next-run time must be cached: an immediate second call
             // takes the fast path without another DB read.
@@ -226,15 +375,16 @@ describe('ReactiveTaskReconciler (unit)', () => {
             expect(findOne).toHaveBeenCalledTimes(2);
         });
 
-        it('swallows an error thrown inside the locked section (skip this run)', async () => {
+        it('reports an error thrown inside the locked section', async () => {
             const findOne = jest.fn().mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('fresh read failed'));
             const getNextCleanupDate = () => new Date(0);
-            const { reconciler, registry, updateOne } = buildReconciler({ findOne, getNextCleanupDate, ReconcilerClass });
+            const { reconciler, registry, updateState, onError } = buildReconciler({ findOne, getNextCleanupDate, ReconcilerClass });
 
             await expect(reconciler.performPeriodicCleanup(() => false)).resolves.toBeUndefined();
 
+            expect(onError.mock.calls.map(([error]) => error.message)).toEqual(['fresh read failed']);
             expect(registry.getAllEntries).not.toHaveBeenCalled();
-            expect(updateOne).not.toHaveBeenCalled();
+            expect(updateState).not.toHaveBeenCalled();
         });
     });
 });

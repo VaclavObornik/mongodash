@@ -1,6 +1,6 @@
 import { Collection, Decimal128, Document, Long, ObjectId } from 'mongodb';
 import { createSandbox } from 'sinon';
-import { assertQueryFilter, toChangeStreamFilter } from '../../src/reactiveTasks/queryFilter';
+import { assertQueryFilter, dependsOnTime, toChangeStreamFilter } from '../../src/reactiveTasks/queryFilter';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 describe('assertQueryFilter', () => {
@@ -97,6 +97,18 @@ describe('toChangeStreamFilter', () => {
     });
 });
 
+describe('dependsOnTime', () => {
+    it.each<[Document | undefined, boolean]>([
+        [undefined, false],
+        [{ a: 1, $expr: { $gt: ['$a', '$b'] } }, false],
+        [{ $expr: { $eq: ['$a', { $literal: '$$NOW' }] } }, false],
+        [{ $expr: { $lte: ['$dueAt', '$$NOW'] } }, true],
+        [{ $nor: [{ a: 1 }, { $and: [{ $expr: { $lte: ['$dueAt', '$$CLUSTER_TIME'] } }] }] }, true],
+    ])('%j: %j', (filter, expected) => {
+        expect(dependsOnTime(filter)).toBe(expected);
+    });
+});
+
 describe('Filters that only MongoDB can check', () => {
     const sandbox = createSandbox();
     let instance: ReturnType<typeof getNewInstance>;
@@ -141,7 +153,7 @@ describe('Filters that only MongoDB can check', () => {
                 () => new Error('accepted'),
                 (e) => e,
             );
-            expect(error.message).toMatch(/^Task 'wrong': MongoDB cannot use the filter: /);
+            expect(error.message).toMatch(/^Task 'wrong': MongoDB cannot run the filter: /);
             expect(error.message).toMatch(reason);
             await register('wrong', { n: 1 });
 
@@ -166,8 +178,51 @@ describe('Filters that only MongoDB can check', () => {
         await source.insertOne({ _id: 1, n: 1 });
 
         await waitForRecord('good', 1);
-        expect(errors).toEqual([expect.stringMatching(/^Task 'wrong': MongoDB cannot use the filter: unknown operator: \$foo/)]);
+        expect(errors).toEqual([expect.stringMatching(/^Task 'wrong': MongoDB cannot run the filter: unknown operator: \$foo/)]);
     }, 30000);
+
+    it('refuses a watchProjection that MongoDB cannot run', async () => {
+        const registration = mongodash.reactiveTask({
+            task: 'wrong',
+            collection: 'items',
+            watchProjection: { total: { $summ: '$n' } },
+            handler: async () => {},
+        });
+        await expect(registration).rejects.toThrow(/^Task 'wrong': MongoDB cannot run the watchProjection: .*\$summ/);
+    });
+
+    it('accepts a pattern with a flag that find() ignores', async () => {
+        await register('global', { s: /^a/g });
+        await register('nested', { $expr: { $regexMatch: { input: '$s', regex: /^a/gi } }, s: { $type: 'string' } });
+        await mongodash.startReactiveTasks();
+        await source.insertMany([
+            { _id: 1, s: 'abc' },
+            { _id: 2, s: 'bcd' },
+        ]);
+
+        await waitForRecord('global', 1);
+        await waitForRecord('nested', 1);
+        expect(await tasks.countDocuments({ sourceDocId: 2 })).toBe(0);
+        expect(errors).toEqual([]);
+    }, 30000);
+
+    it.each<[string, (call: number) => Error | undefined]>([
+        ['the first check is interrupted', (call) => (call % 3 === 1 ? Object.assign(new Error('interrupted'), { code: 11601 }) : undefined)],
+        ['the connection is lost at the third check', (call) => new Error(call % 3 === 0 ? 'connect ECONNREFUSED' : 'interrupted')],
+        ['the server refuses everything', () => Object.assign(new Error('not authorized'), { code: 13 })],
+    ])('accepts a filter when %s', async (_, getError) => {
+        const { aggregate } = source;
+        let call = 0;
+        sandbox.stub(source, 'aggregate').callsFake(((...args: [Document[]]) => {
+            const error = getError(++call);
+            if (error) throw error;
+            return aggregate.apply(source, args);
+        }) as any);
+
+        await register('good', { n: 1 });
+
+        expect(mongodash._scheduler.getRegistry().getTask('good')).toBeDefined();
+    });
 
     it('checks a registration that nobody awaited before the start', async () => {
         await register('good', { n: 1 });
@@ -180,7 +235,7 @@ describe('Filters that only MongoDB can check', () => {
         expect(errors).toEqual([]);
     }, 30000);
 
-    it.each(['$changeStream', '$lookup', '$unionWith'])(
+    it.each(['$changeStream', '$unionWith'])(
         'refuses a filter that MongoDB refuses only in %s',
         async (stageName) => {
             const failOnFilter = (pipeline: Document[]) => {
@@ -203,7 +258,7 @@ describe('Filters that only MongoDB can check', () => {
             } as any);
 
             await register('good', { status: 'paid' });
-            await expect(register('wrong', { status: 'new syntax' })).rejects.toThrow(`Task 'wrong': MongoDB cannot use the filter: ${stageName} refuses this`);
+            await expect(register('wrong', { status: 'new syntax' })).rejects.toThrow(`Task 'wrong': MongoDB cannot run the filter: ${stageName} refuses this`);
         },
         30000,
     );

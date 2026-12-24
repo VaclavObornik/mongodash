@@ -1,10 +1,9 @@
 import { range } from 'lodash';
-import { Binary, Collection, Document, MongoClient, MongoClientOptions } from 'mongodb';
+import { Binary, BSONRegExp, Collection, Document, MongoClient, MongoClientOptions } from 'mongodb';
 import * as Mongodash from '../../src';
-import { CODE_REACTIVE_TASK_YIELDED, REACTIVE_TASK_META_DOC_ID, ReactiveTask } from '../../src/reactiveTasks';
+import { CODE_REACTIVE_TASK_YIELDED, PLANNER_STATE_DOC_ID, REACTIVE_TASK_META_DOC_ID, ReactiveTask } from '../../src/reactiveTasks';
 import { ReactiveTaskOps } from '../../src/reactiveTasks/ReactiveTaskOps';
 import { createTriggerSignature } from '../../src/reactiveTasks/triggerSignature';
-import { translateTaskFilter } from '../../src/reactiveTasks/validateTaskFilter';
 import { getEndOfYieldedTimes, toYieldedTime } from '../../src/reactiveTasks/yieldedTime';
 import { getNewInstance, wait, waitUntil } from '../testHelpers';
 
@@ -85,15 +84,13 @@ describe('Reactive tasks - instances with different filters at the same time', (
         };
         return { mongodash, errors, started, finished, yielded, stop };
     }
-    const normalize = ({ filter }: Config) => translateTaskFilter(filter as Document, 'task').established!.filter;
-    const configOf = (config: Config) => ({ filter: normalize(config) || {}, watchProjection: (config.watchProjection ?? {}) as Document });
-    const signatureOf = (config: Config) => createTriggerSignature(configOf(config));
-    const setStoredConfig = (config: Config) =>
-        globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { 'tasks.task.triggerConfig': configOf(config) } });
+    const signatureOf = ({ filter, watchProjection }: Config) => createTriggerSignature({ filter, watchProjection } as Document);
+    const setConfigOfLeader = (config: Config) =>
+        globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { 'tasks.task.triggerConfig': { filter: '', signature: signatureOf(config) } } });
     async function skipChangesSoFar() {
-        await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $unset: { streamState: '' } });
+        await globals.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $unset: { streamState: '' } });
         const { operationTime } = await client.db().command({ hello: 1 });
-        await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { 'streamState.startOperationTime': operationTime } });
+        await globals.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $set: { 'streamState.startOperationTime': operationTime } });
     }
     const waitForReconciliation = () =>
         waitUntil(async () => (await globals.findOne({ 'reconciliation.task': true })) !== null, { message: 'the task is reconciled' });
@@ -203,7 +200,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
         await source.insertMany(range(20).map((_id) => ({ _id, n: 1 })));
         await waitForCount(20, { yieldedSince: { $exists: true } });
 
-        await setStoredConfig(NARROW);
+        await setConfigOfLeader(NARROW);
         await waitForCount(20, { status: 'completed' });
 
         expect(worker.started.sort((a, b) => a - b)).toEqual(range(20));
@@ -306,7 +303,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
 
         /** What a new leader does: it stores its config and scans the documents. */
         async function scanAsLeader(config: Config, { mongodash }: { mongodash: typeof Mongodash }) {
-            await setStoredConfig(config);
+            await setConfigOfLeader(config);
             await new ReactiveTaskOps(mongodash._scheduler.getRegistry(), () => {}).executePlanningPipeline('items', [1]);
         }
 
@@ -318,7 +315,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
             await source.insertOne({ _id: 1, n: 1, active: true });
             await waitForCount(1, { status: 'pending' });
             await scanAsLeader(plannedWith, plannedWith === OLD ? planners.old : planners.new);
-            await setStoredConfig(OLD);
+            await setConfigOfLeader(OLD);
 
             const onRun = async () => {
                 await source.updateOne({ _id: 1 }, { $set: { active: false } });
@@ -469,7 +466,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
         await source.insertOne({ _id: 1, n: 100 });
         await waitForCount(1, { status: 'pending' });
         await tasks.updateOne({}, { $set: { 'lastObservedValues.n': 101 }, ...update });
-        await setStoredConfig(WIDE);
+        await setConfigOfLeader(WIDE);
 
         const worker = await startInstance(NARROW);
         await waitForCount(1, { status: 'completed' });
@@ -478,38 +475,28 @@ describe('Reactive tasks - instances with different filters at the same time', (
         expect(worker.yielded).toEqual([]);
     });
 
-    it('counts a failure when the filter fails on the document', async () => {
-        await startInstance(WIDE, 0);
-        await source.insertOne({ _id: 1, n: 0 });
-        await waitForCount(1, { status: 'pending' });
-
-        const worker = await startInstance({ filter: { $expr: { $gt: [{ $divide: [1, '$n'] }, 0] } }, retryPolicy: { type: 'fixed', interval: '1h' } });
-        const record = await waitUntil(() => tasks.findOne({ firstErrorAt: { $ne: null } }), { message: 'the run failed' });
-
-        expect(record).toMatchObject({ status: 'pending', attempts: 1 });
-        expect(worker.started).toEqual([1]);
-        expect(worker.yielded).toEqual([]);
-    });
-
-    it('plans unfinished tasks again with the new config, and leaves finished ones as they are', async () => {
-        const oldLeader = await startInstance(WIDE, 0);
+    it('plans unfinished tasks again in a scan with a new config, and leaves finished ones as they are', async () => {
+        const oldLeader = await startInstance(NARROW, 0);
         await source.insertMany(range(2).map((_id) => ({ _id, n: 100 })));
-        await waitForCount(2, { status: 'pending', triggerSignature: signatureOf(WIDE) });
+        await source.insertOne({ _id: 2, n: 1 });
+        await waitForCount(2, { status: 'pending', triggerSignature: signatureOf(NARROW) });
         await oldLeader.stop();
         const yieldFields = { yieldedSince: new Date(), nextRunAt: toYieldedTime(new Date()) };
         await tasks.updateOne({ sourceDocId: 0 }, { $set: yieldFields });
         await tasks.updateOne({ sourceDocId: 1 }, { $set: { status: 'completed', nextRunAt: null } });
         const [unfinished, finished] = await tasks.find().sort({ sourceDocId: 1 }).toArray();
 
-        await startInstance(NARROW, 0);
-        await waitForReconciliation();
+        await startInstance(WIDE, 0);
+        await waitForCount(1, { sourceDocId: 2 });
 
         const { yieldedSince, ...others } = unfinished;
         expect(yieldedSince).toBeInstanceOf(Date);
-        expect(await tasks.find().sort({ sourceDocId: 1 }).toArray()).toEqual([
-            { ...others, triggerSignature: signatureOf(NARROW), nextRunAt: unfinished.dueAt },
-            finished,
-        ]);
+        expect(
+            await tasks
+                .find({ sourceDocId: { $lt: 2 } })
+                .sort({ sourceDocId: 1 })
+                .toArray(),
+        ).toEqual([{ ...others, triggerSignature: signatureOf(WIDE), nextRunAt: unfinished.dueAt }, finished]);
     });
 
     it.each<[string, () => unknown]>([
@@ -544,21 +531,19 @@ describe('Reactive tasks - instances with different filters at the same time', (
         expect(secondNew.finished).toEqual([2]);
     });
 
-    it.each<[string, Config, boolean]>([
-        ['that a version without signatures has stored', { filter: { $expr: { $regexMatch: { input: '$s', regex: /^A/gi } } } }, true],
-        ['that 2.x does not read as written', { filter: { $not: [{ s: 'abc' }] } }, true],
-        ['with a filter that 2.x ignores', { filter: { $expr: false } }, true],
-        ['with an undefined value', { filter: { s: 'abc' }, watchProjection: { s: 1, other: undefined } as any }, false],
+    it.each<[string, Config]>([
+        ['with a pattern that BSON stores with another flag', { filter: { s: /^A/gi } }],
+        ['with a pattern that JavaScript does not have', { filter: { s: new BSONRegExp('(?i)^a', 's') } }],
+        ['with a pattern next to other conditions of a field', { filter: { s: { $regex: '^A', $options: 'i', $ne: 'x' } } }],
+        ['with an undefined value', { filter: { s: 'abc' }, watchProjection: { s: 1, other: undefined } as any }],
         [
             'with a UUID, when the client reads bytes as buffers',
-            { filter: { $expr: { $ne: ['$id', new Binary(Buffer.alloc(16), Binary.SUBTYPE_UUID)] } }, clientOptions: { promoteBuffers: true } },
-            false,
+            { filter: { id: { $ne: new Binary(Buffer.alloc(16), Binary.SUBTYPE_UUID) } }, clientOptions: { promoteBuffers: true } },
         ],
-    ])('does not scan the documents again for the same config %s', async (_, config, isStoredByOldVersion) => {
+    ])('starts again and does not scan the documents for the same config %s', async (_, config) => {
         const first = await startInstance(config, 0);
         await waitForReconciliation();
         await first.stop();
-        if (isStoredByOldVersion) await setStoredConfig(config);
         await source.insertOne({ _id: 1, s: 'abc' });
         await skipChangesSoFar();
 
@@ -620,6 +605,34 @@ describe('Reactive tasks - instances with different filters at the same time', (
         await waitForCount(1, { status: 'completed', yieldedSince: { $exists: false } });
 
         expect(instance.finished).toEqual([]);
+    });
+
+    it('leaves a task to an instance of 2.x only while a leader of 2.x is at work', async () => {
+        await startInstance(WIDE, 0);
+        await source.insertOne({ _id: 1, n: 1 });
+        await waitForCount(1, { status: 'pending' });
+        await tasks.updateOne({}, { $set: { triggerSignature: 'of 2.x' } });
+        const configOf2x = { filter: { $gte: ['$n', 0] }, watchProjection: {} };
+        await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { 'tasks.task.triggerConfig': configOf2x } });
+
+        const worker = await startInstance(NARROW);
+        await waitForCount(1, { status: 'pending', yieldedSince: { $exists: true } });
+        expect(worker.started).toEqual([]);
+
+        await setConfigOfLeader(NARROW);
+        await waitForCount(1, { status: 'completed' });
+        expect(worker.started).toEqual([1]);
+    });
+
+    it('counts a failed check of the document as a run, never as a reason to finish the task', async () => {
+        await startInstance(WIDE, 0);
+        await source.insertOne({ _id: 1, n: 0 });
+        await waitForCount(1, { status: 'pending' });
+
+        const worker = await startInstance({ filter: { $expr: { $gt: [{ $divide: [1, '$n'] }, 0] } }, retryPolicy: { type: 'fixed', interval: '1h' } });
+
+        await waitForCount(1, { status: 'pending', attempts: 1, firstErrorAt: { $ne: null } });
+        expect(worker.started).toEqual([1]);
     });
 
     it('starts the hour again when the document changes', async () => {

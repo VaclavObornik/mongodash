@@ -6,7 +6,7 @@ import { readMetaDocument } from './readMetaDocument';
 import { CONFIG_READ_OPTIONS, StoredTriggerConfig, toStoredConfig, TriggerConfig } from './triggerSignature';
 
 /** 2.x stores the expression that it evaluates. Inside `$expr`, it means the same as a query. */
-function convertConfig({ filter, watchProjection }: TriggerConfig): StoredTriggerConfig | null {
+export function convertConfigOf2x({ filter, watchProjection }: TriggerConfig): StoredTriggerConfig | null {
     try {
         return toStoredConfig({ filter: isEmptyFilter(filter) ? {} : { $expr: filter }, watchProjection });
     } catch {
@@ -21,7 +21,7 @@ function convertTaskState(state: Document): Document {
         Object.entries(state).map(([key, value]) => {
             if (!isContainer(value)) return [key, value];
             const isConfig = key === 'triggerConfig' && 'filter' in value;
-            return [key, isConfig ? convertConfig(value) : convertTaskState(value)];
+            return [key, isConfig ? convertConfigOf2x(value) : convertTaskState(value)];
         }),
     );
 }

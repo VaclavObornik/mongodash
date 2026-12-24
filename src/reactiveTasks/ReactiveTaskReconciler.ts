@@ -1,5 +1,6 @@
 import * as _debug from 'debug';
 import { Document } from 'mongodb';
+import { inspect } from 'util';
 import { GlobalsCollection } from '../globalsCollection';
 import { EJSON } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
@@ -7,8 +8,8 @@ import { OnInfo } from '../OnInfo';
 import { processInBatches } from '../processInBatches';
 import { withLock } from '../withLock';
 import { toMetaKey } from './metaDocumentKeys';
-import { FILTER_COLLATION, toMatchStages } from './queryFilter';
-import { groupByFilter, ReactiveTaskOps, TaskFailure } from './ReactiveTaskOps';
+import { FILTER_COLLATION, getPlainConditions, selectAll } from './queryFilter';
+import { groupByFilter, ReactiveTaskOps, RefusedDocument, TaskFailure } from './ReactiveTaskOps';
 import { ReactiveTaskRegistry, TaskMapEntry } from './ReactiveTaskRegistry';
 import {
     CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_FINISHED,
@@ -25,8 +26,17 @@ import { getServerReason, isRefusedByServer } from './serverErrors';
 
 const debug = _debug('mongodash:reactiveTasks:reconciler');
 
-/** A refused scan can read a large collection in vain, so it rests this many times longer than it took. */
-const REST_AFTER_REFUSED_SCAN = 10;
+/** A task that MongoDB refuses for many documents needs one scan after another. They must not take all the time of the database. */
+const REST_PER_SCAN_TIME = 10;
+const MAX_REST_MS = 10 * 60 * 1000;
+
+interface MissingScan {
+    entry: TaskMapEntry;
+    /** They have the same filter. */
+    tasks: ReactiveTaskInternal<Document>[];
+    /** Takes any time to plan every document that can be planned. */
+    isPatient: boolean;
+}
 
 /**
  * Responsible for reconciling reactive tasks when the Change Stream history is lost or on startup.
@@ -51,32 +61,35 @@ export class ReactiveTaskReconciler {
     private nextCleanupTime: number | null = null;
     private scanFailures = new RepeatedFailures();
     private taskFailures = new Map<string, RepeatedFailures>();
-    private isScanMissing = false;
-    private restUntil = 0;
+    /** Null when no scan is missing. */
+    private nextScanAt: number | null = null;
+    /** Tasks that MongoDB refuses for many documents, with the end of the rest after their last scan. */
+    private failingTasks = new Map<string, number>();
     /** Tasks marked as unreconciled after their last scan had begun. */
     private tasksToScanAgain = new Set<string>();
     private savingProgress: Promise<unknown> = Promise.resolve();
 
     public get isScanDue(): boolean {
-        return this.isScanMissing && Date.now() >= this.restUntil;
+        return this.nextScanAt !== null && Date.now() >= this.nextScanAt;
+    }
+
+    private planScan(at = 0): void {
+        this.nextScanAt = Math.min(this.nextScanAt ?? Infinity, at);
     }
 
     /** Returns false when a scan is missing. Its checkpoint stays, so the next call goes on from there. */
     public async reconcile(shouldStop: () => boolean): Promise<boolean> {
-        this.isScanMissing = false;
-        let isComplete = false;
+        this.nextScanAt = null;
         try {
-            isComplete = await this.scanUnreconciledTasks(shouldStop);
-        } finally {
-            if (!isComplete) {
-                this.isScanMissing = true;
-            }
+            await this.scanUnreconciledTasks(shouldStop);
+        } catch (error) {
+            this.planScan();
+            throw error;
         }
-        return isComplete;
+        return this.nextScanAt === null;
     }
 
-    private async scanUnreconciledTasks(shouldStop: () => boolean): Promise<boolean> {
-        let isComplete = true;
+    private async scanUnreconciledTasks(shouldStop: () => boolean): Promise<void> {
         debug(`[Scheduler ${this.instanceId}] Reconciliation started.`);
         this.onInfo({
             message: `Reconciliation started.`,
@@ -87,51 +100,35 @@ export class ReactiveTaskReconciler {
         const metaDoc = await readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
         debug(`[Scheduler ${this.instanceId}] Meta doc loaded:`, metaDoc);
 
-        let refusedScansMs = 0;
-        for (const entry of this.registry.getAllEntries()) {
-            const unreconciledTasks = Array.from(entry.tasks.values()).filter(({ task }) => metaDoc?.reconciliation?.[toMetaKey(task)] !== true);
-            // MongoDB 7 can crash on a query that joins the filters of several tasks, so each filter has its own scan.
-            for (const tasks of groupByFilter(unreconciledTasks)) {
-                if (shouldStop()) {
-                    debug(`[Scheduler ${this.instanceId}] Reconciliation stopped.`);
-                    return false;
+        for (const { entry, tasks, isPatient } of this.getMissingScans(metaDoc)) {
+            const startedAt = Date.now();
+            try {
+                if (!shouldStop()) {
+                    await this.scan(entry, tasks, metaDoc, isPatient, shouldStop);
                 }
-
-                const startedAt = Date.now();
-                try {
-                    const failures = await this.scan(entry, tasks, metaDoc, shouldStop);
-                    if (shouldStop()) return false;
-
-                    if (failures.length > 0) {
-                        refusedScansMs += Date.now() - startedAt;
-                        this.reportTaskFailures(failures);
-                    }
-                    for (const { task } of tasks) {
-                        if (failures.some((failure) => failure.task === task) || this.tasksToScanAgain.has(task)) {
-                            isComplete = false;
-                        } else {
-                            this.taskFailures.delete(task);
-                        }
-                    }
-                } catch (error) {
-                    debug(`[Scheduler ${this.instanceId}] Error reconciling collection: ${entry.sourceCollection.collectionName}`, error);
-                    // A closed client after a requested stop is the normal shutdown
-                    // race, not an operator-visible failure (same rule as LeaderElector).
-                    if (shouldStop() && isClientClosedError(error)) {
-                        return false;
-                    }
-                    // Reconciliation is the recovery mechanism after oplog loss, so a
-                    // swallowed error would mean missed tasks that nobody notices.
-                    isComplete = false;
-                    if (this.scanFailures.shouldReport(error as Error)) {
-                        this.onError(error as Error);
-                    }
+            } catch (error) {
+                debug(`[Scheduler ${this.instanceId}] Error reconciling collection: ${entry.sourceCollection.collectionName}`, error);
+                this.planScan();
+                // A closed client after a requested stop is the normal shutdown
+                // race, not an operator-visible failure (same rule as LeaderElector).
+                // Reconciliation is the recovery mechanism after oplog loss, so any other
+                // swallowed error would mean missed tasks that nobody notices.
+                if (!(shouldStop() && isClientClosedError(error)) && this.scanFailures.shouldReport(error as Error)) {
+                    this.onError(error as Error);
                 }
             }
+            if (shouldStop()) {
+                debug(`[Scheduler ${this.instanceId}] Reconciliation stopped.`);
+                this.planScan();
+                return;
+            }
+            if (isPatient) {
+                const rest = Math.min(REST_PER_SCAN_TIME * (Date.now() - startedAt), MAX_REST_MS);
+                tasks.forEach(({ task }) => this.failingTasks.set(task, Date.now() + rest));
+            }
         }
-        this.restUntil = Date.now() + REST_AFTER_REFUSED_SCAN * refusedScansMs;
 
-        if (!isComplete) return false;
+        if (this.nextScanAt !== null) return;
         this.scanFailures.reset();
         debug(`[Scheduler ${this.instanceId}] Reconciliation complete.`);
 
@@ -146,71 +143,112 @@ export class ReactiveTaskReconciler {
             message: `Reconciliation complete.`,
             code: CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_FINISHED,
         });
-        return true;
     }
 
-    /**
-     * Plans every document for tasks with the same filter, and removes their orphaned records.
-     *
-     * @returns The tasks that the server refuses to plan. The scan goes on without them.
-     */
+    /** Those of failing tasks can take long, so they go last, and they hold back no other task with the same filter. */
+    private getMissingScans(metaDoc: MetaDocument | null): MissingScan[] {
+        const now = Date.now();
+        const scans: MissingScan[] = [];
+        for (const entry of this.registry.getAllEntries()) {
+            const missing = Array.from(entry.tasks.values()).filter(({ task }) => metaDoc?.reconciliation?.[toMetaKey(task)] !== true);
+            const restUntil = ({ task }: ReactiveTaskInternal<Document>) => this.failingTasks.get(task) ?? 0;
+            const isFailing = ({ task }: ReactiveTaskInternal<Document>) => this.failingTasks.has(task);
+            missing.filter((task) => restUntil(task) > now).forEach((task) => this.planScan(restUntil(task)));
+
+            // MongoDB 7 can crash on a query that joins the filters of several tasks, so each filter has its own scan.
+            const healthyGroups = groupByFilter(missing.filter((task) => !isFailing(task)));
+            const failingGroups = groupByFilter(missing.filter((task) => isFailing(task) && restUntil(task) <= now));
+            scans.push(
+                ...healthyGroups.map((tasks) => ({ entry, tasks, isPatient: false })),
+                ...failingGroups.map((tasks) => ({ entry, tasks, isPatient: true })),
+            );
+        }
+        return scans.sort((a, b) => Number(a.isPatient) - Number(b.isPatient));
+    }
+
+    /** Plans every document for tasks with the same filter, and removes their orphaned records. */
     private async scan(
         entry: TaskMapEntry,
         tasks: ReactiveTaskInternal<Document>[],
         metaDoc: MetaDocument | null,
+        isPatient: boolean,
         shouldStop: () => boolean,
-    ): Promise<TaskFailure[]> {
-        const collectionName = entry.sourceCollection.collectionName;
+    ): Promise<void> {
+        const { sourceCollection } = entry;
+        const { filter } = tasks[0];
         const remaining = new Map(tasks.map((task) => [task.task, task]));
-        const checkpoint = this.getCheckpoint(tasks, metaDoc);
+        const refusedDocuments: RefusedDocument[] = [];
+        let checkpoint = this.getCheckpoint(tasks, metaDoc);
         tasks.forEach(({ task }) => this.tasksToScanAgain.delete(task));
-        debug(`[Scheduler ${this.instanceId}] Scanning ${collectionName} for ${Array.from(remaining.keys())}, checkpoint:`, checkpoint);
+        debug(`[Scheduler ${this.instanceId}] Scanning ${sourceCollection.collectionName} for ${Array.from(remaining.keys())}, checkpoint:`, checkpoint);
 
-        const failures: TaskFailure[] = [];
         const isOver = () => shouldStop() || remaining.size === 0;
-        const [firstMatch, ...otherStages] = toMatchStages(tasks[0].filter);
-        const pipeline: Document[] = [
-            // Only $expr compares ids of different types in the order of the sort. It uses the index, too.
-            ...(checkpoint ? [{ $match: { $expr: { $gt: ['$_id', { $literal: checkpoint.lastId }] } } }] : []),
-            ...(firstMatch ? [firstMatch] : []),
-            { $sort: { _id: 1 } }, // Ensure stable sort for checkpointing
-            ...otherStages,
-            { $project: { _id: 1 } },
-        ];
+        const planBatch = async (ids: unknown[]): Promise<void> => {
+            if (isOver()) return;
+            const allowedTaskNames = new Set(remaining.keys());
+            const result = await this.ops.executePlanningPipeline(sourceCollection.collectionName, ids, { allowedTaskNames, isPatient, shouldStop });
+            if (shouldStop()) return;
+            await this.noteRefusedDocuments(result.refusedDocuments);
+            refusedDocuments.push(...result.refusedDocuments);
+            this.noteUnfinishedTasks(result.unfinishedTasks);
+            result.unfinishedTasks.forEach(({ task }) => remaining.delete(task));
+            if (isOver()) return;
 
-        try {
-            await processInBatches(
-                entry.sourceCollection,
-                pipeline,
+            checkpoint = { lastId: ids[ids.length - 1] };
+            const { lastId } = checkpoint;
+            await this.saveProgress(remaining.keys(), (key) => ({
+                $set: { [`reconciliationState.${key}.lastId`]: lastId, [`reconciliationState.${key}.updatedAt`]: new Date() },
+            }));
+        };
+        const planSelected = (stages: Document[]) =>
+            processInBatches(
+                sourceCollection,
+                [
+                    // Only $expr compares ids of different types in the order of the sort. It uses the index, too.
+                    ...(checkpoint ? [{ $match: { $expr: { $gt: ['$_id', { $literal: checkpoint.lastId }] } } }] : []),
+                    ...stages,
+                    { $project: { _id: 1 } },
+                ],
                 (doc) => doc._id,
-                async (ids) => {
-                    if (isOver()) return;
-                    const refused = await this.ops.executePlanningPipeline(collectionName, ids, new Set(remaining.keys()), isOver);
-                    refused.forEach(({ task }) => remaining.delete(task));
-                    failures.push(...refused);
-                    if (isOver()) return;
-                    const lastId = ids[ids.length - 1];
-                    await this.saveProgress(remaining.keys(), (key) => ({
-                        $set: { [`reconciliationState.${key}.lastId`]: lastId, [`reconciliationState.${key}.updatedAt`]: new Date() },
-                    }));
-                },
+                planBatch,
                 { batchSize: this.internalOptions.batchSize, shouldStop: isOver, collation: FILTER_COLLATION },
             );
 
-            for (const { task, filter, cleanupPolicyParsed } of remaining.values()) {
-                if (shouldStop()) return failures;
-                await entry.repository.deleteOrphanedTasks(task, collectionName, filter || {}, cleanupPolicyParsed, shouldStop);
+        const [indexed, rest] = selectAll(filter);
+        const sort = { $sort: { _id: 1 } }; // Ensure stable sort for checkpointing
+        const plainConditions = [{ $match: getPlainConditions(filter) }, sort];
+        const allDocuments = [sort];
+        const scanWith = async (stages: Document[]): Promise<void> => {
+            const start = checkpoint;
+            try {
+                await planSelected(stages);
+            } catch (error) {
+                // Planning evaluates the whole filter too, so the scan can read more documents than the filter selects:
+                // an expression that fails would end every cursor, and without an index the first reply can take longer than the client waits.
+                const isRefused = isRefusedByServer(error);
+                const next = isRefused ? plainConditions : allDocuments;
+                const hasFailedAtOnce = checkpoint === start && !shouldStop();
+                if (stages === next || stages === allDocuments || !(isRefused || hasFailedAtOnce)) throw error;
+                await scanWith(next);
             }
-            if (shouldStop()) return failures;
-            await this.saveProgress(remaining.keys(), (key) => ({
-                $set: { [`reconciliation.${key}`]: true },
-                $unset: { [`reconciliationState.${key}`]: '' },
-            }));
-        } catch (error) {
-            if (!isRefusedByServer(error)) throw error;
-            failures.push(...Array.from(remaining.keys(), (task) => ({ task, error: error as Error })));
+        };
+        await scanWith([...indexed, sort, ...rest]);
+
+        for (const { task, cleanupPolicyParsed } of remaining.values()) {
+            if (shouldStop()) return;
+            const refused = await entry.repository.deleteOrphanedTasks(task, sourceCollection, filter as Document | undefined, cleanupPolicyParsed, shouldStop);
+            refusedDocuments.push(...refused.map(({ id, error }) => ({ task, docId: id, error })));
         }
-        return failures;
+        if (isOver()) return;
+        await this.saveProgress(remaining.keys(), (key) => ({
+            $set: { [`reconciliation.${key}`]: true },
+            $unset: { [`reconciliationState.${key}`]: '' },
+        }));
+        for (const task of remaining.keys()) {
+            if (!refusedDocuments.some((refused) => refused.task === task)) {
+                this.taskFailures.delete(task);
+            }
+        }
     }
 
     /** The place that all the tasks have reached. */
@@ -241,8 +279,24 @@ export class ReactiveTaskReconciler {
     public async requireScan(failures: TaskFailure[]): Promise<void> {
         if (failures.length === 0) return;
         await this.markAsUnreconciled(failures.map(({ task }) => task));
-        this.isScanMissing = true;
-        this.reportTaskFailures(failures);
+        this.noteUnfinishedTasks(failures);
+    }
+
+    private noteUnfinishedTasks(failures: TaskFailure[]): void {
+        for (const { task } of failures) {
+            const restUntil = this.failingTasks.get(task) ?? 0;
+            this.failingTasks.set(task, restUntil);
+            this.planScan(restUntil);
+        }
+        this.reportTaskFailures(failures, 'refuses many documents', `Some of their documents wait for a later scan.`);
+    }
+
+    /** The change that repairs such a document plans it. A new config of the task needs a scan to find it, whatever the previous filter was. */
+    public async noteRefusedDocuments(refused: RefusedDocument[]): Promise<void> {
+        if (refused.length === 0) return;
+        const $set = Object.fromEntries(refused.map(({ task }) => [`tasks.${toMetaKey(task)}.hasRefusedDocuments`, true]));
+        await this.globalsCollection.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $set }, { upsert: true });
+        this.reportTaskFailures(refused, 'refuses some documents', `Such a document waits until it changes.`);
     }
 
     public async markAsUnreconciled(taskNames: string[]): Promise<void> {
@@ -258,18 +312,20 @@ export class ReactiveTaskReconciler {
         await this.updateState({ $unset });
     }
 
-    /** Each cause once per task, and again every hour until a scan of the task succeeds. */
-    private reportTaskFailures(failures: TaskFailure[]): void {
+    /** Each cause once per task, and again every hour until a scan of the task meets no such document. */
+    private reportTaskFailures(failures: (TaskFailure & { docId?: unknown })[], problem: string, consequence: string): void {
         const newFailures = failures.filter(({ task, error }) => {
             const taskFailures = this.taskFailures.get(task) ?? new RepeatedFailures();
             this.taskFailures.set(task, taskFailures);
             return taskFailures.shouldReport(error);
         });
         if (newFailures.length === 0) return;
-        const list = newFailures.map(({ task, error }) => `'${task}' (${getServerReason(error)})`).join(', ');
+        const describe = (failure: TaskFailure & { docId?: unknown }) =>
+            ('docId' in failure ? `document ${inspect(failure.docId, { breakLength: Infinity })}: ` : '') + getServerReason(failure.error);
+        const list = newFailures.map((failure) => `'${failure.task}' (${describe(failure)})`).join(', ');
         const message =
-            `MongoDB fails on these reactive tasks: ${list}. Usually an expression in the filter or in the watchProjection cannot handle a document. ` +
-            `Some documents of these tasks wait until this is solved. Other tasks are not affected.`;
+            `MongoDB ${problem} for these reactive tasks: ${list}. Usually an expression in the filter or in the watchProjection fails on them. ` +
+            `${consequence} All the other documents and tasks go on.`;
         this.onError(Object.assign(new Error(message), { cause: newFailures[0].error }));
     }
 
@@ -320,25 +376,19 @@ export class ReactiveTaskReconciler {
         debug(`[Scheduler ${this.instanceId}] Starting periodic cleanup of orphaned tasks.`);
 
         const entries = this.registry.getAllEntries();
-        const failures: TaskFailure[] = [];
         for (const entry of entries) {
             for (const task of entry.tasks.values()) {
                 if (shouldStop()) return;
-                try {
-                    await entry.repository.deleteOrphanedTasks(
-                        task.task,
-                        entry.sourceCollection.collectionName,
-                        task.filter || {},
-                        task.cleanupPolicyParsed,
-                        shouldStop,
-                    );
-                } catch (error) {
-                    if (!isRefusedByServer(error)) throw error;
-                    failures.push({ task: task.task, error: error as Error });
-                }
+                // A record that MongoDB cannot check stays, and planning reports its document.
+                await entry.repository.deleteOrphanedTasks(
+                    task.task,
+                    entry.sourceCollection,
+                    task.filter as Document | undefined,
+                    task.cleanupPolicyParsed,
+                    shouldStop,
+                );
             }
         }
-        this.reportTaskFailures(failures);
 
         if (shouldStop()) return;
         // Update lastCleanupAt in meta document

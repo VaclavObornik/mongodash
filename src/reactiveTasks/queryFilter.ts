@@ -1,6 +1,6 @@
 import { Collection, Document } from 'mongodb';
 import { getMongoClient } from '../getMongoClient';
-import { getServerReason } from './serverErrors';
+import { getServerReason, isRefusedByServer } from './serverErrors';
 
 /**
  * The `filter` of a task is a query, exactly as in `find()`. An aggregation expression goes inside `$expr`.
@@ -121,21 +121,57 @@ function withoutConditions(query: Document, test: ConditionTest): Document {
     );
 }
 
-/** What a document must meet before the expressions of the filter are evaluated on it. */
-export function getPrecondition(filter: Document | undefined): Document | null {
-    if (!filter || !hasCondition(filter, isExpression)) return null;
-    const precondition = withoutConditions(filter, isExpression);
-    return isEmptyFilter(precondition) ? null : precondition;
+/** An expression can fail on a document, and MongoDB 7 can crash when it chooses an index for a `$jsonSchema`. */
+const needsBarrier: ConditionTest = (key) => key === '$expr' || key === '$jsonSchema';
+
+/** They select the same documents or more, never fail, and can use every index. */
+export function getPlainConditions(filter: Document | undefined): Document {
+    return withoutConditions(filter ?? {}, needsBarrier);
 }
 
-/** MongoDB chooses the order of the conditions in a query, also across neighbouring `$match` stages. This stage keeps them apart. */
+/** With such a condition, a document can start to match without a change. */
+export function dependsOnTime(filter: Document | undefined): boolean {
+    const isTime = (name: string) => name === '$$NOW' || name === '$$CLUSTER_TIME';
+    return hasCondition(filter ?? {}, (key, value) => key === '$expr' && getOperatorsAndVariables(value).some(isTime));
+}
+
+/** MongoDB checks what follows only on the documents that come out of the stages before, and in the order in which it is written. */
 export const BARRIER = { $limit: Number.MAX_SAFE_INTEGER };
 
-/** An expression can fail on a document that the other conditions exclude, so they come first. */
-export function toMatchStages(filter: Document | undefined): Document[] {
-    if (isEmptyFilter(filter)) return [];
-    const precondition = getPrecondition(filter);
-    return [...(precondition ? [{ $match: precondition }, BARRIER] : []), { $match: filter }];
+function getConditions(query: Document): Document[] {
+    return Object.entries(query).flatMap(([key, value]) => (key === '$and' ? (value as Document[]).flatMap(getConditions) : [{ [key]: value }]));
+}
+
+/** MongoDB moves nested conditions to the end of the outer ones, but not out of this form. */
+const keepInPlace = (query: Document): Document => ({ $nor: [{ $nor: [query] }] });
+
+function putExpressionsLast(parts: Document[], operator: '$and' | '$or'): Document[] {
+    const plain = parts.filter((part) => !hasCondition(part, isExpression));
+    const mixed = parts.filter((part) => !plain.includes(part) && Object.keys(part).join() !== '$expr');
+    const expressions = parts.filter((part) => !plain.includes(part) && !mixed.includes(part));
+    return [...(plain.length > 0 ? [keepInPlace({ [operator]: plain })] : []), ...mixed.map(withExpressionsLast).map(keepInPlace), ...expressions];
+}
+
+/** An expression can rely on the conditions next to it, because `find()` checks them first. A `$match` keeps the written order. */
+function withExpressionsLast(query: Document): Document {
+    if (!hasCondition(query, isExpression)) return query;
+    const conditions = getConditions(query);
+    if (conditions.length > 1) return { $and: putExpressionsLast(conditions, '$and') };
+    const [[key, value]] = Object.entries(conditions[0]);
+    return { [key]: key === '$expr' ? value : putExpressionsLast(value as Document[], '$or') };
+}
+
+/** Only the `_id` chooses an index here. Otherwise MongoDB would also try an expression on other documents, where it can fail. */
+export function selectByIds(ids: unknown[], filter: Document | undefined): Document[] {
+    return [{ $match: { _id: { $in: ids } } }, BARRIER, ...(isEmptyFilter(filter) ? [] : [{ $match: withExpressionsLast(filter!) }])];
+}
+
+/** The first stages can use every index. The other ones belong behind a `$sort`. */
+export function selectAll(filter: Document | undefined): [indexed: Document[], rest: Document[]] {
+    if (isEmptyFilter(filter)) return [[], []];
+    const plain = getPlainConditions(filter);
+    const isWhole = !hasCondition(filter!, needsBarrier) || (isEmptyFilter(plain) && !hasCondition(filter!, (key) => key === '$jsonSchema'));
+    return isWhole ? [[{ $match: filter }], []] : [[{ $match: plain }], [BARRIER, { $match: withExpressionsLast(filter!) }]];
 }
 
 /**
@@ -173,6 +209,9 @@ export function toChangeStreamFilter(filter: Document | undefined): Document {
     return { $and: [{ [EVENT_DOCUMENT]: { $type: 'object' } }, moveIntoEvent(query)] };
 }
 
+/** The driver cannot send some values at all. */
+const isRefused = (error: Error): boolean => isRefusedByServer(error) || error.name.startsWith('BSON') || error instanceof RangeError;
+
 /**
  * Lets MongoDB parse a value.
  *
@@ -188,11 +227,12 @@ async function findRefusal<T>(parse: (value: T) => Promise<unknown>, value: T, h
     if (!(await findError(value))) return null;
     // Tells a wrong value from a server that cannot be asked now.
     const otherError = await findError(harmlessValue);
-    if (otherError) {
-        throw new ServerCheckUnavailableError(otherError.message);
+    const error = otherError ?? (await findError(value));
+    if (!error) return null;
+    if (otherError || !isRefused(error)) {
+        throw new ServerCheckUnavailableError(error.message);
     }
-    const error = await findError(value);
-    return error && getServerReason(error);
+    return getServerReason(error);
 }
 
 /** Asks MongoDB about the filter in every place where it is used, without reading any document. */
@@ -202,16 +242,8 @@ export async function findFilterRefusal(collection: Collection<Document>, filter
     const nothing = { $match: { _id: { $in: [] } } };
 
     const parseForCollection = async (query: Document): Promise<void> => {
-        // Behind a barrier the server only parses the filter: with an index, planning some of them crashes MongoDB 7.
-        const stages: Document[] = [BARRIER, { $match: query }];
-        await collection
-            .aggregate([
-                nothing,
-                ...stages,
-                { $lookup: { from, pipeline: stages, as: 'found' } },
-                { $unionWith: { coll: from, pipeline: [nothing, ...stages] } },
-            ])
-            .toArray();
+        const stages: Document[] = [nothing, BARRIER, { $match: query }];
+        await collection.aggregate([...stages, { $unionWith: { coll: from, pipeline: stages } }]).toArray();
     };
     const parseForChangeStream = async (query: Document): Promise<void> => {
         const pipeline = [{ $changeStream: {} }, { $match: toChangeStreamFilter(query) }];

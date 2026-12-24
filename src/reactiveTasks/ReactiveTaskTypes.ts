@@ -162,7 +162,8 @@ export interface MetaDocument {
     tasks?: {
         [taskName: string]: {
             triggerConfig?: StoredTriggerConfig | null;
-            handlerVersion: number;
+            hasRefusedDocuments?: boolean; // The server could not evaluate the task on some documents since the config was stored
+            handlerVersion?: number;
         };
     };
     lastReconciledAt?: Date;
@@ -240,7 +241,7 @@ export interface ReactiveTaskContext<T = Document> {
      * const doc = await context.getDocument({ session });
      * ```
      *
-     * @param options MongoDB FindOptions (allows passing `session` for transactions, projection, etc.).
+     * @param options MongoDB FindOptions (allows passing `session` for transactions, projection, etc.). `sort`, `skip` and `limit` are ignored.
      * @throws TaskConditionFailedError if document is not found or mismatch.
      */
     getDocument(options?: FindOptions): Promise<T>;

@@ -2,7 +2,8 @@ import * as _debug from 'debug';
 import { Document } from 'mongodb';
 import { calculateObjectSize } from '../mongoCompatibility';
 import { compileWatchProjection } from './compileWatchProjection';
-import { FILTER_COLLATION, toMatchStages } from './queryFilter';
+import { findRefusedIds, MAX_REFUSED_DOCUMENTS, splitIds } from './idBatches';
+import { FILTER_COLLATION, selectByIds } from './queryFilter';
 import { ReactiveTaskRegistry, TaskMapEntry } from './ReactiveTaskRegistry';
 import { ReactiveTaskInternal } from './ReactiveTaskTypes';
 import { isRefusedByServer } from './serverErrors';
@@ -12,16 +13,32 @@ const debug = _debug('mongodash:reactiveTasks:ops');
 /** The server reads the documents once per filter, and refuses a pipeline of more than 1000 stages. */
 const MAX_FILTERS_PER_PIPELINE = 10;
 const MAX_PARALLEL_PIPELINES = 4;
-/** A command must stay below 16 MB. Every filter in a pipeline repeats the ids of the batch. */
 const MAX_FILTERS_BYTES = 4 * 1024 * 1024;
-const MAX_IDS_BYTES = 8 * 1024 * 1024;
 
 type PlannedTask = ReactiveTaskInternal<Document>;
 
-/** The server refuses to plan this task, usually because an expression of the task fails on a document. */
 export interface TaskFailure {
     task: string;
     error: Error;
+}
+
+/** The server cannot evaluate the task on this document, usually because an expression fails on it. */
+export interface RefusedDocument extends TaskFailure {
+    docId: unknown;
+}
+
+export interface PlanningResult {
+    refusedDocuments: RefusedDocument[];
+    /** Some documents of these tasks are not planned although the server could plan them. */
+    unfinishedTasks: TaskFailure[];
+}
+
+export interface PlanningOptions {
+    allowedTaskNames?: Set<string>;
+    /** Takes any time to plan every document that can be planned. */
+    isPatient?: boolean;
+    /** Asked after every reply of the server. The result means nothing after a stop. */
+    shouldStop?: () => boolean;
 }
 
 /** Keys of the unique index that the planning `$merge` legitimately races on. */
@@ -92,37 +109,47 @@ export class ReactiveTaskOps {
     }
 
     /**
-     * @returns The tasks that the server refuses to plan. All the other ones are planned.
-     * @throws When the documents could not be planned for another reason.
+     * Plans all the tasks, except for the documents that the server refuses.
+     *
+     * @throws When the documents could not be planned for a temporary reason.
      */
     public async executePlanningPipeline(
         collectionName: string,
         sourceDocIds: unknown[],
-        allowedTaskNames?: Set<string>,
-        shouldStop: () => boolean = () => false,
-    ): Promise<TaskFailure[]> {
+        { allowedTaskNames, isPatient = false, shouldStop = () => false }: PlanningOptions = {},
+    ): Promise<PlanningResult> {
         debug(`executePlanningPipeline called for ${collectionName} with ${sourceDocIds.length} ids`);
+        const result: PlanningResult = { refusedDocuments: [], unfinishedTasks: [] };
         const entry = this.registry.getEntry(collectionName);
         if (!entry) {
             debug(`No entry found for collection ${collectionName}`);
-            return [];
+            return result;
         }
 
         const tasks = Array.from(entry.tasks.values()).filter(({ task }) => !allowedTaskNames || allowedTaskNames.has(task));
-        const runs = groupByPipeline(tasks).flatMap((groups) => splitIds(sourceDocIds, MAX_IDS_BYTES / groups.length).map((ids) => ({ groups, ids })));
+        const runs = groupByPipeline(tasks).flatMap((groups) => splitIds(sourceDocIds, groups.length).map((ids) => ({ groups, ids })));
 
         debug(`Executing ${runs.length} pipelines for ${collectionName} handling ${sourceDocIds.length} docs`);
+
+        const plan = async (groups: PlannedTask[][], ids: unknown[]): Promise<void> => {
+            await this.executePipeline(entry, this.generatePlanningPipeline(entry, groups, ids), shouldStop);
+            this.notifyPlanned(groups.flat());
+        };
+        const planAcceptedDocuments = async (task: PlannedTask, ids: unknown[], error: Error): Promise<void> => {
+            const limit = isPatient ? Infinity : MAX_REFUSED_DOCUMENTS;
+            const refused = await findRefusedIds(ids, (part) => plan([[task]], part), limit, shouldStop);
+            result.refusedDocuments.push(...(refused ?? []).map(({ id, error }) => ({ task: task.task, docId: id, error })));
+            if (!refused) result.unfinishedTasks.push({ task: task.task, error });
+        };
 
         // A failure does not keep the other tasks from being planned, but the batch must fail as a whole:
         // the caller then replays it from the last resume token.
         const errors: unknown[] = [];
-        const failures = new Map<string, TaskFailure>();
         const executeRemaining = async (): Promise<void> => {
-            for (let run = runs.shift(); run; run = runs.shift()) {
+            for (let run = runs.shift(); run && !shouldStop(); run = runs.shift()) {
                 const { groups, ids } = run;
                 try {
-                    await this.executePipeline(entry, this.generatePlanningPipeline(entry, groups, ids), shouldStop);
-                    this.notifyPlanned(groups.flat());
+                    await plan(groups, ids);
                 } catch (error) {
                     const parts = splitGroups(groups);
                     if (!isRefusedByServer(error)) {
@@ -130,8 +157,7 @@ export class ReactiveTaskOps {
                     } else if (parts.length > 1) {
                         runs.push(...parts.map((part) => ({ groups: part, ids })));
                     } else {
-                        const { task } = groups[0][0];
-                        failures.set(task, { task, error: error as Error });
+                        await planAcceptedDocuments(groups[0][0], ids, error as Error).catch((reason) => errors.push(reason));
                     }
                 }
             }
@@ -140,7 +166,7 @@ export class ReactiveTaskOps {
         if (errors.length > 0) {
             throw errors[0];
         }
-        return Array.from(failures.values());
+        return result;
     }
 
     private notifyPlanned(tasks: PlannedTask[]): void {
@@ -204,8 +230,7 @@ export class ReactiveTaskOps {
         };
 
         const [firstBranch, ...otherBranches] = groups.map((tasks): Document[] => [
-            { $match: { _id: { $in: ids } } },
-            ...toMatchStages(tasks[0].filter),
+            ...selectByIds(ids, tasks[0].filter),
             {
                 $project: {
                     _id: 0,
@@ -381,7 +406,7 @@ function groupByPipeline(tasks: PlannedTask[]): PlannedTask[][][] {
     let filtersBytes = 0;
     for (const group of groupByFilter(tasks)) {
         const last = pipelines[pipelines.length - 1];
-        const filterBytes = calculateObjectSize({ stages: toMatchStages(group[0].filter) });
+        const filterBytes = calculateObjectSize({ stages: selectByIds([], group[0].filter) });
         filtersBytes += filterBytes;
         if (last && last.length < MAX_FILTERS_PER_PIPELINE && filtersBytes <= MAX_FILTERS_BYTES) {
             last.push(group);
@@ -396,10 +421,4 @@ function groupByPipeline(tasks: PlannedTask[]): PlannedTask[][][] {
 /** One part per filter. The tasks of one filter can still differ in their `watchProjection`. */
 function splitGroups(groups: PlannedTask[][]): PlannedTask[][][] {
     return groups.length > 1 ? groups.map((group) => [group]) : groups[0].map((task) => [[task]]);
-}
-
-function splitIds(ids: unknown[], maxBytes: number): unknown[][] {
-    if (ids.length <= 1 || calculateObjectSize({ ids }) <= maxBytes) return [ids];
-    const middle = Math.ceil(ids.length / 2);
-    return [...splitIds(ids.slice(0, middle), maxBytes), ...splitIds(ids.slice(middle), maxBytes)];
 }

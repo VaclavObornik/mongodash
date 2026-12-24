@@ -42,11 +42,11 @@ describe('Reactive tasks - who may write the state of the planner', () => {
         waitUntil(() => instance.mongodash.getCollection('items_tasks').findOne({ sourceDocId }), { timeoutMs: 20000, message: `record of ${sourceDocId}` });
 
     /** Runs `callback` when the instance has sent the first such write, but before it lands. */
-    function beforeWrite(text: string, callback: () => Promise<unknown>) {
+    function beforeWrite(text: string, callback: () => Promise<unknown>, id = PLANNER_STATE_DOC_ID) {
         const updateOne = globals.updateOne.bind(globals);
         let isDone = false;
         jest.spyOn(globals, 'updateOne').mockImplementation(async (...args) => {
-            if (!isDone && (args[0] as Document)._id === PLANNER_STATE_DOC_ID && JSON.stringify(args[1]).includes(text)) {
+            if (!isDone && (args[0] as Document)._id === id && JSON.stringify(args[1]).includes(text)) {
                 isDone = true;
                 await callback();
             }
@@ -76,6 +76,20 @@ describe('Reactive tasks - who may write the state of the planner', () => {
 
         expect(await readState()).toEqual(stateOfNextLeader);
         expect(getElector().isLeader).toBe(false);
+        expect(errors).toEqual([]);
+    });
+
+    it('does not replace the config that the next leader shares with the workers of 2.12', async () => {
+        const configOf212 = { filter: { $eq: ['$n', 1] }, watchProjection: {} };
+        const lock = { ...NEXT_LEADER, expiresAt: new Date(Date.now() + 60_000) };
+        const takeOver = () => globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { lock, 'tasks.task.triggerConfig': configOf212 } });
+        beforeWrite('"signature"', takeOver, REACTIVE_TASK_META_DOC_ID);
+
+        await start();
+        await waitUntil(() => count('Reactive task planner stopped.') === 1, { timeoutMs: 20000, message: 'the instance noticed the next leader' });
+        await getPlanner().waitForBackgroundWork();
+
+        expect((await globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))!.tasks.task.triggerConfig).toEqual(configOf212);
         expect(errors).toEqual([]);
     });
 
