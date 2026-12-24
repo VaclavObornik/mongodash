@@ -348,13 +348,7 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Pollin
         return null;
     }
 
-    const task = state.tasks.get(document._id);
-    if (!task) {
-        // An id such as an ObjectId comes back from the database as another object, so its task never runs.
-        enforcedTask?.reject(new Error(`The cron task '${document._id}' cannot run, because its id is not a string.`));
-        return null;
-    }
-    const run: LockedRun = { task, startedAt };
+    const run: LockedRun = { task: state.tasks.get(document._id)!, startedAt };
 
     if (polling.isGivenUp || (!enforcedTask && !state.runCronTasks)) {
         // the stopCronTasks has been called during finding a task, rollback the lock
@@ -636,19 +630,14 @@ export async function scheduleCronTaskImmediately(taskId: TaskId): Promise<void>
     }
 }
 
-/** Says why a registered task can never work. */
-function getRegistrationMistake(taskId: unknown, task: unknown): string | null {
+export async function cronTask(taskId: TaskId, interval: Interval, task: TaskFunction): Promise<void> {
     // Numbers, booleans and null pass: they work for untyped callers. Other ids come back from the database changed.
     if (taskId !== null && !['string', 'number', 'boolean'].includes(typeof taskId)) {
-        return `The id of a cron task must be a string, not a value of the type ${typeof taskId}. The task will never run. Version 3.0 refuses such an id.`;
+        throw new TypeError(`The id of a cron task must be a string, not a value of the type ${typeof taskId}.`);
     }
     if (typeof task !== 'function') {
-        return `The cron task '${taskId}' must be a function, not a value of the type ${typeof task}. Every run will fail. Version 3.0 refuses such a task.`;
+        throw new TypeError(`The cron task '${taskId}' must be a function, not a value of the type ${typeof task}.`);
     }
-    return null;
-}
-
-export async function cronTask(taskId: TaskId, interval: Interval, task: TaskFunction): Promise<void> {
     await initPromise;
 
     if (state.tasks.has(taskId)) {
@@ -668,8 +657,6 @@ export async function cronTask(taskId: TaskId, interval: Interval, task: TaskFun
         intervalFunction,
     });
     debug(`task ${taskId} has been registered`);
-    const mistake = getRegistrationMistake(taskId, task);
-    if (mistake) onError(new TypeError(mistake));
 
     // Start the scheduler before (and independently of) index creation. The
     // per-task `lockedTill` lock makes polling correct without the indexes -
