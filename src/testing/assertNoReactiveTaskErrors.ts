@@ -6,23 +6,13 @@ import { narrowToWhitelist } from './narrowToWhitelist';
 import { WhitelistRule } from './resolveWhitelistFilter';
 
 export interface AssertNoReactiveTaskErrorsOptions {
-    /**
-     * Check for errors occurring after this time.
-     * Essential to isolate the current test run.
-     */
+    /** Only errors since this time count. Pass the time when the test started. */
     since: Date;
 
-    /**
-     * Optional: Check only tasks related to specific entities.
-     * If provided, errors in collections/tasks not matching the whitelist are ignored.
-     */
+    /** Only errors of the tasks that these rules select count. Default: all tasks. */
     whitelist?: WhitelistRule[];
 
-    /**
-     * Optional: Whitelist specific errors.
-     * If a string is provided, exact match is required.
-     * If a RegExp is provided, it must match a part of the error message.
-     */
+    /** Errors that do not count. A string must be the whole message, a RegExp must match a part of it. */
     excludeErrors?: (string | RegExp)[];
 
     /** @internal */

@@ -178,7 +178,6 @@ function getStatusCount(status: string) {
 
     <div v-if="loadError" class="load-error" role="alert"><strong>Failed to load the tasks.</strong> {{ loadError }}</div>
 
-    <!-- Table -->
     <div class="table-responsive">
       <table class="list-table">
         <thead>
@@ -281,7 +280,6 @@ function getStatusCount(status: string) {
       </table>
     </div>
 
-    <!-- Pagination -->
     <div class="pagination">
       <span>{{ paginationInfo }}</span>
       <div style="display:flex; gap: 8px;">
@@ -305,7 +303,6 @@ function getStatusCount(status: string) {
       <ReactiveTaskDetail v-if="detail" :record="detail" />
     </DetailDialog>
 
-    <!-- Retry Confirmation Modal -->
     <ModalDialog v-if="retryConfirmation" :title="retryConfirmation.retryAll ? 'Retry All Tasks' : 'Confirm Retry'" @close="retryConfirmation = null">
           <template v-if="retryConfirmation.retryAll">
             <p>No filter is selected. <strong>Every reactive task will run again, including the completed ones.</strong> This cannot be undone.</p>

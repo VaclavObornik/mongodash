@@ -12,7 +12,7 @@ export interface LockExpirationOptions {
 export function lockExpirationFields(field: string, lockTimeMs: number, options?: LockExpirationOptions): Document {
     const now = Date.now();
     const clientTime = new Date(now + lockTimeMs);
-    // Infinity, NaN and strings never gave a working lock, but $add would make the update fail.
+    // With an Invalid Date, $add would make the whole update fail.
     const serverTime = Number.isNaN(clientTime.getTime()) ? clientTime : { $add: ['$$NOW', clientTime.getTime() - now] };
     const value = options?.ttlIndexed ? { $max: [clientTime, serverTime] } : clientTime;
     return { [field]: value, [serverFieldOf(field)]: { value, serverTime } };

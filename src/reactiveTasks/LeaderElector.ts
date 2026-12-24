@@ -25,26 +25,19 @@ export interface LeaderElectorOptions {
     getTaskNames: () => string[];
 }
 
-/**
- * Manages leader election among multiple scheduler instances.
- *
- * Responsibilities:
- * - Attempts to acquire a distributed lock in the globals collection.
- * - Maintains the lock by periodically renewing it (heartbeat).
- * - Notifies callbacks when the instance becomes leader or loses leadership.
- * - Ensures only one instance (the leader) runs the `ReactiveTaskPlanner` at a time.
- */
+/** Elects the one instance that runs the `ReactiveTaskPlanner`: the leader is the one that holds the lock in the globals collection. */
 export class LeaderElector {
     private isRunning = false;
     private _isLeader = false;
     /** The number of the run that holds the lock. Unlike the lead, it stays after forceLoseLeader() or a failed renewal. */
     private heldRunId: number | null = null;
-    // Grows with every run, so an election write of a stopped run that lands late cannot take the lock from a newer run.
-    // Null until the first election round that reaches the database.
+    /**
+     * Grows with every run, so an election write of a stopped run that lands late cannot take the lock from a newer run.
+     * Null until the first election round that reaches the database.
+     */
     public runId: number | null = null;
     private leaderTimer: NodeJS.Timeout | null = null;
-    // The election round currently in flight (if any). stop() awaits it so a
-    // leadership acquired concurrently with shutdown is observed and released.
+    /** The running election round. A stop waits for it, because the round can still take the lock. */
     private currentLoopPromise: Promise<void> | null = null;
     /** The last onLoseLeader(); never rejects. */
     private losing: Promise<void> | null = null;

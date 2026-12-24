@@ -39,9 +39,8 @@ export interface ServeDashboardOptions {
 }
 
 /**
- * Serve the mongodash dashboard.
- * Works with Express, Koa, Fastify and the native Node.js http server. It has no login of its own, so put it behind yours.
- * Returns true if the request was handled, also when your application has already answered it.
+ * Answers the requests for the dashboard and its HTTP API, in Express, Koa, Fastify and the native Node.js http server. It has no login of
+ * its own, so put it behind yours. Returns `false` when your application has to answer the request.
  */
 export async function serveDashboard(req: IncomingMessage, res: ServerResponse, options: ServeDashboardOptions = {}): Promise<boolean> {
     const scheduler = options.scheduler || defaultScheduler;
@@ -209,10 +208,8 @@ async function getBody(req: IncomingMessage): Promise<Record<string, unknown>> {
     if (req.destroyed) throw aborted();
 
     return new Promise((resolve, reject) => {
-        // Cap the buffered body. Without a limit an attacker (the dashboard has
-        // no built-in auth) can stream an unbounded body and exhaust the heap,
-        // OOM-killing the whole host application.
-        const maxBodyBytes = 1_000_000; // 1 MB
+        // Without a limit, one endless request could use up the memory of the whole application.
+        const maxBodyBytes = 1_000_000;
         const chunks: Buffer[] = [];
         let size = 0;
         let settled = false;
@@ -223,7 +220,7 @@ async function getBody(req: IncomingMessage): Promise<Record<string, unknown>> {
             size += buf.length;
             if (size > maxBodyBytes) {
                 settled = true;
-                chunks.length = 0; // release what we buffered
+                chunks.length = 0; // frees the memory before the request ends
                 reject(clientError(413, 'Request body too large'));
                 return;
             }
@@ -243,8 +240,7 @@ async function getBody(req: IncomingMessage): Promise<Record<string, unknown>> {
             settled = true;
             reject(err.code === 'ECONNRESET' ? aborted() : err);
         });
-        // A client abort emits neither 'end' nor (reliably) 'error'; without
-        // this the promise stays pending and the request handler leaks.
+        // When the client gives up, 'end' never comes, and 'error' not always.
         req.on('close', () => {
             if (settled) return;
             settled = true;
@@ -334,14 +330,10 @@ function pipeFile(res: ServerResponse, frameRule: FrameRule | undefined, filePat
     const stream = fs.createReadStream(filePath);
     // `pipe` leaves the file open when the client disconnects.
     res.once('close', () => stream.destroy());
-    // .pipe() does not forward source errors; an unhandled 'error' on the read
-    // stream (EMFILE, file removed after statSync, EACCES) would otherwise throw
-    // an uncaughtException and crash the whole process.
+    // `pipe` does not handle errors of the file, and without a listener they would end the process.
     stream.on('error', () => {
         if (res.headersSent) {
-            // Part of the body is already on the wire; ending cleanly here would
-            // present a truncated file as a complete one. Destroy so the client
-            // sees the transfer fail.
+            // A normal end would make the part that was sent look like the whole file.
             res.destroy();
             return;
         }

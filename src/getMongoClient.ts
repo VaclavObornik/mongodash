@@ -2,12 +2,7 @@
 import { MongoClient, MongoClientOptions } from 'mongodb';
 
 let mongoClientInstance: MongoClient;
-/**
- * Whether {@link init} created {@link mongoClientInstance} itself (uri mode). A
- * client handed in by the caller is theirs to close; one we created must be
- * closed before we replace it, otherwise a retried init() abandons it with its
- * connection pool and topology monitor still running.
- */
+/** Only a client that init() has created itself is closed here. One from the app belongs to the app. */
 let clientIsSelfCreated = false;
 
 /** Returns the client that `init()` uses. */
@@ -39,13 +34,11 @@ function refuseUnacknowledgedWrites(client: MongoClient): void {
 }
 
 export async function init(options: InitOptions): Promise<void> {
-    // init() is retryable, and a previous attempt may have connected before a
-    // later step failed. Release the client we created then, so we never leak it.
+    // An init() that is called again: the first one can have connected before it failed.
     if (mongoClientInstance && clientIsSelfCreated) {
         const previous = mongoClientInstance;
         clientIsSelfCreated = false;
-        // Unset BEFORE closing: otherwise getMongoClient() hands out a client
-        // that is being torn down if anything calls it during the retry.
+        // Before the close, or getMongoClient() could return a client that is closing.
         mongoClientInstance = undefined as unknown as MongoClient;
         await previous.close().catch(() => undefined);
     }
@@ -66,10 +59,7 @@ export async function init(options: InitOptions): Promise<void> {
         try {
             await client.connect();
         } catch (err) {
-            // init() is retryable (e.g. the app started before MongoDB was
-            // reachable). Close the half-open client so a retry does not leave
-            // its topology monitoring running, and leave the module-level
-            // instance unset so getMongoClient() keeps reporting "not inited".
+            // The app never gets this client, so nobody else can close it.
             await client.close().catch(() => undefined);
             throw err;
         }

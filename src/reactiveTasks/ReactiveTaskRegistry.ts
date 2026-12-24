@@ -26,15 +26,7 @@ export interface TaskMapEntry {
 
 const withTaskName = <T>(task: string, read: () => T): T => withContext(`Task '${task}'`, read);
 
-/**
- * Registry for managing reactive task definitions and their associated collections.
- *
- * Responsibilities:
- * - Stores task definitions and maps them to source and task collections.
- * - Initializes the `ReactiveTaskRepository` for each task collection.
- * - Provides lookup methods to retrieve tasks by name or collection.
- * - Ensures task uniqueness and validates configuration.
- */
+/** The registered tasks, with one entry for each source collection. Refuses definitions that cannot work. */
 export class ReactiveTaskRegistry {
     /** By the names of the source collections. */
     private entries = new Map<string, TaskMapEntry>();
@@ -129,7 +121,6 @@ export class ReactiveTaskRegistry {
             retryPolicy.maxAttempts ??= 5;
         }
 
-        // Parse cleanupPolicy
         const policy = taskDef.cleanupPolicy;
         const keepFor = policy?.keepFor ?? '24h';
         const isKeptForever = keepFor === Infinity;

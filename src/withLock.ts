@@ -118,7 +118,7 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
     const getExpirationFields = () => lockExpirationFields(expirationKey, expireIn, { ttlIndexed: true });
     // A renewal reaches the server one reply time and one renewal delay after the previous write, so both must fit in expireIn.
     const maxReplyMs = expireIn - getRenewalDelay(expireIn);
-    // The driver sends a request twice.
+    // The driver repeats a request once, so both attempts have to fit.
     const replyLimit = replyWithin(maxReplyMs / 2);
 
     const releaseLock = async () => collection.deleteOne({ _id: stringKey, lockId }, replyLimit);
@@ -156,7 +156,7 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
             if ([11000, 11001].includes(<number>(err as MongoError).code)) {
                 throw new LockAlreadyAcquiredError(key);
             }
-            await releaseLock().catch(onError); // the lock could be possible acquired
+            await releaseLock().catch(onError); // the failed request can have taken the lock
             throw err;
         } finally {
             lastAttemptMs = getAttemptMs();

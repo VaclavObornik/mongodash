@@ -1,12 +1,8 @@
 import { omitUndefined } from './omitUndefined';
 import { defaultOnError, OnError } from './OnError';
 
-// Note: this file uses require() for the `debug` import on purpose - the
-// rest of the codebase uses `import * as _debug from 'debug'`, but this
-// module is transitively pulled into the dashboard's vue-tsc build (via
-// task-management/types.ts -> cronTasks.ts -> ConcurrentRunner.ts), and
-// vue-tsc runs in stricter ESM mode where the namespace-style import is
-// not callable. require() sidesteps that while keeping runtime identical.
+// The other files use `import * as _debug`. The build of the dashboard also compiles this one (task-management/types.ts -> cronTasks.ts),
+// and its compiler refuses to call a namespace.
 const debug = require('debug')('mongodash:ConcurrentRunner') as (...args: unknown[]) => void;
 
 export interface ConcurrentRunnerOptions {
@@ -24,20 +20,15 @@ interface SourceState {
     options: SourceOptions;
     nextRunAt: number;
     currentBackoff: number;
-    // Bumped on every schedule change; a poll's result applies only if it is unchanged.
+    // Grows with every change of the schedule, so that a poll knows whether its result is out of date.
     scheduleVersion: number;
 }
 
-/** Handle for the poll that is currently running a {@link TryRunATaskCallback}. */
+/** Belongs to one call of {@link TryRunATaskCallback}. */
 export interface PollContext {
     /**
-     * Schedule the next poll of this source at `runAt` (a millisecond epoch
-     * timestamp), e.g. when the poll already knows when the next work is due.
-     *
-     * If the schedule changed after this poll started (a
-     * {@link ConcurrentRunner.speedUp} or a newer poll by another worker),
-     * this poll's result may be stale, so it can only move the next poll
-     * earlier. Non-finite values are ignored.
+     * Sets the time of the next poll (ms since 1970), for a poll that knows when the next work is due. When the schedule has changed since
+     * this poll started, by `speedUp()` or a newer poll, it can only make the next poll earlier.
      */
     setNextRunAt(runAt: number): void;
 }
@@ -86,12 +77,7 @@ export class ConcurrentRunner {
         this.currentRun = run;
         this.tryRunATask = tryRunATask;
 
-        // Source metadata is intentionally preserved across stop() (callers
-        // may re-use the same runner instance), but a stale nextRunAt from
-        // a previous cycle would otherwise make freshly spawned workers
-        // sleep for the remainder of that (possibly hour-long) window
-        // before noticing new work. Reset schedules so a fresh start polls
-        // immediately.
+        // The sources stay after a stop, and the next poll that the last run has planned can be far away.
         this.resetSchedules();
 
         // 0 means no workers, for example in an instance that only plans tasks. 0.5 means one.
@@ -145,7 +131,7 @@ export class ConcurrentRunner {
                     return;
                 }
                 state.nextRunAt = runAt;
-                // Wake workers so any currently-sleeping one can recompute its wait.
+                // Every sleeping worker has to compute its waiting time again.
                 this.wakeUpAllWorkers();
             },
         };
@@ -154,8 +140,7 @@ export class ConcurrentRunner {
     public updateAllSources(options: Partial<SourceOptions>): void {
         for (const state of this.sources.values()) {
             state.options = { ...state.options, ...omitUndefined(options) };
-            // If we are lowering the minPollMs, we should probably also lower the current backoff
-            // to respect the new settings immediately.
+            // From the next poll on. The time of that one stays as it was planned.
             if (options.minPollMs !== undefined && state.currentBackoff > options.minPollMs) {
                 state.currentBackoff = options.minPollMs;
             }
@@ -163,7 +148,6 @@ export class ConcurrentRunner {
                 state.currentBackoff = options.maxPollMs;
             }
         }
-        // Wake up everyone to pick up new schedule/backoff
         this.wakeUpAllWorkers();
     }
 
@@ -176,7 +160,6 @@ export class ConcurrentRunner {
             let bestSource: SourceState | null = null;
             let minNextRunAt = Infinity;
 
-            // Find the source that needs to run soonest
             for (const state of this.sources.values()) {
                 if (state.nextRunAt < minNextRunAt) {
                     minNextRunAt = state.nextRunAt;
@@ -185,12 +168,9 @@ export class ConcurrentRunner {
             }
 
             if (bestSource && minNextRunAt <= now) {
-                // Run task for this source
                 const state = bestSource;
 
-                // we always prolong the next run and schedule the next search before the current search
-                // if there is a task found, the tryRunATask is suppsed to call the speedUp method,
-                // which will reset the backoff
+                // Before the poll, so that the other workers do not ask at the same time. A poll that finds a task calls speedUp().
                 this.prolongNextRun(state.name);
                 const poll = this.createPollContext(state);
 
@@ -203,10 +183,9 @@ export class ConcurrentRunner {
                     this._activeWorkerCount--;
                 }
             } else {
-                // No source is ready to run. Sleep until the nearest scheduled time.
                 let timeToWait = 0;
                 if (minNextRunAt === Infinity) {
-                    timeToWait = 1000; // Default wait if no sources
+                    timeToWait = 1000; // no source is registered yet
                 } else {
                     timeToWait = Math.max(0, minNextRunAt - now);
                 }
@@ -220,7 +199,6 @@ export class ConcurrentRunner {
         const sleepTime = state.currentBackoff + Math.random() * state.options.jitterMs;
         state.nextRunAt = Date.now() + sleepTime;
         state.scheduleVersion++;
-        // Increase backoff for next time
         state.currentBackoff = Math.min(state.currentBackoff * 2, state.options.maxPollMs);
     }
 
@@ -231,7 +209,7 @@ export class ConcurrentRunner {
             let timer: NodeJS.Timeout;
             const wakeUp = () => {
                 clearTimeout(timer);
-                // Remove this wakeUp from the list if it's there (it might be called by speedUp)
+                // Not there any more when wakeUpOneWorker() or wakeUpAllWorkers() has called it.
                 const index = this.wakeUpSignals.indexOf(wakeUp);
                 if (index !== -1) {
                     this.wakeUpSignals.splice(index, 1);

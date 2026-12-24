@@ -9,30 +9,19 @@ type StopContinuousLock = () => Promise<void>;
 export const LONGEST_TIMER_MS = 2 ** 31 - 1;
 
 export function getRenewalDelay(lockTime: number): number {
-    // Written so that NaN, the delay of a lock time that is not a number, ends up with the longest delay too.
+    // This way round, NaN gives the longest delay too.
     return lockTime / 5 <= LONGEST_TIMER_MS ? lockTime / 5 : LONGEST_TIMER_MS;
 }
 
 export interface CreateContinuousLockOptions<DocumentType> extends LockExpirationOptions {
     /**
-     * Initial value of the lock property written by whoever acquired the lock.
-     * When provided, every renewal becomes a compare-and-swap: the update only
-     * succeeds if the lock still carries the previously-written value. If another
-     * actor has taken over the lock in the meantime, `onLockLost` is invoked and
-     * no further renewals are attempted. This prevents a slow renewal from
-     * accidentally extending a lock that has already been stolen.
+     * The value that the caller wrote when it took the lock. With it, a renewal changes the lock only while the value is still this one or
+     * one of an earlier renewal, so a slow one cannot extend a lock that somebody else has taken.
      */
     expectedInitialValue?: unknown;
-    /**
-     * Matches the document only while the caller owns the lock. When provided,
-     * renewals stop, and `onLockLost` is invoked, once it no longer matches.
-     */
+    /** Matches the document only while the caller owns the lock. The renewals end when it does not match any more. */
     ownerFilter?: Filter<DocumentType>;
-    /**
-     * Invoked once when a renewal finds that we no longer own the lock. Only
-     * fires with `expectedInitialValue` or `ownerFilter`. Renewals stop after
-     * this callback.
-     */
+    /** Called once, when a renewal finds that the lock is lost. Without one of the two options above, no renewal can find that out. */
     onLockLost?: () => void;
 }
 
@@ -45,7 +34,7 @@ export function createContinuousLock<DocumentType extends { _id: string | Object
 ): StopContinuousLock {
     let taskInProgress = true;
     let prolongLockTimeoutId: ReturnType<typeof setTimeout> | null = null;
-    let lastProlongPromise: Promise<unknown> = Promise.resolve(); // all errors have to be suppressed
+    let lastProlongPromise: Promise<unknown> = Promise.resolve(); // must never reject
 
     const casEnabled = options?.expectedInitialValue !== undefined;
     if (casEnabled && options?.ttlIndexed) {
@@ -99,9 +88,9 @@ export function createContinuousLock<DocumentType extends { _id: string | Object
 
     scheduleLockProlong();
 
-    /** Should never throw! */
+    /** Also waits for a renewal that is on its way. Never rejects. */
     return async () => {
-        taskInProgress = false; // prevent next scheduling
+        taskInProgress = false;
         if (prolongLockTimeoutId) {
             clearTimeout(prolongLockTimeoutId);
         }
