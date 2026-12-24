@@ -75,7 +75,7 @@ export interface ReactiveTaskRecord<T = Document> {
     task: string; // Name of the task (worker)
     sourceDocId: WithId<T>['_id']; // ID of the original document
     status: ReactiveTaskStatus;
-    attempts: number; // Number of processing attempts
+    attempts: number; // Runs since the last change of the document, retry by hand or deferral
 
     /**
      * The effective time used for polling.
@@ -89,7 +89,7 @@ export interface ReactiveTaskRecord<T = Document> {
     /** Internal bookkeeping of the lock, only while the task is processed. */
     nextRunAtByServer?: { value: Date; serverTime: Date };
 
-    /** When the task should have run for the latest change of the document. Retries and deferrals do not change it. The lag metric counts from it. */
+    /** When the task is due for the latest change of its document or the latest retry by hand. Automatic retries and deferrals do not move it. The lag metric counts from it. */
     dueAt: Date;
 
     createdAt: Date; // When the task was first created
@@ -255,7 +255,7 @@ export interface ReactiveTaskContext<T = Document> {
     // --- Flow Control ---
     /**
      * Defers the task execution to a later time.
-     * The task will remain 'pending' (or effectively so) until the specified time.
+     * The task runs again at that time, or earlier: a change of a watched field or a retry by hand ends the wait.
      * Use this for temporary external failures (e.g. rate limits) or to postpone processing.
      * This preserves the original baseline `dueAt` for global lag calculation.
      */

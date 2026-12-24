@@ -1,8 +1,9 @@
 import { noop } from 'lodash';
 import { Collection, Document } from 'mongodb';
+import type { ReactiveTaskContext, RetryPolicy } from '../../src';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
-describe('Reactive tasks - retryPolicy.resetRetriesOnDataChange', () => {
+describe('Reactive tasks - when the retries start again', () => {
     jest.setTimeout(30_000);
 
     const MAX_ATTEMPTS = 2;
@@ -12,9 +13,9 @@ describe('Reactive tasks - retryPolicy.resetRetriesOnDataChange', () => {
     let tasks: Collection;
     /** One entry per run of the handler. */
     let runs: { version: number }[];
-    let handlerBody: (document: Document) => Promise<void>;
+    let handlerBody: (document: Document, deferCurrent: ReactiveTaskContext['deferCurrent']) => Promise<void>;
 
-    async function start(resetRetriesOnDataChange?: boolean) {
+    async function start(resetRetriesOnDataChange?: boolean, limits: Pick<RetryPolicy, 'maxAttempts' | 'maxDuration'> = { maxAttempts: MAX_ATTEMPTS }) {
         runs = [];
         instance = getNewInstance();
         instance.setOnError(noop);
@@ -27,11 +28,11 @@ describe('Reactive tasks - retryPolicy.resetRetriesOnDataChange', () => {
             task: 'retried',
             collection: 'retried',
             debounce: 0,
-            retryPolicy: { type: 'fixed', interval: '1ms', maxAttempts: MAX_ATTEMPTS, resetRetriesOnDataChange },
-            handler: async () => {
+            retryPolicy: { type: 'fixed', interval: '1ms', ...limits, resetRetriesOnDataChange },
+            handler: async ({ deferCurrent }) => {
                 const document = await source.findOne({ _id: 'doc' });
                 runs.push({ version: document!.version });
-                await handlerBody(document!);
+                await handlerBody(document!, deferCurrent);
             },
         });
         await mongodash.startReactiveTasks();
@@ -47,6 +48,7 @@ describe('Reactive tasks - retryPolicy.resetRetriesOnDataChange', () => {
     const writeVersion = (version: number) => source.updateOne({ _id: 'doc' }, { $set: { version } }, { upsert: true });
     const waitForRecord = (filter: Document) => waitUntil(() => tasks.findOne(filter), { intervalMs: 10, message: JSON.stringify(filter) });
     const waitForVersion = (version: number, status: string) => waitForRecord({ status, 'lastObservedValues.version': version });
+    const retryByHand = () => instance.mongodash.retryReactiveTasks({ task: 'retried' });
     const runsOfVersion = (version: number) => runs.filter((run) => run.version === version).length;
 
     it.each([undefined, true])('starts counting again after a change by default (%p)', async (option) => {
@@ -75,6 +77,53 @@ describe('Reactive tasks - retryPolicy.resetRetriesOnDataChange', () => {
         expect(runsOfVersion(1)).toBe(MAX_ATTEMPTS);
         expect(runsOfVersion(2)).toBe(1);
         expect(record).toMatchObject({ attempts: MAX_ATTEMPTS + 1, firstErrorAt });
+    });
+
+    it.each([
+        ['failed', fail],
+        ['completed', succeed],
+    ])('gives a %s task that is retried by hand all its attempts', async (status, firstBody) => {
+        handlerBody = firstBody;
+        await start(false);
+        await writeVersion(1);
+        await waitForVersion(1, status);
+        runs = [];
+
+        handlerBody = fail;
+        await retryByHand();
+
+        await waitUntil(() => runs.length === MAX_ATTEMPTS);
+    });
+
+    it('gives a task that is retried by hand during a failing run all its attempts', async () => {
+        let retriedAt = Infinity;
+        handlerBody = async () => {
+            if (runs.length === MAX_ATTEMPTS) {
+                retriedAt = Date.now();
+                await retryByHand();
+            }
+            await fail();
+        };
+        await start(false);
+
+        await writeVersion(1);
+        const { firstErrorAt } = await waitForVersion(1, 'failed');
+
+        expect(runs).toHaveLength(2 * MAX_ATTEMPTS);
+        expect(firstErrorAt.getTime()).toBeGreaterThanOrEqual(retriedAt);
+    });
+
+    it('counts the longest time of failures from the first one after a deferral', async () => {
+        handlerBody = async (_, deferCurrent) => {
+            if (runs.length === 1 || runs.length === 3) await fail();
+            if (runs.length === 2) deferCurrent(300);
+        };
+        await start(undefined, { maxDuration: '200ms' });
+
+        await writeVersion(1);
+        await waitForVersion(1, 'completed');
+
+        expect(runs).toHaveLength(4);
     });
 
     it('starts counting again after a success when set to false', async () => {

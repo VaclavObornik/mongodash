@@ -15,7 +15,7 @@ const runs = computed(() => [...(props.record.executionHistory ?? [])].reverse()
 const times = computed(() => {
   const { status, nextRunAt, dueAt, startedAt, completedAt, firstErrorAt } = props.record
   return [
-    { label: 'First planned for', at: dueAt },
+    { label: 'Planned for', at: dueAt },
     // While the task runs, `nextRunAt` is the time when its lock expires
     { label: 'Next run', at: status === 'pending' ? nextRunAt : null },
     { label: 'Last start', at: startedAt },

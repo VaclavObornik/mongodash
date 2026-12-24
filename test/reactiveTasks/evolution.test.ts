@@ -208,9 +208,14 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
         await appV1.cleanUpInstance();
 
         // --- DEPLOY V2 (Reprocess All) ---
-        const { stub: handlerV2, waitForNextCall: waitForV2 } = createReusableWaitableStub();
+        let hasFailed = false;
+        const { stub: handlerV2, waitForNextCall: waitForV2 } = createReusableWaitableStub(async () => {
+            if (hasFailed) return;
+            hasFailed = true;
+            throw new Error('A temporary error');
+        });
 
-        await deployApp(
+        const { mongodash } = await deployApp(
             'v2',
             async (api) => {
                 await api.reactiveTask({
@@ -221,6 +226,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
                         handlerVersion: 3, // Bump version
                         onHandlerVersionChange: 'reprocess_all', // Should re-run COMPLETED tasks
                     },
+                    retryPolicy: { type: 'fixed', interval: '10ms', maxAttempts: 2 },
                 });
             },
             true,
@@ -230,6 +236,9 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
         const calls = await waitForV2(5000);
         const processedDoc = await calls[0].getDocument();
         expect(processedDoc._id).toBe('docA');
+
+        // The successful run of V1 does not use up an attempt.
+        await waitUntil(() => mongodash.getCollection(`${COLLECTION_NAME}_tasks`).findOne({ sourceDocId: 'docA', status: 'completed', attempts: 2 }));
     }, 30000);
 
     it('Scenario 4: Watch Projection Evolution', async () => {

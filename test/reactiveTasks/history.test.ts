@@ -67,7 +67,7 @@ describe('ReactiveTask History', () => {
         const taskRecord = (await tasksCollection.findOne({ _id: taskId }))!;
 
         // 1. Successful execution
-        await repository.finalizeTask(taskRecord, taskDef.retryStrategy, undefined, 100, { durationMs: 50 });
+        await repository.finalizeTask(taskRecord, taskDef.retryStrategy, undefined, { durationMs: 50 });
 
         let updatedTask = (await tasksCollection.findOne({ _id: taskId }))!;
         expect(updatedTask.status).toBe('completed');
@@ -83,7 +83,7 @@ describe('ReactiveTask History', () => {
         updatedTask = (await tasksCollection.findOne({ _id: taskId }))!;
 
         const error = new Error('Test failure');
-        await repository.finalizeTask(updatedTask, taskDef.retryStrategy, error, 100, { durationMs: 20 });
+        await repository.finalizeTask(updatedTask, taskDef.retryStrategy, error, { durationMs: 20 });
 
         updatedTask = (await tasksCollection.findOne({ _id: taskId }))!;
         // Should preserve lastSuccess
@@ -130,7 +130,6 @@ describe('ReactiveTask History', () => {
                 taskRecord,
                 taskDef.retryStrategy,
                 undefined,
-                100,
                 { durationMs: i },
                 5, // explicitly pass default 5 as repository logic doesn't know about taskDef defaults here
             );
@@ -176,7 +175,6 @@ describe('ReactiveTask History', () => {
                 taskRecord,
                 taskDef.retryStrategy,
                 undefined,
-                100,
                 { durationMs: i },
                 3, // pass custom limit explicitly
             );

@@ -104,7 +104,7 @@ export interface Route {
 const reactiveTaskStatuses = {
     pending: 'waits for its next run',
     processing: 'runs now',
-    processing_dirty: 'runs now, and runs once more afterwards, because its source document has changed',
+    processing_dirty: 'runs now, and runs once more afterwards, because its source document has changed or somebody retried it',
     completed: 'the last run was successful',
     failed: 'all attempts failed',
 } satisfies Values<ReactiveTaskStatus>;
@@ -173,9 +173,9 @@ export const reactiveTaskSchema = {
                 'The id of the source document. An ObjectId is a string here, and so is a whole number that is too large for a JSON number. Any other id keeps its JSON form.',
         },
         status: { type: 'string', values: reactiveTaskStatuses },
-        attempts: { type: 'integer', description: 'The number of attempts for the current version of the source document.' },
+        attempts: { type: 'integer', description: 'The number of attempts since the last change of the source document, retry by hand or deferral.' },
         nextRunAt: { type: 'date', nullable: true, description: 'When the task can run next. null when no run is planned.' },
-        dueAt: { type: 'date', description: 'When the task was first planned to run for the current version of the source document.' },
+        dueAt: { type: 'date', description: 'When the task is due for the latest change of its source document, or for the latest retry by hand.' },
         createdAt: { type: 'date', description: 'When the record was created.' },
         updatedAt: { type: 'date', description: 'When the task was last planned because of a change or a retry.' },
         startedAt: { type: 'date', optional: true, nullable: true, description: 'When the last run started.' },
