@@ -138,7 +138,7 @@ const isOpen = (status?: ReactiveTaskStatus): boolean => status === 'processing'
  */
 export class ReactiveTaskWorker {
     private taskCaller: ReactiveTaskCaller;
-    private throttledUntil = new Map<string, Date>();
+    private throttledUntil = new Map<string, number>();
     private runningTasks = new Set<Promise<void>>();
     private isRefusingTasks = false;
     public lastTaskEndedAt = 0;
@@ -190,7 +190,7 @@ export class ReactiveTaskWorker {
             await running;
         } finally {
             this.runningTasks.delete(running);
-            this.lastTaskEndedAt = Date.now();
+            this.lastTaskEndedAt = getRealTime();
         }
     }
 
@@ -207,10 +207,10 @@ export class ReactiveTaskWorker {
         }
 
         // Filter out throttled tasks
-        const now = Date.now();
+        const now = getRealTime();
         tasks = tasks.filter((t) => {
             const until = this.throttledUntil.get(t.task);
-            if (until && until.getTime() > now) {
+            if (until && until > now) {
                 return false;
             }
             if (until) {
@@ -317,7 +317,7 @@ export class ReactiveTaskWorker {
         }
 
         // Not later with every further task, or a steady flow of them would hide the older ones for ever.
-        if (now >= this.skipsYieldedUntil) this.skipsYieldedUntil = now + SKIP_YIELDED_MS;
+        if (getRealTime() >= this.skipsYieldedUntil) this.skipsYieldedUntil = getRealTime() + SKIP_YIELDED_MS;
         if (await taskDef.repository.yieldTask(taskRecord)) {
             onInfo({
                 message: `Reactive task '${taskRecord.task}' left to an instance with the filter and watchProjection of the leader.`,
@@ -376,8 +376,8 @@ export class ReactiveTaskWorker {
 
     /** Tells the instances that leave such tasks to others that somebody works on them. */
     private async noteYieldedRun(taskName: string): Promise<void> {
-        const now = Date.now();
-        if (now - (this.yieldedRunNotedAt.get(taskName) ?? 0) < NOTE_YIELDED_RUN_MS) return;
+        const now = getRealTime();
+        if (now - (this.yieldedRunNotedAt.get(taskName) ?? -Infinity) < NOTE_YIELDED_RUN_MS) return;
         this.yieldedRunNotedAt.set(taskName, now);
         await this.callbacks.noteYieldedRun(taskName).catch((error) => this.reportFailure(error));
     }
@@ -475,7 +475,9 @@ export class ReactiveTaskWorker {
                 run.deferredTo = toTime(taskRecord.task, 'deferCurrent', delay);
             },
             throttleAll: (delay: number | Date) => {
-                this.throttledUntil.set(taskRecord.task, toTime(taskRecord.task, 'throttleAll', delay));
+                const now = Date.now();
+                const pauseMs = toTime(taskRecord.task, 'throttleAll', delay).getTime() - now;
+                this.throttledUntil.set(taskRecord.task, getRealTime() + pauseMs);
             },
             markCompleted: (options?: { session?: ClientSession }) => this.markCompleted(run, options?.session),
         };

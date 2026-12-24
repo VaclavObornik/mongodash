@@ -1,18 +1,21 @@
-import { SinonFakeTimers, useFakeTimers } from 'sinon';
+import { createSandbox, SinonFakeTimers } from 'sinon';
+import { getRealTime } from '../../src/getRealTime';
 import { ReactiveTaskScheduler } from '../../src/reactiveTasks';
 import { StopLimit, waitForInFlight } from '../../src/reactiveTasks/waitForInFlight';
 
 describe('waitForInFlight', () => {
     const never = new Promise<void>(() => undefined);
     const endAt = (time: number) => new Promise<void>((resolve) => setTimeout(resolve, time - Date.now()));
+    const sandbox = createSandbox();
     let clock: SinonFakeTimers;
 
     beforeEach(() => {
-        clock = useFakeTimers();
+        clock = sandbox.useFakeTimers();
+        sandbox.stub(process, 'uptime').callsFake(() => Date.now() / 1000);
     });
 
     afterEach(() => {
-        clock.restore();
+        sandbox.restore();
     });
 
     async function measure(work: Promise<unknown>): Promise<number> {
@@ -45,7 +48,7 @@ describe('waitForInFlight', () => {
                 waitForTasks: async () => {
                     if (tasksEndAt === null) return;
                     await endAt(tasksEndAt);
-                    worker.lastTaskEndedAt = Date.now();
+                    worker.lastTaskEndedAt = getRealTime();
                 },
             };
             scheduler.worker = worker;

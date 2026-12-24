@@ -155,7 +155,8 @@ export class ReactiveTaskScheduler {
 
     constructor() {
         // Registry is created, instanceId is lazy-generated or configured later
-        this.taskManager = new ReactiveTaskManager(this.registry);
+        // An idle worker polls only every few seconds. The ones of other instances find the tasks with their next poll.
+        this.taskManager = new ReactiveTaskManager(this.registry, (tasksCollectionName) => this.concurrentRunner?.speedUp(tasksCollectionName));
     }
 
     /**
@@ -222,24 +223,9 @@ export class ReactiveTaskScheduler {
         }
     }
 
-    private _forceDebounce?: number | string;
-
-    /**
-     * Overrides default configuration for tasks.
-     * Useful for testing to force low debounce on all tasks.
-     */
-    public overrideDefaults(defaults: { debounce?: number }): void {
-        if (defaults.debounce !== undefined) {
-            this._forceDebounce = defaults.debounce;
-            // Force update planner to use this debounce for FUTURE planning
-            if (this.taskPlanner) {
-                this.taskPlanner.setForceDebounce(defaults.debounce);
-            }
-        }
-    }
-
-    public get forceDebounce(): number | string | undefined {
-        return this._forceDebounce;
+    /** For tests: replaces the debounce of every task, also of the ones registered later. */
+    public overrideDefaults({ debounce }: { debounce?: number }): void {
+        if (debounce !== undefined) this.registry.forceDebounce(debounce);
     }
 
     public async addTask<T extends Document>(taskDef: ReactiveTask<T>): Promise<void> {
@@ -419,7 +405,7 @@ export class ReactiveTaskScheduler {
     }
 
     private createPlanner(): ReactiveTaskPlanner {
-        const taskPlanner = new ReactiveTaskPlanner(
+        return new ReactiveTaskPlanner(
             globalsCollection,
             this.instanceId,
             this.registry,
@@ -447,10 +433,6 @@ export class ReactiveTaskScheduler {
             onInfo,
             onError,
         );
-        if (typeof this._forceDebounce === 'number') {
-            taskPlanner.setForceDebounce(this._forceDebounce);
-        }
-        return taskPlanner;
     }
 
     /** A wrong filter stops the change stream of all tasks, so a check that the database could not run is repeated until it has run. */
@@ -619,6 +601,7 @@ export async function countReactiveTasks(query: ReactiveTaskQuery = {}): Promise
 
 /**
  * Runs the selected tasks again. `{}` selects all tasks, also the completed ones.
+ * The workers of this instance start at once, the ones of other instances within about 10 seconds.
  * When it rejects because of the connection, it may have reached a part of the tasks. Call it again then.
  */
 export async function retryReactiveTasks(query: ReactiveTaskQuery): Promise<{ modifiedCount: number }> {

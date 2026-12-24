@@ -1,6 +1,7 @@
 import * as _debug from 'debug';
 import { Document, UpdateOptions } from 'mongodb';
 import { inspect } from 'util';
+import { getRealTime } from '../getRealTime';
 import { GlobalsCollection } from '../globalsCollection';
 import { EJSON } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
@@ -69,7 +70,9 @@ export class ReactiveTaskReconciler {
         private onError: OnError = defaultOnError,
     ) {}
 
+    /** A date, so that a cron expression means the same hour every day. */
     private nextCleanupTime: number | null = null;
+    private cleanupRestsUntil = 0;
     private scanFailures = new RepeatedFailures();
     private taskFailures = new Map<string, RepeatedFailures>();
     private unreadableIds = new RepeatedFailures();
@@ -82,7 +85,7 @@ export class ReactiveTaskReconciler {
     private savingProgress: Promise<unknown> = Promise.resolve();
 
     public get isScanDue(): boolean {
-        return this.nextScanAt !== null && Date.now() >= this.nextScanAt;
+        return this.nextScanAt !== null && getRealTime() >= this.nextScanAt;
     }
 
     private planScan(at = 0): void {
@@ -113,7 +116,7 @@ export class ReactiveTaskReconciler {
         debug(`[Scheduler ${this.instanceId}] Meta doc loaded:`, metaDoc);
 
         for (const { entry, tasks, isPatient } of this.getMissingScans(metaDoc)) {
-            const startedAt = Date.now();
+            const startedAt = getRealTime();
             try {
                 if (!shouldStop()) {
                     await this.scan(entry, tasks, metaDoc, isPatient, shouldStop);
@@ -132,8 +135,8 @@ export class ReactiveTaskReconciler {
                 return;
             }
             if (isPatient) {
-                const rest = Math.min(REST_PER_SCAN_TIME * (Date.now() - startedAt), MAX_REST_MS);
-                tasks.forEach(({ task }) => this.failingTasks.set(task, Date.now() + rest));
+                const rest = Math.min(REST_PER_SCAN_TIME * (getRealTime() - startedAt), MAX_REST_MS);
+                tasks.forEach(({ task }) => this.failingTasks.set(task, getRealTime() + rest));
             }
         }
 
@@ -156,7 +159,7 @@ export class ReactiveTaskReconciler {
 
     /** Those of failing tasks can take long, so they go last, and they hold back no other task with the same filter. */
     private getMissingScans(metaDoc: PlannerState | null): MissingScan[] {
-        const now = Date.now();
+        const now = getRealTime();
         const scans: MissingScan[] = [];
         for (const entry of this.registry.getAllEntries()) {
             const missing = Array.from(entry.tasks.values()).filter(({ task }) => metaDoc?.reconciliation?.[toMetaKey(task)] !== true);
@@ -360,7 +363,7 @@ export class ReactiveTaskReconciler {
     /** @param abandoned Gives the lock of the cleanup back also when the cleanup itself hangs. */
     public async performPeriodicCleanup(shouldStop: () => boolean, abandoned: Promise<void> = new Promise(() => {})): Promise<void> {
         // Fast path: check in-memory cache first to avoid database query
-        if (this.nextCleanupTime !== null && Date.now() < this.nextCleanupTime) {
+        if (getRealTime() < this.cleanupRestsUntil || (this.nextCleanupTime !== null && Date.now() < this.nextCleanupTime)) {
             return;
         }
         if (!(await this.loadDueCleanup(shouldStop)) || shouldStop()) {
@@ -386,7 +389,7 @@ export class ReactiveTaskReconciler {
             if (shouldStop() && isClientClosedError(error)) {
                 return;
             }
-            this.nextCleanupTime = Date.now() + CLEANUP_RETRY_MS;
+            this.cleanupRestsUntil = getRealTime() + CLEANUP_RETRY_MS;
             this.onError(error as Error);
         }
     }
@@ -425,7 +428,7 @@ export class ReactiveTaskReconciler {
     /** Works for a limited time, so that a missing scan does not have to wait for the whole cleanup. */
     private async runCleanupRound(progress: PlannerState['cleanupProgress'], shouldStop: () => boolean): Promise<void> {
         debug(`[Scheduler ${this.instanceId}] Cleanup of orphaned tasks: starting a round.`, progress);
-        const deadline = Date.now() + CLEANUP_ROUND_MS;
+        const deadline = getRealTime() + CLEANUP_ROUND_MS;
         const nameOf = ({ tasksCollection }: TaskMapEntry): string => tasksCollection.collectionName;
         // The next leader may register its tasks in another order, and would leave out the collections before the stored one.
         const entries = this.registry.getAllEntries().sort((a, b) => (nameOf(a) < nameOf(b) ? -1 : 1));
@@ -445,7 +448,7 @@ export class ReactiveTaskReconciler {
                 if (lastId === null) {
                     index++;
                 }
-                if (index < entries.length && Date.now() >= deadline) {
+                if (index < entries.length && getRealTime() >= deadline) {
                     const cleanupProgress: PlannerState['cleanupProgress'] = { tasksCollection: nameOf(entries[index]), lastId };
                     await this.updateState({ $set: { cleanupProgress } });
                     return;

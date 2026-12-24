@@ -59,7 +59,10 @@ function refuseUnclearHasError(hasError: unknown): void {
 }
 
 export class ReactiveTaskManager {
-    constructor(private registry: ReactiveTaskRegistry) {}
+    constructor(
+        private registry: ReactiveTaskRegistry,
+        private onTasksDue: (tasksCollectionName: string) => void,
+    ) {}
 
     public async getTasks(
         query: ReactiveTaskQuery<Document>,
@@ -209,6 +212,7 @@ export class ReactiveTaskManager {
             const resetBatch = async (batch: Filter<ReactiveTaskRecord<Document>>) => {
                 const { modifiedCount } = await repository.resetTasks({ $and: [recordQuery, batch] }, replyWithin());
                 totalModified += modifiedCount;
+                if (modifiedCount > 0) this.onTasksDue(tasksCollection.collectionName);
             };
             if (isAboutDocuments) {
                 const documents = [{ $match: query.sourceDocFilter }];

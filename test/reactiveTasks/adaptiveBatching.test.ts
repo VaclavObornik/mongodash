@@ -52,10 +52,12 @@ describe('ReactiveTaskPlanner Adaptive Batching', () => {
         });
 
         jest.useFakeTimers();
+        jest.spyOn(process, 'uptime').mockImplementation(() => performance.now() / 1000);
     });
 
     afterEach(() => {
         jest.useRealTimers();
+        jest.restoreAllMocks();
     });
 
     function mockChange(): any {
@@ -93,8 +95,9 @@ describe('ReactiveTaskPlanner Adaptive Batching', () => {
         expect(flushCount).toBe(1);
     });
 
-    it('should flush immediately once batchIntervalMs is reached (Max Wait)', async () => {
+    it.each([0, -3600_000])('should flush immediately once batchIntervalMs is reached, when the clock is moved by %i ms meanwhile', async (shiftMs) => {
         (planner as any).enqueueTaskChange(mockChange()); // T=0 (First Event)
+        jest.setSystemTime(Date.now() + shiftMs);
 
         // Send events every 40ms (less than 50ms minBatchIntervalMs)
         // This would normally keep sliding the window forever.

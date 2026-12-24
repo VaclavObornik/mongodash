@@ -1,6 +1,6 @@
-import { Collection, Document, Filter, FindOptions, MongoError, Timestamp, UpdateFilter, UpdateOptions } from 'mongodb';
+import { Collection, Document, Filter, MongoError, Timestamp, UpdateFilter, UpdateOptions } from 'mongodb';
 import { createClaim } from '../createClaim';
-import { getRealTime } from '../getRealTime';
+import { getRealTime, startStopwatch } from '../getRealTime';
 import { isLockExpired, serverFieldOf } from '../lockExpiration';
 import {
     CompatibleBulkWriteOptions,
@@ -505,9 +505,11 @@ export class ReactiveTaskRepository<T extends Document> {
             { $unset: serverFieldOf('nextRunAt') },
         ];
 
+        const lockLeftMs = lockedTill!.getTime() - Date.now();
+        const getElapsedMs = startStopwatch();
         const result = await repeatWrite(
             () => this.tasksCollection.updateOne(ownRun, update, replyWithin()),
-            () => Date.now() < lockedTill!.getTime(),
+            () => getElapsedMs() < lockLeftMs,
         );
         return result.matchedCount > 0;
     }

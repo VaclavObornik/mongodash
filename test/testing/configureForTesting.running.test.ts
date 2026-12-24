@@ -88,7 +88,7 @@ describe('configureForTesting - options that were not passed', () => {
 
         expect(getSource().options.minPollMs).toBe(10);
         expect(scheduler.taskPlanner.internalOptions.minBatchIntervalMs).toBe(10);
-        expect(scheduler.forceDebounce).toBe(10);
+        expect(scheduler.getRegistry().getTask('failsOnce').debounceMs).toBe(10);
         await expectRegularPolling();
     });
 });

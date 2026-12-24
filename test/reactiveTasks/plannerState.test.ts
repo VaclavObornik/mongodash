@@ -1,6 +1,7 @@
 import { range } from 'lodash';
 import { Collection, Document } from 'mongodb';
 import { ReactiveTask } from '../../src';
+import { getRealTime } from '../../src/getRealTime';
 import { PLANNER_STATE_DOC_ID, REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
@@ -289,14 +290,18 @@ describe('Planner state', () => {
             expect(errors).toEqual([]);
         });
 
-        it('asks nothing more when all the questions together have taken too long', async () => {
+        it.each([
+            ['asks in the rest of the time', 1500.5, 1],
+            ['asks nothing more', 0, 0],
+        ])('%s when all the questions together have taken long', async (_, restMs, expectedProbes) => {
             await deploy({ filter: { status: 'paid' } });
             const { taskPlannerInstance: planner } = instance.mongodash._scheduler as any;
             const taskDef = instance.mongodash._scheduler.getRegistry().getTask(TASK)!;
-            planner.probesEndAt = Date.now();
+            planner.probesEndAt = getRealTime() + restMs;
 
-            expect(await planner.selectsUnplannedDocuments(taskDef, taskDef.storedConfig)).toBe(true);
-            expect(getProbes()).toEqual([]);
+            const needsScan = expectedProbes === 0;
+            expect(await planner.selectsUnplannedDocuments(taskDef, taskDef.storedConfig)).toBe(needsScan);
+            expect(getProbes()).toHaveLength(expectedProbes);
         });
 
         it('remembers a scan that reconcileOnTriggerChange: false has skipped, until a later change scans', async () => {

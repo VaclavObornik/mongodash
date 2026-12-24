@@ -1,5 +1,5 @@
 import { Collection, Document } from 'mongodb';
-import { restore, stub } from 'sinon';
+import { stub } from 'sinon';
 import { CODE_REACTIVE_TASK_LOCK_LOST, CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION } from '../../src';
 import { ReactiveTaskHandler } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';

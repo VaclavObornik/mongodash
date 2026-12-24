@@ -1,3 +1,5 @@
+import { getRealTime } from '../getRealTime';
+
 const REMINDER_INTERVAL_MS = 60 * 60 * 1000;
 /** Keeps the memory bounded. */
 const MAX_CAUSES = 10_000;
@@ -24,7 +26,7 @@ export class RepeatedFailures {
 
     /** Every failure must come here: the call also counts it. */
     public shouldReport(error: Failure): boolean {
-        const now = Date.now();
+        const now = getRealTime();
         // Another instance may have led meanwhile, so nobody told this one that the failure was over.
         if (now - this.lastFailureAt >= REMINDER_INTERVAL_MS) this.reset();
         this.lastFailureAt = now;

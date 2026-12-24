@@ -41,6 +41,7 @@ export class ReactiveTaskRegistry {
     private tasksByIdentifiers = new Map<string, ReactiveTaskInternal<Document>>();
     private onInfo: OnInfo;
     private onError: OnError;
+    private forcedDebounceMs?: number;
     private expressionChecks: Promise<void>[] = [];
     /** Checks that could not ask the database, by the name of the task. */
     private skippedChecks = new Map<string, () => Promise<void>>();
@@ -92,6 +93,13 @@ export class ReactiveTaskRegistry {
             }),
         );
         return changes.includes(true);
+    }
+
+    /** For tests: replaces the debounce of every task, also of the ones added later. */
+    public forceDebounce(debounce: number): void {
+        const debounceMs = withContext('configureForTesting()', () => readDuration('debounce', debounce));
+        this.forcedDebounceMs = debounceMs;
+        this.tasksByIdentifiers.forEach((task) => (task.debounceMs = debounceMs));
     }
 
     public async addTask(definition: ReactiveTask<Document>): Promise<void> {
@@ -170,7 +178,7 @@ export class ReactiveTaskRegistry {
 
         const internalTask: ReactiveTaskInternal<Document> = {
             ...taskDef,
-            debounceMs,
+            debounceMs: this.forcedDebounceMs ?? debounceMs,
             executionHistoryLimit: toHistoryLimit(taskDef.executionHistoryLimit),
             retryStrategy,
             storedConfig,

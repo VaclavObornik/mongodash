@@ -392,8 +392,8 @@ function getTasksToProcessFilter() {
 
 /** Later, another run may have started. */
 function untilLockExpires(): () => boolean {
-    const end = Date.now() + lockTime;
-    return () => Date.now() < end;
+    const getElapsedMs = startStopwatch();
+    return () => getElapsedMs() < lockTime;
 }
 
 /** Leaves a claimed task as if nobody had claimed it. */
