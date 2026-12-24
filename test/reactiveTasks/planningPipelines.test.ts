@@ -95,7 +95,7 @@ describe('Planning of many tasks on one collection', () => {
         await register(21, (index) => ({ n: { $gte: index } }));
         await start();
         const token = async () =>
-            (await mongodash.getCollection('_mongodash_globals').findOne({ _id: '_mongodash_planner_meta' } as any))?.streamState?.resumeToken;
+            (await mongodash.getCollection('_mongodash_globals').findOne({ _id: '_mongodash_planner_state' } as any))?.streamState?.resumeToken;
         await waitUntil(token, { message: 'a resume token is stored' });
 
         let failures = 0;

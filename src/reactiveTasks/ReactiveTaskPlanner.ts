@@ -17,6 +17,7 @@ import { EJSON, getTimestampSeconds } from '../mongoCompatibility';
 import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
+import { adoptStateOf2x } from './adoptStateOf2x';
 import { getTokenTime } from './getTokenTime';
 import { buildUnescapedStateMigration, toMetaKey } from './metaDocumentKeys';
 import { getExpressions, isContainer, toChangeStreamFilter } from './queryFilter';
@@ -32,7 +33,8 @@ import {
     EvolutionConfig,
     isClientClosedError,
     MetaDocument,
-    REACTIVE_TASK_META_DOC_ID,
+    PLANNER_STATE_DOC_ID,
+    PlannerLeader,
     ReactiveTaskInternal,
 } from './ReactiveTaskTypes';
 import { readMetaDocument } from './readMetaDocument';
@@ -58,7 +60,6 @@ export interface PlannerCallbacks {
     onRequestRestart?: () => void;
     /** Fired when the start failed. Callers should let another instance become the leader. */
     onStartFailed?: () => void;
-    getLockFilter?: () => Document;
 }
 
 /** The server cannot continue from the saved resume token: ChangeStreamFatalError (token not found) and ChangeStreamHistoryLost. */
@@ -81,7 +82,7 @@ const MAX_CLOSES_IN_A_ROW = 10;
 const MAX_WAITING_BATCHES = 10;
 
 /** One start() of the planner. Late steps check their own run, so that they do not touch a newer one. */
-type PlannerRun = { stopped: boolean };
+type PlannerRun = { stopped: boolean; leader: PlannerLeader };
 
 /** Each stream has its own, so that a late flush of an old stream cannot affect a newer one. */
 interface StreamProgress {
@@ -130,10 +131,9 @@ export class ReactiveTaskPlanner {
     private streamFailures = new RepeatedFailures(1);
     private lostPositions = new RepeatedFailures();
     private isScanMissing = false;
-    private metaDocId = REACTIVE_TASK_META_DOC_ID;
     private lastClusterTime: number | null = null;
 
-    private currentRun: PlannerRun = { stopped: true };
+    private currentRun: PlannerRun;
     /** The running start, reconciliation or cleanup; never rejects. */
     private backgroundWork: Promise<void> | null = null;
     private backgroundReplies = new ReplyWatch();
@@ -151,6 +151,7 @@ export class ReactiveTaskPlanner {
         private onInfo: OnInfo = defaultOnInfo,
         private onError: OnError = defaultOnError,
     ) {
+        this.currentRun = { stopped: true, leader: { instanceId, runId: null } };
         this.ops = new ReactiveTaskOps(registry, callbacks.onTaskPlanned);
         const updateState = (update: Document) => this.updateState(update);
         this.reconciler = new ReactiveTaskReconciler(instanceId, globalsCollection, registry, this.ops, onInfo, internalOptions, updateState, onError);
@@ -165,9 +166,13 @@ export class ReactiveTaskPlanner {
         this.ops.setForceDebounce(debounceMs);
     }
 
-    /** Returns at once, see {@link runInBackground}. */
-    public start(): void {
-        const run: PlannerRun = { stopped: false };
+    /**
+     * Returns at once, see {@link runInBackground}.
+     *
+     * @param runId Of the election that this instance has won.
+     */
+    public start(runId: number | null = null): void {
+        const run: PlannerRun = { stopped: false, leader: { instanceId: this.instanceId, runId } };
         this.currentRun = run;
         this.streamProgress = createStreamProgress(null);
         this.onInfo({
@@ -178,6 +183,11 @@ export class ReactiveTaskPlanner {
         this.runInBackground(
             run,
             async () => {
+                await adoptStateOf2x(this.globalsCollection);
+                if (this.isStopped(run)) return;
+                await this.claimState(run);
+                if (this.isStopped(run)) return;
+
                 // 0. Heal records written by pre-2.3.1 versions before anything polls.
                 await this.migrateLegacyTaskRecords(run);
 
@@ -288,11 +298,7 @@ export class ReactiveTaskPlanner {
             setFields['streamState.lastClusterTime'] = lastClusterTime;
         }
 
-        await this.globalsCollection.updateOne(
-            { _id: this.metaDocId },
-            { $set: setFields, $unset: { 'streamState.startOperationTime': '' } },
-            { upsert: true },
-        );
+        await this.updateState({ $set: setFields, $unset: { 'streamState.startOperationTime': '' } });
     }
 
     public get isEmpty(): boolean {
@@ -533,7 +539,7 @@ export class ReactiveTaskPlanner {
 
     /** Returns null when the run was stopped meanwhile. */
     private async getStartPosition(run: PlannerRun): Promise<{ options: Document; isSaved: boolean } | null> {
-        const metaDoc = await readMetaDocument(this.globalsCollection, undefined, this.metaDocId);
+        const metaDoc = await readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
         if (this.isStopped(run)) return null;
         const { startOperationTime, resumeToken } = metaDoc?.streamState ?? {};
         debug(`[Scheduler ${this.instanceId}] Saved position: `, { startOperationTime, resumeToken });
@@ -559,11 +565,8 @@ export class ReactiveTaskPlanner {
         });
         // Stored before the scan, so that a crash cannot lose the changes that follow it. An earlier
         // scan or its checkpoint does not count: without a position, the changes made since are unknown.
-        await this.globalsCollection.updateOne(
-            { _id: this.metaDocId },
-            { $set: { 'streamState.startOperationTime': operationTime }, $unset: { reconciliation: '', reconciliationState: '' } },
-            { upsert: true },
-        );
+        await this.updateState({ $set: { 'streamState.startOperationTime': operationTime }, $unset: { reconciliation: '', reconciliationState: '' } });
+        if (this.isStopped(run)) return null;
         return { options: { startAtOperationTime: operationTime }, isSaved: false };
     }
 
@@ -809,7 +812,7 @@ export class ReactiveTaskPlanner {
     private async findTimeOfRefusedToken(): Promise<Timestamp | null | undefined> {
         if (!this.streamProgress.savedPosition?.resumeAfter) return null;
         try {
-            const metaDoc = await readMetaDocument(this.globalsCollection, undefined, this.metaDocId);
+            const metaDoc = await readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
             const time = getTokenTime(metaDoc?.streamState?.resumeToken);
             const refusal = time && (await this.askForRefusal({ startAtOperationTime: time }, false));
             if (refusal === undefined || TEMPORARY_ERROR_CODES.includes(refusal)) return undefined;
@@ -884,10 +887,9 @@ export class ReactiveTaskPlanner {
 
     private async forgetLostPosition(isHistoryLost: boolean): Promise<void> {
         // In one update: when an older version takes over right after it, only the missing marks make it scan.
-        await this.globalsCollection.updateOne(
-            { _id: this.metaDocId },
-            { $unset: { 'streamState.resumeToken': '', 'streamState.startOperationTime': '', reconciliation: '', reconciliationState: '' } },
-        );
+        await this.updateState({
+            $unset: { 'streamState.resumeToken': '', 'streamState.startOperationTime': '', reconciliation: '', reconciliationState: '' },
+        });
         this.onInfo({
             message: `${isHistoryLost ? 'Oplog' : 'Position in the change stream'} lost, triggering reconciliation...`,
             code: CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED,
@@ -904,7 +906,7 @@ export class ReactiveTaskPlanner {
      */
     private async migrateLegacyTaskRecords(run: PlannerRun): Promise<void> {
         try {
-            const metaDoc = await readMetaDocument(this.globalsCollection, undefined, this.metaDocId);
+            const metaDoc = await readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
             const alreadyMigrated = new Set(metaDoc?.legacyMigratedCollections ?? []);
 
             const pending = this.registry.getAllEntries().filter((entry) => !alreadyMigrated.has(entry.tasksCollection.collectionName));
@@ -915,11 +917,7 @@ export class ReactiveTaskPlanner {
                 migrated += await entry.repository.migrateLegacyScheduledFields();
                 // Without the mark the next leader migrates the collection again, which changes nothing.
                 if (this.isStopped(run)) return;
-                await this.globalsCollection.updateOne(
-                    { _id: this.metaDocId },
-                    { $addToSet: { legacyMigratedCollections: entry.tasksCollection.collectionName } },
-                    { upsert: true },
-                );
+                await this.updateState({ $addToSet: { legacyMigratedCollections: entry.tasksCollection.collectionName } });
             }
 
             if (migrated > 0) {
@@ -938,22 +936,27 @@ export class ReactiveTaskPlanner {
 
     /** Every task is moved in its own update: paths of names like `a.b` and `a.b.c` would conflict in one. */
     private async loadMetaDocumentWithEscapedKeys(run: PlannerRun): Promise<MetaDocument | null> {
-        const load = () => readMetaDocument(this.globalsCollection, CONFIG_READ_OPTIONS, this.metaDocId);
+        const load = () => readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID, CONFIG_READ_OPTIONS);
         const metaDoc = await load();
         const migrations = this.registry.getAllTasks().flatMap(({ task }) => buildUnescapedStateMigration(metaDoc, task) ?? []);
         for (const migration of migrations) {
             if (this.isStopped(run)) return null;
-            await this.globalsCollection.updateOne({ _id: this.metaDocId }, migration);
+            await this.updateState(migration);
         }
         return migrations.length > 0 ? load() : metaDoc;
     }
 
-    /** For configs, marks and checkpoints. One that reaches the server late must not change what the next leader has stored. */
+    /** Before the first read, so that everything that the previous leader has written until now is seen, and nothing can follow. */
+    private async claimState({ leader }: PlannerRun): Promise<void> {
+        await this.globalsCollection.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $set: { leader } }, { upsert: true });
+    }
+
+    /** For every write of the state. One that reaches the server late must not change what the next leader has stored. */
     private async updateState(update: Document): Promise<void> {
         const run = this.currentRun;
-        const lockFilter = this.callbacks.getLockFilter?.();
-        const { matchedCount } = await this.globalsCollection.updateOne({ _id: this.metaDocId, ...lockFilter }, update, { upsert: !lockFilter });
-        if (lockFilter && matchedCount === 0 && !run.stopped) this.callbacks.onRequestRestart?.();
+        const claim = { 'leader.instanceId': run.leader.instanceId, 'leader.runId': run.leader.runId };
+        const { matchedCount } = await this.globalsCollection.updateOne({ _id: PLANNER_STATE_DOC_ID, ...claim }, update);
+        if (matchedCount === 0 && !run.stopped) this.callbacks.onRequestRestart?.();
     }
 
     private async checkEvolutionStrategies(run: PlannerRun): Promise<void> {
@@ -978,7 +981,7 @@ export class ReactiveTaskPlanner {
 
             const storedState = storedTasks[toMetaKey(taskName)];
 
-            const triggerChanged = this.checkTriggerEvolution(taskName, taskDef, evolution, storedState, update, tasksToReconcile);
+            const triggerChanged = await this.checkTriggerEvolution(taskName, taskDef, evolution, storedState, update, tasksToReconcile);
             if (triggerChanged) needsUpdate = true;
 
             const logicChanged = await this.checkLogicEvolution(taskName, taskDef, evolution, storedState, update);
@@ -1008,25 +1011,30 @@ export class ReactiveTaskPlanner {
         }
     }
 
-    private checkTriggerEvolution(
+    private async checkTriggerEvolution(
         taskName: string,
         taskDef: ReactiveTaskInternal<Document>,
         evolution: EvolutionConfig,
         storedState: { triggerConfig?: TriggerConfig; handlerVersion?: number },
         update: Document,
         tasksToReconcile: string[],
-    ): boolean {
+    ): Promise<boolean> {
         const storedTriggerSig = storedState?.triggerConfig ? createTriggerSignature(storedState.triggerConfig) : null;
 
         if (taskDef.triggerSignature !== storedTriggerSig) {
-            const shouldReconcile = evolution.reconcileOnTriggerChange !== false;
+            const storedConfig = storedState?.triggerConfig;
+            const isOnlyFilterChanged =
+                storedConfig &&
+                createTriggerSignature({ watchProjection: storedConfig.watchProjection }) === createTriggerSignature({ watchProjection: taskDef.watchProjection });
+            const shouldReconcile =
+                evolution.reconcileOnTriggerChange !== false && (!isOnlyFilterChanged || (await this.selectsMoreDocuments(taskDef, storedConfig.filter ?? {})));
             const msg = storedTriggerSig === null ? `Initial trigger config captured for [${taskName}].` : `Trigger config changed for [${taskName}].`;
 
             if (shouldReconcile) {
                 debug(`${msg} Queueing reconciliation.`);
                 tasksToReconcile.push(taskName);
             } else {
-                debug(`[mongodash] ${msg} Reconciliation disabled.`);
+                debug(`[mongodash] ${msg} No reconciliation.`);
             }
 
             if (!update.$set) update.$set = {};
@@ -1037,6 +1045,17 @@ export class ReactiveTaskPlanner {
             return true;
         }
         return false;
+    }
+
+    /** What the previous filter selects too is already planned. */
+    private async selectsMoreDocuments({ sourceCollection, filter }: ReactiveTaskInternal<Document>, previousFilter: Document): Promise<boolean> {
+        try {
+            const query = { $and: [filter ?? {}, { $nor: [previousFilter] }] } as Document;
+            return (await sourceCollection.findOne(query, { projection: { _id: 1 } })) !== null;
+        } catch {
+            // The previous filter can fail on some documents. The scan does not need it.
+            return true;
+        }
     }
 
     private async checkLogicEvolution(

@@ -1,6 +1,6 @@
 import { ChangeStream, Collection, Db, MongoClient } from 'mongodb';
 import { createSandbox } from 'sinon';
-import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
+import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
 const { getConnectionString } = require('../../tools/testingDatabase');
 
@@ -66,7 +66,7 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             source: instance.mongodash.getCollection(SOURCE) as Collection<any>,
             start: instance.mongodash.startReactiveTasks,
             stop: instance.mongodash.stopReactiveTasks,
-            readStreamState: async () => (await globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))?.streamState,
+            readStreamState: async () => (await globals.findOne({ _id: PLANNER_STATE_DOC_ID }))?.streamState,
         };
     }
 
@@ -76,8 +76,8 @@ describe('Reactive Tasks - the position of the first change stream', () => {
     ): Promise<void> {
         await start();
         await stop();
-        await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { streamState: await createStreamState() } });
-        expect((await globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID })).reconciliation).toEqual({ [TASK]: true });
+        await globals.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $set: { streamState: await createStreamState() } });
+        expect((await globals.findOne({ _id: PLANNER_STATE_DOC_ID })).reconciliation).toEqual({ [TASK]: true });
     }
 
     const waitUntilHandled = (id: string) => waitUntil(() => handled.has(id), { timeoutMs: 15000, message: `${id} was handled` });
@@ -85,7 +85,7 @@ describe('Reactive Tasks - the position of the first change stream', () => {
     it('handles a change made while the stream has been failing since the first start', async () => {
         const { source, streams, globals, start, readStreamState } = await createInstance();
         readChange = async () => {
-            await waitUntil(async () => (await globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID })).reconciliation?.[TASK], { intervalMs: 10 });
+            await waitUntil(async () => (await globals.findOne({ _id: PLANNER_STATE_DOC_ID })).reconciliation?.[TASK], { intervalMs: 10 });
             throw new Error('read failed');
         };
         await start();
@@ -105,7 +105,7 @@ describe('Reactive Tasks - the position of the first change stream', () => {
         const { db, source, globals, start } = await createInstance();
         const plan = sandbox.spy(require('../../src/reactiveTasks/ReactiveTaskOps').ReactiveTaskOps.prototype, 'executePlanningPipeline');
         const { operationTime } = await db.command({ insert: SOURCE, documents: [{ _id: 'same time' }] });
-        await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { 'streamState.startOperationTime': operationTime } }, { upsert: true });
+        await globals.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $set: { 'streamState.startOperationTime': operationTime } }, { upsert: true });
 
         await start();
         await waitUntilHandled('same time');

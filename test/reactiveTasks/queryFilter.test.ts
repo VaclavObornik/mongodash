@@ -197,6 +197,13 @@ describe('The stored filter', () => {
         price: Decimal128.fromString('1.5'),
     });
 
+    async function insertDocument(document: Document) {
+        instance = getNewInstance();
+        await instance.initInstance({ runCronTasks: false }, true);
+        await instance.mongodash.getCollection('items').insertOne(document);
+        await instance.cleanUpInstance();
+    }
+
     async function countScans(filter: Document, isFirstStart = false): Promise<number> {
         const infos: string[] = [];
         instance = getNewInstance();
@@ -210,9 +217,10 @@ describe('The stored filter', () => {
         return aggregate.mock.calls.filter(([pipeline]) => pipeline!.some((stage) => stage.$sort)).length;
     }
 
-    it('causes a scan only when it changed', async () => {
+    it('is the same after a restart, unless a flag of its regular expression changed', async () => {
         expect(await countScans(createFilter(), true)).toBe(1);
         expect(await countScans(createFilter())).toBe(0);
+        await insertDocument({ _id, at, code: 'A', n: 1, price: Decimal128.fromString('1.5') });
         expect(await countScans(createFilter('i'))).toBe(1);
         expect(await countScans(createFilter('i'))).toBe(0);
     }, 60000);

@@ -146,7 +146,10 @@ describe('legacy (pre-2.3.1) task record migration', () => {
     });
 
     it('records a per-collection marker so it does not rescan on every start', async () => {
-        const meta = (await API.getCollection('_mongodash_globals').findOne({ _id: '_mongodash_planner_meta' } as never)) as unknown as Record<string, unknown>;
+        const meta = (await API.getCollection('_mongodash_globals').findOne({ _id: '_mongodash_planner_state' } as never)) as unknown as Record<
+            string,
+            unknown
+        >;
         // Per collection, not one cluster-wide flag: a leader only sees the
         // tasks registered on its own instance.
         expect(meta.legacyMigratedCollections).toEqual([tasksCollectionName]);
@@ -342,7 +345,7 @@ describe('legacy straggler self-heal via the planning pipeline', () => {
         // The collection is ALREADY marked migrated, so the one-time migration
         // must skip it - only the planning pipeline can heal the record.
         await API.getCollection('_mongodash_globals').updateOne(
-            { _id: '_mongodash_planner_meta' } as never,
+            { _id: '_mongodash_planner_state' } as never,
             { $set: { legacyMigratedCollections: [tasksCollectionName] } } as never,
             { upsert: true },
         );

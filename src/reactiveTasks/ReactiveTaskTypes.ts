@@ -114,8 +114,15 @@ export interface ReactiveTaskRecord<T = Document> {
     }>;
 }
 
+export interface PlannerLeader {
+    instanceId: string;
+    runId: number | null;
+}
+
 export interface MetaDocument {
     _id: string;
+    /** The only one that may write the state of the planner. */
+    leader?: PlannerLeader;
     lock?: {
         expiresAt: Date;
         /** See lockExpirationFields(). */
@@ -472,10 +479,15 @@ export const CODE_REACTIVE_TASK_CLEANUP = 'reactiveTaskCleanup';
 export const CODE_MANUAL_TRIGGER = 'manualTrigger';
 /**
  * @internal
- * Document id used by the planner for its meta document. Exposed for the
- * dashboard and advanced tooling - not part of the public API contract.
+ * Holds the leader lock, which 2.x and 3.x share. The planner state in this document belongs to 2.x.
  */
 export const REACTIVE_TASK_META_DOC_ID = '_mongodash_planner_meta';
+/**
+ * @internal
+ * Holds the state of the planner. 2.x and 3.x select other documents with the same filter, so in a rolling
+ * deploy neither may continue from what the other one has planned.
+ */
+export const PLANNER_STATE_DOC_ID = '_mongodash_planner_state';
 
 /**
  * Filter for querying tasks.

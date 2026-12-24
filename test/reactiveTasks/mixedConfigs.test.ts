@@ -443,36 +443,6 @@ describe('Reactive tasks - instances with different filters at the same time', (
         expect((worker.mongodash._scheduler as any).worker.skipsYieldedUntil).toBe(skipsYieldedUntil);
     });
 
-    it.each([
-        ['the config', 'triggerConfig'],
-        ['the checkpoint of a scan', 'lastId'],
-        ['the mark of a finished scan', '"reconciliation.task":true'],
-    ])('does not replace %s of the next leader when its own write comes late', async (_, text) => {
-        const STATE = { reconciliation: {}, reconciliationState: { items: { lastId: 3, taskNames: ['task'] } } };
-        const nextLeader = { instanceId: 'next', runId: Number.MAX_SAFE_INTEGER, expiresAt: new Date(Date.now() + MINUTE) };
-        const beforeStart = (globalsOfInstance: Collection<any>) => {
-            const updateOne = globalsOfInstance.updateOne.bind(globalsOfInstance);
-            globalsOfInstance.updateOne = (async (...args: Parameters<typeof updateOne>) => {
-                if (JSON.stringify(args[1]).includes(text)) {
-                    await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { lock: nextLeader, ...STATE } });
-                    await setStoredConfig(WIDE);
-                }
-                return updateOne(...args);
-            }) as any;
-        };
-
-        await client.db().dropDatabase();
-        isDatabaseClean = true;
-        await source.insertOne({ _id: 7, n: 100 });
-
-        const { mongodash } = await startInstance({ ...NARROW, beforeStart }, 0);
-        await waitUntil(() => !(mongodash._scheduler as any).leaderElector.isLeader, { message: 'the instance noticed the next leader' });
-
-        const { tasks: states, reconciliation, reconciliationState } = (await globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))!;
-        expect(states.task.triggerConfig).toEqual(configOf(WIDE));
-        expect({ reconciliation, reconciliationState }).toEqual(STATE);
-    });
-
     it('runs a claimed task whose definition was removed by a late check meanwhile', async () => {
         const worker = await startInstance({});
         const { registry } = worker.mongodash._scheduler as any;

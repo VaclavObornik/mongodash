@@ -9,7 +9,7 @@ import { createPlanningProbe, GlobalsRegistryDoc } from '../testHelpersReactive'
 jest.setTimeout(60_000);
 
 const GLOBALS_COLLECTION = '_mongodash_globals';
-const META_DOC_ID = '_mongodash_planner_meta';
+const META_DOC_ID = '_mongodash_planner_state';
 
 type TestTask = Partial<ReactiveTask<Document>> & { task: string; collection?: string };
 

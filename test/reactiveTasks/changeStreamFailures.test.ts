@@ -1,6 +1,6 @@
 import { ChangeStream, Collection } from 'mongodb';
 import { createSandbox } from 'sinon';
-import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
+import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
 import { FaultyProxy } from '../testHelpersProxy';
 
@@ -86,7 +86,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
     const dbPrototype = () => Object.getPrototypeOf(instance.mongodash.getMongoClient().db());
     const planner = () => scheduler.taskPlannerInstance;
     const openStreams = () => streams.filter((stream) => !stream.closed);
-    const readSavedToken = async () => (await globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))?.streamState?.resumeToken;
+    const readSavedToken = async () => (await globals.findOne({ _id: PLANNER_STATE_DOC_ID }))?.streamState?.resumeToken;
     const countMessage = (message: string) => infos.filter((info) => info.message === message).length;
 
     async function expectHandles(id: string) {
@@ -344,7 +344,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
             await stream.close();
             const forgotten = { _data: _data.replace(COLLECTION_ID_IN_TOKEN, (_, prefix, byte) => prefix + (byte === 'FF' ? '00' : 'FF')) };
             expect(forgotten._data).not.toBe(_data);
-            await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { 'streamState.resumeToken': forgotten } });
+            await globals.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $set: { 'streamState.resumeToken': forgotten } });
 
             // A server whose oplog has never been full accepts every time.
             const { command } = dbPrototype();
@@ -439,7 +439,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
             await instance.mongodash.startReactiveTasks();
             await instance.mongodash.stopReactiveTasks();
             await forgetSavedPosition();
-            await globals.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $unset: { reconciliation: '' } });
+            await globals.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $unset: { reconciliation: '' } });
             await source.insertOne({ _id: 'existing' });
             const gate = createGate();
             const metaWrites: string[] = [];

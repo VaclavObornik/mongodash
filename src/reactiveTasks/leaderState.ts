@@ -14,7 +14,7 @@ export interface LeaderState {
 export async function loadLeaderState(globalsCollection: GlobalsCollection, taskName: string): Promise<LeaderState> {
     const key = toMetaKey(taskName);
     const projection = { [`tasks.${key}.triggerConfig`]: 1, [`yieldedRuns.${key}`]: 1 };
-    const metaDoc = await readMetaDocument(globalsCollection, { projection, ...CONFIG_READ_OPTIONS });
+    const metaDoc = await readMetaDocument(globalsCollection, REACTIVE_TASK_META_DOC_ID, { projection, ...CONFIG_READ_OPTIONS });
     const triggerConfig = metaDoc?.tasks?.[key]?.triggerConfig;
     return { signature: triggerConfig && createTriggerSignature(triggerConfig), yieldedRunAt: metaDoc?.yieldedRuns?.[key] };
 }

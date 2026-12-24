@@ -39,7 +39,7 @@ When the scheduler starts, it compares the current `filter` and `watchProjection
     *   **Existing Tasks**: Tasks for documents that no longer match are **not deleted** immediately; they remain as history but won't satisfy the filter for future updates. See the [Cleanup Policy](./policy-cleanup.md).
 
 *   **Widening the Filter** (e.g., `amount > 100` → `amount > 50`):
-    *   **Reconciliation**: The system detects the filter change and automatically triggers a **Reconciliation** scan for this specific task.
+    *   **Reconciliation**: The system detects the filter change. When the collection has a document that only the new filter selects, it triggers a **Reconciliation** scan for this specific task.
     *   **Backfilling**: It scans the collection for documents that *now* match the new filter (e.g. amount 75) but don't have a task yet. It schedules new tasks for them immediately.
     *   *Note*: This ensures specific newly-matched documents get processed without needing a manual migration script.
 

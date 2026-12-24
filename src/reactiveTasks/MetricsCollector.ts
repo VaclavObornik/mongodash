@@ -7,7 +7,7 @@ import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
 import { LeaderElector } from './LeaderElector';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
-import { MetaDocument, REACTIVE_TASK_META_DOC_ID, ReactiveTaskSchedulerOptions, ReactiveTaskStatus, RegistryDocument } from './ReactiveTaskTypes';
+import { MetaDocument, PLANNER_STATE_DOC_ID, ReactiveTaskSchedulerOptions, ReactiveTaskStatus, RegistryDocument } from './ReactiveTaskTypes';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 // ============================================================================
@@ -736,7 +736,7 @@ export class MetricsCollector {
     private async collectReconciliationMetrics(setValue: (val: number) => void): Promise<void> {
         try {
             const metaDoc = (await this.globalsCollection.findOne(
-                { _id: REACTIVE_TASK_META_DOC_ID },
+                { _id: PLANNER_STATE_DOC_ID },
                 { readPreference: this.options.readPreference },
             )) as MetaDocument | null;
 
@@ -751,7 +751,7 @@ export class MetricsCollector {
     private async collectChangeStreamLag(setValue: (val: number) => void): Promise<void> {
         try {
             const metaDoc = (await this.globalsCollection.findOne(
-                { _id: REACTIVE_TASK_META_DOC_ID },
+                { _id: PLANNER_STATE_DOC_ID },
                 { readPreference: this.options.readPreference },
             )) as MetaDocument | null;
 

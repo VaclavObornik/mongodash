@@ -1,6 +1,6 @@
 import { Collection, ObjectId } from 'mongodb';
 import { createSandbox, SinonSpy } from 'sinon';
-import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
+import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 jest.setTimeout(60_000);
@@ -50,7 +50,7 @@ describe('Reactive Tasks - a scan that is interrupted after every batch', () => 
         sandbox.restore();
     });
 
-    const isScanned = async () => (await globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))?.reconciliation?.[TASK] === true;
+    const isScanned = async () => (await globals.findOne({ _id: PLANNER_STATE_DOC_ID }))?.reconciliation?.[TASK] === true;
 
     /** Calls from the change stream name no tasks. */
     const getScannedIds = () => plan.args.filter(([, , tasks]) => tasks).flatMap(([, ids]) => ids);

@@ -1,6 +1,6 @@
 import { Collection, Document, MongoClient } from 'mongodb';
 import { createSandbox } from 'sinon';
-import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
+import { PLANNER_STATE_DOC_ID, REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, wait, waitUntil } from '../testHelpers';
 import { FaultyProxy } from '../testHelpersProxy';
 const { getConnectionString } = require('../../tools/testingDatabase');
@@ -208,7 +208,7 @@ describe('Reactive Tasks - a leader that gets no reply from MongoDB', () => {
         const { count, starting } = await startWithHangingCleanup();
         await starting;
 
-        await waitUntil(async () => (await globals.findOne({ _id: REACTIVE_TASK_META_DOC_ID }))!.lastCleanupAt, {
+        await waitUntil(async () => (await globals.findOne({ _id: PLANNER_STATE_DOC_ID }))!.lastCleanupAt, {
             timeoutMs: 20_000,
             message: 'the cleanup ran',
         });
