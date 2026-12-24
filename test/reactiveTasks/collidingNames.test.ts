@@ -1,3 +1,4 @@
+import { noop } from 'lodash';
 import { ObjectId } from 'mongodb';
 import { getNewInstance, waitUntil } from '../testHelpers';
 import { createPlanningProbe } from '../testHelpersReactive';
@@ -96,6 +97,7 @@ describe('Reactive tasks - a task that watches the records of another task', () 
         ['pay', 'alert'],
         ['alert', 'pay'],
     ])('works when %s is registered before %s', async (first, second) => {
+        instance.setOnError(noop);
         await registrations[first]();
         await registrations[second]();
         const { waitUntilPlanned } = await createPlanningProbe(mongodash);

@@ -42,7 +42,8 @@ export function describeUnknownNames(names: readonly string[], known: readonly s
     });
 }
 
-export const isPlainObject = (value: object): boolean => [Object.prototype, null].includes(Object.getPrototypeOf(value));
+export const isPlainObject = (value: unknown): boolean =>
+    typeof value === 'object' && value !== null && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 
 /** An instance of a class can have fields of its own, such as an injected service. Only a likely typo of an option is a mistake there. */
 export function isMistakenOption(options: object, name: string, known: readonly string[]): boolean {

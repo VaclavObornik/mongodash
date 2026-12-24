@@ -1,10 +1,12 @@
 import { noop } from 'lodash';
 import { Collection, Document, ObjectId } from 'mongodb';
 import { createSandbox } from 'sinon';
+import { CODE_REACTIVE_TASK_FINISHED } from '../../src';
 import { ReactiveTaskRepository } from '../../src/reactiveTasks/ReactiveTaskRepository';
 import { ReactiveTaskRetryStrategy } from '../../src/reactiveTasks/ReactiveTaskRetryStrategy';
 import { ReactiveTaskInternal, ReactiveTaskRecord } from '../../src/reactiveTasks/ReactiveTaskTypes';
-import { getNewInstance } from '../testHelpers';
+import { getNewInstance, waitUntil } from '../testHelpers';
+import { getMetric } from '../testHelpersReactive';
 
 describe('ReactiveTask History', () => {
     let instance: ReturnType<typeof getNewInstance>;
@@ -186,5 +188,48 @@ describe('ReactiveTask History', () => {
         expect(updatedTask.executionHistory![2].durationMs).toBe(9);
         // First one i=7
         expect(updatedTask.executionHistory![0].durationMs).toBe(7);
+    });
+});
+
+describe('ReactiveTask durations', () => {
+    const sandbox = createSandbox();
+    const HOUR_MS = 60 * 60 * 1000;
+
+    it.each([
+        ['back', -HOUR_MS],
+        ['forward', HOUR_MS],
+    ])('are real when the clock is set %s during the run', async (_name, correctionMs) => {
+        const instance = getNewInstance();
+        const durations: unknown[] = [];
+        try {
+            await instance.initInstance({
+                runCronTasks: false,
+                monitoring: { enabled: true, scrapeMode: 'local' },
+                onInfo: ({ code, duration }) => void (code === CODE_REACTIVE_TASK_FINISHED && durations.push(duration)),
+            });
+            await instance.mongodash.reactiveTask({
+                task: 'report',
+                collection: 'reports',
+                debounce: 0,
+                handler: async () => {
+                    const { now } = Date;
+                    sandbox.stub(Date, 'now').callsFake(() => now() + correctionMs);
+                },
+            });
+            await instance.mongodash.startReactiveTasks();
+            await instance.mongodash.getCollection('reports').insertOne({});
+
+            const records = instance.mongodash.getCollection('reports_tasks');
+            const record = await waitUntil(() => records.findOne({ status: 'completed' }), { timeoutMs: 2 * HOUR_MS });
+            const metrics = await (await instance.mongodash.getPrometheusMetrics())!.getMetricsAsJSON();
+            const sum = getMetric(metrics as any, 'reactive_tasks_duration_seconds').values.find((value: any) => value.metricName.endsWith('_sum'))!;
+            durations.push(record.executionHistory[0].durationMs, record.lastSuccess.durationMs, sum.value * 1000);
+
+            expect(durations).toHaveLength(4);
+            expect(durations.filter((duration) => !(Number(duration) >= 0 && Number(duration) < 10_000))).toEqual([]);
+        } finally {
+            sandbox.restore();
+            await instance.cleanUpInstance();
+        }
     });
 });

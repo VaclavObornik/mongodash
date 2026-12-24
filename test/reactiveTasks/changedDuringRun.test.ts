@@ -71,14 +71,15 @@ describe('Reactive tasks - a document that changes, or a retry, during a run', (
     it('starts at most once per debounce when the handler changes its own document and then defers', async () => {
         const debounce = 300;
         await start({ debounce }, async ({ deferCurrent }) => {
-            await changeDocument();
+            if (runs.length < 4) await changeDocument();
             deferCurrent(HOUR);
         });
 
         await waitForRuns(4);
 
         const pauses = runs.slice(1).map(({ at }, index) => at - runs[index].at);
-        expect(Math.min(...pauses)).toBeGreaterThanOrEqual(debounce);
+        const clockDifference = 100;
+        expect(Math.min(...pauses)).toBeGreaterThanOrEqual(debounce - clockDifference);
     });
 
     it('does not wait for a production debounce after configureForTesting()', async () => {

@@ -1,5 +1,5 @@
 import { randomInt } from 'crypto';
-import { isPlainObject, partition, sortBy } from 'lodash';
+import { isPlainObject } from '../unknownValues';
 
 /** The values of `Registry.getMetricsAsJSON()`. A histogram has a `metricName` for each of them. */
 export type MetricValue = { value: number; labels: Partial<Record<string, string | number>>; metricName?: string };
@@ -40,7 +40,7 @@ export class NewCounts {
 
 const OTHER_PARTS = ['', '_sum', '_count', '+Inf'];
 
-function isSeries(key: string, parts: unknown): boolean {
+function isSeries(key: string, parts: unknown): parts is Totals[string] {
     const isPart = (part: unknown) => typeof part === 'string' && (OTHER_PARTS.includes(part) || Number.isFinite(Number(part)));
     try {
         const [name, labels] = JSON.parse(key);
@@ -58,8 +58,14 @@ export type DamagedPart = { path: string; value: unknown };
 export function splitTotals(stored: unknown): { totals: Totals; damaged: DamagedPart[] } {
     if (stored === undefined) return { totals: {}, damaged: [] };
     if (!isPlainObject(stored)) return { totals: {}, damaged: [{ path: 'totals', value: stored }] };
-    const [readable, damaged] = partition(Object.entries(stored as object), ([key, parts]) => isSeries(key, parts));
-    return { totals: Object.fromEntries(readable), damaged: damaged.map(([key, value]) => ({ path: `totals.${key}`, value })) };
+
+    const totals: Totals = {};
+    const damaged: DamagedPart[] = [];
+    for (const [key, value] of Object.entries(stored as object)) {
+        if (isSeries(key, value)) totals[key] = value;
+        else damaged.push({ path: `totals.${key}`, value });
+    }
+    return { totals, damaged };
 }
 
 export function toMetricValues(totals: Totals, metric: string): MetricValue[] {
@@ -74,6 +80,7 @@ export function toMetricValues(totals: Totals, metric: string): MetricValue[] {
             return { value, labels: { le: part === '+Inf' ? part : Number(part), ...labels }, metricName: `${name}_bucket` };
         });
         // The text format wants the buckets in the order of their size.
-        return sortBy(values, ({ labels: { le } }) => (le === '+Inf' ? Infinity : le));
+        const buckets = values.filter(({ labels: { le } }) => typeof le === 'number').sort((a, b) => Number(a.labels.le) - Number(b.labels.le));
+        return [...buckets, ...values.filter(({ labels: { le } }) => le === '+Inf'), ...values.filter(({ labels: { le } }) => le === undefined)];
     });
 }

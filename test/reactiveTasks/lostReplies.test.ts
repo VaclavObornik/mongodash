@@ -75,4 +75,16 @@ describe('Reactive tasks - replies that never come', () => {
         await waitUntil(async () => (await tasks.countDocuments({ status: 'completed' })) === 2, { timeoutMs: 8000 });
         expect(errors).toEqual([]);
     });
+
+    it('do not hold stopReactiveTasks() after the outcome of a run', async () => {
+        await mongodash.reactiveTask({ task: 'pay', collection: 'orders', debounce: 0, handler: async () => undefined });
+        await mongodash.startReactiveTasks();
+        const silenced = proxy.silenceNext(request('update', 'orders_tasks', 'lastFinalizedAt'));
+        await mongodash.getCollection<{ _id: string }>('orders').insertOne({ _id: 'first' });
+        await silenced;
+
+        await mongodash.stopReactiveTasks();
+
+        expect(await mongodash.getCollection('orders_tasks').findOne()).toMatchObject({ status: 'completed', attempts: 1 });
+    });
 });
