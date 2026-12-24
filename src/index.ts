@@ -34,7 +34,6 @@ export {
     stopCronTasks,
     TaskFunction,
     TaskId,
-    triggerCronTask,
 } from './cronTasks';
 export { CollectionFactory, getCollection } from './getCollection';
 export { getMongoClient } from './getMongoClient';
