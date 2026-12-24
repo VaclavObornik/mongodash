@@ -43,11 +43,11 @@ function readFlag(name: string, value: unknown): boolean {
     throw clientError(400, `${name} must be true or false`);
 }
 
-/** `Infinity` must not reach the driver, and MongoDB reads `limit: 0` as unlimited. */
+/** `Infinity` or a number above int64 must not reach the driver, and MongoDB reads `limit: 0` as unlimited. */
 function readInteger(field: { minimum: number; maximum?: number; default: number }, value: unknown): number {
     const integer = Math.floor(Number(value));
     const orDefault = (Number.isFinite(integer) && integer) || field.default;
-    return Math.min(Math.max(orDefault, field.minimum), field.maximum ?? Infinity);
+    return Math.min(Math.max(orDefault, field.minimum), field.maximum ?? Number.MAX_SAFE_INTEGER);
 }
 
 /** Checks and converts the defined fields and ignores the others. */

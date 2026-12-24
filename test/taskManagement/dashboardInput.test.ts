@@ -196,6 +196,20 @@ describe('dashboard API input', () => {
         });
     });
 
+    describe('skip', () => {
+        beforeEach(async () => {
+            await mongodash.cronTask('alpha', '1h', async () => undefined);
+            await mongodash.reactiveTask({ task: 'alpha', collection: 'documents', handler: async () => undefined });
+        });
+
+        it.each(['/cron/list', '/reactive/list'])('is capped when it is too large for MongoDB (%s)', async (path) => {
+            const response = await call(`${path}?skip=2e21`);
+
+            expect(response).toMatchObject({ status: 200, body: { items: [], offset: Number.MAX_SAFE_INTEGER } });
+            expect(onError).not.toHaveBeenCalled();
+        });
+    });
+
     describe('errors', () => {
         it.each([
             ['a plain error', {}],

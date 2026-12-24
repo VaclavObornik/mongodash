@@ -156,11 +156,13 @@ const isReactiveTaskSelected = computed(() =>
               }"
             >
               <span class="link-bullet">•</span>
-              <span class="link-label">{{ t.id }}</span>
-              <span v-if="t.status === 'failed'" class="status-badge error" title="Failed">!</span>
-              <span v-else-if="t.status === 'running'" class="status-badge processing" title="Running">⋯</span>
-              <small v-else-if="t.status === 'scheduled'" class="cron-next-run">runs now</small>
-              <small v-else-if="parseDate(t.nextRunAt)" class="cron-next-run"><LiveTimeAgo :date="parseDate(t.nextRunAt)!" /></small>
+              <span class="link-content">
+                <span class="link-label">{{ t.id }}</span>
+                <span v-if="t.status === 'failed'" class="link-note status-badge error" title="Failed">!</span>
+                <span v-else-if="t.status === 'running'" class="link-note status-badge processing" title="Running">⋯</span>
+                <small v-else-if="t.status === 'scheduled'" class="link-note cron-next-run">runs now</small>
+                <small v-else-if="parseDate(t.nextRunAt)" class="link-note cron-next-run"><LiveTimeAgo :date="parseDate(t.nextRunAt)!" /></small>
+              </span>
             </router-link>
           </div>
         </div>
@@ -190,15 +192,17 @@ const isReactiveTaskSelected = computed(() =>
                 :class="{ active: route.path === '/reactive' && route.query.task === t.name }"
               >
                 <span class="link-bullet">•</span>
-                <span class="link-label">{{ t.name }}</span>
-                <div class="sidebar-stats">
-                  <span v-if="t.stats.pending > 0" class="stat-badge pending">{{ t.stats.pending }}</span>
-                  <span v-if="t.stats.processing > 0" class="stat-badge processing">{{ t.stats.processing }}</span>
-                  <span v-if="t.stats.success > 0" class="stat-badge success">{{ t.stats.success }}</span>
-                  <span v-if="t.stats.failed > 0" class="stat-badge error">{{ t.stats.failed }}</span>
-                  <span v-if="t.stats.error > 0" class="stat-pipe">|</span>
-                  <span v-if="t.stats.error > 0" class="stat-badge warning">{{ t.stats.error }}</span>
-                </div>
+                <span class="link-content">
+                  <span class="link-label">{{ t.name }}</span>
+                  <span class="link-note sidebar-stats">
+                    <span v-if="t.stats.pending > 0" class="stat-badge pending">{{ t.stats.pending }}</span>
+                    <span v-if="t.stats.processing > 0" class="stat-badge processing">{{ t.stats.processing }}</span>
+                    <span v-if="t.stats.success > 0" class="stat-badge success">{{ t.stats.success }}</span>
+                    <span v-if="t.stats.failed > 0" class="stat-badge error">{{ t.stats.failed }}</span>
+                    <span v-if="t.stats.error > 0" class="stat-pipe">|</span>
+                    <span v-if="t.stats.error > 0" class="stat-badge warning">{{ t.stats.error }}</span>
+                  </span>
+                </span>
               </router-link>
             </div>
           </div>
@@ -508,7 +512,7 @@ h1 {
 
 .sidebar-link {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   padding: 6px 8px;
   color: var(--text-primary);
   text-decoration: none;
@@ -519,8 +523,20 @@ h1 {
   gap: 8px;
 }
 
-.link-label {
+/* The note (time or badges) moves under a name that does not fit next to it. */
+.link-content {
+  display: flex;
   flex: 1;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 0;
+}
+
+.link-note { margin-left: auto; }
+
+.link-label {
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -595,7 +611,6 @@ h1 {
 .cron-next-run {
   font-size: 10px;
   color: #9ca3af;
-  margin-left: auto;
 }
 
 .sidebar-link:hover {
