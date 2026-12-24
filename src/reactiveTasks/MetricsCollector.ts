@@ -8,16 +8,8 @@ import { GlobalsCollection } from '../globalsCollection';
 import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
 import { LeaderElector } from './LeaderElector';
-import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
-import {
-    PLANNER_STATE_DOC_ID,
-    PlannerState,
-    PrometheusClient,
-    PrometheusRegistry,
-    ReactiveTaskSchedulerOptions,
-    ReactiveTaskStatus,
-    RegistryDocument,
-} from './ReactiveTaskTypes';
+import { ReactiveTaskRegistry, TaskMapEntry } from './ReactiveTaskRegistry';
+import { PLANNER_STATE_DOC_ID, PlannerState, PrometheusClient, PrometheusRegistry, ReactiveTaskSchedulerOptions, RegistryDocument } from './ReactiveTaskTypes';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 // ============================================================================
@@ -38,12 +30,6 @@ const METRIC_NAMES = {
 };
 
 const REGISTRY_DOC_ID = 'reactive_tasks_metrics_registry';
-
-/**
- * Every status a task record can hold. Used to clear a task's queue-depth
- * series label by label, since a labelled gauge has no "remove by prefix".
- */
-const REACTIVE_TASK_STATUSES: ReactiveTaskStatus[] = ['pending', 'processing', 'processing_dirty', 'completed', 'failed'];
 
 /** Entries of instances older than this many push intervals are not in a scrape any more, and the leader removes them. */
 const STALE_THRESHOLD_MULTIPLIER = 20;
@@ -77,6 +63,12 @@ type MetricsJson = MetricObjectWithValues<MetricValue<string>>[];
 
 /** `@prometheus-io/client` keeps `AggregatorRegistry` only as a deprecated alias of `ClusterRegistry`. */
 type PromClientModule = typeof PromClient & { ClusterRegistry?: typeof PromClient.AggregatorRegistry };
+
+/** What one tasks collection adds to the gauges of queue depth and lag. */
+interface QueueValues {
+    depths: { labels: { task_name: string; status: string }; count: number }[];
+    lags: { labels: { task_name: string }; seconds: number }[];
+}
 
 type MonitoringOptions = NonNullable<ReactiveTaskSchedulerOptions['monitoring']>;
 
@@ -170,6 +162,8 @@ export class MetricsCollector {
     private collectingForPush = false;
     private readonly runNumber = ++lastRunNumber;
     private queueMetricsPromise: Promise<void> | null = null;
+    /** The last known values of each collection: a query that fails must not hide a backlog. */
+    private readonly queueValues = new Map<TaskMapEntry, QueueValues>();
 
     // ========================================================================
     // Constructor
@@ -299,20 +293,24 @@ export class MetricsCollector {
         });
 
         // Reconciliation timestamp gauge
-        const reconciliationGauge = new promClient.Gauge({
+        const reconciliationGauge: Gauge = new promClient.Gauge({
             name: METRIC_NAMES.LAST_RECONCILIATION,
             help: 'Timestamp of last successful reconciliation.',
             registers: [registry],
-            collect: () => this.collectIfLeader(() => this.collectReconciliationMetrics((v) => reconciliationGauge.set(v))),
+            collect: () => this.collectIfLeader(() => this.collectReconciliationTime(reconciliationGauge)),
         });
 
         // Change Stream Lag gauge
-        const changeStreamLagGauge = new promClient.Gauge({
+        const changeStreamLagGauge: Gauge = new promClient.Gauge({
             name: METRIC_NAMES.CHANGE_STREAM_LAG,
             help: 'Now - ResumeToken.ClusterTime.',
             registers: [registry],
-            collect: () => this.collectIfLeader(() => this.collectChangeStreamLag((v) => changeStreamLagGauge.set(v))),
+            collect: () => this.collectIfLeader(() => this.collectChangeStreamLag(changeStreamLagGauge)),
         });
+
+        // A gauge without labels starts with 0, which would mean the year 1970 and a perfect lag.
+        reconciliationGauge.remove();
+        changeStreamLagGauge.remove();
     }
 
     // ========================================================================
@@ -487,7 +485,6 @@ export class MetricsCollector {
 
         // Leader adds global stats
         if (this.leaderElector.isLeader && this.globalStatsRegistry) {
-            await this.triggerGlobalStatsCollection();
             registries.push(this.globalStatsRegistry);
         }
 
@@ -505,14 +502,15 @@ export class MetricsCollector {
         try {
             const registryDoc = (await this.globalsCollection.findOne(
                 { _id: REGISTRY_DOC_ID },
-                { ...OWN_COLLECTION_OPTIONS, readPreference: this.options.readPreference },
-            )) as RegistryDocument | null;
+                // The saved times are of the server, so only its clock can tell their age.
+                { ...OWN_COLLECTION_OPTIONS, readPreference: this.options.readPreference, projection: { instances: 1, globalStats: 1, serverTime: '$$NOW' } },
+            )) as (RegistryDocument & { serverTime: Date }) | null;
 
             if (!registryDoc) {
                 return { otherInstancesMetrics: [], pushedGlobalStats: null };
             }
 
-            const now = Date.now();
+            const now = registryDoc.serverTime.getTime();
             const staleThreshold = STALE_THRESHOLD_MULTIPLIER * this.options.pushIntervalMs;
 
             const otherInstancesMetrics: MetricsJson[] = Array.isArray(registryDoc.instances)
@@ -560,16 +558,6 @@ export class MetricsCollector {
         } catch (e) {
             this.onError(e as Error);
             return null;
-        }
-    }
-
-    private async triggerGlobalStatsCollection(): Promise<void> {
-        if (!this.globalStatsRegistry) return;
-
-        try {
-            await this.globalStatsRegistry.getMetricsAsJSON();
-        } catch (e) {
-            this.onError(e as Error);
         }
     }
 
@@ -677,10 +665,7 @@ export class MetricsCollector {
         if (!this.globalStatsRegistry) return;
 
         if (!this.queueMetricsPromise) {
-            this.queueMetricsPromise = this.collectQueueMetrics((name, labels, val) => {
-                const gauge = this.globalStatsRegistry!.getSingleMetric(name) as Gauge;
-                if (gauge) gauge.set(labels, val);
-            }).finally(() => {
+            this.queueMetricsPromise = this.collectQueueMetrics().finally(() => {
                 this.queueMetricsPromise = null;
             });
         }
@@ -688,85 +673,67 @@ export class MetricsCollector {
         await this.queueMetricsPromise;
     }
 
-    private async collectQueueMetrics(setGauge: (name: string, labels: Record<string, string | number>, val: number) => void): Promise<void> {
-        const entries = this.registry.getAllEntries();
+    private async collectQueueMetrics(): Promise<void> {
+        await Promise.all(this.registry.getAllEntries().map((entry) => this.readQueueValues(entry)));
+
         const queueDepth = this.globalStatsRegistry?.getSingleMetric(METRIC_NAMES.QUEUE_DEPTH) as Gauge | undefined;
         const globalLag = this.globalStatsRegistry?.getSingleMetric(METRIC_NAMES.GLOBAL_LAG) as Gauge | undefined;
+        queueDepth?.reset();
+        globalLag?.reset();
+
+        // A moved task can have records in two collections. Their counts add up, and the oldest record gives the lag.
+        const values = [...this.queueValues.values()];
+        for (const { labels, count } of values.flatMap(({ depths }) => depths)) {
+            queueDepth?.inc(labels, count);
+        }
+        for (const { labels, seconds } of values.flatMap(({ lags }) => lags).sort((a, b) => a.seconds - b.seconds)) {
+            globalLag?.set(labels, seconds);
+        }
+    }
+
+    private async readQueueValues(entry: TaskMapEntry): Promise<void> {
         const now = Date.now();
-
-        await Promise.all(
-            entries.map(async (entry) => {
-                let stats;
-                try {
-                    stats = await entry.repository.getStatistics(
-                        {},
-                        {
-                            readPreference: this.options.readPreference,
-                            includeStatusCounts: true,
-                            includeGlobalLag: true,
-                            groupByTask: true,
-                        },
-                    );
-                } catch (e) {
-                    // Leave this collection's previous values in place: they are
-                    // stale, but erasing them would be worse than not updating.
-                    this.reportCollectionError(e as Error);
-                    return;
-                }
-
-                // The query returns no row for a count of zero, so old values would stay for ever.
-                // Only those of this collection: the query of another one may have failed.
-                for (const task of entry.tasks.values()) {
-                    globalLag?.remove({ task_name: task.task });
-                    for (const status of REACTIVE_TASK_STATUSES) {
-                        queueDepth?.remove({ task_name: task.task, status });
-                    }
-                }
-
-                for (const d of stats.statuses) {
-                    // When groupByTask is true, _id is { task, status }
-                    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                    const id = d._id as any;
-                    setGauge(METRIC_NAMES.QUEUE_DEPTH, { task_name: id.task, status: id.status }, d.count);
-                }
-
-                for (const o of stats.globalLag || []) {
-                    const lagSeconds = o.minScheduledAt ? Math.max(0, (now - new Date(o.minScheduledAt).getTime()) / 1000) : 0;
-                    setGauge(METRIC_NAMES.GLOBAL_LAG, { task_name: o._id }, lagSeconds);
-                }
-            }),
-        );
-    }
-
-    private async collectReconciliationMetrics(setValue: (val: number) => void): Promise<void> {
         try {
-            const metaDoc = (await this.globalsCollection.findOne(
-                { _id: PLANNER_STATE_DOC_ID },
-                { readPreference: this.options.readPreference },
-            )) as PlannerState | null;
-
-            if (metaDoc?.lastReconciledAt) {
-                setValue(new Date(metaDoc.lastReconciledAt).getTime() / 1000);
-            }
+            const { statuses, globalLag = [] } = await entry.repository.getStatistics(
+                {},
+                { readPreference: this.options.readPreference, includeStatusCounts: true, includeGlobalLag: true, groupByTask: true },
+            );
+            this.queueValues.set(entry, {
+                depths: statuses.map(({ _id, count }) => {
+                    const { task, status } = _id as { task: string; status: string };
+                    return { labels: { task_name: task, status }, count };
+                }),
+                lags: globalLag.map(({ _id, minScheduledAt }) => ({
+                    labels: { task_name: _id },
+                    seconds: minScheduledAt ? Math.max(0, (now - new Date(minScheduledAt).getTime()) / 1000) : 0,
+                })),
+            });
         } catch (e) {
             this.reportCollectionError(e as Error);
         }
     }
 
-    private async collectChangeStreamLag(setValue: (val: number) => void): Promise<void> {
-        try {
-            const metaDoc = (await this.globalsCollection.findOne(
-                { _id: PLANNER_STATE_DOC_ID },
-                { readPreference: this.options.readPreference },
-            )) as PlannerState | null;
-
-            if (metaDoc?.streamState?.lastClusterTime) {
-                const lagSeconds = Math.max(0, (Date.now() - new Date(metaDoc.streamState.lastClusterTime).getTime()) / 1000);
-                setValue(lagSeconds);
-            }
-        } catch (e) {
-            this.reportCollectionError(e as Error);
+    private async collectReconciliationTime(gauge: Gauge): Promise<void> {
+        const time = (await this.readPlannerState())?.lastReconciledAt;
+        if (time) {
+            gauge.set(new Date(time).getTime() / 1000);
+        } else {
+            gauge.remove();
         }
+    }
+
+    private async collectChangeStreamLag(gauge: Gauge): Promise<void> {
+        const time = (await this.readPlannerState())?.streamState?.lastClusterTime;
+        if (time) {
+            gauge.set(Math.max(0, (Date.now() - new Date(time).getTime()) / 1000));
+        } else {
+            gauge.remove();
+        }
+    }
+
+    private async readPlannerState(): Promise<PlannerState | null> {
+        const { readPreference } = this.options;
+        return (await this.globalsCollection.findOne({ _id: PLANNER_STATE_DOC_ID }, { readPreference })) as PlannerState | null;
     }
 
     // ========================================================================

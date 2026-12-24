@@ -19,7 +19,7 @@ describe('Reactive Tasks - leadership during a long scan', () => {
         const instance = getNewInstance();
         instances.push(instance);
         instance.setOnError((error) => errors.push(error));
-        await instance.initInstance({ runCronTasks: false, onInfo: () => undefined }, skipClean);
+        await instance.initInstance({ runCronTasks: false, monitoring: { enabled: true }, onInfo: () => undefined }, skipClean);
         const scheduler = instance.mongodash._scheduler as any;
         scheduler.updateInternalOptions({
             lockHeartbeatMs: 150,
@@ -45,7 +45,9 @@ describe('Reactive Tasks - leadership during a long scan', () => {
             watch,
             start: instance.mongodash.startReactiveTasks,
             stop: instance.mongodash.stopReactiveTasks,
+            scrape: async () => (await instance.mongodash.getPrometheusMetrics())!.metrics(),
             source: instance.mongodash.getCollection(SOURCE) as Collection<any>,
+            records: instance.mongodash.getCollection(`${SOURCE}_tasks`) as Collection<any>,
             globals: instance.mongodash.getCollection('_mongodash_globals') as Collection<any>,
         };
     }
@@ -95,6 +97,26 @@ describe('Reactive Tasks - leadership during a long scan', () => {
         await starting;
         await waitUntil(() => handled.includes('existing'), { message: 'the existing document was handled' });
         expect(errors).toEqual([]);
+    });
+
+    it('shows the queue in the metrics of all instances while it reconciles', async () => {
+        const follower = await createInstance();
+        const leader = await createInstance(true);
+        const nextRunAt = new Date(Date.now() + 3600_000);
+        await leader.records.insertOne({ task: 'leaderDuringScanTask', sourceDocId: 'waiting', status: 'pending', dueAt: new Date(), nextRunAt });
+        const gate = createGate();
+        const { ReactiveTaskReconciler } = require('../../src/reactiveTasks/ReactiveTaskReconciler');
+        sandbox.stub(ReactiveTaskReconciler.prototype, 'reconcile').callsFake(() => gate.pass());
+
+        const starting = leader.start();
+        await gate.reached;
+        await follower.start();
+        await waitUntil(async () => (await follower.scrape()).includes('reactive_tasks_queue_depth{task_name="leaderDuringScanTask",status="pending"} 1'), {
+            message: 'the follower showed the queue',
+        });
+
+        gate.open();
+        await starting;
     });
 
     it.each(['migrateLegacyScheduledFields', 'resetTasksForUpgrade'])('stays the only leader during a long %s', async (method) => {

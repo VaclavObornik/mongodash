@@ -149,9 +149,6 @@ describe('Reactive Task Observability Metrics', () => {
 
     it('queue-gauge refresh is scoped per collection - one collection cannot erase another collection series', async () => {
         instance.setOnError(noop);
-        // collectQueueMetrics clears a collection's series only AFTER its stats
-        // query succeeded. A global clear (the bug this pins) would erase the
-        // series of a collection whose refresh failed or did not run.
         await instance.initInstance({
             globalsCollection: GLOBAL_COLLECTION_NAME,
             onInfo: noop,
@@ -211,6 +208,64 @@ describe('Reactive Task Observability Metrics', () => {
             await instance.mongodash.stopReactiveTasks();
         }
     }, 30000);
+
+    describe('queue depth and lag of records that this instance did not write', () => {
+        const createRecords = (count: number, task: string, status: string, ageMs = 0) =>
+            Array.from({ length: count }, (_, i) => ({
+                task,
+                sourceDocId: `${status}${i}`,
+                status,
+                dueAt: new Date(Date.now() - ageMs),
+                nextRunAt: new Date(Date.now() + 3600_000),
+            }));
+
+        async function scrapeQueue(taskName: string) {
+            const registry = await instance.mongodash.getPrometheusMetrics();
+            const json = await registry!.getMetricsAsJSON();
+            const valuesOf = (name: string) => getMetric(json, name).values.filter(({ labels }) => labels.task_name === taskName);
+            return {
+                depth: Object.fromEntries(valuesOf('reactive_tasks_queue_depth').map(({ labels, value }) => [labels.status, value])),
+                lag: valuesOf('reactive_tasks_global_lag_seconds').map(({ value }) => Math.floor(value / 60)),
+            };
+        }
+
+        beforeEach(async () => {
+            await instance.initInstance({ onInfo: noop, monitoring: { enabled: true, scrapeMode: 'local' } });
+            await instance.mongodash.reactiveTask({ collection: 'orders', task: 'sendOrder', handler: async () => {} });
+            await instance.mongodash.reactiveTask({ collection: 'invoices', task: 'sendInvoice', handler: async () => {} });
+            await instance.mongodash.startReactiveTasks();
+            await waitUntilLeader(instance.mongodash._scheduler);
+        });
+
+        it('are never older than the records of a task that is not registered any more', async () => {
+            const records = instance.mongodash.getCollection('orders_tasks');
+            await records.insertMany(createRecords(5, 'removedTask', 'pending', 2 * 60_000));
+            expect(await scrapeQueue('removedTask')).toEqual({ depth: { pending: 5 }, lag: [2] });
+
+            await records.updateMany({ task: 'removedTask' }, { $set: { status: 'completed' } });
+            expect(await scrapeQueue('removedTask')).toEqual({ depth: { completed: 5 }, lag: [] });
+
+            await records.deleteMany({ task: 'removedTask' });
+            expect(await scrapeQueue('removedTask')).toEqual({ depth: {}, lag: [] });
+        });
+
+        it('count the records of a moved task in both collections, and the oldest one gives the lag', async () => {
+            const [older, newer] = [7 * 60_000, 3 * 60_000];
+            await instance.mongodash
+                .getCollection('orders_tasks')
+                .insertMany([
+                    ...createRecords(2, 'sendInvoice', 'pending', older),
+                    ...createRecords(4, 'sendInvoice', 'completed'),
+                    ...createRecords(1, 'sendOrder', 'pending', newer),
+                ]);
+            await instance.mongodash
+                .getCollection('invoices_tasks')
+                .insertMany([...createRecords(3, 'sendInvoice', 'pending', newer), ...createRecords(1, 'sendOrder', 'pending', older)]);
+
+            expect(await scrapeQueue('sendInvoice')).toEqual({ depth: { pending: 5, completed: 4 }, lag: [7] });
+            expect(await scrapeQueue('sendOrder')).toEqual({ depth: { pending: 2 }, lag: [7] });
+        });
+    });
 
     it('lock_lost_total{task_name} increments when CAS renewal detects the visibility lock was stolen', async () => {
         await instance.initInstance({

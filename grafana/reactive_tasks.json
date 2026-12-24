@@ -38,7 +38,7 @@
         {
             "datasource": {
                 "type": "prometheus",
-                "uid": "prometheus"
+                "uid": "${datasource}"
             },
             "description": "Percentage of tasks completed successfully vs failed.",
             "gridPos": {
@@ -68,10 +68,10 @@
                 {
                     "datasource": {
                         "type": "prometheus",
-                        "uid": "prometheus"
+                        "uid": "${datasource}"
                     },
                     "editorMode": "code",
-                    "expr": "sum(rate(reactive_tasks_duration_seconds_count{status=\"success\"}[5m])) / sum(rate(reactive_tasks_duration_seconds_count[5m])) * 100",
+                    "expr": "(1 - (sum(rate(reactive_tasks_duration_seconds_count{status=\"failed\"}[5m])) or vector(0)) / sum(rate(reactive_tasks_duration_seconds_count[5m]))) * 100",
                     "legendFormat": "Health Score",
                     "range": true,
                     "refId": "A"
@@ -107,7 +107,7 @@
         {
             "datasource": {
                 "type": "prometheus",
-                "uid": "prometheus"
+                "uid": "${datasource}"
             },
             "description": "Max age of any pending task in the system.",
             "gridPos": {
@@ -136,7 +136,7 @@
                 {
                     "datasource": {
                         "type": "prometheus",
-                        "uid": "prometheus"
+                        "uid": "${datasource}"
                     },
                     "editorMode": "code",
                     "expr": "max(reactive_tasks_global_lag_seconds)",
@@ -173,7 +173,7 @@
         {
             "datasource": {
                 "type": "prometheus",
-                "uid": "prometheus"
+                "uid": "${datasource}"
             },
             "description": "Total operations per second across all tasks.",
             "gridPos": {
@@ -202,10 +202,10 @@
                 {
                     "datasource": {
                         "type": "prometheus",
-                        "uid": "prometheus"
+                        "uid": "${datasource}"
                     },
                     "editorMode": "code",
-                    "expr": "sum(rate(reactive_tasks_duration_seconds_count[1m]))",
+                    "expr": "sum(rate(reactive_tasks_duration_seconds_count[5m]))",
                     "legendFormat": "Ops/sec",
                     "range": true,
                     "refId": "A"
@@ -222,9 +222,9 @@
         {
             "datasource": {
                 "type": "prometheus",
-                "uid": "prometheus"
+                "uid": "${datasource}"
             },
-            "description": "Number of tasks currently being processed (status=processing).",
+            "description": "Number of tasks currently being processed, also those whose document has changed in the meantime.",
             "gridPos": {
                 "h": 6,
                 "w": 5,
@@ -251,10 +251,10 @@
                 {
                     "datasource": {
                         "type": "prometheus",
-                        "uid": "prometheus"
+                        "uid": "${datasource}"
                     },
                     "editorMode": "code",
-                    "expr": "sum(reactive_tasks_queue_depth{status=\"processing\"})",
+                    "expr": "sum(reactive_tasks_queue_depth{status=~\"processing|processing_dirty\"})",
                     "legendFormat": "Active Workers",
                     "range": true,
                     "refId": "A"
@@ -273,7 +273,7 @@
         {
             "datasource": {
                 "type": "prometheus",
-                "uid": "prometheus"
+                "uid": "${datasource}"
             },
             "description": "Total number of tasks waiting to be picked up (status=pending).",
             "gridPos": {
@@ -302,7 +302,7 @@
                 {
                     "datasource": {
                         "type": "prometheus",
-                        "uid": "prometheus"
+                        "uid": "${datasource}"
                     },
                     "editorMode": "code",
                     "expr": "sum(reactive_tasks_queue_depth{status=\"pending\"})",
@@ -354,7 +354,7 @@
         {
             "datasource": {
                 "type": "prometheus",
-                "uid": "prometheus"
+                "uid": "${datasource}"
             },
             "gridPos": {
                 "h": 8,
@@ -395,10 +395,10 @@
                 {
                     "datasource": {
                         "type": "prometheus",
-                        "uid": "prometheus"
+                        "uid": "${datasource}"
                     },
                     "editorMode": "code",
-                    "expr": "sum(rate(reactive_tasks_duration_seconds_bucket[$__rate_interval])) by (le)",
+                    "expr": "sum(rate(reactive_tasks_duration_seconds_bucket[5m])) by (le)",
                     "format": "heatmap",
                     "legendFormat": "{{le}}",
                     "range": true,
@@ -411,7 +411,7 @@
         {
             "datasource": {
                 "type": "prometheus",
-                "uid": "prometheus"
+                "uid": "${datasource}"
             },
             "gridPos": {
                 "h": 8,
@@ -439,10 +439,10 @@
                 {
                     "datasource": {
                         "type": "prometheus",
-                        "uid": "prometheus"
+                        "uid": "${datasource}"
                     },
                     "editorMode": "code",
-                    "expr": "sum(rate(reactive_tasks_duration_seconds_count[1m])) by (task_name)",
+                    "expr": "sum(rate(reactive_tasks_duration_seconds_count[5m])) by (task_name)",
                     "legendFormat": "{{task_name}}",
                     "range": true,
                     "refId": "A"
@@ -472,7 +472,7 @@
         {
             "datasource": {
                 "type": "prometheus",
-                "uid": "prometheus"
+                "uid": "${datasource}"
             },
             "gridPos": {
                 "h": 8,
@@ -497,10 +497,10 @@
                 {
                     "datasource": {
                         "type": "prometheus",
-                        "uid": "prometheus"
+                        "uid": "${datasource}"
                     },
                     "editorMode": "code",
-                    "expr": "sum(rate(reactive_tasks_duration_seconds_count{status=\"failed\"}[1m])) by (task_name)",
+                    "expr": "sum(rate(reactive_tasks_duration_seconds_count{status=\"failed\"}[5m])) by (task_name)",
                     "legendFormat": "{{task_name}} Failures",
                     "range": true,
                     "refId": "A"
@@ -521,7 +521,7 @@
         {
             "datasource": {
                 "type": "prometheus",
-                "uid": "prometheus"
+                "uid": "${datasource}"
             },
             "gridPos": {
                 "h": 8,
@@ -548,10 +548,10 @@
                 {
                     "datasource": {
                         "type": "prometheus",
-                        "uid": "prometheus"
+                        "uid": "${datasource}"
                     },
                     "editorMode": "code",
-                    "expr": "increase(reactive_tasks_retries_total[5m])",
+                    "expr": "sum(increase(reactive_tasks_retries_total[5m])) by (task_name)",
                     "legendFormat": "{{task_name}} Retries",
                     "range": true,
                     "refId": "A"
@@ -576,8 +576,9 @@
         {
             "datasource": {
                 "type": "prometheus",
-                "uid": "prometheus"
+                "uid": "${datasource}"
             },
+            "id": 7,
             "type": "barchart",
             "title": "Queue Composition by Task",
             "gridPos": {
@@ -666,6 +667,10 @@
             },
             "targets": [
                 {
+                    "datasource": {
+                        "type": "prometheus",
+                        "uid": "${datasource}"
+                    },
                     "refId": "A",
                     "expr": "sum(reactive_tasks_queue_depth) by (task_name, status)",
                     "legendFormat": "{{task_name}} - {{status}}"
@@ -675,7 +680,7 @@
         {
             "datasource": {
                 "type": "prometheus",
-                "uid": "prometheus"
+                "uid": "${datasource}"
             },
             "gridPos": {
                 "h": 8,
@@ -690,7 +695,7 @@
                 {
                     "datasource": {
                         "type": "prometheus",
-                        "uid": "prometheus"
+                        "uid": "${datasource}"
                     },
                     "editorMode": "code",
                     "expr": "topk(10, reactive_tasks_global_lag_seconds)",
@@ -750,7 +755,16 @@
         "reactive-tasks"
     ],
     "templating": {
-        "list": []
+        "list": [
+            {
+                "name": "datasource",
+                "label": "Data source",
+                "type": "datasource",
+                "query": "prometheus",
+                "refresh": 1,
+                "hide": 0
+            }
+        ]
     },
     "time": {
         "from": "now-15m",
