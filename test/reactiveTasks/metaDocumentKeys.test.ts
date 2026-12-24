@@ -182,7 +182,7 @@ describe('Reactive tasks - names with special characters in the meta document', 
             expect(handled).toEqual([]);
             expect(scans).toHaveLength(0);
             const { tasks, reconciliation } = (await readMetaDocument())!;
-            expect(tasks[toMetaKey(task)]).toEqual({ triggerConfig: { filter: '', watchProjection: '{}' }, handlerVersion: 2 });
+            expect(tasks[toMetaKey(task)]).toEqual({ triggerConfig: { filter: '', watchProjection: '{}' }, collection: 'documents', handlerVersion: 2 });
             expect(reconciliation[toMetaKey(task)]).toBe(true);
             expect(tasks.orders?.sync ?? tasks.$orders ?? {}).toEqual({});
         });

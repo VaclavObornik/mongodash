@@ -1,4 +1,4 @@
-import { ChangeStream, Collection, Db, MongoClient } from 'mongodb';
+import { ChangeStream, Collection, Db, MongoClient, Timestamp } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
@@ -182,18 +182,131 @@ describe('Reactive Tasks - the position of the first change stream', () => {
         expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('Oplog history lost')]);
     });
 
-    describe('when the server refuses the saved position', () => {
-        type Context = Awaited<ReturnType<typeof createInstance>>;
+    type Context = Awaited<ReturnType<typeof createInstance>>;
 
-        async function readToken({ source, db }: Context): Promise<{ _data: string }> {
-            const { operationTime } = await db.command({ hello: 1 });
-            await source.insertOne({});
-            const stream = source.watch([], { startAtOperationTime: operationTime });
-            const { _id } = await stream.next();
-            await stream.close();
-            return _id as { _data: string };
+    const readTime = async ({ db }: Context): Promise<Timestamp> => (await db.command({ hello: 1 })).operationTime;
+
+    async function readToken(context: Context): Promise<{ _data: string }> {
+        const startAtOperationTime = await readTime(context);
+        await context.source.insertOne({});
+        const stream = context.source.watch([], { startAtOperationTime });
+        const { _id } = await stream.next();
+        await stream.close();
+        return _id as { _data: string };
+    }
+
+    describe('when the database comes from another cluster', () => {
+        const HOUR_S = 60 * 60;
+        const createTimeInAnHour = () => new Timestamp({ t: Math.floor(Date.now() / 1000) + HOUR_S, i: 1 });
+        const REPORT = expect.stringContaining('comes from another oplog');
+
+        it.each<[string, (context: Context) => Promise<object>]>([
+            ['a token', async (context) => ({ resumeToken: { _data: moveByAnHour((await readToken(context))._data) } })],
+            ['a start time', async () => ({ startOperationTime: createTimeInAnHour() })],
+        ])('whose time was ahead, plans everything again instead of waiting for %s', async (_, createStreamState) => {
+            const instance = await createInstance();
+            const { db, source, start, stop } = instance;
+            await start();
+            await source.insertOne({ _id: 'changed' });
+            await waitUntilHandled('changed');
+            await stop();
+            await finishScanAndLeave(instance, () => createStreamState(instance));
+            await db.collection(`${SOURCE}_tasks`).updateMany({}, { $set: { planning: createTimeInAnHour() } });
+            await source.updateOne({ _id: 'changed' }, { $set: { isPaid: true } });
+
+            await start();
+            await waitUntil(() => runs.filter((id) => id === 'changed').length === 2, { message: 'the change was handled' });
+            await source.insertOne({ _id: 'after' });
+            await waitUntilHandled('after');
+
+            expect(errors.map(({ message }) => message)).toEqual([REPORT]);
+        });
+
+        const moveByAnHour = (data: string) => `82${(parseInt(data.slice(2, 10), 16) + HOUR_S).toString(16).toUpperCase()}${data.slice(10)}`;
+
+        /** The oplog of a new replica set begins with its creation. The one of a test server is older or has lost its beginning. */
+        function stubBeginningOfOplog({ db }: Context, getBeginning: () => Promise<Timestamp>) {
+            const { command } = Object.getPrototypeOf(db);
+            sandbox.stub(Object.getPrototypeOf(db), 'command').callsFake(async function (this: unknown, ...args: any[]) {
+                const [question] = args;
+                if (question.aggregate === '_mongodash_globals' && question.pipeline[0].$changeStream) {
+                    question.pipeline[0] = { $changeStream: { startAtOperationTime: await getBeginning() } };
+                }
+                return command.apply(this, args);
+            });
         }
 
+        it.each<[string, (context: Context) => Promise<object>]>([
+            ['a token', async (context) => ({ resumeToken: await readToken(context) })],
+            ['a start time', async (context) => ({ startOperationTime: await readTime(context) })],
+        ])('as a copy of its files, plans everything again instead of trusting %s', async (_, createStreamState) => {
+            const instance = await createInstance();
+            await finishScanAndLeave(instance, () => createStreamState(instance));
+            await instance.source.insertOne({ _id: 'missed' });
+            const beginning = await readTime(instance);
+            stubBeginningOfOplog(instance, async () => beginning);
+
+            await instance.start();
+
+            await waitUntilHandled('missed');
+            expect(errors.map(({ message }) => message)).toEqual([REPORT]);
+        });
+
+        it('notices it also when the server refuses the token of a running stream', async () => {
+            const instance = await createInstance();
+            let beginning = await readTime(instance);
+            stubBeginningOfOplog(instance, async () => beginning);
+            await finishScanAndLeave(instance, async () => ({ resumeToken: await readToken(instance) }));
+            const { length } = instance.streams;
+            readChange = async (next) => {
+                if (instance.streams.length > length + 1) return next();
+                beginning = await readTime(instance);
+                await instance.source.insertOne({ _id: 'missed' });
+                await instance.globals.updateOne({ _id: 'other' }, { $set: { write: 1 } }, { upsert: true });
+                throw Object.assign(new Error('the resume token was not found'), { code: 280 });
+            };
+
+            await instance.start();
+
+            await waitUntilHandled('missed');
+            expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('Oplog history lost')]);
+        });
+
+        it.each([
+            ['its own history', async () => {}],
+            ['an oplog that it may not read', () => refuseWith(13)],
+            ['an oplog that takes too long to read', () => refuseWith(50)],
+        ])('goes on from the saved position after a look at %s', async (_, answer) => {
+            const instance = await createInstance();
+            const beginning = await readTime(instance);
+            stubBeginningOfOplog(instance, async () => (await answer(), beginning));
+            await finishScanAndLeave(instance, async () => ({ resumeToken: await readToken(instance) }));
+            await instance.source.insertOne({ _id: 'missed' });
+
+            await instance.start();
+
+            await waitUntilHandled('missed');
+            expect(errors).toEqual([]);
+        });
+
+        const refuseWith = (code: number) => Promise.reject(Object.assign(new Error('refused'), { code }));
+
+        it('looks again after a temporary error', async () => {
+            const instance = await createInstance();
+            await finishScanAndLeave(instance, async () => ({ resumeToken: await readToken(instance) }));
+            await instance.source.insertOne({ _id: 'missed' });
+            const beginning = await readTime(instance);
+            const answers = [() => refuseWith(91)];
+            stubBeginningOfOplog(instance, async () => (await answers.pop()?.(), beginning));
+
+            await instance.start();
+
+            await waitUntilHandled('missed');
+            expect(errors.map(({ message }) => message)).toEqual([REPORT]);
+        });
+    });
+
+    describe('when the server refuses the saved position', () => {
         async function readInvalidateToken({ db }: Context): Promise<unknown> {
             const dropped = db.collection('startPositionDropped');
             await dropped.insertOne({});
@@ -276,7 +389,7 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             const { command } = Object.getPrototypeOf(db);
             sandbox.stub(Object.getPrototypeOf(db), 'command').callsFake(function (this: unknown, ...args: any[]) {
                 const send = () => command.apply(this, args);
-                const position = args[0].pipeline?.[0].$changeStream;
+                const position = args[0].aggregate === 1 && args[0].pipeline[0].$changeStream;
                 return position ? answer(position, send) : send();
             });
         }

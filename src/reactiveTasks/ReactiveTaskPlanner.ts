@@ -3,6 +3,7 @@ import {
     ChangeStream,
     ChangeStreamDeleteDocument,
     ChangeStreamInsertDocument,
+    ChangeStreamRenameDocument,
     ChangeStreamReplaceDocument,
     ChangeStreamUpdateDocument,
     Db,
@@ -52,10 +53,12 @@ import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 const debug = _debug('mongodash:reactiveTasks:planner');
 
-type FilteredChangeStreamDocument = Pick<
+type DocumentEvent = Pick<
     ChangeStreamInsertDocument | ChangeStreamUpdateDocument | ChangeStreamReplaceDocument | ChangeStreamDeleteDocument,
     '_id' | 'operationType' | 'ns' | 'documentKey' | 'clusterTime'
 >;
+type RenameEvent = Pick<ChangeStreamRenameDocument, '_id' | 'operationType' | 'to' | 'clusterTime'>;
+type PlannedEvent = DocumentEvent | RenameEvent;
 
 export interface PlannerCallbacks {
     /** Fired once per interruption of the change stream, also when the driver then resumes it by itself. */
@@ -75,6 +78,8 @@ const POSITION_LOST = 'position lost';
 /** Whatever the client is set to: the server accepts no other read concern. */
 const STREAM_OPTIONS = { ...EXACT_IDS, fullDocument: 'updateLookup', readConcern: { level: 'majority' } } as const;
 const STREAM_ENDED = 'ended by the server';
+const BEGINNING_OF_TIME = new Timestamp({ t: 1, i: 1 });
+const TIME_LIMIT_EXCEEDED = 50;
 
 /**
  * The driver resumes an interrupted stream at once and without a limit. After this many `close`
@@ -134,7 +139,7 @@ export class ReactiveTaskPlanner {
     private markAbandoned!: () => void;
     private readonly abandoned = new Promise<void>((resolve) => (this.markAbandoned = resolve));
     private changeStream: ChangeStream | null = null;
-    private taskBatch = new Map<string, FilteredChangeStreamDocument>();
+    private taskBatch = new Map<string, PlannedEvent>();
     private batchFlushTimer: NodeJS.Timeout | null = null;
     private batchFirstEventTime: number | null = null;
     private isFlushing = false;
@@ -436,7 +441,7 @@ export class ReactiveTaskPlanner {
         try {
             while (this.changeStream === stream) {
                 replies.noteReply();
-                const change = (await stream.next()) as FilteredChangeStreamDocument;
+                const change = (await stream.next()) as PlannedEvent;
                 if (this.changeStream !== stream) return;
                 this.streamProgress.holdsEvent = true;
                 this.enqueueTaskChange(change);
@@ -546,10 +551,13 @@ export class ReactiveTaskPlanner {
         if (unfiltered.length > 0) conditions.push({ 'ns.coll': { $in: unfiltered } });
         if (unfilteredWithoutDeletes.length > 0) conditions.push({ 'ns.coll': { $in: unfilteredWithoutDeletes }, operationType: { $ne: 'delete' } });
 
+        // `$out` and `renameCollection` bring all the documents of a collection with one event, and only this event has `to`.
+        conditions.push({ 'to.coll': { $in: [...tasksByCollection.keys()] } });
+
         const pipeline = [
             {
                 $match: {
-                    operationType: { $in: ['insert', 'update', 'replace', 'delete'] },
+                    operationType: { $in: ['insert', 'update', 'replace', 'delete', 'rename'] },
                     $or: conditions,
                 },
             },
@@ -558,6 +566,7 @@ export class ReactiveTaskPlanner {
                     _id: 1,
                     operationType: 1,
                     ns: 1,
+                    to: 1,
                     documentKey: 1,
                     clusterTime: 1,
                 },
@@ -573,9 +582,20 @@ export class ReactiveTaskPlanner {
         const { startOperationTime, resumeToken } = metaDoc?.streamState ?? {};
         debug(`[Scheduler ${this.instanceId}] Saved position: `, { startOperationTime, resumeToken });
 
-        // When both exist, the token was saved by a version that does not know the start time, and did not read from it.
-        if (startOperationTime) return { options: { startAtOperationTime: startOperationTime }, isSaved: true };
-        if (resumeToken) return { options: { resumeAfter: resumeToken }, isSaved: true };
+        const isForeign = await this.isPositionOfAnotherHistory(startOperationTime ?? getTokenTime(resumeToken));
+        if (this.isStopped(run)) return null;
+        if (isForeign) {
+            this.reportLostPosition(
+                'The saved position of the change stream comes from another oplog, as after a restore or a copy of the database. ' +
+                    'All documents are scanned now, so no change is missed.',
+            );
+            await this.forgetLostPosition(false);
+            if (this.isStopped(run)) return null;
+        } else {
+            // When both exist, the token was saved by a version that does not know the start time, and did not read from it.
+            if (startOperationTime) return { options: { startAtOperationTime: startOperationTime }, isSaved: true };
+            if (resumeToken) return { options: { resumeAfter: resumeToken }, isSaved: true };
+        }
 
         const operationTime = await getOperationTime();
         if (this.isStopped(run)) return null;
@@ -592,6 +612,10 @@ export class ReactiveTaskPlanner {
             code: CODE_REACTIVE_TASK_PLANNER_STARTED,
             operationTime,
         });
+        for (const { repository } of this.registry.getAllEntries()) {
+            await repository.forgetPlanningsAfter(operationTime);
+            if (this.isStopped(run)) return null;
+        }
         // Stored before the scan, so that a crash cannot lose the changes that follow it. An earlier
         // scan or its checkpoint does not count: without a position, the changes made since are unknown.
         await this.updateState({ $set: { 'streamState.startOperationTime': operationTime }, $unset: { reconciliation: '', reconciliationState: '' } });
@@ -599,7 +623,37 @@ export class ReactiveTaskPlanner {
         return { options: { startAtOperationTime: operationTime }, isSaved: false };
     }
 
-    private enqueueTaskChange(change: FilteredChangeStreamDocument): void {
+    /**
+     * MongoDB does not refuse a position from a restored or copied database. It waits for a time from the future, and the oplog of a
+     * new replica set accepts every older time. In its own history, a position is never older than the first write to the globals.
+     */
+    private async isPositionOfAnotherHistory(position: Timestamp | null): Promise<boolean> {
+        const operationTime = position && (await getOperationTime());
+        if (!operationTime) return false;
+        if (position.compare(operationTime) > 0) return true;
+
+        const { dbName, collectionName } = this.globalsCollection;
+        const db = getMongoClient().db(dbName);
+        try {
+            const { cursor } = await db.command({
+                aggregate: collectionName,
+                pipeline: [{ $changeStream: { startAtOperationTime: BEGINNING_OF_TIME } }, { $project: { clusterTime: 1 } }],
+                cursor: { batchSize: 1 },
+                // The leader has just written to the globals, so there is an event.
+                readConcern: { level: 'majority', afterClusterTime: operationTime },
+                maxTimeMS: MAX_PROBE_MS,
+            });
+            await db.command({ killCursors: collectionName, cursors: [cursor.id] }).catch(() => undefined);
+            const [firstWrite] = cursor.firstBatch;
+            return !!firstWrite && firstWrite.clusterTime.compare(position) > 0;
+        } catch (error) {
+            // An oplog without its beginning refuses the question, and also every position from before its first entry.
+            if (isRefusedByServer(error) || getErrorCode(error) === TIME_LIMIT_EXCEEDED) return false;
+            throw error;
+        }
+    }
+
+    private enqueueTaskChange(change: PlannedEvent): void {
         debug(`[Scheduler ${this.instanceId}] Change detected: %O`, change);
 
         if (change.clusterTime) {
@@ -607,9 +661,9 @@ export class ReactiveTaskPlanner {
         }
 
         // With the collection, because documents of two collections can have the same _id.
-        const collectionName = change.ns?.coll ?? '';
-        const docId = `${collectionName}\u0000${EJSON.stringify(change.documentKey._id, { relaxed: false })}`;
-        this.taskBatch.set(docId, change);
+        const key =
+            change.operationType === 'rename' ? change.to.coll : `${change.ns?.coll ?? ''}\u0000${EJSON.stringify(change.documentKey._id, { relaxed: false })}`;
+        this.taskBatch.set(key, change);
         this.streamProgress.lastToken = change._id;
         this.streamProgress.lastTime = change.clusterTime;
 
@@ -675,7 +729,7 @@ export class ReactiveTaskPlanner {
         this.flushReplies.noteReply();
 
         try {
-            const { idsByCollection, deletedIdsByTask } = this.groupEventsByCollection(events);
+            const { idsByCollection, deletedIdsByTask, tasksOfReplacedCollections } = this.groupEventsByCollection(events);
 
             await this.processDeletions(deletedIdsByTask);
             if (this.isAbandoned) return;
@@ -684,6 +738,7 @@ export class ReactiveTaskPlanner {
             // Before the token moves past the batch: from now on, only a scan can plan what is not planned yet.
             await this.reconciler.noteRefusedDocuments(results.flatMap(({ refusedDocuments }) => refusedDocuments));
             await this.reconciler.requireScan(results.flatMap(({ unfinishedTasks }) => unfinishedTasks));
+            await this.reconciler.scanAgain(tasksOfReplacedCollections);
 
             if (lastToken && !progress.flushFailed && !this.isAbandoned) {
                 await this.saveResumeToken(lastToken, lastClusterTime);
@@ -708,12 +763,19 @@ export class ReactiveTaskPlanner {
         }
     }
 
-    private groupEventsByCollection(events: FilteredChangeStreamDocument[]) {
+    private groupEventsByCollection(events: PlannedEvent[]) {
         const idsByCollection = new Map<string, Set<unknown>>();
         // Map<TaskName, Set<SourceId>>
         const deletedIdsByTask = new Map<string, Set<unknown>>();
+        const tasksOfReplacedCollections: string[] = [];
 
         for (const event of events) {
+            if (event.operationType === 'rename') {
+                // The new name of a source collection, too, which has no tasks.
+                const tasks = this.registry.getAllTasks().filter(({ sourceCollection }) => sourceCollection.collectionName === event.to.coll);
+                tasksOfReplacedCollections.push(...tasks.map(({ task }) => task));
+                continue;
+            }
             if (!event.ns || !event.ns.coll) continue;
             const collectionName = event.ns.coll;
 
@@ -740,7 +802,7 @@ export class ReactiveTaskPlanner {
             }
         }
 
-        return { idsByCollection, deletedIdsByTask };
+        return { idsByCollection, deletedIdsByTask, tasksOfReplacedCollections };
     }
 
     /** Asked after every reply of the server. The last flush goes on after a stop, but not when nobody waits for it any more. */
@@ -827,7 +889,8 @@ export class ReactiveTaskPlanner {
         try {
             const metaDoc = await readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
             const time = getTokenTime(metaDoc?.streamState?.resumeToken);
-            const refusal = time && (await this.askForRefusal({ startAtOperationTime: time }, false));
+            if (!time || (await this.isPositionOfAnotherHistory(time))) return null;
+            const refusal = await this.askForRefusal({ startAtOperationTime: time }, false);
             if (refusal === undefined) return undefined;
             return refusal === null ? time : null;
         } catch {
@@ -869,9 +932,9 @@ export class ReactiveTaskPlanner {
         }
 
         const isHistoryLost = RESUME_POINT_LOST_CODES.includes(getErrorCode(error));
-        if (!startTime && this.lostPositions.shouldReport({ message: POSITION_LOST })) {
+        if (!startTime) {
             const reason = isHistoryLost ? 'Oplog history lost (ChangeStreamHistoryLost)' : 'The change stream cannot continue from the saved position';
-            this.onError(new Error(`Critical error: ${reason}. Resetting Resume Token. Original error: ${error.message}`));
+            this.reportLostPosition(`${reason}. Resetting Resume Token. Original error: ${error.message}`);
         }
 
         // Before the reset: the last flush saves a token, and a running scan saves its checkpoint.
@@ -895,6 +958,11 @@ export class ReactiveTaskPlanner {
             () => this.callbacks.onCannotPlan?.(),
         );
         await this.waitForBackgroundWork();
+    }
+
+    private reportLostPosition(reason: string): void {
+        if (!this.lostPositions.shouldReport({ message: POSITION_LOST })) return;
+        this.onError(new Error(`Critical error: ${reason}`));
     }
 
     private async forgetLostPosition(isHistoryLost: boolean): Promise<void> {
@@ -1030,13 +1098,22 @@ export class ReactiveTaskPlanner {
         taskName: string,
         taskDef: ReactiveTaskInternal<Document>,
         evolution: EvolutionConfig,
-        storedState: { triggerConfig?: StoredTriggerConfig | null; hasRefusedDocuments?: boolean; hasSkippedScan?: boolean } | undefined,
+        storedState: NonNullable<PlannerState['tasks']>[string] | undefined,
         configOf2x: StoredTriggerConfig | null | undefined,
         update: Document,
         tasksToReconcile: string[],
     ): Promise<boolean> {
+        const key = toMetaKey(taskName);
+        const path = `tasks.${key}`;
+        const { collectionName } = taskDef.sourceCollection;
+        const isOtherCollection = storedState?.collection !== collectionName;
+        // Versions before 3.0 do not store the name.
+        const hasMoved = isOtherCollection && !!storedState?.collection;
+        if (isOtherCollection) update.$set = { ...update.$set, [`${path}.collection`]: collectionName };
+        if (hasMoved) update.$unset = { ...update.$unset, [`reconciliationState.${key}`]: '' };
+
         const currentConfig = taskDef.storedConfig;
-        const storedConfig = storedState?.triggerConfig;
+        const storedConfig = hasMoved ? undefined : storedState?.triggerConfig;
         const isSame = (config: StoredTriggerConfig | null | undefined): boolean =>
             config?.filter === currentConfig.filter && config.watchProjection === currentConfig.watchProjection;
         const needsScan = async (previous: StoredTriggerConfig | null | undefined): Promise<boolean> =>
@@ -1049,7 +1126,7 @@ export class ReactiveTaskPlanner {
         const hasChanged = !isSame(storedConfig);
         // Workers of 2.x finish the tasks that only this version selects, and its cleanup removes them, while a leader of 2.x is at work.
         const hasLed2x = configOf2x !== undefined && !isSame(configOf2x);
-        if (!hasChanged && !hasLed2x) return false;
+        if (!hasChanged && !hasLed2x) return isOtherCollection;
 
         const shouldReconcile =
             evolution.reconcileOnTriggerChange !== false && ((hasChanged && (await needsScan(storedConfig))) || (hasLed2x && (await needsScan(configOf2x))));
@@ -1061,9 +1138,8 @@ export class ReactiveTaskPlanner {
         } else {
             debug(`[mongodash] ${msg} No reconciliation.`);
         }
-        if (!hasChanged) return false;
+        if (!hasChanged) return isOtherCollection;
 
-        const path = `tasks.${toMetaKey(taskName)}`;
         update.$set = { ...update.$set, [`${path}.triggerConfig`]: currentConfig };
         update.$unset = { ...update.$unset, [`${path}.hasRefusedDocuments`]: '' };
         if (evolution.reconcileOnTriggerChange === false) {

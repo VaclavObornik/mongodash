@@ -1,6 +1,6 @@
-import { Collection, Document, Filter, FindOptions, UpdateFilter } from 'mongodb';
+import { Collection, Document, Filter, FindOptions, Timestamp, UpdateFilter } from 'mongodb';
 import { createClaim } from '../createClaim';
-import { isLockExpired, serverFieldOf } from '../lockExpiration';
+import { isLockExpired, lockExpirationFields, serverFieldOf } from '../lockExpiration';
 import {
     CompatibleBulkWriteOptions,
     CompatibleFindOneAndUpdateOptions,
@@ -478,6 +478,11 @@ export class ReactiveTaskRepository<T extends Document> {
             () => Date.now() < lockedTill!.getTime(),
         );
         return result.matchedCount > 0;
+    }
+
+    /** Records copied from a cluster whose time was ahead: until that time, no planning could change them. */
+    public async forgetPlanningsAfter(time: Timestamp): Promise<void> {
+        await this.tasksCollection.updateMany({ planning: { $gt: time } } as Filter<ReactiveTaskRecord<T>>, { $unset: { planning: '' } } as Document);
     }
 
     public async resetTasksForUpgrade(taskName: string, mode: 'failed' | 'all'): Promise<{ modifiedCount: number }> {
