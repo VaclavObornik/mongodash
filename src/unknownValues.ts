@@ -6,3 +6,37 @@ export function refuseUnknownValues(name: string, values: unknown[], known: read
         throw clientError(400, `Unknown ${name}: ${unknown.map((value) => String(JSON.stringify(value))).join(', ')}. Use only: ${known.join(', ')}`);
     }
 }
+
+/** Levenshtein distance: how many letters to add, remove or replace. */
+function countEdits(from: string, to: string): number {
+    let previous = Array.from({ length: to.length + 1 }, (_, index) => index);
+    for (let i = 1; i <= from.length; i++) {
+        const current = [i];
+        for (let j = 1; j <= to.length; j++) {
+            current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (from[i - 1] === to[j - 1] ? 0 : 1));
+        }
+        previous = current;
+    }
+    return previous[to.length];
+}
+
+function findSimilarName(name: string, known: readonly string[]): string | undefined {
+    const maxEdits = Math.min(2, name.length / 3);
+    // First by the length, because a name from an HTTP request can have a million letters.
+    const [closest] = known
+        .filter((item) => Math.abs(item.length - name.length) <= maxEdits)
+        .map((item) => ({ item, edits: countEdits(name.toLowerCase(), item.toLowerCase()) }))
+        .sort((a, b) => a.edits - b.edits);
+    return closest?.edits <= maxEdits ? closest.item : undefined;
+}
+
+/** The names that are not known, each with the known one that it is most likely a typo of. */
+export function describeUnknownNames(names: readonly string[], known: readonly string[]): string[] {
+    const unknown = names.filter((name) => !known.includes(name));
+    // An HTTP request can also have a million names, and comparing them all would block the process.
+    if (unknown.length > 10) return unknown;
+    return unknown.map((name) => {
+        const similar = findSimilarName(name, known);
+        return similar ? `${name} (did you mean '${similar}'?)` : name;
+    });
+}

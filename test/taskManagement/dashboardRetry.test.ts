@@ -1,3 +1,4 @@
+import { Binary, Decimal128, Long, ObjectId } from 'mongodb';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
 import { canMountDashboard, mountDashboard } from '../testHelpersDashboard';
 import { HttpServer, startHttpServer } from '../testHelpersHttp';
@@ -15,6 +16,22 @@ const record = (task: string, sourceDocId: unknown, lastError: string | null = n
     nextRunAt: null,
     updatedAt: new Date(0),
 });
+
+const idsByText: [string, unknown][] = [
+    ['1234567890123456512', Long.fromString('1234567890123456512')],
+    ['1234567890123456513', Long.fromString('1234567890123456513')],
+    ['9223372036854775807', Long.MAX_VALUE],
+    ['-9223372036854775808', Long.MIN_VALUE],
+    ['1234567890123456800', 1234567890123456800],
+    ['1e+30', 1e30],
+    ['99999999999999999999', Decimal128.fromString('99999999999999999999')],
+    ['42', 42],
+    ['1.5', 1.5],
+    ['8a0c1f5e-2b3d-4c4e-9f60-718293a4b5c6', new Binary(Buffer.from('8a0c1f5e2b3d4c4e9f60718293a4b5c6', 'hex'), 4)],
+    ['2026-01-02T03:04:05.678Z', new Date('2026-01-02T03:04:05.678Z')],
+    ['6b2ae07d1f0c4a0012345678', new ObjectId('6b2ae07d1f0c4a0012345678')],
+    ['order-1', 'order-1'],
+];
 
 describe('retry of reactive tasks from the dashboard', () => {
     let instance: Instance;
@@ -132,6 +149,27 @@ describe('retry of reactive tasks from the dashboard', () => {
             expect(await retried()).toEqual(['crm/0', 'crm/0']);
         });
 
+        it.each(idsByText)('lists and retries only the task of the source document %s', async (sourceDocId) => {
+            const records = mongodash.getCollection<{ _id: string }>('orders_tasks');
+            await records.insertMany(idsByText.map(([text, id]) => ({ ...record('crm', id), _id: text })));
+
+            const list = await call(listUrl({ sourceDocId }));
+            expect(list.body.items.map(({ _id }: { _id: string }) => _id)).toEqual([sourceDocId]);
+            expect(await call('/reactive/retry', { sourceDocId })).toEqual({ status: 200, body: { modifiedCount: 1 } });
+            expect(await records.distinct('_id', { status: 'pending' })).toEqual([sourceDocId]);
+        });
+
+        it.each<[string, (text: string) => unknown]>([
+            [' ', Number],
+            ['1234567890123456789', Number],
+            ['9'.repeat(35), Number],
+            ['9'.repeat(400), Number],
+            ['5', (text) => new Date(text)],
+        ])('does not take "%s" for the id that JavaScript makes of it', async (sourceDocId, convert) => {
+            await mongodash.getCollection('orders_tasks').insertOne(record('crm', convert(sourceDocId)));
+            expect(await call('/reactive/retry', { sourceDocId })).toEqual({ status: 200, body: { modifiedCount: 0 } });
+        });
+
         describe.each(['task', 'collection', 'status', 'errorMessage', 'hasError', 'sourceDocId', '_id'])('with a blank %s', (field) => {
             it('lists everything', async () => {
                 const { status, body } = await call(listUrl({ [field]: '' }));
@@ -161,8 +199,8 @@ describe('retry of reactive tasks from the dashboard', () => {
         it.each([
             [{ task: 'charge', sourceDocFilter: { _id: 'p1' } }, 'sourceDocFilter'],
             [{ all: true, sourceDocFilter: { _id: 'p1' } }, 'sourceDocFilter'],
-            [{ status: 'completed', colection: 'payments' }, 'colection'],
-            [{ taskId: 'charge' }, 'taskId'],
+            [{ status: 'completed', colection: 'payments' }, "colection (did you mean 'collection'?)"],
+            [{ taskId: 'charge', owner: 'me' }, "taskId (did you mean 'task'?), owner"],
             [{ status: 'failed', limit: 1, skip: 0 }, 'limit, skip'],
             [[{ status: 'failed' }], '0'],
         ])('rejects the unknown field in %j', async (body, fields) => {

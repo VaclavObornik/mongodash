@@ -1,5 +1,6 @@
 import { Document } from 'mongodb';
 import { inspect } from 'util';
+import { describeUnknownNames } from '../unknownValues';
 import { isContainer } from './queryFilter';
 import { CleanupDeleteWhen, CleanupPolicy, ReactiveTask, RetryPolicy } from './ReactiveTaskTypes';
 
@@ -112,32 +113,10 @@ export function validateTaskDefinition(taskDef: ReactiveTask<Document>): void {
     }
 }
 
-/** Levenshtein distance: how many letters to add, remove or replace. */
-function countEdits(from: string, to: string): number {
-    let previous = Array.from({ length: to.length + 1 }, (_, index) => index);
-    for (let i = 1; i <= from.length; i++) {
-        const current = [i];
-        for (let j = 1; j <= to.length; j++) {
-            current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (from[i - 1] === to[j - 1] ? 0 : 1));
-        }
-        previous = current;
-    }
-    return previous[to.length];
-}
-
-function findSimilarKey(key: string, known: object): string | undefined {
-    const [closest] = Object.keys(known)
-        .map((name) => ({ name, edits: countEdits(key.toLowerCase(), name.toLowerCase()) }))
-        .sort((a, b) => a.edits - b.edits);
-    return closest.edits <= Math.min(2, key.length / 3) ? closest.name : undefined;
-}
-
-/** With the known option that each of them is most likely a typo of. */
-function findUnknownOptions(options: object | null | undefined, known: object, prefix = ''): string[] {
-    const describe = (key: string, similar = findSimilarKey(key, known)) => `${prefix}${key}` + (similar ? ` (did you mean '${similar}'?)` : '');
-    return Object.entries(typeof options === 'object' ? (options ?? {}) : {})
-        .filter(([key, value]) => value !== undefined && !Object.prototype.hasOwnProperty.call(known, key))
-        .map(([key]) => describe(key));
+function findUnknownOptions(options: unknown, known: object, prefix = ''): string[] {
+    if (typeof options !== 'object' || options === null) return [];
+    const names = Object.entries(options).flatMap(([name, value]) => (value === undefined ? [] : name));
+    return describeUnknownNames(names, Object.keys(known)).map((description) => prefix + description);
 }
 
 /**

@@ -575,6 +575,7 @@ export interface PaginationOptions {
     limit?: number;
     /** Default 0. A negative number is refused. */
     skip?: number;
+    /** Default: `nextRunAt`, the earliest first. Records without a value in the field come last, in both directions. */
     sort?: { field: keyof ReactiveTaskRecord; direction: 1 | -1 };
 }
 

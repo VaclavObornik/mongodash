@@ -128,12 +128,17 @@ export const taskFilterFields = {
         description: 'Tasks with this status, or with one of several statuses.',
         example: 'failed',
     },
-    errorMessage: { type: 'text', description: 'Tasks whose last error contains this text, in any letter case.', example: 'timeout' },
+    errorMessage: {
+        type: 'text',
+        description: 'Tasks whose last error contains this text, in any letter case. A text longer than about 16 kB is an error.',
+        example: 'timeout',
+    },
     hasError: { type: 'flag', description: 'Tasks with a last error (true) or without one (false).' },
     sourceDocId: {
         type: 'text',
         isId: true,
-        description: 'Tasks of the source document with this id. Text that looks like an ObjectId or a number also finds an id of that type.',
+        description:
+            'Tasks of the source document with this id. Text in the form of an ObjectId, a number, a UUID or an ISO date, as the list shows them, also finds an id of that type.',
         example: '6b2ae07d1f0c4a0012345678',
     },
     _id: { type: 'text', list: true, isId: true, description: 'Task records with this id. It is the _id from the list.', example: '6b2ae07d1f0c4a0087654321' },
@@ -248,7 +253,9 @@ export const apiRoutes = {
         path: '/api/reactive/list',
         tag: 'Reactive tasks',
         summary: 'List task records',
-        description: 'Returns one page of task records, sorted by the time of the next run. A record must match all the parameters you send.',
+        description:
+            'Returns one page of task records, sorted by the time of the next run, tasks without a planned run last. ' +
+            'A record must match all the parameters you send.',
         fields: { ...taskFilterFields, ...pageFields } satisfies Record<keyof GetReactiveTasksRequest, Field>,
         unknownFields: 'ignored',
         blankFields: 'ignored',

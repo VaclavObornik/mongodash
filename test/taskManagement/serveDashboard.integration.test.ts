@@ -1,16 +1,20 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
-import { init, serveDashboard } from '../../src/index';
+import { _scheduler, init, serveDashboard } from '../../src/index';
+import { HttpServer, startHttpServer } from '../testHelpersHttp';
 
 const { getConnectionString } = require('../../tools/testingDatabase');
 
 describe('serveDashboard Integration', () => {
+    const onError = jest.fn();
+
     beforeAll(async () => {
         try {
             await init({
                 uri: getConnectionString(),
                 runCronTasks: false,
+                onError,
             });
         } catch {
             // Might be already initialized by other tests
@@ -134,5 +138,45 @@ describe('serveDashboard Integration', () => {
         const res = {} as any;
         const handled = await serveDashboard(req, res, { dashboardPath: '/non-existent-path-for-test' });
         assert.strictEqual(handled, false);
+    });
+
+    describe('when the application has already answered', () => {
+        let http: HttpServer;
+        let result: Promise<boolean>;
+
+        beforeEach(async () => {
+            onError.mockClear();
+            http = await startHttpServer((req, res) => {
+                res.writeHead(503).end('Timeout');
+                result = serveDashboard(req, res, { dashboardPath: path.join(__dirname, '../../dashboard') });
+                result.catch(() => undefined);
+            });
+        });
+
+        afterEach(async () => {
+            jest.restoreAllMocks();
+            await http.stop();
+        });
+
+        const get = async (url: string) => {
+            const response = await fetch(`${http.origin}/dashboard${url}`);
+            return { status: response.status, body: await response.text() };
+        };
+
+        it.each(['/api/info', '/'])('leaves the answer to %s alone', async (url) => {
+            expect(await get(url)).toEqual({ status: 503, body: 'Timeout' });
+            await expect(result).resolves.toBe(true);
+            expect(onError).not.toHaveBeenCalled();
+        });
+
+        it('still reports an error', async () => {
+            const error = new Error('The database is down');
+            jest.spyOn(_scheduler, 'getTaskManager').mockImplementation(() => {
+                throw error;
+            });
+            expect((await get('/api/info')).status).toBe(503);
+            await expect(result).resolves.toBe(true);
+            expect(onError.mock.calls).toEqual([[error]]);
+        });
     });
 });

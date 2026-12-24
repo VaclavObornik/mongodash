@@ -11,10 +11,10 @@ export function parseRequestUrl(url: string): ParsedRequestUrl {
     const [, path = '', search = ''] = /^(?:[a-z][a-z\d+.-]*:\/\/[^/?#]*)?([^?#]*)(\?[^#]*)?/i.exec(url) || [];
 
     const query: ParsedRequestUrl['query'] = Object.create(null);
-    const searchParams = new URLSearchParams(search);
-    for (const key of searchParams.keys()) {
-        const values = searchParams.getAll(key);
-        query[key] = values.length > 1 ? values : values[0];
+    for (const [name, value] of new URLSearchParams(search)) {
+        const previous = query[name];
+        if (Array.isArray(previous)) previous.push(value);
+        else query[name] = previous === undefined ? value : [previous, value];
     }
 
     return { pathname: path.replace(/\\/g, '/') || '/', query };

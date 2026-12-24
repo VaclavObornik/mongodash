@@ -1,5 +1,6 @@
 import { Collection, Document } from 'mongodb';
 import { inspect } from 'util';
+import { escapeRegExp } from '../escapeRegExp';
 import { getMongoClient } from '../getMongoClient';
 import { getServerReason, isRefusedByServer } from './serverErrors';
 
@@ -71,12 +72,10 @@ function isQueryForDocuments(operand: unknown): boolean {
     return hasSentKeys(operand) && (operator === undefined || TOP_LEVEL_OPERATORS.includes(operator));
 }
 
-const toPattern = (text: string): RegExp => new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
-
 /** `find()` accepts operators and expressions here, but it reads them as a plain object, which no document has. */
 function assertPlainValue(value: unknown, path: string): void {
     if (typeof value === 'string' && value.startsWith('$')) {
-        const pattern = toPattern(value);
+        const pattern = new RegExp(`^${escapeRegExp(value)}$`);
         throw new Error(
             `The text '${value}' for '${path}' is not a field or a variable in a query. ` +
                 `To compare with a field or a variable, use an expression, such as { $expr: { $lte: ['$dueAt', '$$NOW'] } }. ` +

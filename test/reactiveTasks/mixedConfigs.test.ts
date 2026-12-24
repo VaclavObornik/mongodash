@@ -215,6 +215,8 @@ describe('Reactive tasks - instances with different filters at the same time', (
         const { items } = await mongodash.getReactiveTasks({ task: 'task' });
 
         expect(items).toEqual([expect.objectContaining({ status: 'pending', nextRunAt: items[0].yieldedSince })]);
+        const dashboardList = await new mongodash.OperationalTaskController(mongodash._scheduler).getReactiveTasks({ task: 'task' });
+        expect(dashboardList.items).toEqual([expect.objectContaining({ status: 'pending', nextRunAt: items[0].yieldedSince })]);
     });
 
     it('notes at most once a minute that an instance with the config of the leader works on such tasks', async () => {
