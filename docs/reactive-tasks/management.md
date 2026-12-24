@@ -105,5 +105,7 @@ A blank value (`''` or `null`), for example from an empty form field, lists and 
 
 Ids are the exception. If `_id` or `sourceDocFilter._id` is `null` or `undefined`, for example `{ _id: order?._id }` when `order` was not found, `retryReactiveTasks` refuses it. `getReactiveTasks` and `countReactiveTasks` read it as "no id filter". In `sourceDocFilter: { _id: ... }`, the values `0`, `false` and `''` are ids like any other.
 
+All three functions refuse a `status` that does not exist, for example `'Failed'` or `'failed,pending'`. Use an array for several statuses.
+
 > [!WARNING]
 > `retryReactiveTasks({})` has no filter, so it retries **every** reactive task, including the completed ones. The [dashboard API](../dashboard.md#retry-requests) refuses an empty filter and needs `{ "all": true }` for this.

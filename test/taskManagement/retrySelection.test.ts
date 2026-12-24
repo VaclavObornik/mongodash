@@ -103,6 +103,24 @@ describe('tasks selected by retryReactiveTasks, getReactiveTasks and countReacti
         });
     });
 
+    it.each<[unknown, string]>([
+        ['unknown', '"unknown"'],
+        ['completed,failed', '"completed,failed"'],
+        [['completed', 'Failed', 'done'], '"Failed", "done"'],
+        [['completed', undefined], 'undefined'],
+        [[''], '""'],
+    ])('refuses the unknown status in %j', async (status, unknown) => {
+        const query = { task: 'charge', status } as any;
+        const error = { statusCode: 400, message: `Unknown status: ${unknown}. Use only: pending, processing, processing_dirty, completed, failed` };
+        await expect(mongodash.getReactiveTasks(query)).rejects.toMatchObject(error);
+        await expect(mongodash.countReactiveTasks(query)).rejects.toMatchObject(error);
+        await expectRefused(query, error.message);
+    });
+
+    it('refuses an operator in place of a status', async () => {
+        await expectRefused({ status: { $ne: 'pending' } }, 'Unknown status: {"$ne":"pending"}.');
+    });
+
     describe('with an undefined field', () => {
         const retryFromDashboard = (filter: object) => new mongodash.OperationalTaskController(mongodash._scheduler).retryReactiveTasks(filter);
 

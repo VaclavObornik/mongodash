@@ -333,7 +333,7 @@ describe(`Task filters against find(): ${filters.length} filters, ${VALUE_IDS.le
         await instance.mongodash.startReactiveTasks();
         const isDone = async () =>
             calls >= filters.length * VALUE_IDS.length &&
-            (await instance.mongodash.countReactiveTasks({ status: { $in: ['pending', 'processing', 'processing_dirty'] } } as any)) === 0;
+            (await instance.mongodash.countReactiveTasks({ status: ['pending', 'processing', 'processing_dirty'] })) === 0;
         await waitUntil(isDone, { timeoutMs: 300000, intervalMs: 200, message: 'every record processed' });
 
         expect(await getDifferences('scan', ({ name }) => selected[name])).toEqual([]);
