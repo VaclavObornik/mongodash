@@ -103,6 +103,18 @@ describe('Reactive tasks - an outcome that the database does not confirm', () =>
         expect(infoCodes).not.toContain(CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION);
     });
 
+    it('is stored at the end of the run when the handler catches the error of markCompleted()', async () => {
+        await start(({ markCompleted }) => markCompleted().catch(() => undefined));
+        const notAllowed = Object.assign(new Error('not allowed to write'), { code: 13 });
+        const writes = stub(records, 'updateOne').callThrough().onFirstCall().rejects(notAllowed);
+        await insertOrder();
+
+        await waitUntil(() => writes.callCount === 2, { message: 'the second write of the run' });
+
+        expect(await waitForEnd()).toMatchObject({ status: 'completed', attempts: 1 });
+        expect(runs).toBe(1);
+    });
+
     it('repeats the write that ends an abandoned task', async () => {
         await start(async () => undefined);
         failWritesWhile(() => writes === 1);

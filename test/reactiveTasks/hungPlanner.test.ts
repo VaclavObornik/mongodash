@@ -54,7 +54,7 @@ describe('Reactive Tasks - a leader that gets no reply from MongoDB', () => {
             if (message.includes(GIVES_UP)) onGivingUp();
         };
         const uri = isBehindProxy ? await proxy.start() : undefined;
-        await instance.initInstance({ ...(uri && { uri }), runCronTasks: false, onInfo }, true);
+        await instance.initInstance({ ...(uri && { uri }), runCronTasks: false, onInfo }, { keepDatabase: true });
         instances.push(instance);
         const { mongodash } = instance;
         const scheduler = mongodash._scheduler as any;
@@ -139,6 +139,18 @@ describe('Reactive Tasks - a leader that gets no reply from MongoDB', () => {
         await expectHandles('after');
 
         expect(saveResumeToken.callCount).toBe(0);
+        expect(count(GIVES_UP)).toBe(1);
+        expect(errors).toEqual([]);
+    });
+
+    it('recovers when the change stream gets no reply at all, not even to its first command', async () => {
+        const { errors, start, count } = await createInstance({ isBehindProxy: true });
+        const silenced = proxy.silenceNext('$changeStream');
+
+        await start();
+        await silenced;
+        await expectHandles('after');
+
         expect(count(GIVES_UP)).toBe(1);
         expect(errors).toEqual([]);
     });

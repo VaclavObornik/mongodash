@@ -4,7 +4,7 @@ import { ReactiveTask } from '../../src';
 import { getTokenTime } from '../../src/reactiveTasks/getTokenTime';
 import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
-import { insertInvalidText } from '../testHelpersReactive';
+import { insertInvalidText, isScan } from '../testHelpersReactive';
 const { getConnectionString } = require('../../tools/testingDatabase');
 
 jest.setTimeout(60_000);
@@ -55,7 +55,7 @@ describe('Reactive Tasks - a deploy after which MongoDB does not accept the save
         const infos: string[] = [];
         const scans: string[] = [];
         instance.setOnError((error) => errors.push(error.message));
-        await instance.initInstance({ runCronTasks: false, onInfo: ({ message }) => infos.push(message) }, true);
+        await instance.initInstance({ runCronTasks: false, onInfo: ({ message }) => infos.push(message) }, { keepDatabase: true });
         instances.push(instance);
         const { mongodash } = instance;
         const scheduler = mongodash._scheduler as any;
@@ -64,7 +64,7 @@ describe('Reactive Tasks - a deploy after which MongoDB does not accept the save
             const source = mongodash.getCollection(task);
             const aggregate = source.aggregate.bind(source) as any;
             sandbox.stub(source, 'aggregate').callsFake((pipeline: any, options: any) => {
-                if (pipeline.some((stage: Document) => stage.$sort)) scans.push(task);
+                if (isScan(pipeline)) scans.push(task);
                 return aggregate(pipeline, options);
             });
             const handler = async ({ docId }: { docId: unknown }) => void handled.push(`${task}:${docId}`);

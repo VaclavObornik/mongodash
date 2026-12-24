@@ -2,6 +2,7 @@ import { range } from 'lodash';
 import { Collection, Document } from 'mongodb';
 import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
+import { waitForScan } from '../testHelpersReactive';
 
 describe('Reactive Tasks - a collection with a default collation', () => {
     jest.setTimeout(60000);
@@ -119,13 +120,13 @@ describe('Reactive Tasks - a collection with a default collation', () => {
         };
         await source.insertOne({ _id: 'doc', name: 'ANNA' });
         await start({ name: 'anna' });
-        await waitUntil(() => infos.includes('Reconciliation complete.'), { timeoutMs: 20000, message: 'the scan is complete' });
+        await waitForScan(infos);
         expect(await tasks.countDocuments()).toBe(0);
         await instance.cleanUpInstance();
 
         instance = getNewInstance();
         instance.setOnError((error) => errors.push(error.message));
-        await instance.initInstance({ runCronTasks: false, onInfo: () => undefined }, true);
+        await instance.initInstance({ runCronTasks: false, onInfo: () => undefined }, { keepDatabase: true });
         source = instance.mongodash.getCollection('people') as any;
         await start({ name: 'ANNA' });
 

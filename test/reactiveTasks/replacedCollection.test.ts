@@ -29,7 +29,7 @@ describe('Reactive tasks - a source collection that is replaced at once', () => 
     async function startApp({ isFirst = false, lockHeartbeatMs = 100, setUp = async (): Promise<unknown> => undefined } = {}): Promise<void> {
         runs = [];
         instance = getNewInstance();
-        await instance.initInstance({ runCronTasks: false, onInfo: () => {} }, !isFirst);
+        await instance.initInstance({ runCronTasks: false, onInfo: () => {} }, { keepDatabase: !isFirst });
         const { mongodash } = instance;
         db = mongodash.getMongoClient().db();
         prices = db.collection('prices');

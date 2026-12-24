@@ -132,6 +132,21 @@ describe('processInBatches', () => {
         expect(result.operationsPerformed).toBe(3);
     });
 
+    it('waits for an async transform, whatever it returns', async () => {
+        await collection.insertMany([{ _id: 1 as any }, { _id: 2 as any }, { _id: 3 as any }]);
+        const results: Record<number, string | string[] | null> = { 1: 'one', 2: null, 3: ['three', 'four'] };
+        const operations: string[] = [];
+
+        await processInBatches(
+            collection,
+            [{ $sort: { _id: 1 } }],
+            async ({ _id }) => results[_id as any],
+            async (batch) => void operations.push(...batch),
+        );
+
+        expect(operations).toEqual(['one', 'three', 'four']);
+    });
+
     it('should count all operations when executeBatch empties its array', async () => {
         await collection.insertMany(Array.from({ length: 25 }, (_, i) => ({ _id: i as any })));
 

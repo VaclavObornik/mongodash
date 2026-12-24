@@ -26,7 +26,7 @@ describe('Reactive tasks - a document that does not match when its task runs', (
 
     async function startInstance(reactiveTaskConcurrency: number, options: Partial<ReactiveTask<Document>> = {}) {
         const instance = getNewInstance();
-        await instance.initInstance({ runCronTasks: false, reactiveTaskConcurrency, onInfo: () => {} }, instances.length > 0);
+        await instance.initInstance({ runCronTasks: false, reactiveTaskConcurrency, onInfo: () => {} }, { keepDatabase: instances.length > 0 });
         instances.push(instance);
         const { mongodash } = instance;
         mongodash._scheduler.updateInternalOptions({ minPollMs: 10, maxPollMs: 50, jitterMs: 1, minBatchIntervalMs: 10 });

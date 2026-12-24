@@ -1,20 +1,14 @@
 import * as assert from 'assert';
 import { Collection } from 'mongodb';
 import * as sinon from 'sinon';
+import { Interval } from '../src';
 import { getNewInstance, waitUntil } from './testHelpers';
+import { TaskDocument } from './testHelpersCron';
 
 // A couple of runtime tests use waitUntil with budgets near Jest's default
 // 5s timeout. Raise the suite timeout so a real failure surfaces the
 // waitUntil message instead of a generic Jest timeout.
 jest.setTimeout(15_000);
-
-interface TaskDocument {
-    _id: string;
-    runSince: Date;
-    runImmediately: boolean;
-    lockedTill: null | Date;
-    runLog: { startedAt: Date; finishedAt: Date | null; error: string | null }[];
-}
 
 describe('cronTasks - scheduling semantics', () => {
     const { mongodash, setOnError, initInstance, cleanUpInstance } = getNewInstance();
@@ -48,74 +42,34 @@ describe('cronTasks - scheduling semantics', () => {
     }
 
     describe('interval parameter forms', () => {
-        it('accepts a function returning a Date - schedules runSince to that date', async () => {
-            const taskId = nextTaskId();
-            const at = new Date('2050-01-01T00:00:00Z');
+        const at = new Date('2050-01-01T00:00:00Z');
 
-            await cronTask(taskId, () => at, sinon.spy());
+        it.each<[string, Interval]>([
+            ['a function', () => at],
+            ['an async function', async () => at],
+        ])('accepts %s that returns a Date', async (_name, interval) => {
+            const taskId = nextTaskId();
+
+            await cronTask(taskId, interval, sinon.spy());
 
             assert.deepStrictEqual((await getDocument(taskId)).runSince, at);
         });
 
-        it('accepts an async function returning a Date', async () => {
+        it.each<[string, Interval, number]>([
+            ['a number of milliseconds', 5_400_000, 5_400_000],
+            ['a duration string', '1h 5m', 65 * 60 * 1000],
+            ['a function that returns a number', () => 7000, 7000],
+            ['an async function that returns a duration string', async () => '7s', 7000],
+        ])('accepts %s and counts it from now', async (_name, interval, expectedMs) => {
             const taskId = nextTaskId();
-            const at = new Date('2050-01-01T00:00:00Z');
 
-            await cronTask(taskId, async () => at, sinon.spy());
-
-            assert.deepStrictEqual((await getDocument(taskId)).runSince, at);
-        });
-
-        it('accepts a function returning a number (milliseconds)', async () => {
-            const taskId = nextTaskId();
-            const intervalMs = 7000;
             const before = Date.now();
-
-            await cronTask(taskId, () => intervalMs, sinon.spy());
-
+            await cronTask(taskId, interval, sinon.spy());
             const after = Date.now();
-            const { runSince } = await getDocument(taskId);
-            assert(runSince.getTime() >= before + intervalMs, 'runSince is too early');
-            assert(runSince.getTime() <= after + intervalMs, 'runSince is too late');
-        });
 
-        it('accepts a number directly (milliseconds)', async () => {
-            const taskId = nextTaskId();
-            const intervalMs = 1000 * 60 * (60 + 30);
-            const before = Date.now();
-
-            await cronTask(taskId, intervalMs, sinon.spy());
-
-            const after = Date.now();
-            const { runSince } = await getDocument(taskId);
-            assert(runSince.getTime() >= before + intervalMs, 'runSince is too early');
-            assert(runSince.getTime() <= after + intervalMs, 'runSince is too late');
-        });
-
-        it('accepts a duration string', async () => {
-            const taskId = nextTaskId();
-            const durationMs = 1000 * 60 * (60 + 5);
-            const before = Date.now();
-
-            await cronTask(taskId, '1h 5m', sinon.spy());
-
-            const after = Date.now();
-            const { runSince } = await getDocument(taskId);
-            assert(runSince.getTime() >= before + durationMs, 'runSince is too early');
-            assert(runSince.getTime() <= after + durationMs, 'runSince is too late');
-        });
-
-        it('accepts a function returning a duration string', async () => {
-            const taskId = nextTaskId();
-            const durationMs = 7000;
-            const before = Date.now();
-
-            await cronTask(taskId, async () => '7s', sinon.spy());
-
-            const after = Date.now();
-            const { runSince } = await getDocument(taskId);
-            assert(runSince.getTime() >= before + durationMs, 'runSince is too early');
-            assert(runSince.getTime() <= after + durationMs, 'runSince is too late');
+            const runSince = (await getDocument(taskId)).runSince.getTime();
+            assert(runSince >= before + expectedMs, 'runSince is too early');
+            assert(runSince <= after + expectedMs, 'runSince is too late');
         });
     });
 
@@ -137,7 +91,7 @@ describe('cronTasks - scheduling semantics', () => {
             const ids = ['invoices', 'reports'].map((name) => `${name}-${typeof interval}`);
             const register = async () => {
                 const instance = getNewInstance();
-                await instance.initInstance({ runCronTasks: false }, true);
+                await instance.initInstance({ runCronTasks: false }, { keepDatabase: true });
                 await collection.deleteMany({});
                 for (const id of ids) await instance.mongodash.cronTask(id, interval, sinon.spy());
                 await instance.cleanUpInstance();
@@ -162,10 +116,8 @@ describe('cronTasks - scheduling semantics', () => {
         it('rejects init() with cronExpressionParserOptions.endDate (not supported)', async () => {
             const instance = getNewInstance();
             try {
-                // skipClean=true: outer suite shares the testing DB, we must
-                // not drop it as a side effect of this rejection test.
                 await assert.rejects(
-                    () => instance.initInstance({ cronExpressionParserOptions: { endDate: new Date('2000-01-01') } }, true),
+                    () => instance.initInstance({ cronExpressionParserOptions: { endDate: new Date('2000-01-01') } }, { keepDatabase: true }),
                     /'cronExpressionParserOptions\.endDate' must be left out, because it is not supported yet/,
                 );
             } finally {
@@ -181,7 +133,7 @@ describe('cronTasks - scheduling semantics', () => {
         const sandbox = sinon.createSandbox();
 
         // Shares the testing database with the outer suite.
-        beforeAll(() => instance.initInstance({ runCronTasks: false, cronExpressionParserOptions: { tz: 'Europe/Prague' } }, true));
+        beforeAll(() => instance.initInstance({ runCronTasks: false, cronExpressionParserOptions: { tz: 'Europe/Prague' } }, { keepDatabase: true }));
         afterEach(() => sandbox.restore());
         afterAll(() => instance.cleanUpInstance());
 

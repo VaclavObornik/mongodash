@@ -145,19 +145,7 @@ describe('LeaderElector', () => {
     });
 
     it('should steal lock if expired', async () => {
-        const elector1 = createElector('inst1', {}, { lockTtlMs: 200, lockHeartbeatMs: 50 }); // Fast expiry
-        const elector2 = createElector('inst2', {}, { lockTtlMs: 1000, lockHeartbeatMs: 200 });
-
-        await elector1.start();
-        expect(elector1.isLeader).toBe(true);
-
-        // Stop elector1 WITHOUT releasing lock (simulate crash)
-        // We can't easily simulate crash without modifying code or mocking,
-        // but we can just stop the timer and not call release.
-        // Or we can just manually expire the lock in DB.
-        await elector1.stop(); // This releases lock by default.
-
-        // Let's manually set a lock that is expired
+        const elector = createElector('inst2', {}, { lockTtlMs: 1000, lockHeartbeatMs: 200 });
         await globalsCollection.updateOne(
             { _id: REACTIVE_TASK_META_DOC_ID as any },
             {
@@ -169,13 +157,13 @@ describe('LeaderElector', () => {
             { upsert: true },
         );
 
-        await elector2.start();
+        await elector.start();
 
-        expect(elector2.isLeader).toBe(true);
+        expect(elector.isLeader).toBe(true);
         const metaDoc = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
         expect(metaDoc?.lock?.instanceId).toBe('inst2');
 
-        await elector2.stop();
+        await elector.stop();
     });
 
     it('should release lock on stop', async () => {

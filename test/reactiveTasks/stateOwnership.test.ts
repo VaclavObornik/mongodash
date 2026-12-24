@@ -1,4 +1,5 @@
 import { Collection, Document } from 'mongodb';
+import { adoptStateOf2x } from '../../src/reactiveTasks/adoptStateOf2x';
 import { PLANNER_STATE_DOC_ID, REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
 
@@ -15,15 +16,15 @@ describe('Reactive tasks - who may write the state of the planner', () => {
     let errors: string[];
     let infos: string[];
 
-    beforeEach(() => init(false));
+    beforeEach(() => init());
     afterEach(() => instance.cleanUpInstance());
 
-    async function init(skipClean: boolean) {
+    async function init({ keepDatabase = false } = {}) {
         errors = [];
         infos = [];
         instance = getNewInstance();
         instance.setOnError((error) => errors.push(error.message));
-        await instance.initInstance({ runCronTasks: false, reactiveTaskConcurrency: 0, onInfo: ({ message }) => infos.push(message) }, skipClean);
+        await instance.initInstance({ runCronTasks: false, reactiveTaskConcurrency: 0, onInfo: ({ message }) => infos.push(message) }, { keepDatabase });
         instance.mongodash._scheduler.updateInternalOptions({ minBatchIntervalMs: 10, lockHeartbeatMs: 100 });
         globals = instance.mongodash.getCollection('_mongodash_globals') as any;
         source = instance.mongodash.getCollection('items') as any;
@@ -82,6 +83,16 @@ describe('Reactive tasks - who may write the state of the planner', () => {
         expect(errors).toEqual([]);
     });
 
+    it('does not replace the state of the next leader when the state of 2.x is adopted late', async () => {
+        await globals.insertOne({ _id: REACTIVE_TASK_META_DOC_ID, reconciliation: { [TASK]: true } });
+        const stateOfNextLeader = { _id: PLANNER_STATE_DOC_ID, leader: NEXT_LEADER };
+        beforeWrite('"reconciliation"', () => globals.insertOne(stateOfNextLeader));
+
+        await adoptStateOf2x(globals as never, () => false);
+
+        expect(await readState()).toEqual(stateOfNextLeader);
+    });
+
     it('does not replace the config that the next leader shares with the workers of 2.12', async () => {
         const configOf212 = { filter: { $eq: ['$n', 1] }, watchProjection: {} };
         const lock = { ...NEXT_LEADER, expiresAt: new Date(Date.now() + 60_000) };
@@ -101,7 +112,7 @@ describe('Reactive tasks - who may write the state of the planner', () => {
         await waitUntil(isScanned, { timeoutMs: 20000, message: 'the first scan' });
         const { leader, ...state } = (await readState())!;
         await instance.cleanUpInstance();
-        await init(true);
+        await init({ keepDatabase: true });
         const aggregate = jest.spyOn(source, 'aggregate');
         await globals.replaceOne({ _id: PLANNER_STATE_DOC_ID }, { leader });
         beforeWrite('"leader"', () => globals.updateOne({ _id: PLANNER_STATE_DOC_ID, 'leader.runId': leader.runId }, { $set: state }));

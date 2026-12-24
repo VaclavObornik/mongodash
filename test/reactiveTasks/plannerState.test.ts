@@ -4,6 +4,7 @@ import { ReactiveTask } from '../../src';
 import { getRealTime } from '../../src/getRealTime';
 import { PLANNER_STATE_DOC_ID, REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
+import { isScan, waitForScan } from '../testHelpersReactive';
 
 type Options = Partial<Pick<ReactiveTask<Document>, 'filter' | 'watchProjection' | 'evolution'>> & { task?: string };
 
@@ -18,15 +19,15 @@ describe('Planner state', () => {
     let globals: Collection<Document & { _id: string }>;
     let errors: string[];
 
-    beforeEach(() => init(false));
+    beforeEach(() => init());
     afterEach(() => instance.cleanUpInstance());
 
-    async function init(skipClean: boolean): Promise<string[]> {
+    async function init({ keepDatabase = false } = {}): Promise<string[]> {
         const infos: string[] = [];
         errors = [];
         instance = getNewInstance();
         instance.setOnError((error) => errors.push(error.message));
-        await instance.initInstance({ runCronTasks: false, reactiveTaskConcurrency: 0, onInfo: ({ message }) => infos.push(message) }, skipClean);
+        await instance.initInstance({ runCronTasks: false, reactiveTaskConcurrency: 0, onInfo: ({ message }) => infos.push(message) }, { keepDatabase });
         instance.mongodash._scheduler.updateInternalOptions({ minBatchIntervalMs: 10, lockHeartbeatMs: 100 });
         source = instance.mongodash.getCollection('items') as any;
         tasks = instance.mongodash.getCollection('items_tasks');
@@ -40,7 +41,7 @@ describe('Planner state', () => {
     /** Starts a new process on the same database and returns the number of its scans. */
     async function deploy({ task = TASK, ...options }: Options, probeError?: Error): Promise<number> {
         await instance.cleanUpInstance();
-        const infos = await init(true);
+        const infos = await init({ keepDatabase: true });
         const original = source.aggregate.bind(source) as any;
         const aggregate = jest.spyOn(source, 'aggregate').mockImplementation((pipeline: any, aggregateOptions: any) => {
             const cursor = original(pipeline, aggregateOptions);
@@ -48,8 +49,8 @@ describe('Planner state', () => {
         });
         await instance.mongodash.reactiveTask({ task, collection: 'items', debounce: 0, handler: async () => {}, ...options } as any);
         await instance.mongodash.startReactiveTasks();
-        await waitUntil(() => infos.includes('Reconciliation complete.'), { timeoutMs: 30000, message: 'the start is complete' });
-        return aggregate.mock.calls.filter(([pipeline]) => pipeline!.some((stage) => stage.$sort)).length;
+        await waitForScan(infos);
+        return aggregate.mock.calls.filter(([pipeline]) => isScan(pipeline)).length;
     }
 
     const readState = () => globals.findOne({ _id: PLANNER_STATE_DOC_ID });
@@ -93,7 +94,7 @@ describe('Planner state', () => {
         });
         expect(state).not.toHaveProperty('lock');
         await instance.cleanUpInstance();
-        await init(true);
+        await init({ keepDatabase: true });
         const { signature } = (await readStateOf2x())!.tasks[TASK].triggerConfig;
         const configOf = (sign: string) => ({ triggerConfig: { filter: sign, watchProjection: {}, signature: sign } });
         expect(await readStateOf2x()).toEqual({
@@ -335,7 +336,7 @@ describe('Planner state', () => {
         await writeStateOf2x({ $eq: ['$status', 'paid'] }, { streamState: { resumeToken: { _data: '8200' } } });
 
         await instance.cleanUpInstance();
-        await init(true);
+        await init({ keepDatabase: true });
         await instance.mongodash.reactiveTask({ task: TASK, collection: 'items', debounce: 0, filter: { status: 'paid' }, handler: async () => {} });
         await instance.mongodash.startReactiveTasks();
 

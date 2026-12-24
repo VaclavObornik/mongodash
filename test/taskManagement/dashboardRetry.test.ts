@@ -301,7 +301,7 @@ describe('retry of reactive tasks from the dashboard', () => {
         let pendingRequests: number;
         let retryBodies: unknown[];
         let retryResponse: Response | undefined;
-        let notices: { value: { kind: string; text: string }[] };
+        let shownNotices: () => string[][];
 
         const open = async (url: string) => {
             pendingRequests = 0;
@@ -325,7 +325,7 @@ describe('retry of reactive tasks from the dashboard', () => {
                 },
             });
             unmount = dashboard.unmount;
-            ({ store, notices } = dashboard);
+            ({ store, shownNotices } = dashboard);
             await waitUntil(() => dashboard.views['ReactiveView.vue'], { intervalMs: 5 });
             view = dashboard.views['ReactiveView.vue'];
             await settled();
@@ -333,7 +333,6 @@ describe('retry of reactive tasks from the dashboard', () => {
 
         const settled = () => waitUntil(() => pendingRequests === 0 && !view.loading.value, { intervalMs: 5 });
 
-        const shownNotices = () => notices.value.map(({ kind, text }) => [kind, text]);
         const sidebarCount = (name: string) => store.refreshState.reactiveTasks.value.reduce((sum: number, task: any) => sum + task.stats[name], 0);
 
         const confirm = async () => {

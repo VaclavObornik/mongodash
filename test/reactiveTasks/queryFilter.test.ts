@@ -2,6 +2,7 @@ import { Collection, Decimal128, Document, Long, ObjectId } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { assertQueryFilter, dependsOnTime, toChangeStreamFilter } from '../../src/reactiveTasks/queryFilter';
 import { getNewInstance, waitUntil } from '../testHelpers';
+import { isScan, waitForScan } from '../testHelpersReactive';
 
 describe('assertQueryFilter', () => {
     const getError = (filter: unknown): string | null => {
@@ -469,7 +470,7 @@ describe('The stored filter', () => {
 
     async function insertDocument(document: Document) {
         instance = getNewInstance();
-        await instance.initInstance({ runCronTasks: false }, true);
+        await instance.initInstance({ runCronTasks: false }, { keepDatabase: true });
         await instance.mongodash.getCollection('items').insertOne(document);
         await instance.cleanUpInstance();
     }
@@ -477,14 +478,17 @@ describe('The stored filter', () => {
     async function countScans(filter: Document, isFirstStart = false): Promise<number> {
         const infos: string[] = [];
         instance = getNewInstance();
-        await instance.initInstance({ runCronTasks: false, reactiveTaskConcurrency: 0, onInfo: ({ message }) => infos.push(message) }, !isFirstStart);
+        await instance.initInstance(
+            { runCronTasks: false, reactiveTaskConcurrency: 0, onInfo: ({ message }) => infos.push(message) },
+            { keepDatabase: !isFirstStart },
+        );
         const source = instance.mongodash.getCollection('items');
         const aggregate = jest.spyOn(source, 'aggregate');
         await instance.mongodash.reactiveTask({ task: 'task', collection: 'items', filter, handler: async () => {} });
         await instance.mongodash.startReactiveTasks();
-        await waitUntil(() => infos.includes('Reconciliation complete.'), { timeoutMs: 20000, message: 'the start is complete' });
+        await waitForScan(infos);
         await instance.cleanUpInstance();
-        return aggregate.mock.calls.filter(([pipeline]) => pipeline!.some((stage) => stage.$sort)).length;
+        return aggregate.mock.calls.filter(([pipeline]) => isScan(pipeline)).length;
     }
 
     it('is the same after a restart, unless a flag of its regular expression changed', async () => {

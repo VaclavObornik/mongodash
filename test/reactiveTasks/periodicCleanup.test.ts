@@ -187,17 +187,18 @@ describe('Reactive tasks - periodic cleanup', () => {
             await records.insertMany([
                 createRecord(task, 'matching'),
                 createRecord(task, 'notMatching'),
-                ...statuses.map((status) => createRecord(task, `deleted-${status}`, 2 * DAY, { status })),
+                ...statuses.map((status) => createRecord(task, `deleted-${status}`, 2 * DAY, { status, nextRunAt: new Date(Date.now() - HOUR) })),
+                createRecord(task, 'deleted-running', 2 * DAY, { status: 'processing', nextRunAt: new Date(Date.now() + HOUR) }),
                 createRecord(task, 'deleted-changedRecently', HOUR),
                 createRecord(task, 'deleted-finishedRecently', 2 * DAY, { lastFinalizedAt: new Date(Date.now() - HOUR) }),
             ]);
         }
-        const recent = ['deleted-changedRecently', 'deleted-finishedRecently'];
+        const alwaysKept = ['deleted-running', 'deleted-changedRecently', 'deleted-finishedRecently'];
 
         it.each([
-            ['sourceDocumentDeleted', undefined, [...recent, 'matching', 'notMatching']],
-            ['sourceDocumentDeletedOrNoLongerMatching', { deleteWhen: 'sourceDocumentDeletedOrNoLongerMatching' }, [...recent, 'matching']],
-            ['never', { deleteWhen: 'never' }, [...recent, ...statuses.map((status) => `deleted-${status}`), 'matching', 'notMatching']],
+            ['sourceDocumentDeleted', undefined, [...alwaysKept, 'matching', 'notMatching']],
+            ['sourceDocumentDeletedOrNoLongerMatching', { deleteWhen: 'sourceDocumentDeletedOrNoLongerMatching' }, [...alwaysKept, 'matching']],
+            ['never', { deleteWhen: 'never' }, [...alwaysKept, ...statuses.map((status) => `deleted-${status}`), 'matching', 'notMatching']],
         ] as const)('keeps the right records with "%s"', async (_, cleanupPolicy, kept) => {
             await register('task', { filter: { active: true }, cleanupPolicy });
             await register('other', { cleanupPolicy: { deleteWhen: 'never' } });

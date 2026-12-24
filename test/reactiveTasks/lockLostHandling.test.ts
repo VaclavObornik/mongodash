@@ -2,14 +2,6 @@ import { ObjectId } from 'mongodb';
 import { CODE_REACTIVE_TASK_LOCK_LOST } from '../../src';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
-/**
- * Covers the worker's reaction to losing its task lock mid-handler, added in
- * Iter 2. When a slow handler runs past the visibility timeout and another
- * worker claims the task, the CAS renewal detects the steal and the original
- * worker must:
- *   - emit onInfo with CODE_REACTIVE_TASK_LOCK_LOST
- *   - NOT finalize the task record (the new claimant owns it now)
- */
 describe('ReactiveTaskWorker - lock lost handling', () => {
     let instance: ReturnType<typeof getNewInstance>;
     const COLLECTION = 'lock_lost_source';

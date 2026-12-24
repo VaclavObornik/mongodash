@@ -1,6 +1,7 @@
 import { noop } from 'lodash';
 import { ClientSession, Collection, Document, MongoError, MongoNetworkError, ObjectId, Timestamp } from 'mongodb';
 import { createSandbox } from 'sinon';
+import { MAX_REFUSED_DOCUMENTS } from '../../src/reactiveTasks/idBatches';
 import { calculateObjectSize } from '../../src/mongoCompatibility';
 import { ReactiveTaskRepository } from '../../src/reactiveTasks/ReactiveTaskRepository';
 import { ReactiveTaskRetryStrategy } from '../../src/reactiveTasks/ReactiveTaskRetryStrategy';
@@ -73,6 +74,20 @@ describe('ReactiveTaskRepository', () => {
         expect(await tasksCollection.distinct('sourceDocId')).toEqual(['back']);
     });
 
+    it('deletes no record of a page with more documents than MongoDB may refuse, not even that of a deleted one', async () => {
+        const refusedIds = Array.from({ length: MAX_REFUSED_DOCUMENTS + 1 }, (_, index) => `refused ${index}`);
+        const ids = [...refusedIds, 'deleted'];
+        const old = new Date(0);
+        await sourceCollection.insertMany(refusedIds.map((_id) => ({ _id, tags: 'not a list' }) as any));
+        await tasksCollection.insertMany(ids.map((sourceDocId) => ({ task: 'test-task', sourceDocId, createdAt: old, updatedAt: old }) as any));
+
+        const hasTags = { $expr: { $gt: [{ $size: '$tags' }, 0] } };
+        const policy = { deleteWhen: 'sourceDocumentDeletedOrNoLongerMatching', keepForMs: 1000 } as const;
+        await repository.deleteOrphanedTasks('test-task', sourceCollection, hasTags, policy, () => false, ids);
+
+        expect(await tasksCollection.countDocuments()).toBe(ids.length);
+    });
+
     it('keeps the record of a document that is planned just before the deletion, also when the clock of this process is ahead', async () => {
         await tasksCollection.insertOne({ task: 'test-task', sourceDocId: 'back', createdAt: new Date(0), updatedAt: new Date(0) } as any);
         const deleteMany = tasksCollection.deleteMany.bind(tasksCollection);
@@ -121,6 +136,23 @@ describe('ReactiveTaskRepository', () => {
     });
 
     describe('findAndLockNextTask', () => {
+        it('finds the next task by the index, however many others are finished or wait', async () => {
+            const createTasks = (count: number, status: string, nextRunAt: Date | null) =>
+                Array.from({ length: count }, () => ({ task: 'test-task', sourceDocId: new ObjectId(), status, nextRunAt }) as any);
+            await tasksCollection.insertMany([
+                ...createTasks(1000, 'completed', null),
+                ...createTasks(100, 'pending', new Date(Date.now() + 100_000)),
+                ...createTasks(100, 'pending', new Date(Date.now() - 1000)),
+            ]);
+            const findOneAndUpdate = sandbox.spy(tasksCollection, 'findOneAndUpdate');
+            await repository.findAndLockNextTask([createTaskDef()], { visibilityTimeoutMs: 5000 });
+            const [filter, , { sort }] = findOneAndUpdate.firstCall.args as any;
+
+            const { executionStats } = await tasksCollection.find(filter, { sort, limit: 1 }).explain('executionStats');
+
+            expect(executionStats).toMatchObject({ nReturned: 1, totalKeysExamined: 1, totalDocsExamined: 1 });
+        });
+
         it('should lock tasks exclusively among concurrent workers', async () => {
             const taskDef = createTaskDef();
             const docs = Array.from({ length: 10 }, () => ({ _id: new ObjectId() }));
@@ -440,16 +472,7 @@ describe('ReactiveTaskRepository', () => {
             // 5. Should be reset to pending, NOT completed
             const finalTask = await tasksCollection.findOne({ _id: taskId });
             expect(finalTask!.status).toBe('pending');
-            // Attempts should be reset because it's a "new" task effectively?
-            // finalizeTask does NOT reset attempts if processing_dirty, it keeps them?
-            // Wait, finalizeTask implementation:
-            // if processing_dirty -> pending.
-            // attempts: not touched in the $cond for processing_dirty?
-            // Let's check finalizeTask implementation.
-            // It sets status, nextRunAt, completedAt, lastError.
-            // It does NOT set attempts in the update.
-            // So attempts remain as they were (which was incremented by findAndLockNextTask).
-            // So it should be 1.
+            // Whether a change resets the attempts is up to its planning, not to the end of the run.
             expect(finalTask!.attempts).toBe(1);
         });
 
@@ -466,6 +489,16 @@ describe('ReactiveTaskRepository', () => {
             await end({ ...running, ...(await tasksCollection.findOne()), status: 'processing' } as any);
 
             expect(await tasksCollection.findOne()).toMatchObject({ status: 'pending', nextRunAt: dueAt, dueAt });
+        });
+
+        it('does not take a task away from its new owner when the lost run defers it', async () => {
+            const lostRun = { _id: 'record', startedAt: new Date(1000) } as any;
+            const ownedByOther = { _id: lostRun._id, status: 'processing', startedAt: new Date(2000), attempts: 2, nextRunAt: new Date(3000) } as any;
+            await tasksCollection.insertOne({ ...ownedByOther });
+
+            expect(await repository.deferTask(lostRun, 5000)).toBe(false);
+
+            expect(await tasksCollection.findOne()).toEqual(ownedByOther);
         });
 
         it('plans a changed task at once when its record has no dueAt', async () => {

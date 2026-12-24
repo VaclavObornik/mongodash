@@ -3,12 +3,9 @@ import { noop, times } from 'lodash';
 import { Collection } from 'mongodb';
 import * as sinon from 'sinon';
 import { getNewInstance, wait, waitUntil } from './testHelpers';
+import { distantFuture, runOnceIn, TaskDocument } from './testHelpersCron';
 
-// This suite uses real-time polling via waitUntil / waitForNextRun with
-// budgets that can equal or slightly exceed Jest's default 5s per-test
-// timeout. Raise the Jest timeout once so a genuine failure surfaces the
-// informative waitUntil/waitForNextRun message rather than a generic
-// Jest timeout.
+// Longer than the limits of waitUntil(), so that a failure shows its message.
 jest.setTimeout(15_000);
 
 /**
@@ -28,14 +25,6 @@ jest.setTimeout(15_000);
  * regressions (lock prolong, runImmediately revert, DB crash recovery) live
  * in cronTasks.races.regression.ts.
  */
-interface TaskDocument {
-    _id: string;
-    runSince: Date;
-    runImmediately: boolean;
-    lockedTill: null | Date;
-    runLog: { startedAt: Date; finishedAt: Date | null; error: string | null }[];
-}
-
 describe('cronTasks - behavior', () => {
     const { mongodash, setOnError, initInstance, cleanUpInstance } = getNewInstance();
     const { cronTask, getCollection, startCronTasks, stopCronTasks } = mongodash;
@@ -48,8 +37,6 @@ describe('cronTasks - behavior', () => {
     const SHORT = 150; // ms – short schedule offset for "eventually runs" tests
     const idlePollMs = 5000; // how long the scheduler sleeps when nothing is due
     const promptMs = 3000; // must stay below idlePollMs, which picks up a missed wake-up
-    const DISTANT_FUTURE_MS = 24 * 60 * 60 * 1000;
-    const distantFuture = () => new Date(Date.now() + DISTANT_FUTURE_MS);
 
     beforeAll(async () => {
         await initInstance();
@@ -73,68 +60,26 @@ describe('cronTasks - behavior', () => {
         return doc;
     }
 
-    /**
-     * Create a tracked task handler whose run-count, start/finish timestamps
-     * and `waitForNextRun()` are observable. The handler optionally delegates
-     * to a user callback.
-     */
-    function makeTask(cb: () => unknown | Promise<unknown> = noop) {
+    function makeTask(callback: () => unknown = noop) {
         const taskId = nextTaskId();
         const callTimes: { startedAt: Date; finishedAt: Date }[] = [];
-        // Runs that completed without an active waiter. `waitForNextRun()`
-        // consumes one of these immediately if present, so callers can
-        // register+await in either order without racing. Without this buffer
-        // an immediate-schedule task could finish before the waiter is
-        // installed, causing a spurious timeout.
-        let unconsumedRuns = 0;
-        let nextRunResolve: ((value: null) => void) | null = null;
-        let nextRunTimer: NodeJS.Timeout | null = null;
-
-        const clearNextRunTimer = () => {
-            if (nextRunTimer) {
-                clearTimeout(nextRunTimer);
-                nextRunTimer = null;
-            }
-        };
-
         const handler = sinon.spy(async () => {
             const startedAt = new Date();
             try {
-                await cb();
+                await callback();
             } finally {
                 callTimes.push({ startedAt, finishedAt: new Date() });
-                const resolve = nextRunResolve;
-                nextRunResolve = null;
-                clearNextRunTimer();
-                if (resolve) resolve(null);
-                else unconsumedRuns += 1;
             }
         });
 
-        const waitForNextRun = (timeoutMs = 5000): Promise<null> => {
-            if (unconsumedRuns > 0) {
-                unconsumedRuns -= 1;
-                return Promise.resolve(null);
-            }
-            return new Promise((resolve, reject) => {
-                nextRunResolve = resolve;
-                nextRunTimer = setTimeout(() => {
-                    nextRunTimer = null;
-                    if (nextRunResolve) {
-                        nextRunResolve = null;
-                        reject(new Error(`waitForNextRun timed out after ${timeoutMs}ms for ${taskId}`));
-                    }
-                }, timeoutMs);
-            });
+        let awaitedRuns = 0;
+        /** The first call waits for the first run, the second call for the second run, and so on. */
+        const waitForNextRun = (timeoutMs = 5000) => {
+            const run = ++awaitedRuns;
+            return waitUntil(() => callTimes.length >= run, { timeoutMs, intervalMs: 10, message: `run ${run} of ${taskId} has ended` });
         };
 
         return { taskId, handler, waitForNextRun, callTimes };
-    }
-
-    /** Schedule a task to its first run 'afterMs' from now, then the distant future. */
-    function runOnceIn(afterMs = 0) {
-        let call = 0;
-        return () => (call++ === 0 ? new Date(Date.now() + afterMs) : distantFuture());
     }
 
     /** Schedule to a list of exact dates, then distant future. */
@@ -205,16 +150,20 @@ describe('cronTasks - behavior', () => {
             await assert.rejects(() => cronTask(taskId, distantFuture, handler), new RegExp(`The taskId '${taskId}' is already used\\.`));
         });
 
-        it('accepts a task whose document already exists in the DB (another process)', async () => {
-            const first = makeTask();
-            const second = makeTask();
+        it('leaves the stored state of a task alone, for example when another process runs it', async () => {
+            const { taskId, handler } = makeTask();
+            const stored = {
+                _id: taskId,
+                runSince: new Date('2050-01-01'),
+                runImmediately: true,
+                lockedTill: new Date(Date.now() + 60_000),
+                runLog: [{ startedAt: new Date(), finishedAt: null, error: null }],
+            };
+            await collection.insertOne(stored);
 
-            await cronTask(first.taskId, distantFuture, first.handler);
-            const firstDoc = await getDocument(first.taskId);
-            await collection.insertOne({ ...firstDoc, _id: second.taskId });
+            await cronTask(taskId, '1d', handler);
 
-            // must not throw - another process owns it; we just attach a handler.
-            await cronTask(second.taskId, distantFuture, second.handler);
+            assert.deepStrictEqual(await getDocument(taskId), stored);
         });
 
         it('allows registering tasks before init() - they run once init resolves', async () => {
@@ -227,9 +176,7 @@ describe('cronTasks - behavior', () => {
                 await wait(150);
                 assert.strictEqual(handler.callCount, 0, 'task must not run before init');
 
-                // skipClean=true: outer suite's instance shares the testing
-                // DB; we must not drop it mid-run.
-                await instance.initInstance({}, true);
+                await instance.initInstance({}, { keepDatabase: true });
                 await registrationPromise;
                 await waitUntil(() => handler.callCount >= 1, { message: 'task runs once init resolves' });
 
@@ -294,23 +241,16 @@ describe('cronTasks - behavior', () => {
     });
 
     describe('task processing', () => {
-        it('starts a task close to its scheduled time', async () => {
-            const { taskId, handler, callTimes } = makeTask();
-            const dueDates: Date[] = [];
-            const threeTimes = () => {
-                if (dueDates.length === 3) return distantFuture();
-                dueDates.push(new Date(Date.now() + 400));
-                return dueDates[dueDates.length - 1];
-            };
+        it('starts a task at its due time, not at the next poll of an idle scheduler', async () => {
+            const { taskId, handler, callTimes, waitForNextRun } = makeTask();
+            const dueDate = new Date(Date.now() + 3500);
 
-            await cronTask(taskId, threeTimes, handler);
-            await waitUntil(() => callTimes.length === 3, { timeoutMs: 14_000, message: 'three runs' });
+            await cronTask(taskId, scheduleAt(dueDate), handler);
+            await waitForNextRun(14_000);
 
-            const drifts = dueDates.map((dueDate, i) => callTimes[i].startedAt.getTime() - dueDate.getTime());
-            // A scheduler that misses the due time is late in every run, a busy machine only in some.
-            const smallestDrift = Math.min(...drifts);
-            assert(smallestDrift >= 0, `task started too early (drifts ${drifts}ms)`);
-            assert(smallestDrift < idlePollMs / 2, `task must not wait for the idle poll (drifts ${drifts}ms)`);
+            // The pauses between the polls grow, so the first one after the due date would come 2.5 seconds late.
+            const drift = callTimes[0].startedAt.getTime() - dueDate.getTime();
+            assert(drift >= 0 && drift < 2000, `the task started ${drift} ms after its due date`);
         });
 
         it('persists a runLog with up to 5 entries in most-recent-first order', async () => {
@@ -509,12 +449,9 @@ describe('cronTasks - behavior', () => {
         it('rejects if the task is currently locked by another instance', async () => {
             const other = getNewInstance();
             try {
-                await other.initInstance({}, true);
+                await other.initInstance({}, { keepDatabase: true });
                 const { taskId, handler } = makeTask(async () => {
-                    // Detach the sync stack so runCronTask's stack-trace-based
-                    // nested-call guard (src/cronTasks.ts:209) does not fire.
-                    // We want the DB-lock error, not the nested-call error.
-                    await wait(0);
+                    // `other` is a second copy of the library, so the check for nested calls does not see this call.
                     await assert.rejects(() => other.mongodash.runCronTask(taskId), /The task document not found or is locked right now\./);
                 });
 
@@ -587,16 +524,15 @@ describe('cronTasks - behavior', () => {
                         cronTaskCaller: correlator.withId,
                         onInfo,
                     },
-                    true, // skipClean: outer suite shares the testing DB
+                    { keepDatabase: true },
                 );
 
                 const taskId = `corr-${++taskSeq}`;
-                let call = 0;
                 const handler = sinon.spy(async () => {
                     events.push({ kind: 'task', taskId, correlationId: correlator.getId() });
                 });
 
-                await instance.mongodash.cronTask(taskId, () => (call < dates.length ? dates[call++] : new Date(Date.now() + DISTANT_FUTURE_MS)), handler);
+                await instance.mongodash.cronTask(taskId, scheduleAt(...dates), handler);
                 await waitUntil(() => handler.callCount >= dates.length, { timeoutMs: 5000, message: 'all scheduled runs completed' });
                 await waitUntil(() => events.filter((e) => e.code === 'cronTaskScheduled').length >= dates.length, { message: 'all runs rescheduled' });
 
@@ -660,7 +596,7 @@ describe('cronTasks - behavior', () => {
         const modes: string[] = [];
         try {
             const clientOptions = { readPreference: 'secondaryPreferred', monitorCommands: true } as const;
-            await instance.initInstance({ clientOptions, collectionFactory: null }, true);
+            await instance.initInstance({ clientOptions, collectionFactory: null }, { keepDatabase: true });
             instance.mongodash.getMongoClient().on('commandStarted', ({ command }) => {
                 if ([command.find, command.aggregate].includes('cronTasks')) modes.push(command.$readPreference?.mode ?? 'primary');
             });

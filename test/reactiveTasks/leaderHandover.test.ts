@@ -29,7 +29,7 @@ describe('Reactive Tasks - the lead goes to an instance that can plan', () => {
         const isFirst = instances.push(instance) === 1;
         const { mongodash, initInstance } = instance;
         const errors: string[] = [];
-        await initInstance({ runCronTasks: false, onInfo: () => undefined, onError: ({ message }) => errors.push(message) }, !isFirst);
+        await initInstance({ runCronTasks: false, onInfo: () => undefined, onError: ({ message }) => errors.push(message) }, { keepDatabase: !isFirst });
         const scheduler = mongodash._scheduler as any;
         // Longer than any stall of the machine, so that only a release can end the lead.
         const lock = { lockTtlMs: 60_000, lockHeartbeatMs: 200 };

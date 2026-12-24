@@ -43,7 +43,7 @@ describe('cronTasks - the interval function gives no usable time after a run', (
         instances.push(instance);
         const onInfo = ({ code, nextRunDate }: any) => void (code === CODE_CRON_TASK_SCHEDULED && scheduled.push(nextRunDate));
         const options = { onError: (error: Error) => errors.push(error), onInfo, cronExpressionParserOptions: { tz } };
-        await instance.initInstance(options, instances.length > 1);
+        await instance.initInstance(options, { keepDatabase: instances.length > 1 });
         const interval = () => {
             asked++;
             return getInterval() as StaticInterval;
@@ -335,10 +335,13 @@ describe('cronTasks - the interval function gives no usable time after a run', (
             expect(new Set(getMessages())).toEqual(new Set(['mail server is down']));
         });
 
-        it('keeps running a task whose function always gives the present time', async () => {
+        it('keeps running a task whose function always gives the present time, but not without a pause', async () => {
             await start();
             await waitForRuns(4);
 
+            const starts = (await readTask()).runLog.map(({ startedAt }: { startedAt: Date }) => startedAt.getTime());
+            const pauses = starts.slice(1).map((startedAt: number, index: number) => starts[index] - startedAt);
+            expect(Math.min(...pauses)).toBeGreaterThan(150);
             expect(errors).toEqual([]);
         });
     });

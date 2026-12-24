@@ -2,7 +2,8 @@ import { range } from 'lodash';
 import { Collection, Document } from 'mongodb';
 import { createSandbox, SinonSpy } from 'sinon';
 import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
-import { getNewInstance, waitUntil } from '../testHelpers';
+import { getNewInstance } from '../testHelpers';
+import { isScan, waitForScan } from '../testHelpersReactive';
 
 const FILTERS: Record<string, Document | undefined> = {
     small: { n: { $lt: 10 } },
@@ -29,7 +30,7 @@ describe('Reconciliation of tasks with different filters on one collection', () 
     let infos: string[];
 
     beforeEach(async () => {
-        await init(false);
+        await init();
         await source.insertMany(DOCUMENTS);
     });
     afterEach(async () => {
@@ -37,12 +38,12 @@ describe('Reconciliation of tasks with different filters on one collection', () 
         await instance.cleanUpInstance();
     });
 
-    async function init(skipClean: boolean) {
+    async function init({ keepDatabase = false } = {}) {
         errors = [];
         infos = [];
         instance = getNewInstance();
         instance.setOnError((error) => errors.push(error.message));
-        await instance.initInstance({ runCronTasks: false, reactiveTaskConcurrency: 0, onInfo: ({ message }) => infos.push(message) }, skipClean);
+        await instance.initInstance({ runCronTasks: false, reactiveTaskConcurrency: 0, onInfo: ({ message }) => infos.push(message) }, { keepDatabase });
         instance.mongodash._scheduler.updateInternalOptions({ batchSize: 5, lockHeartbeatMs: 100 } as any);
         source = instance.mongodash.getCollection('items') as any;
         tasks = instance.mongodash.getCollection('items_tasks');
@@ -54,8 +55,7 @@ describe('Reconciliation of tasks with different filters on one collection', () 
         aggregate = sandbox.spy(source, 'aggregate');
     }
 
-    const getScans = () => aggregate.args.map(([pipeline]) => pipeline as Document[]).filter((pipeline) => pipeline.some((stage) => stage.$sort));
-    const waitUntilComplete = () => waitUntil(() => infos.includes('Reconciliation complete.'), { timeoutMs: 30000, message: 'the scan is complete' });
+    const getScans = () => aggregate.args.map(([pipeline]) => pipeline as Document[]).filter(isScan);
 
     async function expectEverythingPlanned() {
         for (const [task, filter] of Object.entries(FILTERS)) {
@@ -72,7 +72,7 @@ describe('Reconciliation of tasks with different filters on one collection', () 
 
     it('scans for each filter on its own', async () => {
         await instance.mongodash.startReactiveTasks();
-        await waitUntilComplete();
+        await waitForScan(infos);
 
         await expectEverythingPlanned();
         const filters = getScans().map((pipeline) => pipeline.filter((stage) => stage.$match).map((stage) => stage.$match));
@@ -108,9 +108,9 @@ describe('Reconciliation of tasks with different filters on one collection', () 
         sandbox.restore();
         expect(infos).not.toContain('Reconciliation complete.');
 
-        await init(true);
+        await init({ keepDatabase: true });
         await instance.mongodash.startReactiveTasks();
-        await waitUntilComplete();
+        await waitForScan(infos);
 
         await expectEverythingPlanned();
         const [firstScan, ...otherScans] = getScans();
@@ -121,10 +121,10 @@ describe('Reconciliation of tasks with different filters on one collection', () 
 
     it('starts from the beginning for a task that was added after the interruption', async () => {
         await instance.mongodash.startReactiveTasks();
-        await waitUntilComplete();
+        await waitForScan(infos);
         await instance.cleanUpInstance();
         sandbox.restore();
-        await init(true);
+        await init({ keepDatabase: true });
         const globals = instance.mongodash.getCollection<Document & { _id: string }>('_mongodash_globals');
         await tasks.deleteMany({ task: { $in: ['even', 'evenToo'] } });
         await globals.updateOne(
@@ -136,7 +136,7 @@ describe('Reconciliation of tasks with different filters on one collection', () 
         );
 
         await instance.mongodash.startReactiveTasks();
-        await waitUntilComplete();
+        await waitForScan(infos);
 
         await expectEverythingPlanned();
     });
@@ -147,7 +147,7 @@ describe('Reconciliation of tasks with different filters on one collection', () 
         // After the first failure, the scan reads all the ids instead.
         let isSecondTry = false;
         aggregate = sandbox.stub(source, 'aggregate').callsFake(((pipeline: Document[], ...rest: []) => {
-            const isFailing = !infos.includes('repaired') && pipeline.some((stage) => stage.$sort) && (isSecondTry || pipeline[0].$match?.even);
+            const isFailing = !infos.includes('repaired') && isScan(pipeline) && (isSecondTry || pipeline[0].$match?.even);
             isSecondTry = isFailing && !isSecondTry;
             if (isFailing) throw new Error('scan failed');
             return original(pipeline, ...rest);
@@ -157,7 +157,7 @@ describe('Reconciliation of tasks with different filters on one collection', () 
         expect(await tasks.countDocuments({ task: 'even' })).toBe(0);
 
         infos.push('repaired');
-        await waitUntilComplete();
+        await waitForScan(infos);
 
         await expectEverythingPlanned();
         expect(errors).toEqual(['scan failed']);

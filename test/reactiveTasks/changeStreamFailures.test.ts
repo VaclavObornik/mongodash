@@ -70,6 +70,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
 
     const dbPrototype = () => Object.getPrototypeOf(instance.mongodash.getMongoClient().db());
     const planner = () => scheduler.taskPlannerInstance;
+    const loseHistory = () => planner().handleStreamError(Object.assign(new Error('history lost'), { code: 286 }));
     const openStreams = () => streams.filter((stream) => !stream.closed);
     const readSavedToken = async () => (await globals.findOne({ _id: PLANNER_STATE_DOC_ID }))?.streamState?.resumeToken;
     const countMessage = (message: string) => infos.filter((info) => info.message === message).length;
@@ -309,7 +310,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
                 if (JSON.stringify(args[1]).includes('"streamState.resumeToken":""')) await gate.pass();
                 return (updateOne as any)(...args);
             }) as any);
-            const recovering = planner().handleStreamError(Object.assign(new Error('history lost'), { code: 286 }));
+            const recovering = loseHistory();
             await gate.reached;
             await instance.mongodash.stopReactiveTasks();
             await instance.mongodash.startReactiveTasks();
@@ -342,6 +343,8 @@ describe('Reactive Tasks - failures of the change stream', () => {
 
     describe('when the oplog no longer contains the saved position', () => {
         const COLLECTION_ID_IN_TOKEN = /(5A1004)(..)/;
+        const isReset = (update: object) => JSON.stringify(update).includes('"streamState.resumeToken":""');
+        const placeOfInterruptedScan = { 'reconciliationState.streamFailuresTask.lastId': 'z' };
 
         async function forgetSavedPosition() {
             const db = instance.mongodash.getMongoClient().db();
@@ -394,7 +397,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
             await waitUntil(readSavedToken, { message: 'a token was saved' });
             const gate = createGate();
             planner().runInBackground(planner().currentRun, gate.pass);
-            const recovering = planner().handleStreamError(Object.assign(new Error('history lost'), { code: 286 }));
+            const recovering = loseHistory();
             await gate.reached;
 
             await instance.mongodash.stopReactiveTasks();
@@ -411,7 +414,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
             await source.insertOne({ _id: 'waiting' });
             await waitUntil(() => planner().taskBatch.size === 1, { message: 'the change is waiting in the batch' });
 
-            await planner().handleStreamError(Object.assign(new Error('history lost'), { code: 286 }));
+            await loseHistory();
 
             const [, options] = dbPrototype().watch.lastCall.args;
             expect(streams).toHaveLength(2);
@@ -420,7 +423,6 @@ describe('Reactive Tasks - failures of the change stream', () => {
         });
 
         it('reports the next loss again when the stream has worked in between', async () => {
-            const loseHistory = () => planner().handleStreamError(Object.assign(new Error('history lost'), { code: 286 }));
             await startAndHandleOne();
 
             await loseHistory();
@@ -430,22 +432,46 @@ describe('Reactive Tasks - failures of the change stream', () => {
             expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('history lost'), expect.stringContaining('history lost')]);
         });
 
-        it('removes the position and the marks of the finished scan in one update', async () => {
+        it('removes the position and everything about earlier scans in one update', async () => {
             await startAndHandleOne();
             await waitUntil(readSavedToken, { message: 'a token was saved' });
+            await globals.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $set: placeOfInterruptedScan });
             const updateOne = globals.updateOne.bind(globals);
             const metaAfterReset: any[] = [];
             sandbox.stub(globals, 'updateOne').callsFake((async (...args: any[]) => {
                 const result = await (updateOne as any)(...args);
-                if (JSON.stringify(args[1]).includes('"streamState.resumeToken":""')) metaAfterReset.push(await globals.findOne(args[0]));
+                if (isReset(args[1])) metaAfterReset.push(await globals.findOne(args[0]));
                 return result;
             }) as any);
 
-            await planner().handleStreamError(Object.assign(new Error('history lost'), { code: 286 }));
+            await loseHistory();
 
             expect(metaAfterReset).toHaveLength(1);
             expect(metaAfterReset[0].streamState.resumeToken).toBeUndefined();
             expect(metaAfterReset[0].reconciliation).toBeUndefined();
+            expect(metaAfterReset[0].reconciliationState).toBeUndefined();
+        });
+
+        it('scans from the beginning, although an interrupted scan has left its place', async () => {
+            await startAndHandleOne();
+            await globals.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $set: placeOfInterruptedScan });
+            await instance.mongodash.getCollection(`${SOURCE}_tasks`).deleteMany({});
+            handled.clear();
+
+            await loseHistory();
+
+            await waitUntil(() => handled.has('before'), { message: 'the document before that place was handled again' });
+        });
+
+        it('handles later changes also when the reset of the position fails at first', async () => {
+            await startAndHandleOne();
+            const reset = sandbox.stub(globals, 'updateOne').callThrough().withArgs(sandbox.match.any, sandbox.match(isReset));
+            reset.callThrough().onFirstCall().rejects(new Error('no connection'));
+
+            await loseHistory();
+            await expectHandles('after');
+
+            expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('history lost'), 'no connection']);
         });
 
         it('resets the scan progress only after the running scan has ended', async () => {
@@ -460,7 +486,7 @@ describe('Reactive Tasks - failures of the change stream', () => {
             sandbox.stub(globals, 'updateOne').callsFake((async (...args: any[]) => {
                 const update = JSON.stringify(args[1]);
                 const isCheckpoint = update.includes('.lastId');
-                if (update.includes('"streamState.resumeToken":""')) metaWrites.push('reset');
+                if (isReset(args[1])) metaWrites.push('reset');
                 if (isCheckpoint && !metaWrites.length) await gate.pass();
                 const result = await (updateOne as any)(...args);
                 if (isCheckpoint) metaWrites.push('checkpoint');

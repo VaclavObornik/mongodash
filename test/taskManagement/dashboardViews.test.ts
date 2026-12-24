@@ -35,7 +35,7 @@ interface SentRequest {
     };
     const refresh = () => act(() => dashboard.store.refreshState.trigger.value++);
     const goTo = (url: string) => act(() => dashboard.router.push(url));
-    const shownNotices = () => dashboard.notices.value.map(({ kind, text }: any) => [kind, text]);
+    const shownNotices = () => dashboard.shownNotices();
     const currentUrl = () => dashboard.router.currentRoute.value.fullPath;
 
     const all = (selector: string, parent: any = dashboard.root): any[] => [...parent.querySelectorAll(selector)];
@@ -67,6 +67,13 @@ interface SentRequest {
         total,
         stats: { statuses, errorCount: 0 },
     });
+    const answerWithRows = (total: number) => answerLists(({ query }) => page(total, query));
+    /** The list gets no answer until the test sends one: `answers[0](5)` answers its first request with 5 rows. */
+    const holdListAnswers = () => {
+        const answers: Array<(total: number) => void> = [];
+        answerLists(({ query }) => new Promise((resolve) => answers.push((total) => resolve(page(total, query)))));
+        return answers;
+    };
 
     const open = async (url: string) => {
         requests = [];
@@ -340,7 +347,7 @@ interface SentRequest {
         });
 
         it('waits for the answer to an action without a time limit', async () => {
-            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(1, query));
+            answerWithRows(1);
             await open(url);
             answer = () => new Promise(() => undefined);
             timeLimits = [];
@@ -351,8 +358,7 @@ interface SentRequest {
 
         it('never replaces a newer answer with an older one', async () => {
             await open(url);
-            const answers: Array<(total: number) => void> = [];
-            answer = ({ query }) => new Promise((resolve) => answers.push((total) => resolve(page(total, query))));
+            const answers = holdListAnswers();
             const loads = [view().list.load(), view().list.load()];
             answers[1](2);
             await loads[1];
@@ -364,8 +370,7 @@ interface SentRequest {
 
         it('ignores an older answer while a newer request is pending', async () => {
             await open(url);
-            const answers: Array<(total: number) => void> = [];
-            answer = ({ query }) => new Promise((resolve) => answers.push((total) => resolve(page(total, query))));
+            const answers = holdListAnswers();
             const loads = [view().list.load(), view().list.load()];
             answers[0](1);
             await loads[0];
@@ -391,8 +396,7 @@ interface SentRequest {
 
         it('loads once more when a refresh is asked for during a request, so the answer is newer than the action', async () => {
             await open(url);
-            const answers: Array<(total: number) => void> = [];
-            answer = ({ path, query }) => (path === '/info' ? emptyInfo : new Promise((resolve) => answers.push((total) => resolve(page(total, query)))));
+            const answers = holdListAnswers();
             const load = view().list.load();
             void dashboard.store.refreshAll();
             await vue.nextTick();
@@ -409,8 +413,7 @@ interface SentRequest {
 
         it('shows every answer when the timer is faster than the server', async () => {
             await open(url);
-            const answers: Array<(total: number) => void> = [];
-            answer = ({ path, query }) => (path === '/info' ? emptyInfo : new Promise((resolve) => answers.push((total) => resolve(page(total, query)))));
+            const answers = holdListAnswers();
             for (const total of [1, 2]) {
                 void dashboard.store.refreshAll({ background: true });
                 await waitUntil(() => answers.length === total, { pollIntervalMs: 5 });
@@ -431,7 +434,7 @@ interface SentRequest {
         });
 
         it('says that the login may have expired when a login page answers', async () => {
-            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(1, query));
+            answerWithRows(1);
             await open(url);
             answer = () => new Response('<!DOCTYPE html>\n<h1>Login</h1>');
             await click(url === '/cron' ? 'Run Now' : 'Retry now');
@@ -460,10 +463,9 @@ interface SentRequest {
         });
 
         it('stays on the next page when an answer for the previous one comes late', async () => {
-            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
+            answerWithRows(41);
             await open(`${url}?page=2`);
-            const answers: Array<(total: number) => void> = [];
-            answerLists(({ query }) => new Promise((resolve) => answers.push((total) => resolve(page(total, query)))));
+            const answers = holdListAnswers();
             const refreshed = view().list.load('refresh');
             view().goToPage(2);
             await waitUntil(() => answers.length === 2, { pollIntervalMs: 5 });
@@ -476,10 +478,9 @@ interface SentRequest {
         });
 
         it('keeps a page change that an answer for the page before would undo', async () => {
-            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
+            answerWithRows(41);
             await open(`${url}?page=2`);
-            const answers: Array<(total: number) => void> = [];
-            answerLists(({ query }) => new Promise((resolve) => answers.push((total) => resolve(page(total, query)))));
+            const answers = holdListAnswers();
             const refreshed = view().list.load('refresh');
             answers[0](40);
             view().goToPage(2);
@@ -491,35 +492,33 @@ interface SentRequest {
         });
 
         it('goes one page back from a linked page before the first answer', async () => {
-            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(0, query));
+            answerWithRows(0);
             await open(url);
-            const answers: Array<() => void> = [];
-            answerLists(({ query }) => new Promise((resolve) => answers.push(() => resolve(page(60, query)))));
+            const answers = holdListAnswers();
             await dashboard.router.push(`${url}?page=3`);
             await waitUntil(() => answers.length === 1, { pollIntervalMs: 5 });
             view().goToPage(1);
             await waitUntil(() => answers.length === 2, { pollIntervalMs: 5 });
-            await act(() => answers.forEach((send) => send()));
+            await act(() => answers.forEach((send) => send(60)));
             expect(currentUrl()).toBe(`${url}?page=2`);
             expect(view().paginationInfo.value).toBe('Showing 21-40 of 60');
         });
 
         it('goes to the last page when the current one is gone', async () => {
-            let total = 41;
-            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(total, query));
+            answerWithRows(41);
             await open(url);
             await act(() => view().goToPage(1));
             await act(() => view().goToPage(2));
             expect(view().paginationInfo.value).toBe('Showing 41-41 of 41');
             expect(currentUrl()).toBe(`${url}?page=3`);
 
-            total = 40;
+            answerWithRows(40);
             await refresh();
             expect(view().paginationInfo.value).toBe('Showing 21-40 of 40');
             expect(view().items.value).toHaveLength(20);
             expect(currentUrl()).toBe(`${url}?page=2`);
 
-            total = 0;
+            answerWithRows(0);
             await refresh();
             expect(view().paginationInfo.value).toBe('Showing 0-0 of 0');
             expect([view().page.value, view().maxPage.value]).toEqual([0, 0]);
@@ -539,7 +538,7 @@ interface SentRequest {
             ['x', 'Showing 1-20 of 41', ''],
             ['', 'Showing 1-20 of 41', ''],
         ])('opens the page %j of the URL', async (pageInUrl, shown, query) => {
-            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
+            answerWithRows(41);
             await open(`${url}?page=${pageInUrl}`);
             await act(() => undefined);
             expect(view().paginationInfo.value).toBe(shown);
@@ -556,7 +555,7 @@ interface SentRequest {
         });
 
         it('never asks for a page that does not exist', async () => {
-            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
+            answerWithRows(41);
             await open(url);
             requests = [];
             await act(() => view().goToPage(99));
@@ -565,7 +564,7 @@ interface SentRequest {
         });
 
         it('keeps the old rows until the last page arrives', async () => {
-            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
+            answerWithRows(41);
             await open(url);
             const rows: number[] = [];
             const stop = vue.watch(view().items, (items: unknown[]) => rows.push(items.length), { flush: 'sync' });
@@ -590,7 +589,7 @@ interface SentRequest {
             await open(url);
             type('Search ID...', 'abc');
             const other = url === '/cron' ? '/reactive?task=ship&page=2' : '/cron?filter=night&page=2';
-            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
+            answerWithRows(41);
             requests = [];
             await goTo(other);
             await act(() => view().applyFilters());
@@ -612,7 +611,7 @@ interface SentRequest {
             ['Back', '?page=3', () => act(() => dashboard.router.back())],
             ['a link', '?page=2', () => goTo(`${url}?page=2`)],
         ])('forgets an unfinished text after %s', async (_name, query, leave) => {
-            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(100, query));
+            answerWithRows(100);
             await open(`${url}?page=3`);
             await goTo(url);
             type('Search ID...', 'night');
@@ -625,7 +624,7 @@ interface SentRequest {
         });
 
         it('starts a new filter at its first page, also when the user goes on before it is applied', async () => {
-            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(100, query));
+            answerWithRows(100);
             await open(`${url}?page=2`);
             type('Search ID...', 'night');
             requests = [];
@@ -645,7 +644,7 @@ interface SentRequest {
         });
 
         it('has buttons for the next and the previous page', async () => {
-            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(41, query));
+            answerWithRows(41);
             await open(`${url}?page=2`);
             await click('Next');
             expect(currentUrl()).toBe(`${url}?page=3`);
@@ -751,7 +750,7 @@ interface SentRequest {
 
     describe('a filter change', () => {
         beforeEach(async () => {
-            answer = ({ path, query }) => (path === '/info' ? emptyInfo : page(50, query));
+            answerWithRows(50);
             await open('/reactive?page=2&task=ship');
             requests = [];
         });

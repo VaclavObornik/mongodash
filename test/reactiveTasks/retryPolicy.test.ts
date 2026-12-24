@@ -77,29 +77,16 @@ describe('reactiveTasks - Retry Policy', () => {
     });
 
     it('should stop after maxDuration', async () => {
-        // This is hard to test with real time without waiting too long.
-        // We can simulate it by providing a very short maxDuration.
+        // The first retry comes after 100 ms, so the second failure is past the limit of 50 ms.
         const policy = { type: 'fixed', interval: '100ms', maxDuration: '50ms' };
-        // 1st attempt at T0. Fails. next retry at T0+100ms.
-        // at T0+100ms, elapsed is 100ms > 50ms. Should fail immediately?
-        // Wait. determineNextRetry is called at T0.
-        // At T0, firstErrorAt is T0. Elapsed = 0.
-        // It schedules retry at T0+100ms.
-        // At T0+100ms, worker picks it up. attempts=2. Fails.
-        // finalizeTask called. firstErrorAt is T0. Now is T0+100+. Elapsed > 50ms.
-        // Should mark as failed.
-
         const { collection, waitForNextCall } = await setupTestTask('maxDuration', policy);
 
         await collection.insertOne({ status: 'pending' });
 
-        await waitForNextCall(); // 1st attempt
-
-        // 2nd attempt invocation
+        await waitForNextCall();
         await waitForNextCall();
 
         const task = await waitForFailedTask('retryTask_maxDuration_tasks');
-        // Depending on timing, it might fail at attempt 2.
         expect(task.attempts).toBeGreaterThan(1);
     });
 
@@ -122,14 +109,8 @@ describe('reactiveTasks - Retry Policy', () => {
 
         await collection.insertOne({ status: 'pending' });
 
-        // Attempt 1 -> Fails.
-        // Default policy: Exponential, min 10s.
-        // Should wait at least 8s (allow some margin) before next retry.
-
         await waitForNextCall();
 
-        // Warning: Waiting 10s in test is slow.
-        // We can inspect the nextRunAt in DB instead of waiting.
         const tasksCollection = instance.mongodash.getCollection(`retryTask_${taskId}_tasks`);
         const task = await waitUntil(() => tasksCollection.findOne({ status: 'pending', attempts: 1 }), { message: 'the failure was recorded' });
 
@@ -178,8 +159,6 @@ describe('reactiveTasks - Retry Policy', () => {
         // 3. Update doc -> Fail again
         await sourceCollection.updateOne({ _id: docId }, { $set: { val: 2 } });
 
-        // Wait for reconciliation and next failure
-        // We need to wait for the task to be re-processed.
         await waitForNextCall();
         // Wait for a run that started after the data change was planned (that resets
         // attempts), not for a retry of the first failure.

@@ -34,6 +34,18 @@ describe('ConcurrentRunner', () => {
         expect(tasks[0]).toBe('col1');
     });
 
+    it('doubles the pause after every empty poll, up to maxPollMs', async () => {
+        runner = new ConcurrentRunner({ concurrency: 1 });
+        runner.registerSource('col1', { minPollMs: 10, maxPollMs: 100, jitterMs: 0 });
+        const polledAt: number[] = [];
+
+        runner.start(async () => void polledAt.push(Date.now()));
+        await advance(450);
+
+        const pauses = polledAt.slice(1).map((at, index) => at - polledAt[index]);
+        expect(pauses).toEqual([10, 20, 40, 80, 100, 100, 100]);
+    });
+
     it('should respect concurrency', async () => {
         runner = new ConcurrentRunner({ concurrency: 2 });
         runner.registerSource('col1', { minPollMs: 100, maxPollMs: 100, jitterMs: 0 });
@@ -197,21 +209,20 @@ describe('ConcurrentRunner', () => {
         expect(callCount).toBe(initialCount);
     });
 
-    it('should handle start being called multiple times', async () => {
+    it('ignores a second start(), so it runs no more workers than the concurrency', async () => {
         runner = new ConcurrentRunner({ concurrency: 1 });
         runner.registerSource('col1', { minPollMs: 10, maxPollMs: 100, jitterMs: 0 });
-
-        let callCount = 0;
-        const callback = async () => {
-            callCount++;
+        runner.registerSource('col2', { minPollMs: 10, maxPollMs: 100, jitterMs: 0 });
+        const poll = async (name: string) => {
+            tasks.push(name);
+            await sleep(1000);
         };
 
-        runner.start(callback);
-        runner.start(callback); // Second call should be ignored
+        runner.start(poll);
+        runner.start(poll);
 
         await advance(50);
-        expect(callCount).toBeGreaterThan(0);
-        // Hard to test exact worker count without internal access, but we verify it doesn't crash
+        expect(tasks).toHaveLength(1);
     });
 
     it('should handle stop being called multiple times', async () => {

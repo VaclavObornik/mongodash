@@ -79,44 +79,19 @@ describe('OperationalTaskController', () => {
             expect(taskManager.getTaskStats).toHaveBeenCalledWith({ task: 'test-task' });
         });
 
-        it('should use defaults for limit and skip', async () => {
-            await controller.getReactiveTasks({});
-            expect(taskManager.getTasks).toHaveBeenCalledWith(
-                {},
-                {
-                    limit: 50,
-                    skip: 0,
-                    sort: { field: 'nextRunAt', direction: 1 },
-                    omittedFields: ['lastObservedValues', 'skippedValues'],
-                },
-            );
-        });
+        it.each<[string, { limit?: unknown; skip?: unknown }, { limit: number; skip: number }]>([
+            ['nothing', {}, { limit: 50, skip: 0 }],
+            ['0, which MongoDB reads as unlimited', { limit: 0, skip: 0 }, { limit: 50, skip: 0 }],
+            ['too large and negative values', { limit: 9999, skip: -3 }, { limit: 500, skip: 0 }],
+            ['a negative limit', { limit: -5 }, { limit: 1, skip: 0 }],
+            ['a text', { limit: 'abc', skip: 'abc' }, { limit: 50, skip: 0 }],
+            ['fractions', { limit: 1.9, skip: 2.7 }, { limit: 1, skip: 2 }],
+            ['Infinity, which must not reach the driver', { limit: Infinity, skip: Infinity }, { limit: 50, skip: 0 }],
+        ])('asks for a page that MongoDB can answer when it gets %s', async (_name, query, page) => {
+            await controller.getReactiveTasks(query as any);
 
-        it('should clamp limit=0 (MongoDB "unlimited") back to the default', async () => {
-            await controller.getReactiveTasks({ limit: 0, skip: 0 });
-            expect(taskManager.getTasks).toHaveBeenCalledWith({}, expect.objectContaining({ limit: 50, skip: 0 }));
-        });
-
-        it('should clamp an oversized limit to the maximum and a negative skip to 0', async () => {
-            await controller.getReactiveTasks({ limit: 9999, skip: -3 });
-            expect(taskManager.getTasks).toHaveBeenCalledWith({}, expect.objectContaining({ limit: 500, skip: 0 }));
-        });
-
-        it('should clamp a negative/NaN limit', async () => {
-            await controller.getReactiveTasks({ limit: -5 });
-            expect(taskManager.getTasks).toHaveBeenCalledWith({}, expect.objectContaining({ limit: 1 }));
-
-            await controller.getReactiveTasks({ limit: 'abc' as unknown as number });
-            expect(taskManager.getTasks).toHaveBeenLastCalledWith({}, expect.objectContaining({ limit: 50 }));
-        });
-
-        it('should floor fractional values and reject non-finite ones', async () => {
-            await controller.getReactiveTasks({ limit: 1.9, skip: 2.7 });
-            expect(taskManager.getTasks).toHaveBeenLastCalledWith({}, expect.objectContaining({ limit: 1, skip: 2 }));
-
-            // `?skip=Infinity` must not reach the driver as Infinity.
-            await controller.getReactiveTasks({ limit: Infinity, skip: Infinity });
-            expect(taskManager.getTasks).toHaveBeenLastCalledWith({}, expect.objectContaining({ limit: 50, skip: 0 }));
+            const sort = { field: 'nextRunAt', direction: 1 };
+            expect(taskManager.getTasks).toHaveBeenCalledWith({}, { ...page, sort, omittedFields: ['lastObservedValues', 'skippedValues'] });
         });
 
         it('should map hasError string flag to a boolean query', async () => {

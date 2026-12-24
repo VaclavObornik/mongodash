@@ -55,14 +55,12 @@ describe('ReactiveTaskRetryStrategy', () => {
         });
 
         it('should calculate cron schedule', () => {
-            // cron-parser depends on local time or UTC? It usually handles timezones if specified.
-            // Let's assume server time. Mocked to 2023-01-01T00:00:00Z (Sunday)
-            const policy: RetryPolicy = { type: 'cron', expression: '0 12 * * *' }; // Every day at 12:00
+            const policy: RetryPolicy = { type: 'cron', expression: '0 12 * * *' };
             const strategy = new ReactiveTaskRetryStrategy(policy);
 
             const next = strategy.calculateNextRetry(1);
 
-            // Calculate expected date based on local time (which cron-parser uses)
+            // Without a time zone, the expression means the local time.
             const expected = new Date(Date.now());
             expected.setHours(12, 0, 0, 0);
             if (expected.getTime() <= Date.now()) {

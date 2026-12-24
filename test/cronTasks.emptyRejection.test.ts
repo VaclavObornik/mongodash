@@ -1,8 +1,8 @@
 import { CODE_CRON_TASK_FAILED, CODE_CRON_TASK_FINISHED } from '../src';
 import { getNewInstance, Instance, waitUntil } from './testHelpers';
+import { distantFuture } from './testHelpersCron';
 
 const NO_ERROR_TEXT = 'The handler rejected without an error.';
-const distantFuture = () => new Date('2100-01-01');
 
 describe('cronTasks - handlers that reject with something else than an error', () => {
     let instance: Instance;

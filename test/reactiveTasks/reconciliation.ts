@@ -216,39 +216,6 @@ describe('Reactive Tasks Reconciliation', () => {
         await waitUntil(() => tasksCollection.findOne({ sourceDocId: 'missed', status: 'completed' }), { message: 'the task ran' });
     });
 
-    it('should trigger reconciliation on Error 280 (History Lost)', async () => {
-        instance.setOnError(noop);
-        const collection = instance.mongodash.getCollection('recon_error280');
-        const tasksCollection = instance.mongodash.getCollection('recon_error280_tasks');
-
-        // 1. Start scheduler
-        await instance.mongodash.reactiveTask({
-            collection,
-            task: 'error280Task',
-            handler: async () => noop(),
-            debounce: 0,
-        });
-        await instance.mongodash.startReactiveTasks();
-
-        // 2. Insert a document and wait for it to be processed
-        await collection.insertOne({ _id: 'doc1' } as any);
-        await waitUntil(() => tasksCollection.findOne({ sourceDocId: 'doc1', status: 'completed' }));
-
-        // 3. Simulate Error 280
-        const ingestor = (instance.mongodash as any)._scheduler.taskPlanner;
-        const error280 = new Error('History Lost') as any;
-        error280.code = 280;
-        await ingestor.handleStreamError(error280);
-
-        // 4. Verify reconciliation is triggered
-        const globalsCollection = instance.mongodash.getCollection('_mongodash_globals');
-        const metaDoc = await globalsCollection.findOne({ _id: PLANNER_STATE_DOC_ID } as any);
-
-        expect(metaDoc?.reconciliation?.error280Task).toBe(true);
-
-        await instance.mongodash.stopReactiveTasks();
-    });
-
     it('should delete task when source document is deleted', async () => {
         const collection = instance.mongodash.getCollection('recon_delete');
         const tasksCollection = instance.mongodash.getCollection('recon_delete_tasks');

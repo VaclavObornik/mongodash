@@ -15,11 +15,11 @@ describe('Reactive Tasks - leadership during a long scan', () => {
     let handled: string[];
     let errors: Error[];
 
-    async function createInstance(skipClean = false) {
+    async function createInstance({ keepDatabase = false } = {}) {
         const instance = getNewInstance();
         instances.push(instance);
         instance.setOnError((error) => errors.push(error));
-        await instance.initInstance({ runCronTasks: false, monitoring: { enabled: true }, onInfo: () => undefined }, skipClean);
+        await instance.initInstance({ runCronTasks: false, monitoring: { enabled: true }, onInfo: () => undefined }, { keepDatabase });
         const scheduler = instance.mongodash._scheduler as any;
         scheduler.updateInternalOptions({
             lockHeartbeatMs: 150,
@@ -74,7 +74,7 @@ describe('Reactive Tasks - leadership during a long scan', () => {
 
     it('stays the only leader while it reconciles, and starts only after that', async () => {
         const leader = await createInstance();
-        const followers = [await createInstance(true), await createInstance(true)];
+        const followers = [await createInstance({ keepDatabase: true }), await createInstance({ keepDatabase: true })];
         await leader.source.insertOne({ _id: 'existing' });
         const gate = createGate();
         const updateOne = leader.globals.updateOne.bind(leader.globals);
@@ -101,7 +101,7 @@ describe('Reactive Tasks - leadership during a long scan', () => {
 
     it('shows the queue in the metrics of all instances while it reconciles', async () => {
         const follower = await createInstance();
-        const leader = await createInstance(true);
+        const leader = await createInstance({ keepDatabase: true });
         const nextRunAt = new Date(Date.now() + 3600_000);
         await leader.records.insertOne({ task: 'leaderDuringScanTask', sourceDocId: 'waiting', status: 'pending', dueAt: new Date(), nextRunAt });
         const gate = createGate();
@@ -121,7 +121,7 @@ describe('Reactive Tasks - leadership during a long scan', () => {
 
     it.each(['migrateLegacyScheduledFields', 'resetTasksForUpgrade'])('stays the only leader during a long %s', async (method) => {
         const leader = await createInstance();
-        const followers = [await createInstance(true), await createInstance(true)];
+        const followers = [await createInstance({ keepDatabase: true }), await createInstance({ keepDatabase: true })];
         await leader.source.insertOne({ _id: 'existing' });
         const gate = createGate();
         const [{ repository }] = leader.scheduler.getRegistry().getAllEntries();
@@ -147,7 +147,7 @@ describe('Reactive Tasks - leadership during a long scan', () => {
 
     it('lets another instance take over when it cannot start the planner', async () => {
         const failing = await createInstance();
-        const healthy = await createInstance(true);
+        const healthy = await createInstance({ keepDatabase: true });
         const [{ repository }] = failing.scheduler.getRegistry().getAllEntries();
         sandbox.stub(repository, 'resetTasksForUpgrade').rejects(new Error('cannot start'));
 

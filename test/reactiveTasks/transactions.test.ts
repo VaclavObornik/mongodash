@@ -1,7 +1,12 @@
 import { noop } from 'lodash';
 import { ObjectId } from 'mongodb';
-import { CODE_REACTIVE_TASK_DEFER_IGNORED, CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION } from '../../src';
-import { getNewInstance, waitUntil } from '../testHelpers';
+import {
+    CODE_REACTIVE_TASK_DEFER_IGNORED,
+    CODE_REACTIVE_TASK_FINISHED,
+    CODE_REACTIVE_TASK_LOCK_LOST,
+    CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION,
+} from '../../src';
+import { getNewInstance, wait, waitUntil } from '../testHelpers';
 import { createPlanningProbe } from '../testHelpersReactive';
 
 describe('Reactive Task Transactions', () => {
@@ -34,7 +39,6 @@ describe('Reactive Task Transactions', () => {
             debounce: 0,
             watchProjection: { _id: 1 }, // Watch only ID (never changes) to prevent 'title' updates from re-triggering task
             handler: async (context: any) => {
-                // Type 'any' to avoid strict type import issues in test setup for now
                 const { docId, markCompleted } = context;
                 const client = instance.mongodash.getMongoClient();
                 const session = client.startSession();
@@ -203,6 +207,28 @@ describe('Reactive Task Transactions', () => {
 
         const task = await tasksCollection.findOne({ task: 'idempotent-check', sourceDocId: courseId });
         expect(task?.status).toBe('completed');
+    });
+
+    it('reports no lost lock when the handler goes on after markCompleted()', async () => {
+        const visibilityTimeoutMs = 2000;
+        const renewalIntervalMs = visibilityTimeoutMs / 5;
+        const infoCodes: string[] = [];
+        await instance.initInstance({ visibilityTimeoutMs, onInfo: ({ code }: any) => infoCodes.push(code) });
+        await instance.mongodash.reactiveTask({
+            collection: SOURCE_COLLECTION,
+            task: 'long-handler',
+            debounce: 0,
+            handler: async ({ markCompleted }) => {
+                await markCompleted();
+                await wait(1.5 * renewalIntervalMs);
+            },
+        });
+        await instance.mongodash.getCollection(SOURCE_COLLECTION).insertOne({});
+        await instance.mongodash.startReactiveTasks();
+
+        await waitUntil(() => infoCodes.includes(CODE_REACTIVE_TASK_FINISHED), { message: 'the handler has ended' });
+
+        expect(infoCodes).not.toContain(CODE_REACTIVE_TASK_LOCK_LOST);
     });
 
     it('records the success duration sample when deferCurrent() is ignored after a transactional markCompleted', async () => {

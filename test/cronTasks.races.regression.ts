@@ -5,6 +5,7 @@ import { Collection, UpdateFilter } from 'mongodb';
 import * as sinon from 'sinon';
 import { createSandbox, SinonSpy, SinonStub } from 'sinon';
 import { getNewInstance, wait, waitUntil } from './testHelpers';
+import { distantFuture, runOnceIn, TaskDocument } from './testHelpersCron';
 
 const debug = _debug('mongodash:cronTests:regression');
 
@@ -37,18 +38,6 @@ const realNow = Date.now; // taken before the fake timers replace it
  * underlying invariant still holds (in most cases the invariant is stated
  * in the top-level JSDoc on each `it`).
  */
-
-interface TaskDocument {
-    _id: string;
-    runSince: Date;
-    runImmediately: boolean;
-    lockedTill: null | Date;
-    runLog: {
-        startedAt: Date;
-        finishedAt: Date | null;
-        error: string | null;
-    }[];
-}
 
 describe('cronTasks - regressions / internal invariants', () => {
     const {
@@ -259,6 +248,7 @@ describe('cronTasks - regressions / internal invariants', () => {
 
         assert(registerTaskStub.notCalled, 'No registerTask query while idle');
         assert(createIndexesStub.notCalled, 'No createIndexes while idle');
+        assert(findNextTaskStub.notCalled, 'No claim while idle');
         assert(findNextRunSinceStub.notCalled, 'No findOne while idle');
         assert(prolongLockStub.notCalled, 'No prolongLock while idle');
         assert(finishTaskStub.notCalled, 'No finishTask while idle');
@@ -317,11 +307,11 @@ describe('cronTasks - regressions / internal invariants', () => {
     });
 
     /**
-     * Query-plan invariant: findNextTask must select via the runSinceIndex
+     * Query-plan invariant: the claim selects via the runSinceIndex
      * AND runImmediatelyIndex (OR over the two conditions). This pins the
      * production query shape against the created indexes.
      */
-    it('findNextTask uses both runSinceIndex and runImmediatelyIndex', async () => {
+    it('the query for the next task uses both indexes', async () => {
         const testingTasks = times(100, () => getTestingTask());
         const runPromises = testingTasks.map((task) => task.waitForNextRun());
 
@@ -377,7 +367,7 @@ describe('cronTasks - regressions / internal invariants', () => {
      * duration, the scheduler must prolong the lock in the background
      * enough times that `lockedTill` stays safely ahead of `now`.
      */
-    it('prolongs the lock while a handler runs longer than lockTaskTime', async () => {
+    it('renews the lock while a handler runs longer than the lock time', async () => {
         const lockTimes: { at: Date; lockedTill: Date }[] = [];
         const tick = createQueryAwareTick();
 
@@ -437,10 +427,10 @@ describe('cronTasks - regressions / internal invariants', () => {
     });
 
     /**
-     * Cost invariant: findNextTask must use a projection; the scheduler
-     * never loads full documents when it only needs scheduling fields.
+     * Cost invariant: the scheduler never loads full documents when it
+     * only needs scheduling fields.
      */
-    it('findNextTask query uses a projection', async () => {
+    it('the query for the next task reads only the fields that the run needs', async () => {
         const { taskId, task } = getTestingTask();
 
         findNextTaskStub.resetHistory();
@@ -453,11 +443,9 @@ describe('cronTasks - regressions / internal invariants', () => {
     });
 
     /**
-     * Cost invariant: findNextRunSince (the wait-time query) must use a
-     * projection of `{ runSince: 1 }` and sort by `{ runSince: 1 }` so the
-     * data can be served from the index without fetching documents.
+     * Cost invariant: with this projection and sort, no document is fetched.
      */
-    it('findNextRunSince uses { runSince: 1 } projection + sort', async () => {
+    it('the query for the next due time can be answered from the index', async () => {
         const { taskId, task } = getTestingTask();
 
         findNextRunSinceStub.resetHistory();
@@ -576,7 +564,7 @@ describe('cronTasks - regressions / internal invariants', () => {
         });
 
         /** DB fault regression: failure of the find-next-wait-time query must not break the loop. */
-        it('onError fires and loop continues when findNextRunSince rejects', async () => {
+        it('onError fires and loop continues when the query for the next due time rejects', async () => {
             const task1 = getTestingTask();
             const task2 = getTestingTask();
 
@@ -666,13 +654,9 @@ describe('cronTasks - transient index failure (regression)', () => {
 
         startCronTasks();
 
-        const distantFuture = () => new Date(Date.now() + 24 * 60 * 60 * 1000);
-        let intervalCalls = 0;
-        const runOnceNow = () => (intervalCalls++ === 0 ? new Date() : distantFuture());
-
         // (1) The registration must resolve despite the rejected createIndexes...
         let taskRuns = 0;
-        await cronTask('index-retry-task', runOnceNow, async () => {
+        await cronTask('index-retry-task', runOnceIn(), async () => {
             taskRuns++;
         });
 
@@ -745,7 +729,6 @@ describe('cronTasks - stale poll with parallel workers (regression)', () => {
         });
 
         try {
-            const distantFuture = () => new Date(Date.now() + 24 * 60 * 60 * 1000);
             await cronTask('idle-task', distantFuture, noop);
             await waitUntil(() => findOneStub.callCount >= 1, { message: 'the older poll did not reach findOne' });
 

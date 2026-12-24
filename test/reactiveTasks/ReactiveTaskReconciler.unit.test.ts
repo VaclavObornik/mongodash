@@ -104,6 +104,14 @@ describe('ReactiveTaskReconciler (unit)', () => {
             expect(finishedEmitted(onInfo)).toBe(false);
         });
 
+        it('keeps the scan due when the state cannot be read', async () => {
+            const { reconciler } = buildReconciler({ findOne: jest.fn().mockRejectedValue(new Error('no connection')) });
+
+            await expect(reconciler.reconcile(() => false)).rejects.toThrow('no connection');
+
+            expect(reconciler.isScanDue).toBe(true);
+        });
+
         it('surfaces a non-client-closed error even when a stop was requested', async () => {
             let stopRequested = false;
             const scanError = new Error('genuine failure');

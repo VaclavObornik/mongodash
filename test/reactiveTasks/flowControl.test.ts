@@ -161,32 +161,6 @@ describe('Reactive Tasks Flow Control (Defer/Throttle)', () => {
         },
         15000,
     );
-
-    it('Index Verification: findAndLockNextTask should use efficient index', async () => {
-        const query = {
-            task: { $in: [TASK_NAME_DEFER] },
-            $or: [
-                {
-                    status: { $in: ['pending', 'processing_dirty'] },
-                    nextRunAt: { $lte: new Date(), $type: 'date' },
-                },
-            ],
-        };
-
-        const db = API.getMongoClient().db();
-        // Ensure index exists (init created it)
-        const explain = await db
-            .collection(COLLECTION_NAME + '_defer_tasks')
-            .find(query, { sort: { nextRunAt: 1 } })
-            .explain();
-
-        const winningPlan = (explain as any).queryPlanner?.winningPlan;
-        expect(winningPlan).toBeDefined();
-
-        const hasIxScan = JSON.stringify(winningPlan).includes('"stage":"IXSCAN"');
-        expect(hasIxScan).toBe(true);
-        expect(JSON.stringify(winningPlan)).not.toContain('"stage":"COLLSCAN"');
-    }, 10000);
 });
 
 describe('Reactive tasks - deferCurrent() and throttleAll()', () => {

@@ -326,28 +326,18 @@ describe('reactiveTasks', () => {
     }, 25000);
 
     it('should recover stuck tasks (visibility timeout)', async () => {
-        // Manually handle initialization to preserve the mock across module resets
         jest.resetModules();
-        const noop = () => {};
-
-        // 1. Setup Mock for createContinuousLock
+        // The lock is never renewed.
         jest.doMock('../../src/createContinuousLock', () => ({
             ...jest.requireActual('../../src/createContinuousLock'),
-            createContinuousLock: () => {
-                // Return a no-op stop function.
-                // Crucially, this does NOT schedule any lock prolongation.
-                return async () => {};
-            },
+            createContinuousLock: () => async () => {},
         }));
-
-        // 2. Load dependencies manually (after mock)
         const mongodash = require('../../src');
         const { getConnectionString, cleanTestingDatabases } = require('../../tools/testingDatabase');
         const { createReusableWaitableStub } = require('../testHelpers');
 
         await cleanTestingDatabases();
 
-        // 3. Configure scheduler with default settings (long visibility timeout)
         await mongodash.init({
             uri: getConnectionString(),
             onInfo: noop,
@@ -362,27 +352,18 @@ describe('reactiveTasks', () => {
             releaseTask = resolve;
         });
 
-        // Handler logic
         const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (_context: any) => {
             attempts++;
             if (attempts === 1) {
-                // First run: The worker thinks it has a lock (default 5 mins)
-                // But we want to simulate a "stuck" task where the lock is lost/expired.
-                // We manually expire the lock in the DB *after* the task has started.
-
-                // Force expire the lock in the DB
+                // The lock of a process that hangs ends like this.
                 await mongodash
                     .getCollection('recoveryTasks_tasks')
                     .updateOne({ sourceDocId: _context.docId }, { $set: { nextRunAt: new Date(Date.now() - 1000) } } as any);
-
-                // Now block indefinitely
                 await taskBlockingPromise;
             }
-            // Second run (recovery): finish successfully
         });
 
         try {
-            // Register the task
             await mongodash.reactiveTask({
                 collection,
                 task: 'recoveryTask',
@@ -390,23 +371,16 @@ describe('reactiveTasks', () => {
                 debounce: 0,
             });
 
-            // 4. Start the system
-            // This will pick up the task, run handler (attempt 1), and HANG.
-            // Because lock is not prolonged, it will expire in 1000ms + margin.
             await mongodash.startReactiveTasks();
-
-            // Insert a document to trigger the task
             await collection.insertOne({ _id: 'doc1', data: 'test' });
-
-            // Wait for 1st attempt to start
             await waitForNextCall(5000);
 
-            // 5. Wait for the 2nd attempt, made by one of the next polls (at most 10s apart)
+            // The polls are at most 10 seconds apart.
             await waitForNextCall(12000);
             expect(attempts).toBe(2);
         } finally {
             jest.dontMock('../../src/createContinuousLock');
-            releaseTask(); // Unblock the first zombie run
+            releaseTask();
             await mongodash.stopReactiveTasks();
             await mongodash.getMongoClient().close();
         }
@@ -441,8 +415,8 @@ describe('reactiveTasks', () => {
                     globalsCollection: '_mongodash_globals',
                     onInfo: noop,
                 } as any,
-                true,
-            ); // skipClean = true
+                { keepDatabase: true },
+            );
 
             // Register dummy task to avoid empty pipeline error
             await instance2.mongodash.reactiveTask({
@@ -454,8 +428,6 @@ describe('reactiveTasks', () => {
             (instance2.mongodash._scheduler as any).updateInternalOptions({ lockHeartbeatMs: 200 });
             await instance2.mongodash.startReactiveTasks();
 
-            // Verify that only one is leader (we can check logs or internal state if exposed,
-            // but here we can check the lock document in DB)
             const globalsCollection = instance.mongodash.getCollection('_mongodash_globals');
             const metaDoc = await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID } as any);
 

@@ -3,6 +3,7 @@ import { noop, times } from 'lodash';
 import { Collection } from 'mongodb';
 import * as sinon from 'sinon';
 import { createGate, getNewInstance, wait, waitUntil } from './testHelpers';
+import { distantFuture, runOnceIn, TaskDocument } from './testHelpersCron';
 
 // Several tests here poll via waitUntil with budgets up to 15s (to cope with
 // slow CI while still catching real hangs). Jest's default per-test timeout
@@ -17,18 +18,7 @@ jest.setTimeout(30_000);
  * by cronTasks.behavior.ts (which runs the default concurrency=1 serial
  * loop through a different public code path).
  */
-interface TaskDocument {
-    _id: string;
-    runSince: Date;
-    runImmediately: boolean;
-    lockedTill: null | Date;
-    runLog: { startedAt: Date; finishedAt: Date | null; error: string | null }[];
-}
-
 describe('cronTasks - parallel runner + baseline sanity-checks', () => {
-    const DISTANT_FUTURE_MS = 24 * 60 * 60 * 1000;
-    const distantFuture = () => new Date(Date.now() + DISTANT_FUTURE_MS);
-
     let taskSeq = 0;
     const nextTaskId = () => `par-task-${++taskSeq}`;
 
@@ -43,11 +33,6 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
             }
         });
         return { handler, callTimes };
-    }
-
-    function runOnceIn(afterMs = 0) {
-        let call = 0;
-        return () => (call++ === 0 ? new Date(Date.now() + afterMs) : distantFuture());
     }
 
     async function withInstance<T>(
@@ -170,7 +155,7 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
         });
     });
 
-    it('a task registered while the runner is idle is picked up promptly (pendingWake)', async () => {
+    it('a task registered while the runner is idle is picked up promptly', async () => {
         await withInstance(4, async ({ mongodash, collection }) => {
             // Let the runner settle with nothing due - it should be idle-waiting.
             const findOne = sinon.spy(collection, 'findOne');
@@ -183,7 +168,7 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
 
             await waitUntil(() => callTimes.length >= 1, {
                 timeoutMs: 3000, // below the 5s idle poll, which picks up a missed wake-up
-                message: 'mid-iteration registered task runs promptly',
+                message: 'the task registered while the runner was idle has run',
             });
         });
     });

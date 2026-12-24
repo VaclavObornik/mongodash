@@ -51,8 +51,6 @@ describe('Reactive Task Monitoring', () => {
 
     it('should collect execution metrics', async () => {
         instance.setOnError(noop);
-        // ... (setup code unchanged)
-        // Enable monitoring with fast push interval
         await instance.initInstance({
             globalsCollection: GLOBAL_COLLECTION_NAME,
             onInfo: noop,
@@ -118,35 +116,15 @@ describe('Reactive Task Monitoring', () => {
         });
         const collection = instance.mongodash.getCollection('lagTasks');
 
-        // Handler that blocks to build up lag/queue
-        const { stub: handler, waitForNextCall: _waitForNextCall } = createReusableWaitableStub(async (_context: any) => {
-            // Processing...
-        });
-
-        await instance.mongodash.reactiveTask({
-            collection,
-            task: 'lagTask',
-            handler,
-            debounce: 5000, // Debounce to keep it pending for a while? Or just don't process?
-            // If we want to simulate lag, we can just insert and NOT start the scheduler immediately,
-            // or start it but the task is scheduled in the future?
-            // But monitoring lag is "Now - ScheduledAt".
-            // If I insert now, ScheduledAt is Now + debounce.
-            // If debounce is 0, ScheduledAt is Now.
-            // If handler is slow or concurrency is full, we get lag.
-        });
-
-        // Strategy: Create task directly in DB with past ScheduledAt.
+        await instance.mongodash.reactiveTask({ collection, task: 'lagTask', handler: async () => {}, debounce: 5000 });
         await instance.mongodash.startReactiveTasks();
 
         const tasksCollection = instance.mongodash.getCollection<{
             task: string;
             sourceDocId: string;
             status: string;
-            // nextRunAt/dueAt are standard fields now
             nextRunAt: Date | null;
             dueAt: Date;
-            // But here we are defining a generic type for collection.
             createdAt: Date;
             updatedAt: Date;
             attempts: number;
@@ -155,8 +133,7 @@ describe('Reactive Task Monitoring', () => {
             task: 'lagTask',
             sourceDocId: 'stuck_doc',
             status: 'pending',
-            nextRunAt: new Date(Date.now() + 10000), // Locked in future (simulating processing lock expiration or future run)
-            // For lag calculation, we need dueAt. Use 5s ago.
+            nextRunAt: new Date(Date.now() + 10000),
             dueAt: new Date(Date.now() - 5000),
             createdAt: new Date(),
             updatedAt: new Date(),
@@ -166,7 +143,6 @@ describe('Reactive Task Monitoring', () => {
         const { json } = await waitForMetricValue('reactive_tasks_queue_depth', { task_name: 'lagTask', status: 'pending' });
         assertMetricValue(json, 'reactive_tasks_queue_depth', { task_name: 'lagTask', status: 'pending' }, 1);
 
-        // Global Lag - should be at least 5s
         const lagValue = getMetricValue(getMetric(json, 'reactive_tasks_global_lag_seconds'), { task_name: 'lagTask' });
         expect(lagValue.value).toBeGreaterThanOrEqual(5);
         await instance.mongodash.stopReactiveTasks();
@@ -174,7 +150,6 @@ describe('Reactive Task Monitoring', () => {
 
     it('should return null when monitoring is disabled', async () => {
         await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: false } });
-        // Even if we try to scrape
         const registry = await instance.mongodash.getPrometheusMetrics();
         expect(registry).toBeNull();
     });
@@ -442,7 +417,7 @@ describe('Reactive Task Monitoring', () => {
                 monitoring: { enabled: true, scrapeMode: 'cluster', pushIntervalMs: 100 },
                 instanceId: 'instance-2',
             },
-            true, // skipClean = true
+            { keepDatabase: true },
         );
 
         // 3. Define tasks for both
@@ -555,7 +530,7 @@ describe('Reactive Task Monitoring', () => {
         otherInstances.push(follower);
         const options = { globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, scrapeMode: 'cluster' as const } };
         await instance.initInstance(options);
-        await follower.initInstance(options, true);
+        await follower.initInstance(options, { keepDatabase: true });
         await instance.mongodash.reactiveTask({ collection: 'dummy', task: 'dummy', handler: async () => undefined });
 
         await follower.mongodash.startReactiveTasks();
@@ -582,7 +557,7 @@ describe('Reactive Task Monitoring', () => {
 
         const follower = getNewInstance();
         otherInstances.push(follower);
-        await follower.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, pushIntervalMs } }, true);
+        await follower.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, pushIntervalMs } }, { keepDatabase: true });
         await follower.mongodash.startReactiveTasks();
         shiftClientClock(sandbox, 21 * pushIntervalMs);
 

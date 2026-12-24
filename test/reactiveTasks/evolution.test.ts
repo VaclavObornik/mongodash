@@ -19,14 +19,12 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
     async function deployApp(
         versionLabel: string,
         setupFn: (api: typeof instance.mongodash, setOnError: typeof instance.setOnError) => Promise<void>,
-        skipDbClean = true,
+        { keepDatabase = true } = {},
     ) {
         const app = getNewInstance();
         activeInstances.push(app);
 
-        // Initialize (skipClean = true allows data persistence across "deploys")
-        // We ensure we reuse the same global collection name
-        await app.initInstance({ globalsCollection: GLOBALS_COLLECTION }, skipDbClean);
+        await app.initInstance({ globalsCollection: GLOBALS_COLLECTION }, { keepDatabase });
 
         await setupFn(app.mongodash, app.setOnError);
         const { waitUntilSettled } = await createPlanningProbe(app.mongodash);
@@ -64,8 +62,8 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
                     watchProjection: { status: 1 },
                 });
             },
-            false,
-        ); // First deploy cleans DB (skipDbClean=false)
+            { keepDatabase: false },
+        );
 
         const sourceCol = appV1.mongodash.getCollection(COLLECTION_NAME);
 
@@ -101,8 +99,8 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
                     watchProjection: { status: 1 },
                 });
             },
-            true,
-        ); // Persist DB (skipDbClean=true)
+            { keepDatabase: true },
+        );
 
         // Wait for Reconciliation to find docB
         // waitForNextCall returns arguments for ONE call.
@@ -133,8 +131,8 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
                     retryPolicy: { type: 'linear', interval: '10ms', maxAttempts: 2 }, // Fail fast
                 });
             },
-            false,
-        ); // Clean DB
+            { keepDatabase: false },
+        );
         appV1.setOnError(noop);
 
         const sourceCol = appV1.mongodash.getCollection(COLLECTION_NAME);
@@ -172,8 +170,8 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
                     retryPolicy: { type: 'linear', interval: '10ms', maxAttempts: 3 },
                 });
             },
-            true,
-        ); // Persist DB
+            { keepDatabase: true },
+        );
 
         // Verification: The failed task should be reset to pending and processed by the new handler
         const calls = await waitForV2(5000);
@@ -199,7 +197,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
                     handler: handlerV1,
                 });
             },
-            false,
+            { keepDatabase: false },
         );
 
         const sourceCol = appV1.mongodash.getCollection(COLLECTION_NAME);
@@ -235,7 +233,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
                     retryPolicy: { type: 'fixed', interval: '10ms', maxAttempts: 2 },
                 });
             },
-            true,
+            { keepDatabase: true },
         );
 
         // Verification: docA should be processed again by V2
@@ -261,7 +259,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
                     watchProjection: { a: 1 },
                 });
             },
-            false,
+            { keepDatabase: false },
         );
 
         const sourceCol = appV1.mongodash.getCollection<any>(COLLECTION_NAME);
@@ -293,7 +291,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
                     watchProjection: { a: 1, b: 1 }, // Added 'b'
                 });
             },
-            true,
+            { keepDatabase: true },
         );
 
         // Verification: Reconciliation should detect that for 'docA', the observed hash {a:1} (from V1)
@@ -320,7 +318,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
                     filter: { status: 'A' },
                 });
             },
-            false,
+            { keepDatabase: false },
         );
 
         const sourceCol = appV1.mongodash.getCollection(COLLECTION_NAME);
@@ -358,7 +356,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
                     },
                 });
             },
-            true,
+            { keepDatabase: true },
         );
 
         // Verification 1: docB (existing) should NOT be picked up
@@ -383,7 +381,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
             const handled: unknown[] = [];
             const setUp = (api: typeof instance.mongodash) =>
                 api.reactiveTask({ task: TASK_NAME, collection, debounce: 0, evolution, handler: async ({ docId }) => void handled.push(docId) });
-            const app = await deployApp(collection, setUp, !isFirst);
+            const app = await deployApp(collection, setUp, { keepDatabase: !isFirst });
             await change(app.mongodash);
             await app.waitUntilSettled();
             await app.cleanUpInstance();
@@ -447,7 +445,7 @@ describe('Reactive Task - E2E Evolution Scenarios', () => {
         activeInstances.push(app);
 
         // Initialize
-        await app.initInstance({ globalsCollection: GLOBALS_COLLECTION }, false);
+        await app.initInstance({ globalsCollection: GLOBALS_COLLECTION });
 
         // Expect reactiveTask REJECTION (Immediate Validation)
         let registrationError: Error | undefined;

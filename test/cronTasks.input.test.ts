@@ -1,7 +1,7 @@
 import { ObjectId } from 'mongodb';
 import { getNewInstance, Instance, waitUntil } from './testHelpers';
+import { distantFuture } from './testHelpersCron';
 
-const distantFuture = () => new Date('2100-01-01');
 const handler = async () => undefined;
 
 describe('cronTask - arguments', () => {
