@@ -84,7 +84,7 @@ export function readInitOptions(options: InitOptions): InitOptions {
 function readOptions(options: object, rules: Record<string, Rule>, prefix = ''): object {
     const unknownOptions = findUnknownOptions(options, rules, prefix);
     if (unknownOptions.length > 0) {
-        const hint = prefix ? '' : ` The options of the MongoDB driver belong into 'clientOptions'.`;
+        const hint = prefix ? '' : ` Options of the MongoDB driver belong in 'clientOptions'.`;
         throw new Error(`init(): unknown options: ${unknownOptions.join(', ')}.${hint}`);
     }
     const given: Record<string, unknown> = {};

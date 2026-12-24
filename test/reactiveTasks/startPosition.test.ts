@@ -1,5 +1,6 @@
 import { ChangeStream, Collection, Db, MongoClient, Timestamp } from 'mongodb';
 import { createSandbox } from 'sinon';
+import { getTimestampSeconds } from '../../src/mongoCompatibility';
 import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, Instance, waitUntil } from '../testHelpers';
 const { getConnectionString } = require('../../tools/testingDatabase');
@@ -225,12 +226,13 @@ describe('Reactive Tasks - the position of the first change stream', () => {
         const moveByAnHour = (data: string) => `82${(parseInt(data.slice(2, 10), 16) + HOUR_S).toString(16).toUpperCase()}${data.slice(10)}`;
 
         /** The oplog of a new replica set begins with its creation. The one of a test server is older or has lost its beginning. */
-        function stubBeginningOfOplog({ db }: Context, getBeginning: () => Promise<Timestamp>) {
+        function stubBeginningOfOplog({ db }: Context, getBeginning: (askedFor: Timestamp) => Promise<Timestamp>) {
             const { command } = Object.getPrototypeOf(db);
             sandbox.stub(Object.getPrototypeOf(db), 'command').callsFake(async function (this: unknown, ...args: any[]) {
                 const [question] = args;
                 if (question.aggregate === '_mongodash_globals' && question.pipeline[0].$changeStream) {
-                    question.pipeline[0] = { $changeStream: { startAtOperationTime: await getBeginning() } };
+                    const { startAtOperationTime } = question.pipeline[0].$changeStream;
+                    question.pipeline[0] = { $changeStream: { startAtOperationTime: await getBeginning(startAtOperationTime) } };
                 }
                 return command.apply(this, args);
             });
@@ -272,15 +274,17 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining('Oplog history lost')]);
         });
 
-        it.each([
-            ['its own history', async () => {}],
+        it.each<[string, (askedFor: Timestamp, times: { beginning: Timestamp; now: Timestamp }) => Promise<Timestamp> | Timestamp]>([
+            ['its own history', (askedFor) => askedFor],
+            ['a time without a leader', (askedFor, { beginning, now }) => (isBeginning(askedFor) ? beginning : now)],
             ['an oplog that it may not read', () => refuseWith(13)],
-            ['an oplog that takes too long to read', () => refuseWith(50)],
+            ['a busy oplog that has lost its beginning', (askedFor) => refuseWith(isBeginning(askedFor) ? 286 : 50)],
         ])('goes on from the saved position after a look at %s', async (_, answer) => {
             const instance = await createInstance();
             const beginning = await readTime(instance);
-            stubBeginningOfOplog(instance, async () => (await answer(), beginning));
             await finishScanAndLeave(instance, async () => ({ resumeToken: await readToken(instance) }));
+            const now = await readTime(instance);
+            stubBeginningOfOplog(instance, async (askedFor) => answer(askedFor, { beginning, now }));
             await instance.source.insertOne({ _id: 'missed' });
 
             await instance.start();
@@ -289,6 +293,19 @@ describe('Reactive Tasks - the position of the first change stream', () => {
             expect(errors).toEqual([]);
         });
 
+        it('plans everything again when the oplog has its beginning and takes too long to read', async () => {
+            const instance = await createInstance();
+            await finishScanAndLeave(instance, async () => ({ resumeToken: await readToken(instance) }));
+            await instance.source.insertOne({ _id: 'missed' });
+            stubBeginningOfOplog(instance, () => refuseWith(50));
+
+            await instance.start();
+
+            await waitUntilHandled('missed');
+            expect(errors.map(({ message }) => message)).toEqual([REPORT]);
+        });
+
+        const isBeginning = (time: Timestamp) => getTimestampSeconds(time) === 1;
         const refuseWith = (code: number) => Promise.reject(Object.assign(new Error('refused'), { code }));
 
         it('looks again after a temporary error', async () => {

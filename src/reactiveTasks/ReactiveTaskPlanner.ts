@@ -632,23 +632,33 @@ export class ReactiveTaskPlanner {
         if (!operationTime) return false;
         if (position.compare(operationTime) > 0) return true;
 
+        // A leader writes every few seconds, so the whole oplog is read only for a position from a time without a leader.
+        const minuteBefore = new Timestamp({ t: Math.max(getTimestampSeconds(position) - 60, 1), i: 1 });
+        for (const start of [minuteBefore, BEGINNING_OF_TIME]) {
+            const firstWrite = await this.readFirstWriteToGlobals(start, operationTime);
+            if (firstWrite === 'refused' || (firstWrite !== 'too late' && firstWrite.compare(position) <= 0)) return false;
+        }
+        return true;
+    }
+
+    private async readFirstWriteToGlobals(start: Timestamp, afterClusterTime: Timestamp): Promise<Timestamp | 'refused' | 'too late'> {
         const { dbName, collectionName } = this.globalsCollection;
         const db = getMongoClient().db(dbName);
         try {
             const { cursor } = await db.command({
                 aggregate: collectionName,
-                pipeline: [{ $changeStream: { startAtOperationTime: BEGINNING_OF_TIME } }, { $project: { clusterTime: 1 } }],
+                pipeline: [{ $changeStream: { startAtOperationTime: start } }, { $project: { clusterTime: 1 } }],
                 cursor: { batchSize: 1 },
                 // The leader has just written to the globals, so there is an event.
-                readConcern: { level: 'majority', afterClusterTime: operationTime },
+                readConcern: { level: 'majority', afterClusterTime },
                 maxTimeMS: MAX_PROBE_MS,
             });
             await db.command({ killCursors: collectionName, cursors: [cursor.id] }).catch(() => undefined);
-            const [firstWrite] = cursor.firstBatch;
-            return !!firstWrite && firstWrite.clusterTime.compare(position) > 0;
+            return cursor.firstBatch[0]?.clusterTime ?? 'refused';
         } catch (error) {
             // An oplog without its beginning refuses the question, and also every position from before its first entry.
-            if (isRefusedByServer(error) || getErrorCode(error) === TIME_LIMIT_EXCEEDED) return false;
+            if (isRefusedByServer(error)) return 'refused';
+            if (getErrorCode(error) === TIME_LIMIT_EXCEEDED) return 'too late';
             throw error;
         }
     }

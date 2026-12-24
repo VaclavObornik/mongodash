@@ -1,14 +1,18 @@
 import { Collection } from 'mongodb';
+import { createSandbox } from 'sinon';
 import { CODE_CRON_TASK_LOCK_LOST, CODE_CRON_TASK_SCHEDULED } from '../src';
 import { createGate, getNewInstance, Instance, waitUntil } from './testHelpers';
+import { shiftClientClock } from './testHelpersClock';
 import { FaultyProxy } from './testHelpersProxy';
 
 jest.setTimeout(60_000);
 
+const LOCK_TIME_MS = 5 * 60 * 1000;
 const FINISH = 'runLog.0.error';
 const GIVE_BACK = '$lockedTillByServer.claim.runSince';
 
 describe('cronTasks - when a request to the database fails', () => {
+    const sandbox = createSandbox();
     let instance: Instance;
     let proxy: FaultyProxy;
     let tasks: Collection<any>;
@@ -31,6 +35,7 @@ describe('cronTasks - when a request to the database fails', () => {
     });
 
     afterEach(async () => {
+        sandbox.restore();
         proxy.cutEvery(null);
         await instance.cleanUpInstance();
         proxy.stop();
@@ -85,13 +90,16 @@ describe('cronTasks - when a request to the database fails', () => {
         expect(errors).toEqual(['connection closed']);
     });
 
-    it('does not keep a stop waiting until the database is back', async () => {
+    it.each<[string, () => unknown]>([
+        ['when cron is stopped', () => instance.mongodash.stopCronTasks()],
+        ['when the time of its lock is over', () => shiftClientClock(sandbox, LOCK_TIME_MS)],
+    ])('does not store the outcome any more %s', async (_name, endRepeats) => {
         await registerTask();
         const run = instance.mongodash.runCronTask('task');
         proxy.cutEvery(FINISH);
         await waitUntil(() => errors.length > 0, { timeoutMs: 20_000, message: 'the outcome could not be stored' });
 
-        await instance.mongodash.stopCronTasks();
+        await endRepeats();
         await run;
 
         expect((await readTask()).runLog[0].finishedAt).toBeNull();

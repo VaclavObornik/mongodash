@@ -1,6 +1,5 @@
 import * as assert from 'assert';
 import * as _debug from 'debug';
-// @ts-ignore
 import { isEmpty, isEqual, noop, pick, times, uniqueId } from 'lodash';
 import { Collection, UpdateFilter } from 'mongodb';
 import * as sinon from 'sinon';

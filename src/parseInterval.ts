@@ -29,6 +29,18 @@ export function toMs(duration: number | string): number {
     return typeof duration === 'number' ? duration : parseDuration(duration);
 }
 
+/** Refuses Infinity, too. The caller has to look for it first when it has a meaning. */
+export function readDuration(option: string, duration: number | string): number {
+    let reason = `'${duration}' is negative.`;
+    try {
+        const ms = Number.isFinite(duration) ? Number(duration) : parseDuration(`${duration}`);
+        if (ms >= 0) return ms;
+    } catch (error) {
+        reason = (error as Error).message;
+    }
+    throw new Error(`Invalid duration format for '${option}': ${reason}`);
+}
+
 /** The driver stores an Invalid Date as 1970, so a time that is too long for a date would be over at once. */
 export function isTooLongForDate(ms: number): boolean {
     return Number.isNaN(new Date(Date.now() + ms).getTime());

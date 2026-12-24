@@ -5,7 +5,7 @@ import { getMongoClient } from '../getMongoClient';
 import { assertClientOfSameDriver, replyWithin } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
-import { toMs } from '../parseInterval';
+import { isTooLongForDate, readDuration } from '../parseInterval';
 import { compileWatchProjection } from './compileWatchProjection';
 import { findMetaKeyCollision } from './metaDocumentKeys';
 import { assertQueryFilter, findFilterRefusal, findWatchProjectionRefusal, isEmptyFilter, ServerCheckUnavailableError } from './queryFilter';
@@ -24,15 +24,13 @@ export interface TaskMapEntry {
     repository: ReactiveTaskRepository<Document>;
 }
 
-function readDuration(task: string, option: string, duration: number | string): number {
-    let reason = `'${duration}' is negative.`;
+/** Adds the name of the task to the error of a function that does not know it. */
+function withTaskName<T>(task: string, read: () => T): T {
     try {
-        const ms = toMs(duration);
-        if (ms >= 0) return ms;
+        return read();
     } catch (error) {
-        reason = (error as Error).message;
+        throw new Error(`Task '${task}': ${(error as Error).message}`);
     }
-    throw new Error(`Task '${task}': Invalid duration format for '${option}': ${reason}`);
 }
 
 /**
@@ -114,14 +112,12 @@ export class ReactiveTaskRegistry {
         assertClientOfSameDriver(getMongoClient());
 
         assertQueryFilter(taskDef.filter, taskDef.task);
-        let watchExpression: Document | string;
-        try {
-            watchExpression = compileWatchProjection(taskDef.watchProjection);
-        } catch (e: unknown) {
-            throw new Error(`Task '${taskDef.task}': ${(e as Error).message}`);
-        }
+        const watchExpression = withTaskName(taskDef.task, () => compileWatchProjection(taskDef.watchProjection));
 
-        const debounceMs = readDuration(taskDef.task, 'debounce', taskDef.debounce ?? 1000);
+        const debounceMs = withTaskName(taskDef.task, () => readDuration('debounce', taskDef.debounce ?? 1000));
+        if (isTooLongForDate(debounceMs)) {
+            throw new Error(`Task '${taskDef.task}': 'debounce' is too long: ${debounceMs} milliseconds from now is too far for a date.`);
+        }
 
         if (taskDef.evolution) {
             this.validateEvolutionConfig(taskDef.task, taskDef.evolution);
@@ -136,11 +132,12 @@ export class ReactiveTaskRegistry {
 
         // Parse cleanupPolicy
         const policy = taskDef.cleanupPolicy;
-        const keepForInput = policy?.keepFor ?? '24h';
-        const deleteWhen = keepForInput === Infinity ? 'never' : (policy?.deleteWhen ?? 'sourceDocumentDeleted');
-        const keepForMs = readDuration(taskDef.task, 'cleanupPolicy.keepFor', keepForInput);
+        const keepFor = policy?.keepFor ?? '24h';
+        const isKeptForever = keepFor === Infinity;
+        const deleteWhen = isKeptForever ? 'never' : (policy?.deleteWhen ?? 'sourceDocumentDeleted');
+        const keepForMs = isKeptForever ? Infinity : withTaskName(taskDef.task, () => readDuration('cleanupPolicy.keepFor', keepFor));
 
-        const retryStrategy = new ReactiveTaskRetryStrategy(retryPolicy);
+        const retryStrategy = withTaskName(taskDef.task, () => new ReactiveTaskRetryStrategy(retryPolicy, taskDef.task));
 
         const sourceCollectionName = typeof taskDef.collection === 'string' ? taskDef.collection : taskDef.collection.collectionName;
         const tasksCollectionName = sourceCollectionName + '_tasks';

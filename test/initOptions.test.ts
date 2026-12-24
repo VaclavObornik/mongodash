@@ -1,4 +1,4 @@
-import { ObjectId } from 'mongodb';
+import { ObjectId, ReadPreference } from 'mongodb';
 import type { InitOptions } from '../src';
 import { readInitOptions } from '../src/readInitOptions';
 import { getNewInstance, waitUntil } from './testHelpers';
@@ -6,10 +6,13 @@ import { getNewInstance, waitUntil } from './testHelpers';
 const read = (options: object) => readInitOptions(options as InitOptions) as Record<string, unknown>;
 const monitoring = (options: object) => ({ monitoring: { enabled: true, ...options } });
 
+type Refusals = [name: string, values: unknown[], mustBe: string][];
+const oneRowPerValue = (refusals: Refusals) => refusals.flatMap(([name, values, mustBe]) => values.map((value) => ({ name, value, mustBe })));
+
 describe('init - values of the options', () => {
-    it.each<[string, unknown[], string]>([
+    const refusedOptions: Refusals = [
         ...['onError', 'onInfo', 'taskCaller', 'cronTaskCaller', 'cronTaskFilter', 'reactiveTaskCaller', 'reactiveTaskFilter', 'collectionFactory'].map(
-            (name): [string, unknown[], string] => [name, [false, 'text', 5, {}], 'a function'],
+            (name): Refusals[number] => [name, [false, 'text', 5, {}], 'a function'],
         ),
         ['runCronTasks', ['false', 'true', ' '], 'true or false'],
         ['cronTaskConcurrency', [0, -1, NaN, Infinity, '', '0', 'two', true, {}], 'a number from 1 up (an instance that should run no cron tasks needs'],
@@ -19,21 +22,19 @@ describe('init - values of the options', () => {
         ['globalsCollection', [5, true, {}], 'a collection name or a Collection'],
         ['monitoring', [true, false, 'cluster', 5], 'an object such as { enabled: true }'],
         ['cronExpressionParserOptions', ['Asia/Tokyo', true], 'an object'],
-    ])('refuses a wrong %s', (name, values, mustBe) => {
-        for (const value of values) {
-            expect(() => read({ [name]: value })).toThrow(`init(): '${name}' must be ${mustBe}`);
-        }
+    ];
+    it.each(oneRowPerValue(refusedOptions))('refuses $name: $value', ({ name, value, mustBe }) => {
+        expect(() => read({ [name]: value })).toThrow(`init(): '${name}' must be ${mustBe}`);
     });
 
-    it.each<[string, unknown[], string]>([
+    const refusedMonitoring: Refusals = [
         ['enabled', ['false', 'true'], 'true or false'],
         ['pushIntervalMs', [0, -1, NaN, Infinity, 2 ** 31, '', '1m'], 'a number of milliseconds from 1 to 2147483647'],
         ['scrapeMode', ['instance', '', true], `'cluster' or 'local'`],
         ['readPreference', ['Secondary', '', 5], 'one of primary, primaryPreferred, secondary, secondaryPreferred, nearest'],
-    ])('refuses a wrong monitoring.%s', (name, values, mustBe) => {
-        for (const value of values) {
-            expect(() => read(monitoring({ [name]: value }))).toThrow(`init(): 'monitoring.${name}' must be ${mustBe}`);
-        }
+    ];
+    it.each(oneRowPerValue(refusedMonitoring))('refuses monitoring.$name: $value', ({ name, value, mustBe }) => {
+        expect(() => read(monitoring({ [name]: value }))).toThrow(`init(): 'monitoring.${name}' must be ${mustBe}`);
     });
 
     it('refuses an unknown time zone', () => {
@@ -70,6 +71,8 @@ describe('init - values of the options', () => {
         ['monitoring', { enabled: true, scrapeMode: 'local', pushIntervalMs: 0 }, { enabled: true, scrapeMode: 'local', pushIntervalMs: 0 }],
         ['monitoring', { enabled: false, pushIntervalMs: 0 }, { enabled: false, pushIntervalMs: 0 }],
         ['monitoring', { enabled: false, scrapeMode: null, client: undefined }, { enabled: false }],
+        ['monitoring', { enabled: true, readPreference: 'nearest' }, { enabled: true, readPreference: 'nearest' }],
+        ['monitoring', { enabled: true, readPreference: ReadPreference.secondary }, { enabled: true, readPreference: ReadPreference.secondary }],
         ['cronExpressionParserOptions', { tz: null, hashSeed: 'app' }, { hashSeed: 'app' }],
     ])('reads %s %j', (name, value, expected) => {
         expect(read({ [name]: value })).toEqual({ [name]: expected });
@@ -97,7 +100,7 @@ describe('init - unknown options', () => {
     });
 
     it('says where the options of the driver belong', () => {
-        expect(() => read({ maxPoolSize: 5 })).toThrow(`maxPoolSize. The options of the MongoDB driver belong into 'clientOptions'.`);
+        expect(() => read({ maxPoolSize: 5 })).toThrow(`maxPoolSize. Options of the MongoDB driver belong in 'clientOptions'.`);
     });
 
     it('accepts an unknown name without a value', () => {

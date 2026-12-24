@@ -408,8 +408,10 @@ export class ReactiveTaskReconciler {
     private async runCleanupRound(progress: PlannerState['cleanupProgress'], shouldStop: () => boolean): Promise<void> {
         debug(`[Scheduler ${this.instanceId}] Cleanup of orphaned tasks: starting a round.`, progress);
         const deadline = Date.now() + CLEANUP_ROUND_MS;
-        const entries = this.registry.getAllEntries();
-        const resumedIndex = entries.findIndex(({ tasksCollection }) => tasksCollection.collectionName === progress?.tasksCollection);
+        const nameOf = ({ tasksCollection }: TaskMapEntry): string => tasksCollection.collectionName;
+        // The next leader may register its tasks in another order, and would leave out the collections before the stored one.
+        const entries = this.registry.getAllEntries().sort((a, b) => (nameOf(a) < nameOf(b) ? -1 : 1));
+        const resumedIndex = entries.findIndex((entry) => nameOf(entry) === progress?.tasksCollection);
         let index = Math.max(resumedIndex, 0);
         let lastId = resumedIndex === -1 ? null : progress!.lastId;
         const deletedCounts = new Map<string, number>();
@@ -426,7 +428,7 @@ export class ReactiveTaskReconciler {
                     index++;
                 }
                 if (index < entries.length && Date.now() >= deadline) {
-                    const cleanupProgress: PlannerState['cleanupProgress'] = { tasksCollection: entries[index].tasksCollection.collectionName, lastId };
+                    const cleanupProgress: PlannerState['cleanupProgress'] = { tasksCollection: nameOf(entries[index]), lastId };
                     await this.updateState({ $set: { cleanupProgress } });
                     return;
                 }

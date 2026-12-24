@@ -68,6 +68,7 @@ describe('init - options passed as undefined or null', () => {
         ['empty options', {}],
         ['other options only', { scrapeMode: 'local' }],
         ['undefined enabled', { enabled: undefined, pushIntervalMs: 10 }],
+        ['null enabled', { enabled: null }],
     ])('refuses monitoring with %s, which 2.x turned on', async (_name, monitoring) => {
         await expect(startWith({ monitoring })).rejects.toThrow("The option 'monitoring' needs 'enabled: true' or 'enabled: false'.");
     });

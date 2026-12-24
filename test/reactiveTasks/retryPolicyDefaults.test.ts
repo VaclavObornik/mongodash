@@ -91,6 +91,16 @@ describe('Reactive Task Retry Policy Defaults', () => {
 
         expect(registered?.retryStrategy.policy.maxAttempts).toBe(10);
     });
+
+    it('gives every task its own time for the H of a cron expression', async () => {
+        for (const task of ['invoices', 'emails']) {
+            await registry.addTask({ task, collection: 'test', handler: async () => {}, retryPolicy: { type: 'cron', expression: 'H H * * *' } });
+        }
+        const getRetry = (task: string) => registry.getTask(task)!.retryStrategy.calculateNextRetry(1);
+
+        expect(getRetry('invoices')).toEqual(getRetry('invoices'));
+        expect(getRetry('invoices')).not.toEqual(getRetry('emails'));
+    });
 });
 
 describe('ReactiveTaskRetryStrategy - Infinity Support', () => {

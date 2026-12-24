@@ -12,6 +12,7 @@ import { TaskFilter } from '../taskFilter';
 import { LeaderElector } from './LeaderElector';
 import { loadLeaderState, noteYieldedRun } from './leaderState';
 import { MetricsCollector } from './MetricsCollector';
+import { isCalledByReactiveHandler } from './nestedReactiveCalls';
 import { ReactiveTaskManager, refuseUnknownStatus } from './ReactiveTaskManager';
 import { ReactiveTaskPlanner } from './ReactiveTaskPlanner';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
@@ -301,6 +302,9 @@ export class ReactiveTaskScheduler {
         await initPromise; // Ensure init is complete
         if (run.stopped) return;
 
+        // For the tasks that were registered before init() had set the filter.
+        this.registry.getAllTasks().forEach(({ task }) => this.taskFilter?.refusePromise(task));
+
         const client = getMongoClient();
         const helloResult = await client.db().command({ hello: 1 }, commandReplyWithin(client));
         if (!helloResult.setName) {
@@ -572,16 +576,25 @@ export async function reactiveTask<T extends Document = Document>(taskDef: React
     await scheduler.addTask(taskDef);
 }
 
+/** A handler would wait for itself: the stop waits for all handlers, and a start waits for the stop before it. */
+async function waitOutsideOfHandlers(work: Promise<void>): Promise<void> {
+    if (!isCalledByReactiveHandler()) return work;
+    work.catch((error) => onError(error as Error));
+}
+
 /**
  * Resolves when the running handlers have ended and their outcomes are stored, however long that takes.
  * Everything else that waits for the database gets 2 seconds together.
+ *
+ * Inside a handler or `reactiveTaskCaller`, it only begins the stop and resolves at once.
  */
 export async function stopReactiveTasks(): Promise<void> {
-    await scheduler.stop();
+    await waitOutsideOfHandlers(scheduler.stop());
 }
 
+/** Resolves when the first scan has ended. Inside a handler or `reactiveTaskCaller`, it only begins the start and resolves at once. */
 export async function startReactiveTasks(): Promise<void> {
-    await scheduler.start();
+    await waitOutsideOfHandlers(scheduler.start());
 }
 
 /**

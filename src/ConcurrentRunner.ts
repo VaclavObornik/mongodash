@@ -94,12 +94,9 @@ export class ConcurrentRunner {
         // immediately.
         this.resetSchedules();
 
-        // Guard against a misconfigured concurrency (negative, NaN or
-        // fractional): zero workers would report success while every task
-        // silently stalls. An explicit 0 is kept - it deliberately runs no
-        // workers here (e.g. a planner-only instance) and predates the guard.
-        const requested = Number(this.options.concurrency);
-        const effectiveConcurrency = requested === 0 ? 0 : Math.max(1, Number.isFinite(requested) ? Math.floor(requested) : 1);
+        // 0 means no workers, for example in an instance that only plans tasks. 0.5 means one.
+        const { concurrency } = this.options;
+        const effectiveConcurrency = concurrency === 0 ? 0 : Math.max(1, Math.floor(concurrency));
 
         for (let i = 0; i < effectiveConcurrency; i++) {
             this.workers.push(this.runWorker(run));

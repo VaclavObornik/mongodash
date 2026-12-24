@@ -156,19 +156,55 @@ describe('cronTasks - the interval function gives no usable time after a run', (
         expect(runSince.getTime()).toBeLessThanOrEqual(Date.now() + HOUR);
     });
 
-    it('keeps the lock of the run while the function has not answered', async () => {
-        const fasterRenewals = (callback: () => void, ms?: number) => setTimeout(callback, ms === LOCK_RENEWAL_MS ? 10 : ms);
-        sandbox.stub(globalThis, 'setTimeout').callsFake(fasterRenewals as typeof setTimeout);
-        const answer = createGate();
-        await start(async () => void (getInterval = async () => (await answer.pass(), '1h')));
-        await answer.reached;
+    describe('because it does not answer', () => {
+        let answer: ReturnType<typeof createGate>;
+        const hang = async () => (await answer.pass(), '1h');
 
-        const { lockedTill } = await readTask();
-        await waitUntil(async () => (await readTask()).lockedTill > lockedTill, { intervalMs: 10, message: 'the lock is renewed' });
+        beforeEach(() => {
+            answer = createGate();
+            const fasterRenewals = (callback: () => void, ms?: number) => setTimeout(callback, ms === LOCK_RENEWAL_MS ? 10 : ms);
+            sandbox.stub(globalThis, 'setTimeout').callsFake(fasterRenewals as typeof setTimeout);
+        });
 
-        answer.open();
-        await waitUntil(async () => (await readTask()).lockedTill === null, { intervalMs: 10, message: 'the run has ended' });
-        expect(errors).toEqual([]);
+        const expectLockUntilAnswer = async () => {
+            await answer.reached;
+            const { lockedTill } = await readTask();
+            await waitUntil(async () => (await readTask()).lockedTill > lockedTill, { intervalMs: 10, message: 'the lock is renewed' });
+
+            answer.open();
+            await waitUntil(async () => (await readTask()).lockedTill === null, { intervalMs: 10, message: 'the lock is released' });
+            expect(runs).toBe(1);
+        };
+
+        it('keeps the lock of the run', async () => {
+            await start(async () => void (getInterval = hang));
+
+            await expectLockUntilAnswer();
+        });
+
+        it('keeps the lock also when it is asked again', async () => {
+            const mongodash = await startAndRunOnce();
+            getInterval = hang;
+            clock.setSystemTime(Date.now() + 5 * SECOND);
+            mongodash.startCronTasks();
+
+            await expectLockUntilAnswer();
+        });
+    });
+
+    it.each<[string, () => StaticInterval]>([
+        ['a later time', () => '1m'],
+        ['the present time', () => new Date()],
+    ])('reports the next failure after the function gave %s', async (_name, recover) => {
+        const mongodash = await startAndRunOnce();
+        getInterval = () => ((getInterval = fail), recover());
+        await passTime(mongodash, 5 * SECOND);
+
+        clock.setSystemTime(Date.now() + MINUTE);
+        mongodash.startCronTasks();
+        await waitForRuns(2);
+
+        expect(errors).toEqual(['config service is down', 'config service is down']);
     });
 
     describe('because the date is in the past', () => {
@@ -200,6 +236,7 @@ describe('cronTasks - the interval function gives no usable time after a run', (
 
         it('does not run the task again for the same date after a manual run', async () => {
             const mongodash = await startWithDate();
+            clock.setSystemTime(Date.now() + SECOND);
             await mongodash.runCronTask('task');
             await passTime(mongodash, 5 * MINUTE);
             await passTime(mongodash, 5 * MINUTE);

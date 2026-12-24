@@ -1,3 +1,4 @@
+import { noop } from 'lodash';
 import * as assert from 'assert';
 import { Collection } from 'mongodb';
 import { createSandbox } from 'sinon';
@@ -240,6 +241,24 @@ describe('cronTasks - lock ownership', () => {
 
         assert.deepStrictEqual(await getDocument(), lockedByOldVersion);
         assert.deepStrictEqual(lostLocks, [TASK_ID]);
+    });
+
+    it('a run that repeats the write of its outcome leaves the lock of an older version alone', async () => {
+        first.setOnError(noop);
+        const clock = shiftClientClock(sandbox, TEN_MINUTES_MS);
+        await first.mongodash.cronTask(TASK_ID, distantFuture, async () => clock.restore());
+        let lockedByOldVersion: TaskDocument | undefined;
+        const updateOne = collection.updateOne.bind(collection);
+        const outcome = sandbox.stub(collection, 'updateOne').callsFake(async (...args: Parameters<typeof updateOne>) => {
+            await updateOne(...args);
+            outcome.restore();
+            lockedByOldVersion = await takeOverByOldVersion();
+            throw new Error('the reply got lost');
+        });
+
+        await first.mongodash.runCronTask(TASK_ID);
+
+        assert.deepStrictEqual(await getDocument(), lockedByOldVersion);
     });
 
     it('a cancelled run does not release the lock of the instance that took over', async () => {

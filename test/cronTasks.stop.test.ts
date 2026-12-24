@@ -36,12 +36,6 @@ const inAnHour = () => new Date(Date.now() + 60 * 60 * 1000);
 describe('the promise returned by stopCronTasks', () => {
     let instance: Instance;
     let errors: Error[];
-    const unhandledRejection = jest.fn();
-
-    beforeEach(() => {
-        unhandledRejection.mockClear();
-        process.on('unhandledRejection', unhandledRejection);
-    });
 
     const start = async (cronTaskConcurrency = 1, options: Parameters<Instance['initInstance']>[0] = {}) => {
         errors = [];
@@ -62,10 +56,7 @@ describe('the promise returned by stopCronTasks', () => {
         return tracked;
     };
 
-    afterEach(async () => {
-        await instance.cleanUpInstance();
-        process.off('unhandledRejection', unhandledRejection);
-    });
+    afterEach(() => instance.cleanUpInstance());
 
     it('waits for the running task and its database write', async () => {
         await start();
@@ -225,8 +216,19 @@ describe('the promise returned by stopCronTasks', () => {
             running.release();
             await stopped;
 
+            // Jest fails a test that leaves an unhandled rejection.
             expect(running.finished).toBe(1);
-            expect(unhandledRejection).not.toHaveBeenCalled();
+        });
+
+        it('does not hide a rejection for another reason from an app that does not wait for the call', async () => {
+            await instance.mongodash.getCollection<CronDocument>('cronTasks').updateOne({ _id: waiting.id }, { $set: { lockedTill: inAnHour() } });
+            const call = instance.mongodash.runCronTask(waiting.id);
+            const handleRejection = jest.spyOn(call, 'catch');
+
+            running.release();
+
+            await expect(call).rejects.toThrow('is locked right now');
+            expect(handleRejection).not.toHaveBeenCalled();
         });
 
         it('does not block the stop of a reactive task that waits for the call', async () => {
@@ -249,6 +251,23 @@ describe('the promise returned by stopCronTasks', () => {
             await expect(call).rejects.toEqual(stoppedError);
             expect(waiting.runs).toBe(0);
         });
+    });
+
+    it('leaves a runCronTask() alone that comes right after the stop, whatever the worker is doing', async () => {
+        await start();
+        const { mongodash } = instance;
+        const task = makeBlockedTask();
+        task.release();
+        await mongodash.cronTask(task.id, inAnHour, task.handler);
+
+        for (const microtasks of times(10)) {
+            mongodash.startCronTasks();
+            for (let i = 0; i < microtasks; i++) await undefined;
+            void mongodash.stopCronTasks();
+            await mongodash.runCronTask(task.id);
+        }
+
+        expect(task.runs).toBe(10);
     });
 
     it('waits for the new run when cron was restarted before the drain ended', async () => {
@@ -354,20 +373,27 @@ describe('the promise returned by stopCronTasks', () => {
             expect(errors).toEqual([]);
         });
 
-        it('rejects a runCronTask() that could not start in that time', async () => {
+        it.each([
+            ['during', false],
+            ['after', true],
+        ])('rejects a runCronTask() when the answer to its claim comes %s the stop', async (_name, isLate) => {
             await start();
             const { mongodash } = instance;
             const task = makeBlockedTask();
+            task.release();
             await mongodash.cronTask(task.id, inAnHour, task.handler);
             const claim = await holdNext('findOneAndUpdate');
             const run = mongodash.runCronTask(task.id).catch((error) => error.message);
             await waitUntil(() => claim.isWaiting, { message: 'the claim waits for the answer' });
 
-            await mongodash.stopCronTasks();
+            const stopped = mongodash.stopCronTasks();
+            if (isLate) await stopped;
             claim.release();
 
             expect(await run).toBe(`The cron tasks were stopped before the task '${task.id}' could start.`);
+            await stopped;
             expect(task.runs).toBe(0);
+            expect(await getDocuments()).toEqual([expect.objectContaining({ lockedTill: null, runLog: [] })]);
         });
 
         it('does not end the process when nobody waits for such a call and the client is closed after the stop', async () => {
@@ -381,9 +407,9 @@ describe('the promise returned by stopCronTasks', () => {
 
             await mongodash.stopCronTasks();
             claim.release();
-            await waitUntil(async () => (await getDocuments())[0].lockedTill === null, { message: 'the claim is taken back' });
 
-            expect(unhandledRejection).not.toHaveBeenCalled();
+            // Jest fails a test that leaves an unhandled rejection.
+            await waitUntil(async () => (await getDocuments())[0].lockedTill === null, { message: 'the claim is taken back' });
         });
 
         it.each([

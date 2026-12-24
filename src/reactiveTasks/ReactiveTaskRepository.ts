@@ -1,6 +1,6 @@
 import { Collection, Document, Filter, FindOptions, Timestamp, UpdateFilter } from 'mongodb';
 import { createClaim } from '../createClaim';
-import { isLockExpired, lockExpirationFields, serverFieldOf } from '../lockExpiration';
+import { isLockExpired, serverFieldOf } from '../lockExpiration';
 import {
     CompatibleBulkWriteOptions,
     CompatibleFindOneAndUpdateOptions,
