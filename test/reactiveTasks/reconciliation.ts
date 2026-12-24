@@ -83,12 +83,8 @@ describe('Reactive Tasks Reconciliation', () => {
             {
                 $set: {
                     'streamState.startOperationTime': operationTime,
-                    [`tasks.${taskName}`]: { triggerConfig: { filter: {}, watchProjection: {} }, handlerVersion: 1 },
-                    [`reconciliationState.${collection.collectionName}`]: {
-                        lastId: 24,
-                        taskNames: [taskName],
-                        updatedAt: new Date(),
-                    },
+                    [`tasks.${taskName}`]: { triggerConfig: { filter: '', watchProjection: '{}' }, handlerVersion: 1 },
+                    [`reconciliationState.${taskName}`]: { lastId: 24, updatedAt: new Date() },
                 },
             },
             { upsert: true },
@@ -116,7 +112,7 @@ describe('Reactive Tasks Reconciliation', () => {
         // 5. Verify checkpoint cleared
         const metaDoc = await globalsCollection.findOne({ _id: PLANNER_STATE_DOC_ID } as any);
         expect(metaDoc?.reconciliation?.[taskName]).toBe(true);
-        expect(metaDoc?.reconciliationState?.[collection.collectionName]).toBeUndefined();
+        expect(metaDoc?.reconciliationState).toEqual({});
 
         await instance.mongodash.stopReactiveTasks();
     });
@@ -155,12 +151,12 @@ describe('Reactive Tasks Reconciliation', () => {
         }
 
         const metaDoc = await globalsCollection.findOne({ _id: PLANNER_STATE_DOC_ID } as any);
-        expect(metaDoc?.reconciliationState?.[collection.collectionName]).toMatchObject({ taskNames: [taskName], lastId: 2 * batchSize - 1 });
+        expect(metaDoc?.reconciliationState?.[taskName]).toMatchObject({ lastId: 2 * batchSize - 1 });
         expect(metaDoc?.reconciliation?.[taskName]).toBeUndefined();
         expect(await tasksCollection.countDocuments()).toBe(2 * batchSize);
     });
 
-    it('should restart (ignore checkpoint) if task definitions change', async () => {
+    it('should start from the beginning when a task with the same filter has no checkpoint', async () => {
         const collection = instance.mongodash.getCollection('recon_restart');
         const tasksCollection = instance.mongodash.getCollection('recon_restart_tasks');
         const globalsCollection = instance.mongodash.getCollection('_mongodash_globals');
@@ -169,39 +165,36 @@ describe('Reactive Tasks Reconciliation', () => {
         // 1. Insert 20 docs
         await collection.insertMany(Array.from({ length: 20 }).map((_, i) => ({ _id: i })) as any);
 
-        // 2. Create INVALID checkpoint (different taskName)
+        // 2. Only one of the two tasks has a checkpoint
+        const { operationTime } = await instance.mongodash.getMongoClient().db().command({ hello: 1 });
+        const knownTask = { triggerConfig: { filter: '', watchProjection: '{}' }, handlerVersion: 1 };
         await globalsCollection.updateOne(
             { _id: PLANNER_STATE_DOC_ID as any },
             {
                 $set: {
-                    [`reconciliationState.${collection.collectionName}`]: {
-                        lastId: 10,
-                        taskNames: ['otherTask'], // Mismatch
-                        updatedAt: new Date(),
-                    },
+                    'streamState.startOperationTime': operationTime,
+                    tasks: { [taskName]: knownTask, otherTask: knownTask },
+                    [`reconciliationState.${taskName}`]: { lastId: 10, updatedAt: new Date() },
                 },
             },
             { upsert: true },
         );
 
-        // 3. Register task
-        await instance.mongodash.reactiveTask({
-            collection,
-            task: taskName,
-            handler: async () => noop(),
-            debounce: 0,
-        });
+        // 3. Register the tasks
+        for (const task of [taskName, 'otherTask']) {
+            await instance.mongodash.reactiveTask({ collection, task, handler: async () => noop(), debounce: 0 });
+        }
 
         // 4. Start scheduler, which reconciles before it resolves
         await instance.mongodash.startReactiveTasks();
 
         // 5. Verify ALL docs processed (ignoring lastId: 10)
-        const count = await tasksCollection.countDocuments();
-        expect(count).toBe(20);
+        expect(await tasksCollection.countDocuments({ task: 'otherTask' })).toBe(20);
+        expect(await tasksCollection.countDocuments({ task: taskName })).toBe(20);
 
         // 6. Verify checkpoint cleared
         const metaDoc = await globalsCollection.findOne({ _id: PLANNER_STATE_DOC_ID } as any);
-        expect(metaDoc?.reconciliationState?.[collection.collectionName]).toBeUndefined();
+        expect(metaDoc?.reconciliationState).toEqual({});
 
         await instance.mongodash.stopReactiveTasks();
     });
@@ -212,11 +205,11 @@ describe('Reactive Tasks Reconciliation', () => {
         const globalsCollection = instance.mongodash.getCollection<any>('_mongodash_globals');
         await instance.mongodash.reactiveTask({ collection, task: 'gapTask', handler: async () => noop(), debounce: 0 });
 
-        // As 2.11.1 leaves it after a first stream that never worked: the scan is done, but there is no position to go on from.
+        // A first stream that never worked can leave this: the scan is done, but there is no position to go on from.
         await instance.mongodash.startReactiveTasks();
         await instance.mongodash.stopReactiveTasks();
-        await globalsCollection.updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $unset: { streamState: '' } });
-        expect((await globalsCollection.findOne({ _id: REACTIVE_TASK_META_DOC_ID })).reconciliation.gapTask).toBe(true);
+        await globalsCollection.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $unset: { streamState: '' } });
+        expect((await globalsCollection.findOne({ _id: PLANNER_STATE_DOC_ID })).reconciliation.gapTask).toBe(true);
         await collection.insertOne({ _id: 'missed' });
         await instance.mongodash.startReactiveTasks();
 

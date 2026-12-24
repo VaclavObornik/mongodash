@@ -1,25 +1,27 @@
 import { Document } from 'mongodb';
 import { GlobalsCollection } from '../globalsCollection';
+import { isContainer, isEmptyFilter } from './queryFilter';
 import { PLANNER_STATE_DOC_ID, REACTIVE_TASK_META_DOC_ID } from './ReactiveTaskTypes';
 import { readMetaDocument } from './readMetaDocument';
-
-function isObject(value: unknown): value is Document {
-    return Object.prototype.toString.call(value) === '[object Object]' && !(value as Document)._bsontype;
-}
+import { CONFIG_READ_OPTIONS, StoredTriggerConfig, toStoredConfig, TriggerConfig } from './triggerSignature';
 
 /** 2.x stores the expression that it evaluates. Inside `$expr`, it means the same as a query. */
-function toQuery(filter: unknown): Document {
-    const isEmpty = !filter || (isObject(filter) && Object.keys(filter).length === 0);
-    return isEmpty ? {} : { $expr: filter };
+function convertConfig({ filter, watchProjection }: TriggerConfig): StoredTriggerConfig | null {
+    try {
+        return toStoredConfig({ filter: isEmptyFilter(filter) ? {} : { $expr: filter }, watchProjection });
+    } catch {
+        // Without the config the task counts as changed, so its documents are scanned.
+        return null;
+    }
 }
 
 /** Versions up to 2.10.5 nest the state of a task by the dots in its name, so a config can be at any depth. */
 function convertTaskState(state: Document): Document {
     return Object.fromEntries(
         Object.entries(state).map(([key, value]) => {
-            if (!isObject(value)) return [key, value];
+            if (!isContainer(value)) return [key, value];
             const isConfig = key === 'triggerConfig' && 'filter' in value;
-            return [key, isConfig ? { ...value, filter: toQuery(value.filter) } : convertTaskState(value)];
+            return [key, isConfig ? convertConfig(value) : convertTaskState(value)];
         }),
     );
 }
@@ -31,11 +33,16 @@ function convertTaskState(state: Document): Document {
 export async function adoptStateOf2x(globalsCollection: GlobalsCollection): Promise<void> {
     if (await readMetaDocument(globalsCollection, PLANNER_STATE_DOC_ID, { projection: { _id: 1 } })) return;
 
+    // An interrupted scan of 2.x starts again, because 2.x stores its place per collection and 3.x per task.
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { _id, lock, tasks, ...state } = ((await readMetaDocument(globalsCollection, REACTIVE_TASK_META_DOC_ID)) ?? {}) as Document;
-    if (isObject(tasks)) {
+    const { _id, lock, leaderRunCounter, yieldedRuns, tasks, reconciliationState, ...state } = ((await readMetaDocument(
+        globalsCollection,
+        REACTIVE_TASK_META_DOC_ID,
+        CONFIG_READ_OPTIONS,
+    )) ?? {}) as Document;
+    if (isContainer(tasks)) {
         state.tasks = Object.fromEntries(
-            Object.entries(tasks).map(([name, taskState]) => [name, isObject(taskState) ? convertTaskState(taskState) : taskState]),
+            Object.entries(tasks).map(([name, taskState]) => [name, isContainer(taskState) ? convertTaskState(taskState) : taskState]),
         );
     }
     if (Object.keys(state).length === 0) return;

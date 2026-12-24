@@ -1,8 +1,9 @@
-import { Collection, Document, Filter } from 'mongodb';
+import { CollationOptions, Collection, Document, Filter } from 'mongodb';
 
 export interface ProcessInBatchesOptions {
     batchSize?: number;
     shouldStop?: () => boolean;
+    collation?: CollationOptions;
 }
 
 export interface ProcessInBatchesResult {
@@ -20,9 +21,9 @@ export async function processInBatches<TDoc extends Document, TOp>(
     executeBatch: (ops: TOp[]) => Promise<void>,
     options: ProcessInBatchesOptions = {},
 ): Promise<ProcessInBatchesResult> {
-    const { batchSize = 1000, shouldStop } = options;
+    const { batchSize = 1000, shouldStop, collation } = options;
 
-    const cursorOptions = { batchSize: MAX_DOCUMENTS_IN_REPLY };
+    const cursorOptions = { batchSize: MAX_DOCUMENTS_IN_REPLY, ...(collation && { collation }) };
     const cursor = Array.isArray(queryOrPipeline)
         ? collection.aggregate<TDoc>(queryOrPipeline, cursorOptions)
         : collection.find<TDoc>(queryOrPipeline, cursorOptions);

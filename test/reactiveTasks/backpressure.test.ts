@@ -57,8 +57,9 @@ describe('Reactive Tasks - reading faster than planning', () => {
                 firstPlanning.started = true;
                 await firstPlanning.settled;
             }
-            await plan(...args);
+            const failures = await plan(...args);
             (args[1] as unknown[]).forEach((id) => planned.add(id));
+            return failures;
         });
         pendingReads = 0;
         const stream = planner().changeStream;

@@ -1,6 +1,11 @@
 import { createHash } from 'crypto';
-import { Code, Document } from 'mongodb';
+import { Document } from 'mongodb';
 import { types } from 'util';
+import { deserialize, serialize } from '../mongoCompatibility';
+import { isEmptyFilter } from './queryFilter';
+import type { StoredTriggerConfig } from './ReactiveTaskTypes';
+
+export type { StoredTriggerConfig };
 
 export interface TriggerConfig {
     filter?: Document;
@@ -20,7 +25,7 @@ const toBsonOptions = (flags: string) =>
 /** MongoDB compares objects with the order of their fields. Only the fields that a watchProjection lists have none. */
 type KeyOrder = 'kept' | 'free' | 'free outside of expressions';
 
-/** The text of a value must be the same before it is stored and after it is read back, with every driver version. */
+/** The text of a value is the same in 2.12 and with every driver version. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function toText(value: any, order: KeyOrder = 'kept'): string {
     if (value === undefined || value === null) return 'null';
@@ -78,29 +83,25 @@ function toObjectText(value: Document, order: KeyOrder): string {
     return `{${(order === 'kept' ? fields : fields.sort()).join()}}`;
 }
 
-/** Two instances have the same signature when they plan and check the documents of a task in the same way. */
-export function createTriggerSignature({ filter, watchProjection }: TriggerConfig): string {
-    let text: string;
-    try {
-        text = `[${toText(filter || {})},${toText(watchProjection || {}, 'free outside of expressions')}]`;
-    } catch {
-        // MongoDB cannot store such a value either, but the registration of the task is not the place to report it.
-        text = 'unreadable';
-    }
-    return createHash('sha256').update(text).digest('hex').slice(0, 16);
+export function toStoredConfig({ filter, watchProjection }: TriggerConfig): StoredTriggerConfig {
+    return {
+        filter: isEmptyFilter(filter) ? '' : Buffer.from(serialize(filter!, { ignoreUndefined: false, serializeFunctions: true })).toString('base64'),
+        watchProjection: toText(watchProjection || {}, 'free outside of expressions'),
+    };
 }
 
-/** Without this, the options of the client decide whether `undefined` and functions are stored, and the stored config can differ from the current one. */
-export function toStorable(value: unknown): unknown {
-    if (typeof value === 'function') return new Code(String(value));
-    if (Array.isArray(value)) return value.map(toStorable);
+export function readStoredFilter({ filter }: StoredTriggerConfig): Document {
+    return filter === '' ? {} : deserialize(Buffer.from(filter, 'base64'), { bsonRegExp: true, promoteValues: false });
+}
 
-    const prototype = value && typeof value === 'object' ? Object.getPrototypeOf(value) : undefined;
-    if (prototype !== null && prototype !== Object.prototype) return value;
-
-    return Object.fromEntries(
-        Object.entries(value as Document)
-            .filter(([, fieldValue]) => fieldValue !== undefined)
-            .map(([key, fieldValue]) => [key, toStorable(fieldValue)]),
-    );
+/**
+ * Two instances have the same signature when they plan and check the documents of a task in the same way.
+ * Without a filter that includes an instance of 2.12, so the text must stay the same as there.
+ */
+export function createTriggerSignature(config: TriggerConfig): string {
+    const { filter, watchProjection } = toStoredConfig(config);
+    return createHash('sha256')
+        .update(`[${filter || '{}'},${watchProjection}]`)
+        .digest('hex')
+        .slice(0, 16);
 }

@@ -7,6 +7,7 @@ import { onInfo } from '../OnInfo';
 import { compileWatchProjection, orderFields } from './compileWatchProjection';
 import { getErrorText } from './getErrorText';
 import { LeaderState } from './leaderState';
+import { FILTER_COLLATION, getPrecondition } from './queryFilter';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import {
     CODE_REACTIVE_TASK_DEFER_IGNORED,
@@ -397,10 +398,17 @@ export class ReactiveTaskWorker {
             docId: taskRecord.sourceDocId,
             watchedValues: taskRecord.lastObservedValues || null,
             getDocument: async (options?: FindOptions) => {
+                const findOne = (query: Filter<Document>, findOptions?: FindOptions) =>
+                    taskDef.sourceCollection.findOne(query, { collation: FILTER_COLLATION, ...findOptions });
+
+                // On its own, because an expression of the filter can fail on a document that does not meet it.
+                const precondition = getPrecondition(taskDef.filter as Document | undefined);
+                const isCandidate =
+                    !precondition || (await findOne({ $and: [{ _id: taskRecord.sourceDocId }, precondition] }, { ...options, projection: { _id: 1 } }));
                 const find = (conditions: Document[], findOptions = options) =>
-                    taskDef.sourceCollection.findOne({ $and: [{ _id: taskRecord.sourceDocId }, ...conditions] }, findOptions);
-                let sourceDoc = await find(this.createConditions(taskRecord, taskDef));
-                if (!sourceDoc) {
+                    findOne({ $and: [{ _id: taskRecord.sourceDocId }, ...conditions] }, findOptions);
+                let sourceDoc = isCandidate ? await find(this.createConditions(taskRecord, taskDef)) : null;
+                if (isCandidate && !sourceDoc) {
                     // Checked after the read and on the same view of the data, so that no other version gets through.
                     const sameView: FindOptions = { readPreference: 'primary', readConcern: undefined };
                     const candidate = await find(taskDef.filter ? [taskDef.filter as Document] : [], { ...options, ...sameView });

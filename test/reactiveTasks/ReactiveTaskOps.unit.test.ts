@@ -1,4 +1,8 @@
+import { range } from 'lodash';
+import { Document } from 'mongodb';
+import { calculateObjectSize } from '../../src/mongoCompatibility';
 import { isDuplicateKeyError, ReactiveTaskOps } from '../../src/reactiveTasks/ReactiveTaskOps';
+import { toStoredConfig } from '../../src/reactiveTasks/triggerSignature';
 
 // The shapes below mirror what MongoDB actually returns for a $merge collision
 // on the planning index (verified against a live server): code 11000 plus
@@ -40,19 +44,20 @@ describe('isDuplicateKeyError', () => {
     });
 });
 
-function makeEntry(aggregateImpl: () => { toArray: () => Promise<unknown[]> }) {
-    const taskDef = {
-        task: 't1',
-        filter: {},
+function makeEntry(aggregateImpl: (pipeline: Document[]) => { toArray: () => Promise<unknown[]> }, filters: Document[] = [{}]) {
+    const createTask = (filter: Document, index: number) => ({
+        task: `t${index + 1}`,
+        filter,
         watchProjection: {},
+        storedConfig: toStoredConfig({ filter }),
         debounceMs: 1000,
         retryStrategy: { policy: { resetRetriesOnDataChange: true } },
         tasksCollection: { collectionName: 'src_tasks' },
-    };
+    });
     return {
-        tasks: new Map([['t1', taskDef]]),
+        tasks: new Map(filters.map(createTask).map((task) => [task.task, task])),
         tasksCollection: { collectionName: 'src_tasks' },
-        sourceCollection: { aggregate: jest.fn(aggregateImpl) },
+        sourceCollection: { collectionName: 'src', aggregate: jest.fn(aggregateImpl) },
     };
 }
 
@@ -136,7 +141,61 @@ describe('ReactiveTaskOps.executePlanningPipeline duplicate-key handling', () =>
     it('is a no-op when the collection has no registered entry', async () => {
         const onTaskPlanned = jest.fn();
         const ops = new ReactiveTaskOps({ getEntry: () => undefined } as never, onTaskPlanned);
-        await expect(ops.executePlanningPipeline('missing', [1])).resolves.toBeUndefined();
+        await expect(ops.executePlanningPipeline('missing', [1])).resolves.toEqual([]);
         expect(onTaskPlanned).not.toHaveBeenCalled();
+    });
+});
+
+describe('ReactiveTaskOps.executePlanningPipeline with an error of the server', () => {
+    const FILTERS = [{ n: 1 }, { n: 2 }, { n: 3 }];
+    const run = (error: object) => {
+        const fails = (pipeline: Document[]) => JSON.stringify(pipeline).includes('"n":2');
+        const toArray = async (pipeline: Document[]) => {
+            if (fails(pipeline)) throw Object.assign(new Error('the server failed'), error);
+            return [];
+        };
+        const entry = makeEntry((pipeline) => ({ toArray: () => toArray(pipeline) }), FILTERS);
+        const onTaskPlanned = jest.fn();
+        const planning = new ReactiveTaskOps({ getEntry: () => entry } as never, onTaskPlanned).executePlanningPipeline('src', [1]);
+        return { planning, onTaskPlanned, aggregate: entry.sourceCollection.aggregate };
+    };
+
+    it('returns the task that the server refuses, and plans the others', async () => {
+        const { planning, onTaskPlanned } = run({ code: 2 });
+        expect(await planning).toEqual([{ task: 't2', error: expect.objectContaining({ message: 'the server failed' }) }]);
+        expect(onTaskPlanned).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+        ...[6, 64, 91, 134, 175, 433, 449, 462, 473, 10107, 11600, 11601].map((code): [string, object] => [`the code ${code}`, { code }]),
+        ['the label RetryableError', { code: 99999, errorLabels: ['RetryableError'] }],
+        ['the label SystemOverloadedError', { code: 99999, errorLabels: ['Other', 'SystemOverloadedError'] }],
+        ['the class MongoWriteConcernError', { name: 'MongoWriteConcernError', code: 100 }],
+        ['no code', {}],
+        ['a code that is a text', { code: 'ECONNRESET' }],
+    ] as [string, object][])('rejects after a temporary error with %s, without other tries', async (_, error) => {
+        const { planning, onTaskPlanned, aggregate } = run(error);
+        await expect(planning).rejects.toThrow('the server failed');
+        expect(onTaskPlanned).not.toHaveBeenCalled();
+        expect(aggregate).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('ReactiveTaskOps.executePlanningPipeline with long ids and filters', () => {
+    const MAX_COMMAND_BYTES = 16 * 1024 * 1024;
+
+    it.each<[string, number, Document[]]>([
+        ['short filters', 1000, range(10).map((n) => ({ n }))],
+        ['long filters', 430, range(10).map((n) => ({ n, note: '€'.repeat(300_000) }))],
+        ['long filters with an expression', 430, range(10).map((n) => ({ note: '€'.repeat(200_000), $expr: { $gt: ['$n', n] } }))],
+    ])('sends every id for every filter in commands that the server accepts: %s', async (_, count, filters) => {
+        const ids = range(count).map((index) => `${index} ${'€'.repeat(600)}`);
+        const entry = makeEntry(() => ({ toArray: async () => [] }), filters);
+        await new ReactiveTaskOps({ getEntry: () => entry } as never, jest.fn()).executePlanningPipeline('src', ids);
+
+        const pipelines = entry.sourceCollection.aggregate.mock.calls.map(([pipeline]) => pipeline);
+        expect(Math.max(...pipelines.map((pipeline) => calculateObjectSize({ pipeline })))).toBeLessThan(MAX_COMMAND_BYTES);
+        const branches = pipelines.flatMap((pipeline) => [pipeline, ...pipeline.filter((stage) => stage.$unionWith).map((stage) => stage.$unionWith.pipeline)]);
+        expect(branches.flatMap(([firstStage]) => firstStage.$match._id.$in)).toHaveLength(ids.length * filters.length);
     });
 });

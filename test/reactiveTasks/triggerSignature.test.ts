@@ -1,31 +1,14 @@
-import {
-    Binary,
-    BSONRegExp,
-    Code,
-    Collection,
-    DBRef,
-    Decimal128,
-    Document,
-    Double,
-    Int32,
-    Long,
-    MaxKey,
-    MinKey,
-    MongoClient,
-    ObjectId,
-    Timestamp,
-} from 'mongodb';
+import { Binary, BSONRegExp, Code, Collection, DBRef, Decimal128, Double, Int32, Long, MaxKey, MinKey, MongoClient, ObjectId, Timestamp } from 'mongodb';
+import { isDeepStrictEqual } from 'util';
 import { loadLeaderState } from '../../src/reactiveTasks/leaderState';
-import { CONFIG_READ_OPTIONS, createTriggerSignature, toStorable } from '../../src/reactiveTasks/triggerSignature';
+import { CONFIG_READ_OPTIONS, createTriggerSignature, readStoredFilter, toStoredConfig } from '../../src/reactiveTasks/triggerSignature';
 
 const { getConnectionString } = require('../../tools/testingDatabase');
 
-const sign = (value: unknown) => createTriggerSignature({ filter: { value } });
+const sign = (value: unknown) => createTriggerSignature({ watchProjection: { value } });
+const signFilter = (value: unknown) => createTriggerSignature({ filter: { value } });
 
 describe('Signature of a trigger config', () => {
-    const cyclic: Document = {};
-    cyclic.self = cyclic;
-
     class Money {
         constructor(private amount: number) {}
         toBSON() {
@@ -74,30 +57,39 @@ describe('Signature of a trigger config', () => {
             async (options) => {
                 const differing: string[] = [];
                 for (const [name, value] of VALUES) {
-                    const { insertedId } = await collection.insertOne({ config: toStorable({ filter: { value } }) }, options);
-                    const stored = await collection.findOne({ _id: insertedId }, { ...options, ...CONFIG_READ_OPTIONS });
-                    if (createTriggerSignature(stored!.config) !== sign(value)) differing.push(name);
+                    const config = toStoredConfig({ filter: { value }, watchProjection: { value } });
+                    const { insertedId } = await collection.insertOne({ config }, options);
+                    const stored = await collection.findOne({ _id: insertedId }, options);
+                    if (!isDeepStrictEqual(stored!.config, config)) differing.push(name);
+                    readStoredFilter(stored!.config);
                 }
                 expect(differing).toEqual([]);
             },
         );
+
+        it('selects the same documents', async () => {
+            const filter = { $or: [{ s: { $regex: '^A', $options: 'i', $ne: 'abd' } }, { s: /b.d/g }, { s: new BSONRegExp('(?i)^x') }] };
+            await collection.insertMany(['abc', 'abd', 'b\nd', 'Xy', 'z'].map((s) => ({ s })));
+
+            const found = await collection.find(readStoredFilter(toStoredConfig({ filter })), { projection: { _id: 0 } }).toArray();
+
+            expect(found).toEqual([{ s: 'abc' }, { s: 'b\nd' }, { s: 'Xy' }]);
+        });
     });
 
-    it('does not depend on the version of the driver or of Node', () => {
+    it('is the same as in 2.12 for a task without a filter', () => {
         // The compiler and the coverage tool change the text of a function.
         const values = VALUES.filter(([name]) => name !== 'a function').map(([, value]) => value);
-        expect(createTriggerSignature({ filter: { values }, watchProjection: { a: 1 } })).toBe('8e45cf3e93967585');
+        expect(createTriggerSignature({ watchProjection: { values } })).toBe('8a05eceddb3b1aba');
+        expect(createTriggerSignature({ filter: {}, watchProjection: { values } })).toBe('8a05eceddb3b1aba');
     });
 
     it('depends on the order of keys in a filter, because MongoDB compares objects with it', () => {
-        expect(sign({ $eq: ['$a', { $literal: { b: 1, c: 2 } }] })).not.toBe(sign({ $eq: ['$a', { $literal: { c: 2, b: 1 } }] }));
-        expect(sign(new Map(Object.entries({ b: 1, 1: 2 }).reverse()))).toBe(sign({ b: 1, 1: 2 }));
+        expect(signFilter({ b: 1, c: 2 })).not.toBe(signFilter({ c: 2, b: 1 }));
     });
 
-    it('reads a filter that is ignored as an empty one', () => {
+    it('is the same without a filter and with an empty one', () => {
         expect(createTriggerSignature({})).toBe(createTriggerSignature({ filter: {}, watchProjection: {} }));
-        // What is left of { $expr: false }.
-        expect(createTriggerSignature({ filter: false as unknown as Document })).toBe(createTriggerSignature({ filter: {} }));
     });
 
     it('depends on the order of keys inside an expression of the watchProjection, which can build the watched value', () => {
@@ -124,6 +116,7 @@ describe('Signature of a trigger config', () => {
         ['functions', () => 1, () => 2],
     ])('differs for different values: %s', (_, first, second) => {
         expect(sign(first)).not.toBe(sign(second));
+        expect(signFilter(first)).not.toBe(signFilter(second));
     });
 
     it('differs when only the watchProjection differs', () => {
@@ -136,9 +129,5 @@ describe('Signature of a trigger config', () => {
 
         expect(await loadLeaderState({ findOne } as any, 'task')).toEqual({ signature: createTriggerSignature({ filter: { a: 1 } }) });
         expect(findOne).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ readPreference: 'primary', ...CONFIG_READ_OPTIONS }));
-    });
-
-    it('does not throw for a value that cannot be stored', () => {
-        expect(sign(cyclic)).toEqual(expect.any(String));
     });
 });

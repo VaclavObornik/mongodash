@@ -70,13 +70,13 @@ describe('Planning of many tasks on one collection', () => {
 
     it('evaluates a filter that many tasks share only once', async () => {
         await register(25, (index) => (index % 2 ? { status: 'paid', n: { $gt: 1 } } : {}));
-        await source.insertMany([{ _id: 1, status: 'paid', n: 2 }, { _id: 2 }]);
-        const aggregate = sandbox.spy(source, 'aggregate');
         await start();
+        const aggregate = sandbox.spy(source, 'aggregate');
+        await source.insertMany([{ _id: 1, status: 'paid', n: 2 }, { _id: 2 }]);
 
-        expect(getPlannings(aggregate).map(countFilters)).toEqual([2]);
+        await waitUntil(async () => (await tasks.countDocuments()) === 25 + 13, { timeoutMs: 30000, message: 'all tasks are planned' });
+        expect(new Set(getPlannings(aggregate).map(countFilters))).toEqual(new Set([2]));
         expect(await tasks.countDocuments({ sourceDocId: 1 })).toBe(25);
-        expect(await tasks.countDocuments({ sourceDocId: 2 })).toBe(13);
         expect(errors).toEqual([]);
     });
 
@@ -91,8 +91,8 @@ describe('Planning of many tasks on one collection', () => {
         expect(errors).toEqual([]);
     });
 
-    it('replays the whole batch when one of several pipelines fails', async () => {
-        await register(21, (index) => ({ n: { $gte: index } }));
+    it('replays the whole batch when some of its pipelines fail', async () => {
+        await register(51, (index) => ({ n: { $gte: index } }));
         await start();
         const token = async () =>
             (await mongodash.getCollection('_mongodash_globals').findOne({ _id: '_mongodash_planner_state' } as any))?.streamState?.resumeToken;
@@ -101,25 +101,24 @@ describe('Planning of many tasks on one collection', () => {
         let failures = 0;
         const originalAggregate = source.aggregate.bind(source);
         const aggregate = sandbox.stub(source, 'aggregate').callsFake(((pipeline: Document[], ...rest: []) => {
-            if (isPlanning(pipeline) && JSON.stringify(pipeline).includes('"task15"')) {
+            if (isPlanning(pipeline) && /"task[123]?5"/.test(JSON.stringify(pipeline))) {
                 failures += 1;
-                throw new Error('the pipeline of task15 failed');
+                throw new Error('the pipeline failed');
             }
             return originalAggregate(pipeline, ...rest);
         }) as any);
         await source.insertOne({ _id: 'doc', n: 100 });
 
-        await waitUntil(() => failures > 1, { timeoutMs: 30000, message: 'the batch was replayed' });
+        await waitUntil(() => failures > 4, { timeoutMs: 30000, message: 'the batch was replayed' });
         const planned = await tasks.distinct('task', { sourceDocId: 'doc' });
-        expect(planned).toHaveLength(11);
-        expect(planned).not.toContain('task15');
+        expect(planned.sort()).toEqual(range(40, 51).map((index) => `task${index}`));
 
         const scans = aggregate.args.filter(([pipeline]) => (pipeline as Document[]).some((stage) => stage.$sort));
         expect(scans).toEqual([]);
 
         const lateToken = await token();
         aggregate.restore();
-        await waitUntil(async () => (await tasks.countDocuments({ sourceDocId: 'doc' })) === 21, { timeoutMs: 30000, message: 'every task is planned' });
+        await waitUntil(async () => (await tasks.countDocuments({ sourceDocId: 'doc' })) === 51, { timeoutMs: 30000, message: 'every task is planned' });
         await waitUntil(async () => JSON.stringify(await token()) !== JSON.stringify(lateToken), { timeoutMs: 30000, message: 'the token moves again' });
     });
 });

@@ -5,7 +5,7 @@ import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { processInBatches } from '../processInBatches';
 import { cutText, getErrorText } from './getErrorText';
-import { isEmptyFilter } from './queryFilter';
+import { BARRIER, toMatchStages } from './queryFilter';
 import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 import {
     CleanupDeleteWhen,
@@ -534,8 +534,9 @@ export class ReactiveTaskRepository<T extends Document> {
 
         const lookupPipeline: Document[] = [{ $match: { $expr: { $eq: ['$_id', '$$sId'] } } }];
 
-        if (deleteWhen === 'sourceDocumentDeletedOrNoLongerMatching' && !isEmptyFilter(taskFilter)) {
-            lookupPipeline.push({ $match: taskFilter });
+        if (deleteWhen === 'sourceDocumentDeletedOrNoLongerMatching') {
+            // MongoDB 7 can crash when it plans the filter together with the condition above, e.g. with `maxProperties` inside `$nor`.
+            lookupPipeline.push(BARRIER, ...toMatchStages(taskFilter));
         }
 
         pipeline.push(

@@ -20,8 +20,8 @@ import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { adoptStateOf2x } from './adoptStateOf2x';
 import { getTokenTime } from './getTokenTime';
 import { buildUnescapedStateMigration, toMetaKey } from './metaDocumentKeys';
-import { getExpressions, isContainer, toChangeStreamFilter } from './queryFilter';
-import { ReactiveTaskOps } from './ReactiveTaskOps';
+import { BARRIER, FILTER_COLLATION, toChangeStreamFilter, toMatchStages } from './queryFilter';
+import { ReactiveTaskOps, TaskFailure } from './ReactiveTaskOps';
 import { ReactiveTaskReconciler } from './ReactiveTaskReconciler';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import {
@@ -40,7 +40,8 @@ import {
 import { readMetaDocument } from './readMetaDocument';
 import { getCause, RepeatedFailures } from './RepeatedFailures';
 import { ReplyWatch } from './ReplyWatch';
-import { CONFIG_READ_OPTIONS, createTriggerSignature, toStorable, TriggerConfig } from './triggerSignature';
+import { getRefusalCode, isRefusedByServer } from './serverErrors';
+import { readStoredFilter, StoredTriggerConfig } from './triggerSignature';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 const debug = _debug('mongodash:reactiveTasks:planner');
@@ -66,11 +67,6 @@ export interface PlannerCallbacks {
 const RESUME_POINT_LOST_CODES: unknown[] = [280, 286];
 const POSITION_LOST = 'position lost';
 const STREAM_ENDED = 'ended by the server';
-
-/** Timeouts, interruptions and changes of the replica set. They say nothing about the position. */
-const TEMPORARY_ERROR_CODES: unknown[] = [
-    6, 7, 24, 43, 50, 63, 89, 91, 112, 133, 136, 150, 189, 202, 234, 237, 262, 317, 365, 9001, 10107, 11600, 11601, 11602, 13388, 13435, 13436,
-];
 
 /**
  * The driver resumes an interrupted stream at once and without a limit. After this many `close`
@@ -130,7 +126,6 @@ export class ReactiveTaskPlanner {
     /** A single failure usually ends with the restart, so only a repeated one is an error. */
     private streamFailures = new RepeatedFailures(1);
     private lostPositions = new RepeatedFailures();
-    private isScanMissing = false;
     private lastClusterTime: number | null = null;
 
     private currentRun: PlannerRun;
@@ -236,7 +231,7 @@ export class ReactiveTaskPlanner {
 
         const isStopped = this.getIsStoppedTester();
         if (isStopped()) return;
-        this.isScanMissing = !(await this.reconciler.reconcile(isStopped));
+        await this.reconciler.reconcile(isStopped);
 
         // On its own: a failure here does not make the start fail.
         this.runInBackground(run, async () => {
@@ -312,8 +307,8 @@ export class ReactiveTaskPlanner {
         if (!this.backgroundWork) {
             const isStopped = this.getIsStoppedTester();
             this.runInBackground(this.currentRun, async () => {
-                if (this.isScanMissing && !isStopped()) {
-                    this.isScanMissing = !(await this.reconciler.reconcile(isStopped));
+                if (this.reconciler.isScanDue && !isStopped()) {
+                    await this.reconciler.reconcile(isStopped);
                 }
                 await this.reconciler.performPeriodicCleanup(isStopped, this.abandoned);
             });
@@ -448,26 +443,10 @@ export class ReactiveTaskPlanner {
         this.lastFailureCause = getCause(error);
         if (!this.streamFailures.shouldReport(error)) return;
         this.onError(
-            Object.assign(
-                new Error(
-                    `The change stream keeps failing, so reactive tasks do not see new changes. Original error: ${error.message}` +
-                        this.describeSuspectedFilters(error.message),
-                ),
-                { cause: error },
-            ),
+            Object.assign(new Error(`The change stream keeps failing, so reactive tasks do not see new changes. Original error: ${error.message}`), {
+                cause: error,
+            }),
         );
-    }
-
-    /** The server names the operator that failed, but not the task. */
-    private describeSuspectedFilters(message: string): string {
-        // Such a message repeats the whole pipeline, with the operators of every task.
-        if (message.includes('$changeStream')) return '';
-        const operators: string[] = message.match(/\$[a-z]\w*/gi) ?? [];
-        const usesOperator = (value: unknown): boolean =>
-            (Array.isArray(value) || isContainer(value)) &&
-            Object.entries(value as object).some(([key, item]) => operators.includes(key) || usesOperator(item));
-        const tasks = this.registry.getAllTasks().filter(({ filter }) => usesOperator(getExpressions(filter)));
-        return tasks.length > 0 ? ` (used in the filter of: ${tasks.map(({ task }) => task).join(', ')})` : '';
     }
 
     private async stopChangeStream(): Promise<void> {
@@ -664,11 +643,14 @@ export class ReactiveTaskPlanner {
         try {
             const { idsByCollection, deletedIdsByTask } = this.groupEventsByCollection(events);
 
-            await this.processDeletions(deletedIdsByTask);
+            const failures = await this.processDeletions(deletedIdsByTask);
             this.flushReplies.noteReply();
             if (this.isAbandoned) return;
-            await this.executeUpsertOperations(idsByCollection);
+            failures.push(...(await this.executeUpsertOperations(idsByCollection)));
             this.flushReplies.noteReply();
+            if (this.isAbandoned) return;
+            // Before the token moves past the batch: from now on, a scan has to plan what the server refuses now.
+            await this.reconciler.requireScan(failures);
 
             if (lastToken && !progress.flushFailed && !this.isAbandoned) {
                 await this.saveResumeToken(lastToken, lastClusterTime);
@@ -725,19 +707,18 @@ export class ReactiveTaskPlanner {
         return { idsByCollection, deletedIdsByTask };
     }
 
-    private async processDeletions(deletedIdsByTask: Map<string, Set<unknown>>): Promise<void> {
-        if (deletedIdsByTask.size === 0) return;
+    private async processDeletions(deletedIdsByTask: Map<string, Set<unknown>>): Promise<TaskFailure[]> {
+        if (deletedIdsByTask.size === 0) return [];
 
         const entries = Array.from(deletedIdsByTask.entries());
         const labels = entries.map(([taskName]) => `task=${taskName}`);
 
         const results = await Promise.allSettled(
-            entries.map(async ([taskName, ids]) => {
-                if (ids.size === 0) return;
-
+            entries.map(async ([taskName, ids]): Promise<TaskFailure[]> => {
                 const taskDef = this.registry.getTask(taskName);
+                if (ids.size === 0 || !taskDef) return [];
 
-                if (taskDef) {
+                try {
                     // We use deleteOrphanedTasks but limit it to the source IDs we just saw deleted.
                     // This reuses the EXACT same logic (including keepFor checks) as the background cleaner.
                     await taskDef.repository.deleteOrphanedTasks(
@@ -748,31 +729,35 @@ export class ReactiveTaskPlanner {
                         () => this.isAbandoned,
                         Array.from(ids),
                     );
+                    return [];
+                } catch (error) {
+                    if (!isRefusedByServer(error)) throw error;
+                    return [{ task: taskName, error: error as Error }];
                 }
             }),
         );
 
-        this.throwOnAnyRejection(results, 'processDeletions', labels);
+        return this.getValues(results, 'processDeletions', labels).flat();
     }
 
-    private async executeUpsertOperations(idsByCollection: Map<string, Set<unknown>>): Promise<void> {
-        if (idsByCollection.size === 0) return;
+    private async executeUpsertOperations(idsByCollection: Map<string, Set<unknown>>): Promise<TaskFailure[]> {
+        if (idsByCollection.size === 0) return [];
 
         const entries = Array.from(idsByCollection.entries());
         const labels = entries.map(([collectionName]) => `collection=${collectionName}`);
 
         const results = await Promise.allSettled(
-            entries.map(async ([collectionName, ids]) => {
-                if (ids.size === 0) return;
-                await this.ops.executePlanningPipeline(collectionName, Array.from(ids), undefined, () => this.isAbandoned);
-            }),
+            entries.map(async ([collectionName, ids]) =>
+                ids.size === 0 ? [] : this.ops.executePlanningPipeline(collectionName, Array.from(ids), undefined, () => this.isAbandoned),
+            ),
         );
 
-        this.throwOnAnyRejection(results, 'executeUpsertOperations', labels);
+        return this.getValues(results, 'executeUpsertOperations', labels).flat();
     }
 
-    private throwOnAnyRejection(results: PromiseSettledResult<unknown>[], context: string, labels: string[] = []): void {
-        if (results.every((r) => r.status !== 'rejected')) return;
+    /** @throws When any operation was rejected. */
+    private getValues<T>(results: PromiseSettledResult<T>[], context: string, labels: string[]): T[] {
+        if (results.every((r) => r.status !== 'rejected')) return results.map((r) => (r as PromiseFulfilledResult<T>).value);
 
         // Build a single aggregated error so the caller (flushTaskBatch) reports it once.
         // Calling onError here for each failure would duplicate the report since flushTaskBatch
@@ -796,12 +781,12 @@ export class ReactiveTaskPlanner {
         // Any other error counts only when it comes back.
         if (hasWorked || !savedPosition || this.lastFailureCause !== getCause(error)) return false;
         const isClosed = /changestream is closed/i.test(error.message);
-        if (!isClosed && (typeof error.code !== 'number' || TEMPORARY_ERROR_CODES.includes(error.code))) return false;
+        if (!isClosed && !isRefusedByServer(error)) return false;
 
         // Compared to a stream without a position, and without the filters: neither a missing privilege nor a wrong filter may cost the position.
         const ask = async (position: Document) => (run.stopped ? undefined : this.askForRefusal(position, isClosed));
         const refusal = await ask(savedPosition);
-        if (!refusal || TEMPORARY_ERROR_CODES.includes(refusal)) return false;
+        if (!refusal) return false;
         return (await ask({})) === null && (await ask(savedPosition)) === refusal;
     }
 
@@ -815,7 +800,7 @@ export class ReactiveTaskPlanner {
             const metaDoc = await readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
             const time = getTokenTime(metaDoc?.streamState?.resumeToken);
             const refusal = time && (await this.askForRefusal({ startAtOperationTime: time }, false));
-            if (refusal === undefined || TEMPORARY_ERROR_CODES.includes(refusal)) return undefined;
+            if (refusal === undefined) return undefined;
             return refusal === null ? time : null;
         } catch {
             return undefined;
@@ -836,8 +821,7 @@ export class ReactiveTaskPlanner {
             await db.command({ killCursors: '$cmd.aggregate', cursors: [cursor.id] }).catch(() => undefined);
             return null;
         } catch (error) {
-            const { code } = error as MongoError;
-            return typeof code === 'number' ? code : undefined;
+            return getRefusalCode(error) ?? undefined;
         }
     }
 
@@ -936,7 +920,7 @@ export class ReactiveTaskPlanner {
 
     /** Every task is moved in its own update: paths of names like `a.b` and `a.b.c` would conflict in one. */
     private async loadMetaDocumentWithEscapedKeys(run: PlannerRun): Promise<MetaDocument | null> {
-        const load = () => readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID, CONFIG_READ_OPTIONS);
+        const load = () => readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
         const metaDoc = await load();
         const migrations = this.registry.getAllTasks().flatMap(({ task }) => buildUnescapedStateMigration(metaDoc, task) ?? []);
         for (const migration of migrations) {
@@ -1015,20 +999,19 @@ export class ReactiveTaskPlanner {
         taskName: string,
         taskDef: ReactiveTaskInternal<Document>,
         evolution: EvolutionConfig,
-        storedState: { triggerConfig?: TriggerConfig; handlerVersion?: number },
+        storedState: { triggerConfig?: StoredTriggerConfig | null; handlerVersion?: number },
         update: Document,
         tasksToReconcile: string[],
     ): Promise<boolean> {
-        const storedTriggerSig = storedState?.triggerConfig ? createTriggerSignature(storedState.triggerConfig) : null;
+        const currentConfig = taskDef.storedConfig;
+        const storedConfig = storedState?.triggerConfig;
+        const isWatchProjectionSame = storedConfig?.watchProjection === currentConfig.watchProjection;
 
-        if (taskDef.triggerSignature !== storedTriggerSig) {
-            const storedConfig = storedState?.triggerConfig;
-            const isOnlyFilterChanged =
-                storedConfig &&
-                createTriggerSignature({ watchProjection: storedConfig.watchProjection }) === createTriggerSignature({ watchProjection: taskDef.watchProjection });
+        if (!storedConfig || !isWatchProjectionSame || storedConfig.filter !== currentConfig.filter) {
             const shouldReconcile =
-                evolution.reconcileOnTriggerChange !== false && (!isOnlyFilterChanged || (await this.selectsMoreDocuments(taskDef, storedConfig.filter ?? {})));
-            const msg = storedTriggerSig === null ? `Initial trigger config captured for [${taskName}].` : `Trigger config changed for [${taskName}].`;
+                evolution.reconcileOnTriggerChange !== false &&
+                (!storedConfig || !isWatchProjectionSame || (await this.selectsMoreDocuments(taskDef, storedConfig)));
+            const msg = !storedConfig ? `Initial trigger config captured for [${taskName}].` : `Trigger config changed for [${taskName}].`;
 
             if (shouldReconcile) {
                 debug(`${msg} Queueing reconciliation.`);
@@ -1038,20 +1021,23 @@ export class ReactiveTaskPlanner {
             }
 
             if (!update.$set) update.$set = {};
-            update.$set[`tasks.${toMetaKey(taskName)}.triggerConfig`] = toStorable({
-                filter: taskDef.filter || {},
-                watchProjection: taskDef.watchProjection || {},
-            });
+            update.$set[`tasks.${toMetaKey(taskName)}.triggerConfig`] = currentConfig;
             return true;
         }
         return false;
     }
 
     /** What the previous filter selects too is already planned. */
-    private async selectsMoreDocuments({ sourceCollection, filter }: ReactiveTaskInternal<Document>, previousFilter: Document): Promise<boolean> {
+    private async selectsMoreDocuments({ sourceCollection, filter }: ReactiveTaskInternal<Document>, previousConfig: StoredTriggerConfig): Promise<boolean> {
         try {
-            const query = { $and: [filter ?? {}, { $nor: [previousFilter] }] } as Document;
-            return (await sourceCollection.findOne(query, { projection: { _id: 1 } })) !== null;
+            const pipeline = [
+                ...toMatchStages(filter),
+                BARRIER,
+                { $match: { $nor: [readStoredFilter(previousConfig)] } },
+                { $limit: 1 },
+                { $project: { _id: 1 } },
+            ];
+            return (await sourceCollection.aggregate(pipeline, { collation: FILTER_COLLATION }).toArray()).length > 0;
         } catch {
             // The previous filter can fail on some documents. The scan does not need it.
             return true;

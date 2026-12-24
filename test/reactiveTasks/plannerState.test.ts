@@ -153,6 +153,18 @@ describe('Planner state', () => {
             expect(errors).toEqual([]);
         });
 
+        it.each<[string, Options, Options, number]>([
+            ['of a value', { filter: { size: { w: 1, h: 2 } } }, { filter: { size: { h: 2, w: 1 } } }, 1],
+            ['of a query', { filter: { n: 9, status: 'new' } }, { filter: { status: 'new', n: 9 } }, 0],
+            ['of a watchProjection', { watchProjection: { n: 1, status: 1 } }, { watchProjection: { status: 1, n: 1 } }, 0],
+        ])('another order of the fields %s', async (_, before, after, expectedScans) => {
+            await deploy(before);
+            await source.insertMany([...DOCUMENTS, { _id: 4, size: { h: 2, w: 1 } }]);
+
+            expect(await deploy(after)).toBe(expectedScans);
+            if (expectedScans > 0) expect(await getPlannedIds()).toEqual([4]);
+        });
+
         it('plans what the new filter selects in addition, and nothing twice', async () => {
             const evolution = { handlerVersion: 1 };
             expect(await deploy({ filter: { status: 'paid' }, evolution })).toBe(1);

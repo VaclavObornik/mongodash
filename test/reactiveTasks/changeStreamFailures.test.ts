@@ -488,8 +488,9 @@ describe('Reactive Tasks - failures of the change stream', () => {
         planStub.callsFake(async (...args: unknown[]) => {
             if (planStub.callCount === 1) await failing.pass();
             if (planStub.callCount === 2) await late.pass();
-            await plan(...args);
+            const failures = await plan(...args);
             (args[1] as unknown[]).forEach((id) => planned.add(id));
+            return failures;
         });
         const save = planner().saveResumeToken.bind(planner());
         sandbox.stub(planner(), 'saveResumeToken').callsFake(async (...args: any[]) => {

@@ -51,7 +51,7 @@ function processInBatches<TDoc, TOp>(
     queryOrPipeline: Filter<TDoc> | Document[], 
     transform: (doc: TDoc) => TOp | TOp[] | null | undefined | Promise<...>, 
     executeBatch: (ops: TOp[]) => Promise<void>, 
-    options?: { batchSize?: number; shouldStop?: () => boolean }
+    options?: { batchSize?: number; shouldStop?: () => boolean; collation?: CollationOptions }
 ): Promise<{ processedDocuments: number, operationsPerformed: number }>
 ```
 
@@ -71,3 +71,4 @@ function processInBatches<TDoc, TOp>(
 | :--- | :--- | :--- | :--- |
 | `batchSize` | `number` | `1000` | Number of operations after which `executeBatch` is called. A batch can be larger when `transform` returns arrays. |
 | `shouldStop` | `() => boolean` | `undefined` | Callback checked before processing each document. If it returns `true`, no more documents are read, and the operations collected so far are still passed to `executeBatch`. |
+| `collation` | `CollationOptions` | `undefined` | Collation of the query. Without it, MongoDB uses the default collation of the collection. |
