@@ -1,7 +1,7 @@
 # Upgrading to 3.0
 
 > [!WARNING]
-> **3.0 deletes old task records, and you cannot undo it.** In 2.x the regular cleanup never ran, because of a bug. The first cleanup of 3.0 starts right after the first start. Before you deploy, [count the records that it will delete](./reactive-tasks/policy-cleanup.md#how-the-regular-cleanup-works), and see [Cleanup of task records](#cleanup-of-task-records) if you want to keep them.
+> **3.0 deletes old task records, and you cannot undo it.** In 2.x the regular cleanup never ran, because of a bug. In 3.0 it runs, by default for the first time 24 hours after the first start. Until then, [count the records that it will delete](./reactive-tasks/policy-cleanup.md#how-the-regular-cleanup-works), and see [Cleanup of task records](#cleanup-of-task-records) if you want to keep them.
 
 ## The steps
 
@@ -191,11 +191,17 @@ await retryReactiveTasks({ status: ['failed', 'pending'] });
 
 ## Cleanup of task records
 
-In 2.x the regular cleanup of old task records never ran, because of a bug. In 3.0 it runs every `reactiveTaskCleanupInterval` (24 hours by default), and for the first time right after the upgrade.
+In 2.x the regular cleanup of old task records never ran, because of a bug. In 3.0 it runs every `reactiveTaskCleanupInterval` (24 hours by default).
+
+The first cleanup runs one interval after the first start of 3.0, and `onInfo` reports its date with the code `CODE_REACTIVE_TASK_CLEANUP_SCHEDULED`. Until then you can count the records and decide. If you go back to 2.x in that time, you lose nothing. A restart does not move the date. With a cron expression as the interval, the first cleanup runs at the next such time, which can be soon.
+
+In exchange, a scan of the documents no longer deletes old records at its end, as it did in 2.x.
 
 **Who is affected:** apps that need task records whose source document no longer exists. The cleanup deletes them when they are older than `keepFor` (24 hours by default), in every status, also `failed`. With `deleteWhen: 'sourceDocumentDeletedOrNoLongerMatching'`, it also deletes the records of documents that no longer match the filter. Records of tasks that are no longer registered in your code always stay. Delete them yourself.
 
-**How to check:** before the upgrade, [this query](./reactive-tasks/policy-cleanup.md#how-the-regular-cleanup-works) counts the records of a task that the first cleanup will delete. Use the `filter` that the task has in 3.0.
+It also deletes too much when a job drops the source collection and fills it again. See [the way out](./reactive-tasks/policy-cleanup.md#a-job-that-drops-and-refills-the-collection).
+
+**How to check:** [this query](./reactive-tasks/policy-cleanup.md#how-the-regular-cleanup-works) counts the records of a task that the cleanup will delete. Run it before the upgrade, or before the first cleanup. Use the `filter` that the task has in 3.0.
 
 **What to change:** to keep the records, say so in the task.
 
@@ -207,12 +213,17 @@ await reactiveTask({ task: 'invoice', collection: 'orders', handler });
 await reactiveTask({ task: 'invoice', collection: 'orders', handler, cleanupPolicy: { deleteWhen: 'never' } });
 ```
 
-To keep them only for a longer time, set `keepFor`, for example `'90d'`. To choose the time of the first cleanup, use a cron expression, for example `reactiveTaskCleanupInterval: 'CRON 0 3 * * *'`.
+To keep them only for a longer time, set `keepFor`, for example `'90d'`. To have more time to decide, set a longer interval, for example `reactiveTaskCleanupInterval: '7d'`.
 
 ## Rolling deploy
 
 1.  **All instances must run 2.12.0 or a later 2.x version before.** Its workers leave a task to an instance of 3.0 when only the filter of 3.0 selects the document. An older 2.x worker takes such a task, does not get the document from `getDocument()`, and finishes the task. Nobody handles the document later.
-2.  Do you use the cleanup policy `sourceDocumentDeletedOrNoLongerMatching` with `keepFor: 0`? Set `keepFor` to a time longer than the deploy, for example `'1h'`, in the same release. Otherwise a document that only one of the versions selects can be handled again each time the leader changes, also when the document did not change. The same applies later, whenever you deploy a new `filter` with 3.x.
+2.  Do you use the cleanup policy `sourceDocumentDeletedOrNoLongerMatching`? Then each version deletes the records of the documents that only the other version selects. When the leader changes, the other version runs the task again for them, also when the document did not change.
+
+    -   2.12 deletes them at the end of every scan. Your `keepFor` must be longer than the deploy. The default of 24 hours is long enough, `keepFor: 0` is not.
+    -   3.0 deletes them in its [first cleanup](#cleanup-of-task-records), by default 24 hours after its first start. Finish the deploy before that. `keepFor` does not help here: it counts from the last run of the task, which can be weeks ago.
+
+    If you need more time, set `deleteWhen: 'never'` in this release and change it back in a later one. The same can happen whenever you deploy a new `filter` with 3.x and the regular cleanup runs during the deploy.
 3.  Deploy 3.0. Instances of both versions can run at the same time, and any of them can be the leader. When the leader changes from one version to the other, the new leader scans the collections of the tasks that have a `filter`. 3.0 does that only when 2.x does not select all the documents that 3.0 selects, or when it cannot find that out in 2 seconds.
 
 **The oldest version for a rolling deploy is 2.12.0**, if you use reactive tasks. From an older version, do one of these:
@@ -226,7 +237,13 @@ Cron tasks, `withLock()` and the dashboard do not need this order. They work tog
 
 ## Rollback
 
-Go back to 2.12.0 or a later 2.x version. It continues from the point where the last leader of 2.x stopped, and plans the changes made since then again. It also scans the collections of the tasks that have a `filter` once. A task that is planned already does not run a second time. When MongoDB does not have the changes any more, 2.x scans all the collections.
+Go back to 2.12.0 or a later 2.x version. It continues from the point where the last leader of 2.x stopped, and plans the changes made since then again. It also scans the collections of the tasks that have a `filter` once. A task that is planned already does not run a second time.
+
+Decide about it before the [first cleanup](#cleanup-of-task-records) of 3.0, which runs 24 hours after the first start by default. With the policy `sourceDocumentDeletedOrNoLongerMatching`, that cleanup deletes the records of documents that only 2.x selects, and 2.12 then runs the task again for them. If you need more time, set `deleteWhen: 'never'`.
+
+3.0 remembers its first start, also after a rollback. When you deploy it again later, the first cleanup can run right after the start.
+
+When MongoDB does not have the changes any more, 2.x scans all the collections.
 
 An older version than 2.12.0 can stop planning in that case. Stop all instances, delete its state, and start it again. It then scans the collections once:
 

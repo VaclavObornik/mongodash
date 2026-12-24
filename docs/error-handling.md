@@ -107,6 +107,7 @@ type OnInfo = (event: { message: string; code: string; [key: string]: unknown })
 | `CODE_REACTIVE_TASK_DEFER_IGNORED` | reactive | Handler called `deferCurrent()` after `markCompleted()`. The task stays completed. |
 | `CODE_REACTIVE_TASK_LEGACY_MIGRATION` | reactive | Task records from a version older than 2.3.1 were converted. |
 | `CODE_REACTIVE_TASK_CLEANUP` | reactive | Orphaned task records were deleted by the cleanup policy. |
+| `CODE_REACTIVE_TASK_CLEANUP_SCHEDULED` | reactive | The date of the [first regular cleanup](./reactive-tasks/policy-cleanup.md#the-first-cleanup) (`nextRunDate`). Reported once. |
 | `CODE_REACTIVE_TASK_INITIALIZED` | reactive | A reactive task was registered. |
 | `CODE_REACTIVE_TASK_PLANNER_STARTED` | reactive | Planner started (leader elected or restarted after an error). |
 | `CODE_REACTIVE_TASK_PLANNER_STOPPED` | reactive | Planner stopped (leader lost or shutdown). |

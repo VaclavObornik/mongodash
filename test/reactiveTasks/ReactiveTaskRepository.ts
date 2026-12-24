@@ -66,9 +66,27 @@ describe('ReactiveTaskRepository', () => {
             return { toArray: async () => cursor.toArray().finally(plan) } as any;
         });
 
-        await repository.deleteOrphanedTasks('test-task', sourceCollection, undefined, { deleteWhen: 'sourceDocumentDeleted', keepForMs: 1000 }, () => false);
+        const policy = { deleteWhen: 'sourceDocumentDeleted', keepForMs: 1000 } as const;
+        await repository.deleteOrphanedTasks('test-task', sourceCollection, undefined, policy, () => false, ['gone', 'back', 'unknown']);
 
         expect(await tasksCollection.distinct('sourceDocId')).toEqual(['back']);
+    });
+
+    it('keeps the record of a document that is planned just before the deletion, also when the clock of this process is ahead', async () => {
+        await tasksCollection.insertOne({ task: 'test-task', sourceDocId: 'back', createdAt: new Date(0), updatedAt: new Date(0) } as any);
+        const deleteMany = tasksCollection.deleteMany.bind(tasksCollection);
+        const plannedAt = new Date();
+        sandbox.stub(tasksCollection, 'deleteMany').callsFake((async (...args: Parameters<typeof deleteMany>) => {
+            await tasksCollection.updateOne({}, { $set: { updatedAt: plannedAt, lastObservedValues: { value: 1 } } });
+            return deleteMany(...args);
+        }) as any);
+        sandbox.useFakeTimers({ now: plannedAt.getTime() + 60 * 60 * 1000, toFake: ['Date'] });
+
+        const policy = { deleteWhen: 'sourceDocumentDeleted', keepForMs: 1000 } as const;
+        await repository.deleteOrphanedTasks('test-task', sourceCollection, undefined, policy, () => false, ['back']);
+
+        expect((tasksCollection.deleteMany as any).callCount).toBe(1);
+        expect(await tasksCollection.countDocuments()).toBe(1);
     });
 
     describe('findAndLockNextTask', () => {

@@ -171,6 +171,8 @@ export interface MetaDocument {
         };
     };
     lastReconciledAt?: Date;
+    /** When the first regular cleanup was planned. It runs one interval later. */
+    cleanupPlannedAt?: Date;
     lastCleanupAt?: Date;
     /** Where an unfinished periodic cleanup continues: after the record `lastId`, or at the start of the collection. */
     cleanupProgress?: { tasksCollection: string; lastId: ReactiveTaskRecord['_id'] | null };
@@ -520,6 +522,7 @@ export const CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR = 'reactiveTaskPlannerStrea
 export const CODE_REACTIVE_TASK_LEADER_LOCK_LOST = 'reactiveTaskLeaderLockLost';
 export const CODE_REACTIVE_TASK_INITIALIZED = 'reactiveTaskInitialized';
 export const CODE_REACTIVE_TASK_CLEANUP = 'reactiveTaskCleanup';
+export const CODE_REACTIVE_TASK_CLEANUP_SCHEDULED = 'reactiveTaskCleanupScheduled';
 export const CODE_MANUAL_TRIGGER = 'manualTrigger';
 /**
  * @internal

@@ -275,7 +275,7 @@ describe('Reactive Tasks Reconciliation', () => {
         await instance.mongodash.stopReactiveTasks();
     });
 
-    it('should delete orphaned tasks during reconciliation', async () => {
+    it('leaves the records of deleted documents to the regular cleanup', async () => {
         const collection = instance.mongodash.getCollection('recon_orphan');
         const tasksCollection = instance.mongodash.getCollection('recon_orphan_tasks') as any;
 
@@ -300,16 +300,15 @@ describe('Reactive Tasks Reconciliation', () => {
         // 4. Delete document directly
         await collection.deleteOne({ _id: insertedId });
 
-        // 5. Restart scheduler -> Should trigger reconciliation and delete orphaned task
+        // 5. Restart scheduler -> Should trigger reconciliation
         // Clear reconciliation status to force run, and the resume token so that the delete event is not replayed
         const globalsCollection = instance.mongodash.getCollection('_mongodash_globals');
         await globalsCollection.updateOne({ _id: PLANNER_STATE_DOC_ID as any }, { $unset: { 'reconciliation.orphanTask': '', 'streamState.resumeToken': '' } });
 
         await instance.mongodash.startReactiveTasks();
 
-        // 6. Verify task is deleted
-        const taskAfter = await tasksCollection.findOne({ sourceDocId: insertedId });
-        expect(taskAfter).toBeNull();
+        expect(await globalsCollection.findOne({ 'reconciliation.orphanTask': true })).not.toBeNull();
+        expect(await tasksCollection.countDocuments({ sourceDocId: insertedId })).toBe(1);
 
         await instance.mongodash.stopReactiveTasks();
     });

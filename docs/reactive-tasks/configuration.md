@@ -89,6 +89,7 @@ await init({
     
     // Cleanup Interval: How often to run periodic cleanup of orphaned tasks.
     // Accepts duration strings ('24h'), milliseconds, or cron expressions ('CRON 0 3 * * *').
+    // The first cleanup runs one interval after the first start.
     // Default: '24h'
     reactiveTaskCleanupInterval: '24h',
 

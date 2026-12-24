@@ -31,6 +31,8 @@ describe('Reactive tasks - periodic cleanup', () => {
         source = mongodash.getCollection(SOURCE);
         records = mongodash.getCollection(`${SOURCE}_tasks`);
         globals = mongodash.getCollection('_mongodash_globals');
+        // The first cleanup is due.
+        await writeState({ cleanupPlannedAt: new Date(0) });
     });
     afterEach(async () => {
         sinon.restore();
@@ -66,14 +68,10 @@ describe('Reactive tasks - periodic cleanup', () => {
     const readState = async () => (await globals.findOne({ _id: PLANNER_STATE_DOC_ID })) ?? {};
     const writeState = ($set: Document) => globals.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $set }, { upsert: true });
 
-    it('deletes the record of a deleted document although no cleanup has ever run', async () => {
+    it('deletes the record of a deleted document when the time of the first cleanup has come', async () => {
         await register('task');
-        mongodash._scheduler.updateInternalOptions({ lockHeartbeatMs: 10 });
-        await mongodash.startReactiveTasks();
-        await globals.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $unset: { lastCleanupAt: '' } });
-        mongodash._scheduler.taskPlannerInstance!['reconciler']['nextCleanupTime'] = null;
-        // Only now, because the first reconciliation of a task cleans up too.
         await records.insertOne(createRecord('task', 'deleted'));
+        await mongodash.startReactiveTasks();
 
         await waitUntil(async () => (await records.countDocuments()) === 0, { message: 'the record was deleted' });
         const { lastCleanupAt } = await waitUntil(async () => {
@@ -103,8 +101,61 @@ describe('Reactive tasks - periodic cleanup', () => {
             expect((await readState()).lastCleanupAt.getTime() > lastCleanupAt.getTime()).toBe(left === 0);
         });
 
+        it('gives the user one interval before the first cleanup, whatever is restarted meanwhile', async () => {
+            const start = Date.now();
+            const clock = sinon.useFakeTimers({ now: start, toFake: ['Date'] });
+            await globals.deleteMany({});
+            infos.length = 0;
+
+            for (const hours of [0, 1, 23]) {
+                clock.setSystemTime(start + hours * HOUR);
+                await cleanUp();
+                expect(await records.countDocuments()).toBe(1);
+            }
+            expect(infos).toEqual([
+                {
+                    code: mongodash.CODE_REACTIVE_TASK_CLEANUP_SCHEDULED,
+                    message: expect.stringMatching(/^The first cleanup of reactive task records runs at .*\/reactive-tasks\/policy-cleanup\.$/),
+                    nextRunDate: new Date(start + DAY),
+                },
+            ]);
+            expect(infos[0].message).toContain(new Date(start + DAY).toISOString());
+
+            clock.setSystemTime(start + DAY);
+            await cleanUp();
+            expect(await records.countDocuments()).toBe(0);
+
+            await records.insertOne(createRecord('task', 'deleted'));
+            await cleanUp();
+            expect(await records.countDocuments()).toBe(1);
+            clock.setSystemTime(start + 2 * DAY);
+            await cleanUp();
+            expect(await records.countDocuments()).toBe(0);
+        });
+
+        it('deletes nothing at the first start, also when it scans the documents', async () => {
+            await globals.deleteMany({});
+            await source.insertOne({ _id: 'existing' });
+
+            await mongodash.startReactiveTasks();
+            await waitUntil(async () => (await readState()).cleanupPlannedAt, { message: 'the first cleanup is planned' });
+            await waitUntil(() => records.findOne({ sourceDocId: 'existing', status: 'completed' }), { message: 'the document was planned' });
+
+            expect(await records.countDocuments({ sourceDocId: 'deleted' })).toBe(1);
+        });
+
+        it('respects an interval that was changed before the first cleanup', async () => {
+            await writeState({ cleanupPlannedAt: new Date(Date.now() - 2 * HOUR) });
+
+            await cleanUp(createReconciler('1d'));
+            expect(await records.countDocuments()).toBe(1);
+            await cleanUp(createReconciler('1h'));
+            expect(await records.countDocuments()).toBe(0);
+        });
+
         it('waits for the time of a cron expression, also for the first cleanup', async () => {
             const clock = sinon.useFakeTimers({ now: new Date(2031, 0, 1, 10), toFake: ['Date'] });
+            await globals.deleteMany({});
             const reconciler = createReconciler('CRON 0 3 * * *');
 
             await cleanUp(reconciler);

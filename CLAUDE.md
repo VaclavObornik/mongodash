@@ -383,7 +383,13 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
 25. **The cleanup checks twice before it deletes** (`deleteOrphans`). A document
     can come back at any moment, and the planner changes its record only when
     the watched values differ. So the values are cleared between the two checks:
-    a planned record is not expired any more. A running task keeps its record.
+    a planned record is not expired any more, and the deletion requires that the
+    values are still missing, because `updatedAt` is the time of the server and
+    the limit is the time of the leader. A running task keeps its record.
+    The first cleanup waits for one interval after the first start
+    (`cleanupPlannedAt`), so that the user can count the records and decide.
+    Nothing else may delete records in that time, so a scan deletes none. Only
+    the deletion of a document deletes its record at once.
     The regular cleanup works in rounds of about 3 seconds and stores its place
     (`cleanupProgress`), so that a missing scan does not wait for it, and it asks
     `shouldStop()` after every reply (invariant 13). The query in
@@ -430,9 +436,9 @@ Root `mongodash`:
 - Default export: the module itself. `export default` and the assignment to
   `module.exports` at the end of `src/index.ts` belong together: without the
   second one attw reports a CJS default export problem.
-- Event codes: `CODE_REACTIVE_TASK_*` (many, the newest is
-  `CODE_REACTIVE_TASK_RUN_LOST`), `CODE_CRON_TASK_*` (5),
-  `CODE_MANUAL_TRIGGER` (dashboard actions).
+- Event codes: `CODE_REACTIVE_TASK_*` (many, the newest are
+  `CODE_REACTIVE_TASK_RUN_LOST` and `CODE_REACTIVE_TASK_CLEANUP_SCHEDULED`),
+  `CODE_CRON_TASK_*` (5), `CODE_MANUAL_TRIGGER` (dashboard actions).
   Every emitted code must be an exported constant - do not emit bare string
   literals (2.9.0 promoted `CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION` and
   `CODE_REACTIVE_TASK_DEFER_IGNORED` for exactly this reason).

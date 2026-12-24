@@ -101,7 +101,7 @@ describe('Reactive Tasks - a collection with a default collation', () => {
         await tasks.insertMany([...ids, 'PERSON 2000'].map((sourceDocId) => ({ task: 'is', sourceDocId, createdAt: old, updatedAt: old })));
         const aggregate = jest.spyOn(source, 'aggregate');
 
-        await repository.deleteOrphanedTasks('is', source, {}, { deleteWhen: 'sourceDocumentDeleted', keepForMs: 0 }, () => false);
+        await repository.deleteOrphanedTasks('is', source, {}, { deleteWhen: 'sourceDocumentDeleted', keepForMs: 0 }, () => false, [...ids, 'PERSON 2000']);
 
         expect((await tasks.distinct('sourceDocId')).sort()).toEqual([...ids.slice(0, 1200), 'PERSON 2000'].sort());
         // Three batches, and a second check of the two that have orphans.
