@@ -26,7 +26,7 @@ describe('reactiveTasks - getDocument() of a document with values that look like
     it.each<[string, Document | undefined, Document | undefined]>([
         ['watches the whole document', undefined, undefined],
         ['has a watchProjection', undefined, { price: 1 }],
-        ['has a filter with $literal', { price: { $nin: [{ $literal: '$usd' }] } }, undefined],
+        ['has a filter with $literal', { $expr: { $ne: ['$price', { $literal: '$usd' }] } }, undefined],
     ])('works when the task %s', async (_name, filter, watchProjection) => {
         const matching = documents.filter(({ _id }) => !filter || _id !== 'field');
         const processed: Document[] = [];

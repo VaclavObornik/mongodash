@@ -1,7 +1,9 @@
 import { Document } from 'mongodb';
 import { inspect } from 'util';
-import { OnMistake } from './filterMistakes';
 import { CleanupDeleteWhen, CleanupPolicy, ReactiveTask, RetryPolicy } from './ReactiveTaskTypes';
+
+/** Receives a mistake that 2.x has always accepted: what is wrong and what happens now. */
+export type OnMistake = (mistake: string) => void;
 
 type KeyOfUnion<T> = T extends unknown ? keyof T : never;
 

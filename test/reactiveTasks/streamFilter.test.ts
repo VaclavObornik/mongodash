@@ -5,7 +5,7 @@ import { getNewInstance, waitUntil } from '../testHelpers';
 jest.setTimeout(30_000);
 
 const SOURCE = 'streamFilter';
-const NEEDS_TAGS = { $gt: [{ $size: '$tags' }, 0] };
+const NEEDS_TAGS = { $expr: { $gt: [{ $size: '$tags' }, 0] } };
 
 describe('Reactive Tasks - filters that need a field, on events without the document', () => {
     const sandbox = createSandbox();
@@ -137,7 +137,7 @@ describe('Reactive Tasks - filters that need a field, on events without the docu
             await instance.mongodash.reactiveTask({
                 collection: 'streamFilterOther',
                 task: 'otherTask',
-                filter: { $eq: ['$status', 'active'] },
+                filter: { tags: { $size: 1 }, $expr: { $eq: ['$status', 'active'] } },
                 handler: async () => undefined,
             });
         });
@@ -166,7 +166,7 @@ describe('Reactive Tasks - filters that need a field, on events without the docu
                 current.mongodash.reactiveTask({
                     collection: 'streamFilterIn',
                     task: 'needsArrayTask',
-                    filter: { $in: ['a', '$tags'] },
+                    filter: { $expr: { $in: ['a', '$tags'] } },
                     handler: async () => undefined,
                 });
             await registerInTask(instance);

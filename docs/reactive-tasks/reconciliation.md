@@ -25,12 +25,12 @@ Reconciliation is **persistent and resilient**.
 ## Expectations
 
 -   **No Lost Documents**: If the oplog no longer contains some changes, the scan finds the documents that need a run. States between the lost changes are skipped.
--   **Performance**: The scan is optimized (uses batching and projection of `_id` only), but it performs a **full collection scan**. On huge collections (millions of docs), this causes increased database load during startup or recovery.
+-   **Performance**: The scan reads the documents that match the `filter`, in batches, and only their `_id`. An index on the filtered fields makes it much faster. Without such an index, or when a task has no filter, it is a **full collection scan**, which means a higher database load during startup or recovery on huge collections.
 -   **Batch Processing**: Both reconciliation and periodic cleanup process documents in batches to avoid overwhelming the database and the application memory.
 
 > [!CAUTION]
 > **Limitations of `$$NOW` in filters**  
-> MongoDB Change Streams only trigger when a document is physically updated. If your `filter` depends on time passing (e.g., `dueAt: { $lte: '$$NOW' }`), the task **will not** trigger automatically just because time passed. It will only be picked up during:
+> MongoDB Change Streams only trigger when a document is physically updated. If your `filter` depends on time passing (e.g., `{ $expr: { $lte: ['$dueAt', '$$NOW'] } }`), the task **will not** trigger automatically just because time passed. It will only be picked up during:
 > 1.  A physical update to the source document.
 > 2.  The next reconciliation of the task, which a normal restart does **not** start.
 >

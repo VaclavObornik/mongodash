@@ -1,9 +1,21 @@
 import * as _debug from 'debug';
 import { Document } from 'mongodb';
+import { EJSON } from '../mongoCompatibility';
 import { compileWatchProjection } from './compileWatchProjection';
-import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
+import { isEmptyFilter } from './queryFilter';
+import { ReactiveTaskRegistry, TaskMapEntry } from './ReactiveTaskRegistry';
+import { ReactiveTaskInternal } from './ReactiveTaskTypes';
 
 const debug = _debug('mongodash:reactiveTasks:ops');
+
+/** The server reads the documents once per filter, and refuses a pipeline of more than 1000 stages. */
+const MAX_FILTERS_PER_PIPELINE = 10;
+const MAX_PARALLEL_PIPELINES = 4;
+/** A command must stay below 16 MB. Every filter in a pipeline repeats the ids of the batch. */
+const MAX_FILTERS_BYTES = 4 * 1024 * 1024;
+const MAX_IDS_BYTES = 8 * 1024 * 1024;
+
+type PlannedTask = ReactiveTaskInternal<Document>;
 
 /** Keys of the unique index that the planning `$merge` legitimately races on. */
 const PLANNING_UNIQUE_KEYS = ['sourceDocId', 'task'];
@@ -85,15 +97,46 @@ export class ReactiveTaskOps {
             return;
         }
 
-        const matchFilter = { _id: { $in: sourceDocIds } };
-        const pipeline = this.generatePlanningPipeline(entry, matchFilter, allowedTaskNames);
-        if (pipeline.length === 0) {
-            debug(`Pipeline empty for ${collectionName}(allowedTasks: ${allowedTaskNames ? Array.from(allowedTaskNames).join(',') : 'all'})`);
-            return;
+        const tasks = Array.from(entry.tasks.values()).filter(({ task }) => !allowedTaskNames || allowedTaskNames.has(task));
+        const runs = groupByPipeline(tasks).flatMap((groups) =>
+            splitIds(sourceDocIds, MAX_IDS_BYTES / groups.length).map((ids) => ({
+                tasks: groups.flat(),
+                pipeline: this.generatePlanningPipeline(entry, groups, ids),
+            })),
+        );
+
+        debug(`Executing ${runs.length} pipelines for ${collectionName} handling ${sourceDocIds.length} docs`);
+
+        // A failure does not keep the other tasks from being planned, but the batch must fail as a whole:
+        // the caller then replays it from the last resume token.
+        const errors: unknown[] = [];
+        const executeRemaining = async (): Promise<void> => {
+            for (let run = runs.shift(); run; run = runs.shift()) {
+                try {
+                    await this.executePipeline(entry, run.pipeline, shouldStop);
+                    this.notifyPlanned(run.tasks);
+                } catch (error) {
+                    errors.push(error);
+                }
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL_PIPELINES, runs.length) }, executeRemaining));
+        if (errors.length > 0) {
+            throw errors[0];
         }
+    }
 
-        debug(`Executing pipeline for ${collectionName} handling ${sourceDocIds.length} docs`);
+    private notifyPlanned(tasks: PlannedTask[]): void {
+        for (const task of tasks) {
+            this.onTaskPlanned(task.tasksCollection.collectionName, this.getDebounceMs(task));
+        }
+    }
 
+    private getDebounceMs(task: PlannedTask): number {
+        return this.forceDebounceMs ?? task.debounceMs;
+    }
+
+    private async executePipeline({ sourceCollection, repository }: TaskMapEntry, pipeline: Document[], shouldStop: () => boolean): Promise<void> {
         // The $merge (whenNotMatched:'insert') is not atomic between its
         // match-check and insert. When the live change stream and a reconcile
         // scan plan the same freshly-inserted (task, sourceDocId) concurrently,
@@ -104,14 +147,20 @@ export class ReactiveTaskOps {
         const maxAttempts = 3;
         for (let attempt = 1; ; attempt++) {
             try {
-                await entry.sourceCollection.aggregate(pipeline).toArray();
-                debug(`Pipeline executed successfully for ${collectionName}`);
-                break;
+                await sourceCollection.aggregate(pipeline).toArray();
+                debug(`Pipeline executed successfully for ${sourceCollection.collectionName}`);
+                return;
             } catch (error) {
+                if (isMissingIndexError(error) && attempt < maxAttempts) {
+                    // The tasks collection was dropped, and its indexes with it.
+                    await repository.recreateIndexes();
+                    if (shouldStop()) throw error;
+                    continue;
+                }
                 if (isDuplicateKeyError(error)) {
                     if (shouldStop()) return;
                     if (attempt < maxAttempts) {
-                        debug(`Duplicate key during planning for ${collectionName} (benign race), retry ${attempt}.`);
+                        debug(`Duplicate key during planning for ${sourceCollection.collectionName} (benign race), retry ${attempt}.`);
                         continue;
                     }
                     // Past the retries this is no longer benign: $merge is not
@@ -119,41 +168,17 @@ export class ReactiveTaskOps {
                     // unplanned documents (silent loss). Fail the flush - the
                     // token stays put and the batch replays.
                     throw new Error(
-                        `ReactiveTasks: planning for '${collectionName}' still hit a duplicate key after ${attempt} attempts; ` +
+                        `ReactiveTasks: planning for '${sourceCollection.collectionName}' still hit a duplicate key after ${attempt} attempts; ` +
                             `not all tasks in this batch could be planned. Original: ${(error as Error)?.message}`,
                     );
                 }
-                debug(`Error executing pipeline for ${collectionName}: `, error);
-                if (isMissingIndexError(error) && attempt < maxAttempts) {
-                    // The tasks collection was dropped, and its indexes with it.
-                    await entry.repository.recreateIndexes();
-                    if (shouldStop()) throw error;
-                    continue;
-                }
+                debug(`Error executing pipeline for ${sourceCollection.collectionName}: `, error);
                 throw error;
             }
         }
-
-        // Notify that tasks have been planned
-        for (const task of entry.tasks.values()) {
-            if (allowedTaskNames && !allowedTaskNames.has(task.task)) continue;
-            // Use effective debounce
-            const effectiveDebounce = this.forceDebounceMs !== undefined ? this.forceDebounceMs : task.debounceMs;
-            this.onTaskPlanned(task.tasksCollection.collectionName, effectiveDebounce);
-        }
     }
 
-    private generatePlanningPipeline(entry: ReturnType<ReactiveTaskRegistry['getEntry']>, matchFilter?: Document, allowedTaskNames?: Set<string>): Document[] {
-        let tasks = Array.from(entry.tasks.values());
-
-        if (allowedTaskNames) {
-            tasks = tasks.filter((t) => allowedTaskNames.has(t.task));
-        }
-
-        if (tasks.length === 0) {
-            return [];
-        }
-
+    private generatePlanningPipeline(entry: TaskMapEntry, groups: PlannedTask[][], ids: unknown[]): Document[] {
         const isUnfinished: Document = { $not: [{ $in: ['$status', ['completed', 'failed']] }] };
         const isPlannedAnew: Document = { $or: ['$hasChanged', { $ne: ['$triggerSignature', '$$new.triggerSignature'] }] };
         // A record keeps `attempts` after a success. The outcome of a run in progress is not known yet.
@@ -161,28 +186,27 @@ export class ReactiveTaskOps {
             $and: [{ $not: [{ $in: ['$status', ['processing', 'processing_dirty']] }] }, { $eq: [{ $ifNull: ['$firstErrorAt', null] }, null] }],
         };
 
-        const pipeline: Document[] = [
-            { $match: matchFilter || {} },
+        const [firstBranch, ...otherBranches] = groups.map((tasks): Document[] => [
+            { $match: { _id: { $in: ids } } },
+            ...(isEmptyFilter(tasks[0].filter) ? [] : [{ $match: tasks[0].filter }]),
             {
                 $project: {
                     _id: 0,
                     sourceDocId: '$_id',
-                    tasks: {
-                        $filter: {
-                            input: tasks.map((task) => ({
-                                task: { $literal: task.task },
-                                matches: task.filter || true,
-                                watchedValues: compileWatchProjection(task.watchProjection),
-                                debounceMs: this.forceDebounceMs !== undefined ? this.forceDebounceMs : task.debounceMs,
-                                resetRetriesOnDataChange: task.retryStrategy.policy.resetRetriesOnDataChange,
-                                triggerSignature: task.triggerSignature,
-                            })),
-                            as: 't',
-                            cond: '$$t.matches',
-                        },
-                    },
+                    tasks: tasks.map((task) => ({
+                        task: { $literal: task.task },
+                        watchedValues: compileWatchProjection(task.watchProjection),
+                        debounceMs: this.getDebounceMs(task),
+                        resetRetriesOnDataChange: task.retryStrategy.policy.resetRetriesOnDataChange,
+                        triggerSignature: task.triggerSignature,
+                    })),
                 },
             },
+        ]);
+
+        return [
+            ...firstBranch,
+            ...otherBranches.map((pipeline) => ({ $unionWith: { coll: entry.sourceCollection.collectionName, pipeline } })),
             { $unwind: '$tasks' },
             {
                 $project: {
@@ -322,7 +346,34 @@ export class ReactiveTaskOps {
                 },
             },
         ];
-
-        return pipeline;
     }
+}
+
+/** Tasks with the same filter share one branch. The result has the groups of every pipeline. */
+function groupByPipeline(tasks: PlannedTask[]): PlannedTask[][][] {
+    const groups = new Map<string, PlannedTask[]>();
+    for (const task of tasks) {
+        const key = EJSON.stringify(task.filter ?? {}, { relaxed: false });
+        groups.set(key, [...(groups.get(key) ?? []), task]);
+    }
+
+    const pipelines: PlannedTask[][][] = [];
+    let filtersBytes = 0;
+    for (const [key, group] of groups) {
+        const last = pipelines[pipelines.length - 1];
+        filtersBytes += key.length;
+        if (last && last.length < MAX_FILTERS_PER_PIPELINE && filtersBytes <= MAX_FILTERS_BYTES) {
+            last.push(group);
+        } else {
+            pipelines.push([group]);
+            filtersBytes = key.length;
+        }
+    }
+    return pipelines;
+}
+
+function splitIds(ids: unknown[], maxBytes: number): unknown[][] {
+    if (ids.length <= 1 || EJSON.stringify(ids).length <= maxBytes) return [ids];
+    const middle = Math.ceil(ids.length / 2);
+    return [...splitIds(ids.slice(0, middle), maxBytes), ...splitIds(ids.slice(middle), maxBytes)];
 }

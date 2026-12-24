@@ -227,9 +227,9 @@ export class ReactiveTaskWorker {
 
     private async matchesOnlyElsewhere(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<boolean> {
         try {
-            const projection = { _id: 0, isMatching: { $and: this.createConditions(taskRecord, taskDef) } };
-            const sourceDoc = await taskDef.sourceCollection.findOne({ _id: taskRecord.sourceDocId }, { projection });
-            return sourceDoc?.isMatching === false;
+            const isFound = async (conditions: Document[]) =>
+                (await taskDef.sourceCollection.findOne({ $and: [{ _id: taskRecord.sourceDocId }, ...conditions] }, { projection: { _id: 1 } })) !== null;
+            return !(await isFound(this.createConditions(taskRecord, taskDef))) && (await isFound([]));
         } catch {
             // The run of the handler meets the same error and counts it as a failure.
             return false;
@@ -268,7 +268,7 @@ export class ReactiveTaskWorker {
             // Optimistic Locking: Ensure watched values match what triggered the task
             // We use the same projection logic as the planner to compare current DB state vs snapshot
             const projectionExpr = compileWatchProjection(taskDef.watchProjection);
-            conditions.push({ $eq: [projectionExpr, { $literal: orderFields(taskRecord.lastObservedValues, projectionExpr) }] });
+            conditions.push({ $expr: { $eq: [projectionExpr, { $literal: orderFields(taskRecord.lastObservedValues, projectionExpr) }] } });
         }
 
         return conditions;
@@ -398,12 +398,12 @@ export class ReactiveTaskWorker {
             watchedValues: taskRecord.lastObservedValues || null,
             getDocument: async (options?: FindOptions) => {
                 const find = (conditions: Document[], findOptions = options) =>
-                    taskDef.sourceCollection.findOne({ $and: [{ _id: taskRecord.sourceDocId }, ...conditions.map(($expr) => ({ $expr }))] }, findOptions);
+                    taskDef.sourceCollection.findOne({ $and: [{ _id: taskRecord.sourceDocId }, ...conditions] }, findOptions);
                 let sourceDoc = await find(this.createConditions(taskRecord, taskDef));
                 if (!sourceDoc) {
                     // Checked after the read and on the same view of the data, so that no other version gets through.
                     const sameView: FindOptions = { readPreference: 'primary', readConcern: undefined };
-                    const candidate = await find(taskDef.filter ? [taskDef.filter] : [], { ...options, ...sameView });
+                    const candidate = await find(taskDef.filter ? [taskDef.filter as Document] : [], { ...options, ...sameView });
                     if (candidate && (await this.hasObservedValuesOnServer(taskRecord, taskDef, options?.session))) sourceDoc = candidate;
                 }
 

@@ -35,7 +35,7 @@ describe('Reactive Tasks Reconciliation', () => {
             collection,
             task: 'startupTask',
             handler,
-            filter: { $eq: ['$type', 'A'] },
+            filter: { type: 'A' },
             debounce: 0,
         });
 

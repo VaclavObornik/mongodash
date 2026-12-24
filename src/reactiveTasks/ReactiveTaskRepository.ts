@@ -5,6 +5,7 @@ import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { processInBatches } from '../processInBatches';
 import { cutText, getErrorText } from './getErrorText';
+import { isEmptyFilter } from './queryFilter';
 import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
 import {
     CleanupDeleteWhen,
@@ -533,9 +534,8 @@ export class ReactiveTaskRepository<T extends Document> {
 
         const lookupPipeline: Document[] = [{ $match: { $expr: { $eq: ['$_id', '$$sId'] } } }];
 
-        if (deleteWhen === 'sourceDocumentDeletedOrNoLongerMatching' && Object.keys(taskFilter).length > 0) {
-            // taskFilter (normalized) is an Expression body. Must wrap in $expr for $match.
-            lookupPipeline.push({ $match: { $expr: taskFilter } });
+        if (deleteWhen === 'sourceDocumentDeletedOrNoLongerMatching' && !isEmptyFilter(taskFilter)) {
+            lookupPipeline.push({ $match: taskFilter });
         }
 
         pipeline.push(

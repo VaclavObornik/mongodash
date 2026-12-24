@@ -15,7 +15,7 @@ describe('reactiveTasks - a filter that reads the whole document', () => {
         await mongodash.reactiveTask({
             task: 'large',
             collection: 'documents',
-            filter: { $gt: [{ $size: { $objectToArray: '$$ROOT' } }, 2] },
+            filter: { $expr: { $gt: [{ $size: { $objectToArray: '$$ROOT' } }, 2] } },
             handler: async ({ docId }) => {
                 processed.push(docId);
             },

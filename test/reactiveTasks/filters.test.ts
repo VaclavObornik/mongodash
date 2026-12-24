@@ -40,7 +40,7 @@ describe('reactiveTasks - filters', () => {
 
     it('should support simple equality and nested fields', async () => {
         const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('simple', {
-            $and: [{ $eq: ['$status', 'active'] }, { $eq: ['$meta.type', 'urgent'] }],
+            $and: [{ status: 'active' }, { 'meta.type': 'urgent' }],
         });
 
         // Match
@@ -63,9 +63,9 @@ describe('reactiveTasks - filters', () => {
     it('should support logical operators ($or, $and)', async () => {
         const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('logical', {
             $or: [
-                { $eq: ['$status', 'error'] },
+                { status: 'error' },
                 {
-                    $and: [{ $eq: ['$status', 'warning'] }, { $eq: ['$severity', 'high'] }],
+                    $and: [{ status: 'warning' }, { severity: 'high' }],
                 },
             ],
         });
@@ -90,27 +90,8 @@ describe('reactiveTasks - filters', () => {
 
     it('should support array operators ($elemMatch, $in)', async () => {
         const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('array', {
-            $and: [
-                // tags IN ['urgent', 'critical'] -> Intersection > 0
-                { $gt: [{ $size: { $setIntersection: ['$tags', ['urgent', 'critical']] } }, 0] },
-                // history elemMatch { action: 'created', user: 'admin' }
-                {
-                    $gt: [
-                        {
-                            $size: {
-                                $filter: {
-                                    input: '$history',
-                                    as: 'h',
-                                    cond: {
-                                        $and: [{ $eq: ['$$h.action', 'created'] }, { $eq: ['$$h.user', 'admin'] }],
-                                    },
-                                },
-                            },
-                        },
-                        0,
-                    ],
-                },
-            ],
+            tags: { $in: ['urgent', 'critical'] },
+            history: { $elemMatch: { action: 'created', user: 'admin' } },
         });
 
         // Match
@@ -147,7 +128,7 @@ describe('reactiveTasks - filters', () => {
 
     it('should support $expr for field comparison', async () => {
         // Task: Process docs where 'end' > 'start'
-        const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('expr', { $gt: ['$end', '$start'] });
+        const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('expr', { $expr: { $gt: ['$end', '$start'] } });
 
         // Match (200 > 100)
         await collection.insertOne({ _id: 1, start: 100, end: 200 } as Document);
@@ -168,7 +149,7 @@ describe('reactiveTasks - filters', () => {
 
     it('should support $$NOW for date comparison', async () => {
         // Task: Process docs where 'deadline' < $$NOW (expired)
-        const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('now', { $lt: ['$deadline', '$$NOW'] });
+        const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('now', { $expr: { $lt: ['$deadline', '$$NOW'] } });
 
         // Future deadline (no match)
         const future = new Date(Date.now() + 10000);
@@ -176,9 +157,9 @@ describe('reactiveTasks - filters', () => {
         await waitUntilSettled();
         sinon.assert.notCalled(handler);
 
-        // Past deadline (match)
-        const past = new Date(Date.now() - 10000);
-        await collection.insertOne({ _id: 2, deadline: past } as Document);
+        // The change stream has been open since before this deadline
+        const { localTime } = await instance.mongodash.getMongoClient().db().command({ hello: 1 });
+        await collection.insertOne({ _id: 2, deadline: localTime } as Document);
         await waitForNextCall();
         sinon.assert.calledWithMatch(handler, { docId: 2 });
     }, 10000);
@@ -186,7 +167,7 @@ describe('reactiveTasks - filters', () => {
     it('should NOT execute handler if document no longer matches filter (debounce check)', async () => {
         const { collection, handler, waitForNextCall } = await setupTestTask(
             'check',
-            { $eq: ['$status', 'active'] },
+            { status: 'active' },
             500, // Long debounce
         );
 
@@ -212,7 +193,8 @@ describe('reactiveTasks - filters', () => {
 
     it('should support comparison operators ($gt, $gte, $lt, $lte, $ne)', async () => {
         const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('comparison', {
-            $and: [{ $gte: ['$score', 50] }, { $lt: ['$score', 100] }, { $ne: ['$category', 'archived'] }],
+            score: { $gte: 50, $lt: 100 },
+            category: { $ne: 'archived' },
         });
 
         // Match (score 75, category active)
@@ -239,7 +221,7 @@ describe('reactiveTasks - filters', () => {
 
     it('should support regex operator ($regex)', async () => {
         const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('regex', {
-            $regexMatch: { input: '$code', regex: '^ERR-\\d{3}$' },
+            code: { $regex: '^ERR-\\d{3}$' },
         });
 
         // Match
@@ -261,7 +243,8 @@ describe('reactiveTasks - filters', () => {
 
     it('should support exists operator ($exists)', async () => {
         const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('exists', {
-            $and: [{ $ne: [{ $type: '$error' }, 'missing'] }, { $eq: [{ $type: '$resolvedAt' }, 'missing'] }],
+            error: { $exists: true },
+            resolvedAt: { $exists: false },
         });
 
         // Match (error exists, resolvedAt missing)
@@ -283,7 +266,7 @@ describe('reactiveTasks - filters', () => {
 
     it('should support size operator ($size)', async () => {
         const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('size', {
-            $eq: [{ $size: '$tags' }, 2],
+            tags: { $size: 2 },
         });
 
         // Match (size 2)
@@ -303,7 +286,7 @@ describe('reactiveTasks - filters', () => {
         sinon.assert.notCalled(handler);
     }, 10000);
 
-    it('should support simple query format (non-expression)', async () => {
+    it('should support several conditions', async () => {
         const { collection, handler, waitForNextCall, waitUntilSettled } = await setupTestTask('simple_query', {
             status: 'active',
             age: { $gt: 18 },
@@ -325,15 +308,6 @@ describe('reactiveTasks - filters', () => {
         await waitUntilSettled();
         sinon.assert.notCalled(handler);
     }, 10000);
-
-    it('should throw error for unsupported operators in simple query', async () => {
-        // $elemMatch is not supported in simple query conversion yet
-        await expect(
-            setupTestTask('invalid', {
-                tags: { $elemMatch: { $eq: 'urgent' } },
-            }),
-        ).rejects.toThrow(/not supported in simple filter conversion/);
-    });
 
     it('should support implicit equality', async () => {
         const { collection, handler, waitForNextCall } = await setupTestTask('implicit_eq', {
