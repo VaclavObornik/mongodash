@@ -334,5 +334,5 @@ While the system is autonomous, manual intervention might sometimes be handy.
 ## Architecture Notes
 
 ### Read Preference
-- **Sidebar Statistics**: By default, the dashboard fetches statistics (counts, Sidebar badges) using `secondaryPreferred` read preference to minimize load on the Primary node.
-- **Task Lists**: The main task lists (table views) use the default read preference of your MongoDB connection (usually `primary`).
+- **Reactive tasks**: The lists and the statistics (counts, sidebar badges) are always read from the primary.
+- **Cron tasks**: The list uses the read preference of your MongoDB connection (usually `primary`).

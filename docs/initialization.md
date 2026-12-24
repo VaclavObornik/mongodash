@@ -42,7 +42,7 @@ Named imports are the recommended style. The default import (`import mongodash f
 
 | Option | Type | Description |
 | :--- | :--- | :--- |
-| `globalsCollection` | `string` \| `Collection` | The collection where the instances coordinate reactive tasks: the leader lock, the change stream position, the reconciliation state and the metrics. It holds two documents. Default: `_mongodash_globals`. |
+| `globalsCollection` | `string` \| `Collection` | The collection where the instances coordinate reactive tasks: the leader lock, the change stream position, the reconciliation state and the metrics. It holds three documents. Default: `_mongodash_globals`. |
 | `onError` | `(err: Error) => void` | Global error handler. Default: `console.error`. |
 | `onInfo` | `(info: { message: string; code: string; ... }) => void` | Called with every [event](./error-handling.md#oninfo), such as a started task. The default prints the message with `console.log`. |
 | `taskCaller` | `(task) => Promise` | Wraps every run of a cron task and a reactive task, for example to set a correlation id. `cronTaskCaller` and `reactiveTaskCaller` replace it for one kind of tasks. |

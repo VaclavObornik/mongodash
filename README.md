@@ -28,6 +28,8 @@ Requirements:
 - MongoDB Node.js driver 4.9 or newer (tested with 4.9, 4.17, 5.x, 6.x, 7.x and 8.x).
 - Node.js 20 or newer. Driver 8 itself needs Node.js 22.24 or newer.
 
+**Upgrading from 2.x?** Read [Upgrading to 3.0](https://vaclavobornik.github.io/mongodash/upgrade-3) first. The first start of 3.0 deletes old task records.
+
 Initialization
 ```typescript
 import { init } from 'mongodash';

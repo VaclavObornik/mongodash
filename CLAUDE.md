@@ -165,7 +165,7 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
 11. **The planner reads the change stream with `next()`**, never with the
    `change`/`error` events. With events the driver drops the error of a
    stream that is closed while it fails (lost oplog history was never
-   noticed), and drivers 4.1 and 4.17 throw it as an uncaught exception.
+   noticed), and some 4.x drivers throw it as an uncaught exception.
    A `close` event does not mean the end: the driver may be resuming the
    stream. Only a rejected `next()` does.
 
@@ -211,8 +211,8 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
    A saved position is dropped only when the server itself refuses it: codes
    280 and 286, or a failure that comes twice in a row and that plain
    commands without any filter pin on the position (`isPositionRefused`). Never
-   trust the driver's text alone: up to 4.7 it reports every failed resume as
-   "ChangeStream is closed". A wrong filter, a missing privilege or a
+   trust the driver's text alone: it reports a stream that the server has ended
+   only as "ChangeStream is closed". A wrong filter, a missing privilege or a
    temporary error must never cost the position.
    A refused token is not a lost position yet: the server also refuses it when
    a narrower filter or a removed task no longer selects its event, and on an
@@ -245,10 +245,10 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
     of them in the state would stop all the tasks. The order of the fields has
     a meaning in a filter and in an expression. Only the fields that a
     `watchProjection` lists have none, so the worker compares the watched values
-    in the order of its own projection (`orderFields`). The planner compares them as they are: `$merge` parses
-    `whenMatched` for every record, so nothing in it may grow with the number
-    of tasks or fields. For a task without a filter, the signature must stay
-    the one of 2.12.
+    in the order of its own projection (`orderFields`). The planner compares
+    them as they are: `$merge` parses `whenMatched` for every record, so nothing
+    in it may grow with the number of tasks or fields. For a task without a
+    filter, the signature must stay the one of 2.12.
 
 18. **The config of the leader decides who may finish a task without a run.**
     A worker with another config than the record (`triggerSignature`) and the
@@ -261,7 +261,8 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
     leader of 3.x stores its signature there (`leaderState.ts`), and any 2.x
     leader replaces it. That is how the next leader of 3.x sees that 2.x was at
     work: its workers finish what only 3.x selects, and its cleanup removes
-    the records. So its filter counts as one more previous filter (invariant 23).
+    the records. So its filter counts as one more previous filter (invariant 24).
+    The write needs the leader lock, which is in the same document.
 
 19. **A yield looks as if the record had never been claimed**: no attempt, no
     history, a CAS on `startedAt`, and a document changed in the meantime
@@ -271,6 +272,9 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
     record, however many there are; all others take it first. Every 10 s, one
     claim of such an instance starts at the beginning again to notice another
     leader. The claim query of a healthy instance does not change.
+    Such a record is `pending`, so it does not show any more that its last run
+    was lost (invariant 26). The worker settles that first, before it can yield
+    or return the task.
 
 20. **Reactive tasks read documents and state from the primary**
     (`getPrimaryCollection`), whatever the client says. With
@@ -280,7 +284,7 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
     the metrics have their own option, and the change stream may read from a
     secondary, because it delivers only changes that the primary has.
 
-20. **No condition that can fail or be misread goes into the change stream.**
+21. **No condition that can fail or be misread goes into the change stream.**
     All tasks share one stream, so `toChangeStreamFilter` leaves out:
     - every `$expr`. It can fail on a document, and the event keeps the
       document as it was, so a repair would not help. `$$NOW` also stands
@@ -295,7 +299,7 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
     for each, even one that is always true, makes the stream of an app with
     200 collections about five times slower.
 
-21. **Planning uses several pipelines per batch**, each with its own `$merge`
+22. **Planning uses several pipelines per batch**, each with its own `$merge`
     (`ReactiveTaskOps`). What happens after a failure depends on
     `isRefusedByServer`:
     - A temporary error rejects. The flush fails as a whole and invariant 5
@@ -320,6 +324,9 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
       within a start. After it the task rests ten times as long, at most 10
       minutes. When the expression ends the cursor of any scan, the scan goes
       on with the plain conditions only, and planning evaluates the filter.
+      When a scan fails before its first batch, it reads all the ids: a
+      selective filter without an index gives no reply until the end, which can
+      take longer than the `socketTimeoutMS` of the client.
 
     **Only `_id` or plain conditions may choose an index; the whole filter is
     checked behind a barrier** (`selectByIds`, `selectAll`). This one rule holds
@@ -336,7 +343,7 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
     `$nor`. Only the change stream has to join them, and there it is safe (1051
     joins tested).
 
-22. **2.x and 3.x do not share the planner state.** 3.x keeps it in
+23. **2.x and 3.x do not share the planner state.** 3.x keeps it in
     `_mongodash_planner_state`; `adoptStateOf2x` copies the 2.x state
     (`_mongodash_planner_meta`) once. It leaves out the
     checkpoint of an interrupted scan: 2.x stores one per collection, 3.x one
@@ -345,12 +352,41 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
     would skip what only the other one leaves out. Only the leader lock and
     the config of the leader (invariant 18) are shared: they stay in
     `_mongodash_planner_meta`.
+    So a write of the state cannot require the lock in its own filter. Instead,
+    each run of the planner claims the state before it reads anything
+    (`leader: { instanceId, runId }`, `claimState`), and every later write goes
+    through `updateState`, which requires that claim. A mismatch starts a new
+    election round, but never from a run that has ended. Two claims need no
+    order: a late one of an old leader makes the next write of the new one fail,
+    and the new round claims again.
 
-23. **A changed filter needs a scan only when it selects a document that the
+24. **A changed filter needs a scan only when it selects a document that the
     previous one did not** (`selectsUnplannedDocuments`). This holds because the
     change stream has no gap: everything both filters select was planned at its
-    last change. It does not hold for a filter with the current time or after
-    refused documents, so those always scan, like a new `watchProjection`.
+    last change. It does not hold for a filter with the current time, after
+    refused documents, or after a scan that `reconcileOnTriggerChange: false`
+    has skipped (`hasSkippedScan`), so those always scan, like a new
+    `watchProjection`.
+    The question can read a whole collection, and it has to be asked before the
+    change stream opens: the workers must know the config of the leader before
+    anything is planned with it. So it gets 2 s, and all of them together 10 s.
+    After that a scan answers, which works in the background.
+
+25. **The cleanup checks twice before it deletes** (`deleteOrphans`). A document
+    can come back at any moment, and the planner changes its record only when
+    the watched values differ. So the values are cleared between the two checks:
+    a planned record is not expired any more. A running task keeps its record.
+    The regular cleanup works in rounds of about 3 seconds and stores its place
+    (`cleanupProgress`), so that a missing scan does not wait for it, and it asks
+    `shouldStop()` after every reply (invariant 13). The query in
+    `docs/reactive-tasks/policy-cleanup.md` must count what it deletes:
+    `periodicCleanup.test.ts` runs the query from that file.
+
+26. **A lost run uses up an attempt.** The claim returns the record as it was
+    before (`previousStatus`): anything else than `pending` means that the last
+    run ended without an outcome. When no attempt is left, the worker fails the
+    task without a run. A change of the document during the lost run
+    (`processing_dirty`) always gets its own run.
 
 ## Public API surface
 
@@ -362,13 +398,13 @@ Root `mongodash`:
   `getPrometheusMetrics`, plus types: `ReactiveTask`, `ReactiveTaskHandler`,
   `ReactiveTaskRecord`, `ReactiveTaskStatus`, `ReactiveTaskQuery`,
   `PrometheusClient`, `PrometheusRegistry`, `PagedResult`, `PaginationOptions`,
-  `TaskConditionFailedError`,
-  `ReactiveTaskContext`, `ReactiveTaskCaller`, `ReactiveTaskFilter`,
+  `TaskConditionFailedError`, `ReactiveTaskContext`, `ReactiveTaskCaller`,
+  `ReactiveTaskFilter`,
   `ReactiveTaskSchedulerOptions`, `RetryPolicy`, `EvolutionConfig`,
   `CleanupPolicy`, `CleanupDeleteWhen`, `DocumentFilter`,
   `UntypedDocumentFilter`, `AnyIdDocumentFilter`, `_scheduler` (@internal).
-- Cron: `cronTask`, `startCronTasks`, `stopCronTasks` (resolves when running tasks finished),
-  `runCronTask` (awaits completion, test helper),
+- Cron: `cronTask`, `startCronTasks`, `stopCronTasks` (resolves when running
+  tasks finished), `runCronTask` (awaits completion, test helper),
   `scheduleCronTaskImmediately`, `getCronTasksList`,
   `getRegisteredCronTaskIds`, plus types: `Interval`,
   `IntervalFunction`, `ScalarInterval`, `StaticInterval`, `TaskFunction`,
@@ -387,7 +423,7 @@ Root `mongodash`:
   `module.exports` at the end of `src/index.ts` belong together: without the
   second one attw reports a CJS default export problem.
 - Event codes: `CODE_REACTIVE_TASK_*` (many, the newest is
-  `CODE_REACTIVE_TASK_YIELDED`), `CODE_CRON_TASK_*` (5),
+  `CODE_REACTIVE_TASK_RUN_LOST`), `CODE_CRON_TASK_*` (5),
   `CODE_MANUAL_TRIGGER` (dashboard actions).
   Every emitted code must be an exported constant - do not emit bare string
   literals (2.9.0 promoted `CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION` and
@@ -399,7 +435,8 @@ Subpath `mongodash/testing` (not re-exported from the root):
   `resolveWhitelistFilter`, `WhitelistRule`.
 
 Package resolution tricks:
-- `exports` map has both `.` and `./testing` with `types`/`import`/`default`.
+- `exports` map has both `.` and `./testing` with `types`/`import`/`default`,
+  and `./package.json`, which tools ask for.
 - `typesVersions` mirrors `./testing` for node10 compat (attw would fail
   otherwise).
 - Metrics client: two optional peers, `@prometheus-io/client` (tried first) and
@@ -627,14 +664,15 @@ Flaky CI jobs: `gh run rerun <run-id> --failed` is the friend.
   never fewer. `test/reactiveTasks/filterTruthTable.test.ts` compares every path
   with a real `find()`; `FULL_FILTER_TABLE=1` runs the full table.
 - **Task option checks**: `validateTaskDefinition.ts`. A new task option does
-  not compile until it is listed there. A value that cannot work is refused;
-  an unknown option is only reported.
+  not compile until it is listed there. A value that cannot work is refused.
+  An unknown option is refused too: without a mistyped `filter`, the task would
+  run for every document.
 - **Watch projection compilation**: `src/reactiveTasks/compileWatchProjection.ts`
   turns `{ foo: 1, 'bar.baz': 1 }` into `$project`-friendly paths. Memoised
   via `WeakMap` keyed on the projection object — reuse the same projection
   object instance across calls to hit the cache.
 - **Reconciliation**: `ReactiveTaskReconciler.ts`. Runs on planner start
-  and after oplog loss (errors 280 and 286). Uses `processInBatches` to scan source
+  and after oplog loss (errors 280 and 286). Uses `processIdsInBatches` to scan source
   collections and plan tasks for each match.
 - **Dashboard HTTP API**: `src/task-management/apiDefinition.ts` defines the
   routes, their fields and their responses. The request checks

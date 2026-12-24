@@ -47,7 +47,7 @@ What you can rely on:
 ## First task registration also starts the internal loop
 
 First task registration also starts the internal loop watching for a task to run.
-This can be prevented by calling [`stopCronTasks()`](#stopcrontasks--promise) or passing `runCronTasks: false` option to [mongodash `init`](#initialization-options-optional).
+This can be prevented by calling [`stopCronTasks()`](#stopcrontasks-promise) or passing `runCronTasks: false` option to [mongodash `init`](#initialization-options-optional).
 
 ## Valid values for interval argument
 
@@ -109,7 +109,7 @@ Run a task and return a promise. The promise is resolved as soon as the task is 
 
 The promise is rejected when the task throws, when the task is not registered in this process, or when it is running right now. The error of the task goes only to the promise, not to `onError`.
 
-If [`stopCronTasks()`](#stopcrontasks--promise) is called before the task has started, the promise stays pending until `startCronTasks()` or another `runCronTask()` call starts the processing again. It is rejected when the database did not answer in the 2 seconds for which the stop waits.
+If [`stopCronTasks()`](#stopcrontasks-promise) is called before the task has started, the promise stays pending until `startCronTasks()` or another `runCronTask()` call starts the processing again. It is rejected when the database did not answer in the 2 seconds for which the stop waits.
 
 ```typescript
 import { runCronTask } from 'mongodash';

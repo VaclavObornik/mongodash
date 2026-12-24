@@ -8,7 +8,7 @@ The system uses a **Leader-Worker** architecture to balance efficiency and scala
 -   **Role**: A single instance is elected as the **Leader**.
 -   **Responsibility**: It listens to the MongoDB Change Stream, calculates the necessary tasks (based on `watchProjection`), and persists them into the `_tasks` collection. To minimize memory usage, it only fetches the document `_id` from the Change Stream event.
     > [!NOTE]
-    > **One database**: All reactive tasks watch the default database of the connection. A task on a collection of another database runs for the collection of the same name in the default database, and `onError` gets a report.
+    > **One database**: All reactive tasks watch the default database of the connection. `reactiveTask()` throws for a collection of another database, for a view and for a time-series collection.
 -   **Resilience**: Leadership is maintained via a distributed lock with a heartbeat. If the leader crashes, another instance automatically takes over (Failover) within about 40 seconds. After a clean `stopReactiveTasks()` it takes at most about 10 seconds. One wrong clock cannot make two leaders, see [Clocks](../with-lock.md#clocks).
 
 ### The Workers (Executors)
