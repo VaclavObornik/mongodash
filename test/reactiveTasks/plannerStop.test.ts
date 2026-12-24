@@ -109,10 +109,8 @@ describe('Reactive Tasks - a stop during the start of the planner', () => {
     it('does not count an interrupted cleanup as done', async () => {
         scheduler.updateInternalOptions({ ...FAST, getNextCleanupDate: () => new Date(0) });
         const [, repository] = repositories();
-        let calls = 0;
-        // The first call belongs to the reconciliation.
-        const step = holdAfter(repository, 'deleteOrphanedTasks', () => ++calls === 2);
-        sandbox.stub(repository, 'deleteOrphanedTasks').callsFake(step.fake as any);
+        const step = holdAfter(repository, 'cleanUpNextRecords');
+        sandbox.stub(repository, 'cleanUpNextRecords').callsFake(step.fake as any);
 
         const starting = instance.mongodash.startReactiveTasks();
         await step.reached;

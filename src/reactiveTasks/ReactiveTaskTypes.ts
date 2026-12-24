@@ -171,6 +171,8 @@ export interface MetaDocument {
     };
     lastReconciledAt?: Date;
     lastCleanupAt?: Date;
+    /** Where an unfinished periodic cleanup continues: after the record `lastId`, or at the start of the collection. */
+    cleanupProgress?: { tasksCollection: string; lastId: ReactiveTaskRecord['_id'] | null };
     /**
      * Task collections whose pre-2.3.1 `scheduledAt`/`initialScheduledAt` records
      * have been migrated to `nextRunAt`/`dueAt`. Gates a query that cannot use an
@@ -493,15 +495,18 @@ export const CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION = 'reactiveTaskThrewAfter
 /** `deferCurrent()` was called after `markCompleted()`; the defer is ignored. */
 export const CODE_REACTIVE_TASK_DEFER_IGNORED = 'reactiveTaskDeferIgnored';
 
+const CLIENT_CLOSED_ERRORS = ['MongoClientClosedError', 'MongoNotConnectedError', 'MongoExpiredSessionError', 'MongoPoolClosedError'];
+
 /**
  * Detects the driver's client-already-closed error without referencing the
  * MongoClientClosedError class: it does not exist on driver <6.6, where an
  * `instanceof undefined` check would itself throw. Driver 4.x-5.x surface the
  * same condition as a MongoError with a "Topology is closed" message, or as a
- * MongoNotConnectedError when the operation begins after the close.
+ * MongoNotConnectedError when the operation begins after the close. An operation
+ * that was waiting during the close can also fail with its session or its pool.
  */
 export function isClientClosedError(error: unknown): boolean {
-    return error instanceof Error && (['MongoClientClosedError', 'MongoNotConnectedError'].includes(error.name) || /topology is closed/i.test(error.message));
+    return error instanceof Error && (CLIENT_CLOSED_ERRORS.includes(error.name) || /topology is closed/i.test(error.message));
 }
 
 export const CODE_REACTIVE_TASK_PLANNER_STARTED = 'reactiveTaskPlannerStarted';

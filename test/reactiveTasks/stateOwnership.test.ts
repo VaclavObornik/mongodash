@@ -61,6 +61,7 @@ describe('Reactive tasks - who may write the state of the planner', () => {
         ['the checkpoint of a scan', '"reconciliationState.'],
         ['the mark of a finished scan', '"reconciliation.task":true'],
         ['the position', '"streamState.resumeToken":{'],
+        ['the time of the cleanup', '"lastCleanupAt"'],
     ])('does not replace %s of the next leader when its own write comes late', async (_, text) => {
         const stateOfNextLeader = { _id: PLANNER_STATE_DOC_ID, leader: NEXT_LEADER, reconciliation: { other: true } };
         await source.insertOne({ _id: 1 });

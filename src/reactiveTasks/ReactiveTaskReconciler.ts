@@ -6,12 +6,13 @@ import { EJSON } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
 import { OnInfo } from '../OnInfo';
 import { processInBatches } from '../processInBatches';
-import { withLock } from '../withLock';
+import { isLockAlreadyAcquiredError, withLock } from '../withLock';
 import { toMetaKey } from './metaDocumentKeys';
 import { FILTER_COLLATION, getPlainConditions, selectAll } from './queryFilter';
 import { groupByFilter, ReactiveTaskOps, RefusedDocument, TaskFailure } from './ReactiveTaskOps';
 import { ReactiveTaskRegistry, TaskMapEntry } from './ReactiveTaskRegistry';
 import {
+    CODE_REACTIVE_TASK_CLEANUP,
     CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_FINISHED,
     CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED,
     isClientClosedError,
@@ -37,6 +38,10 @@ interface MissingScan {
     /** Takes any time to plan every document that can be planned. */
     isPatient: boolean;
 }
+
+const CLEANUP_PAGE_SIZE = 1000;
+const CLEANUP_ROUND_MS = 3000;
+const CLEANUP_RETRY_MS = 5 * 60 * 1000;
 
 /**
  * Responsible for reconciling reactive tasks when the Change Stream history is lost or on startup.
@@ -295,7 +300,7 @@ export class ReactiveTaskReconciler {
     public async noteRefusedDocuments(refused: RefusedDocument[]): Promise<void> {
         if (refused.length === 0) return;
         const $set = Object.fromEntries(refused.map(({ task }) => [`tasks.${toMetaKey(task)}.hasRefusedDocuments`, true]));
-        await this.globalsCollection.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $set }, { upsert: true });
+        await this.updateState({ $set });
         this.reportTaskFailures(refused, 'refuses some documents', `Such a document waits until it changes.`);
     }
 
@@ -331,71 +336,101 @@ export class ReactiveTaskReconciler {
 
     /** @param abandoned Gives the lock of the cleanup back also when the cleanup itself hangs. */
     public async performPeriodicCleanup(shouldStop: () => boolean, abandoned: Promise<void> = new Promise(() => {})): Promise<void> {
-        const now = Date.now();
-
         // Fast path: check in-memory cache first to avoid database query
-        if (this.nextCleanupTime !== null && now < this.nextCleanupTime) {
+        if (this.nextCleanupTime !== null && Date.now() < this.nextCleanupTime) {
+            return;
+        }
+        if (!(await this.loadDueCleanup()) || shouldStop()) {
             return;
         }
 
-        // Slow path: query database to get accurate lastCleanupAt
-        const metaDoc = await readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
-        if (shouldStop()) return;
-        const lastCleanupDate = metaDoc?.lastCleanupAt ? new Date(metaDoc.lastCleanupAt) : undefined;
-
-        // Calculate next run time based on last run
-        const nextRun = this.internalOptions.getNextCleanupDate(lastCleanupDate);
-        this.nextCleanupTime = nextRun.getTime();
-
-        if (now < nextRun.getTime()) {
-            return;
-        }
-
+        const cleanUp = async (): Promise<void> => {
+            // Double-check after acquiring lock
+            const due = await this.loadDueCleanup();
+            if (due && !shouldStop()) {
+                await this.runCleanupRound(due.progress, shouldStop);
+            }
+        };
         // Acquire lock to prevent parallel runs during deployment transitions
         const lockKey = `${REACTIVE_TASK_META_DOC_ID}:cleanup`;
         try {
-            await withLock(lockKey, () => Promise.race([this.cleanUp(now, shouldStop), abandoned]), { maxWaitForLock: 1000, expireIn: 5 * 60 * 1000 });
-        } catch {
-            // Lock already acquired by another process, skip this run
-            debug(`[Scheduler ${this.instanceId}] Cleanup skipped - lock already acquired`);
+            await withLock(lockKey, () => Promise.race([cleanUp(), abandoned]), { maxWaitForLock: 1000, expireIn: 5 * 60 * 1000 });
+        } catch (error) {
+            if (isLockAlreadyAcquiredError(error)) {
+                debug(`[Scheduler ${this.instanceId}] Cleanup skipped - lock already acquired`);
+                return;
+            }
+            if (shouldStop() && isClientClosedError(error)) {
+                return;
+            }
+            this.nextCleanupTime = Date.now() + CLEANUP_RETRY_MS;
+            this.onError(error as Error);
         }
     }
 
-    private async cleanUp(now: number, shouldStop: () => boolean): Promise<void> {
-        // Double-check after acquiring lock
-        const freshMetaDoc = await readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
-        const freshLastCleanupDate = freshMetaDoc?.lastCleanupAt ? new Date(freshMetaDoc.lastCleanupAt) : undefined;
-
-        const freshNextRun = this.internalOptions.getNextCleanupDate(freshLastCleanupDate);
-
-        if (now < freshNextRun.getTime()) {
-            this.nextCleanupTime = freshNextRun.getTime();
-            return;
+    private async loadDueCleanup(): Promise<{ progress?: MetaDocument['cleanupProgress'] } | null> {
+        const metaDoc = await readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);
+        if (metaDoc?.cleanupProgress) {
+            return { progress: metaDoc.cleanupProgress };
         }
+        const nextRun = this.getNextCleanupTime(metaDoc?.lastCleanupAt);
+        if (Date.now() < nextRun) {
+            this.nextCleanupTime = nextRun;
+            return null;
+        }
+        return {};
+    }
 
-        debug(`[Scheduler ${this.instanceId}] Starting periodic cleanup of orphaned tasks.`);
+    private getNextCleanupTime(lastCleanupAt?: Date): number {
+        const { getNextCleanupDate } = this.internalOptions;
+        if (lastCleanupAt) {
+            return getNextCleanupDate(new Date(lastCleanupAt)).getTime();
+        }
+        if (this.nextCleanupTime !== null) {
+            return this.nextCleanupTime;
+        }
+        // A cleanup that has never run is due. Only a cron expression, whose next date does not depend
+        // on the reference, asks for a certain time of the day.
+        const now = Date.now();
+        const nextRun = getNextCleanupDate().getTime();
+        const isFixedTime = nextRun === getNextCleanupDate(new Date(now - 1)).getTime();
+        return isFixedTime ? nextRun : now;
+    }
 
+    /** Works for a limited time, so that a missing scan does not have to wait for the whole cleanup. */
+    private async runCleanupRound(progress: MetaDocument['cleanupProgress'], shouldStop: () => boolean): Promise<void> {
+        debug(`[Scheduler ${this.instanceId}] Cleanup of orphaned tasks: starting a round.`, progress);
+        const deadline = Date.now() + CLEANUP_ROUND_MS;
         const entries = this.registry.getAllEntries();
-        for (const entry of entries) {
-            for (const task of entry.tasks.values()) {
+        const resumedIndex = entries.findIndex(({ tasksCollection }) => tasksCollection.collectionName === progress?.tasksCollection);
+        let index = Math.max(resumedIndex, 0);
+        let lastId = resumedIndex === -1 ? null : progress!.lastId;
+        const deletedCounts = new Map<string, number>();
+
+        try {
+            while (index < entries.length) {
+                const { repository, tasks } = entries[index];
+                const step = await repository.cleanUpNextRecords([...tasks.values()], lastId, CLEANUP_PAGE_SIZE, shouldStop);
+                step.deletedByTask.forEach((count, task) => deletedCounts.set(task, (deletedCounts.get(task) ?? 0) + count));
                 if (shouldStop()) return;
-                // A record that MongoDB cannot check stays, and planning reports its document.
-                await entry.repository.deleteOrphanedTasks(
-                    task.task,
-                    entry.sourceCollection,
-                    task.filter as Document | undefined,
-                    task.cleanupPolicyParsed,
-                    shouldStop,
-                );
+                lastId = step.lastId;
+                if (lastId === null) {
+                    index++;
+                }
+                if (index < entries.length && Date.now() >= deadline) {
+                    const cleanupProgress: MetaDocument['cleanupProgress'] = { tasksCollection: entries[index].tasksCollection.collectionName, lastId };
+                    await this.updateState({ $set: { cleanupProgress } });
+                    return;
+                }
             }
+
+            const lastCleanupAt = new Date();
+            await this.updateState({ $set: { lastCleanupAt }, $unset: { cleanupProgress: '' } });
+            this.nextCleanupTime = this.getNextCleanupTime(lastCleanupAt);
+        } finally {
+            deletedCounts.forEach((count, task) =>
+                this.onInfo({ message: `Cleaned up ${count} orphaned tasks for '${task}'`, code: CODE_REACTIVE_TASK_CLEANUP, meta: { count } }),
+            );
         }
-
-        if (shouldStop()) return;
-        // Update lastCleanupAt in meta document
-        const cleanupTime = new Date();
-        await this.updateState({ $set: { lastCleanupAt: cleanupTime } });
-
-        // Update in-memory cache with next cleanup time
-        this.nextCleanupTime = this.internalOptions.getNextCleanupDate(cleanupTime).getTime();
     }
 }

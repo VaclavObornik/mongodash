@@ -104,7 +104,8 @@ describe('Reactive Tasks - a collection with a default collation', () => {
         await repository.deleteOrphanedTasks('is', source, {}, { deleteWhen: 'sourceDocumentDeleted', keepForMs: 0 }, () => false);
 
         expect((await tasks.distinct('sourceDocId')).sort()).toEqual([...ids.slice(0, 1200), 'PERSON 2000'].sort());
-        expect(aggregate).toHaveBeenCalledTimes(3);
+        // Three batches, and a second check of the two that have orphans.
+        expect(aggregate).toHaveBeenCalledTimes(5);
         const [pipeline, options] = aggregate.mock.calls[0];
         const explanation = JSON.stringify(await source.aggregate(pipeline, options).explain('queryPlanner'));
         expect(explanation).toContain('IXSCAN');

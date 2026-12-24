@@ -87,7 +87,7 @@ describe('Reactive Tasks - a leader that gets no reply from MongoDB', () => {
         ['the legacy migration', 'scheduledAt'],
         ['the check of the configs', 'triggerConfig'],
         ['the first scan', '$merge'],
-        ['the cleanup after the scan', '$lookup'],
+        ['the cleanup after the scan', '$lastFinalizedAt'],
     ])('recovers on its own when %s hangs in the only instance, and ignores the late reply', async (_name, command) => {
         await source.insertOne({ _id: 'existing' });
         const { scheduler, errors, start, count } = await createInstance({ isBehindProxy: true });
@@ -147,7 +147,7 @@ describe('Reactive Tasks - a leader that gets no reply from MongoDB', () => {
         const { scheduler, start, count } = await createInstance({ isBehindProxy: true });
         await start();
         await expectHandles('before');
-        const silenced = proxy.silenceNext('$lookup');
+        const silenced = proxy.silenceNext('$lastFinalizedAt');
         await client
             .db()
             .collection(SOURCE)
@@ -185,7 +185,8 @@ describe('Reactive Tasks - a leader that gets no reply from MongoDB', () => {
         const getNextCleanupDate = (date?: Date) => new Date((date?.getTime() ?? 0) + 24 * 60 * 60 * 1000);
         await source.insertOne({ _id: 'existing' });
         const instance = await createInstance({ isBehindProxy: true, getNextCleanupDate, ...options });
-        const isPeriodicCleanup = (data: Buffer) => data.includes('$lookup') && instance.count('Reconciliation complete.') > 0;
+        // Only its search for the next records needs these two fields.
+        const isPeriodicCleanup = (data: Buffer) => /projection[^]{1,20}task[^]{1,20}sourceDocId/.test(data.toString('latin1'));
         const silenced = proxy.silenceNext(isPeriodicCleanup);
         const starting = instance.start();
         await silenced;
