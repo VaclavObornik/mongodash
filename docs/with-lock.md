@@ -29,7 +29,7 @@ updateUser(1, { surname: 'Doe' });
 updateUser(1, { nick: 'J' });
 ```
 
-The key is always converted to a string internally, so `100` and `"100"` are considered as the same key. For the same reason, all plain objects share one lock, and `undefined` is the same key as the text `"undefined"`. Use a string, a number or an `ObjectId`.
+The key is always converted to a string internally, so `100` and `"100"` are considered as the same key. Use a string, a number or an `ObjectId`. A key that has no text of its own (`undefined`, `null` or a plain object) is refused with an error, because all such calls would share one lock.
 
 The lock is stored in MongoDB, so it works for all instances of your app that use the same database.
 
@@ -63,7 +63,7 @@ Versions before 2.11.2 compare only the clocks of the application servers. If yo
 | :--- | :--- | :--- | :--- |
 | `maxWaitForLock` | `number` | `3000` | How long to wait for the lock, in milliseconds. With `0`, there is only one attempt. |
 | `startingDelay` | `number` | `50` | The first pause between two attempts, in milliseconds. The next pauses are about two times longer each, up to a third of `maxWaitForLock`. |
-| `expireIn` | `number` | `15000` | How long the lock lasts without a renewal, in milliseconds. It must be a positive finite number: with other values the lock protects nothing. |
+| `expireIn` | `number` | `15000` | How long the lock lasts without a renewal, in milliseconds. Other values than a positive, finite number are refused with an error. |
 
 ```typescript
 await withLock('nightly-report', createReport, { maxWaitForLock: 60 * 1000 });

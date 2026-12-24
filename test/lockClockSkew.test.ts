@@ -254,10 +254,13 @@ describe('locks and the clocks of the instances', () => {
         expect(expiresAt.getTime()).toBeGreaterThanOrEqual(startedAt + locks.withLock.ttlMs);
     });
 
-    it.each([Infinity, NaN, '1000', true])('withLock with expireIn %p still runs the callback', async (expireIn) => {
-        const result = await instance.mongodash.withLock('key', async () => 'done', { expireIn: expireIn as number });
+    it.each([Infinity, NaN, '1000'])('a reactive task with visibilityTimeoutMs %p can still be claimed', async (visibilityTimeoutMs) => {
+        await locks['reactive task'].prepare!();
+        const { repository, task } = getReactiveTask();
 
-        expect(result).toBe('done');
+        const record = await repository.findAndLockNextTask([task], { visibilityTimeoutMs: visibilityTimeoutMs as number });
+
+        expect(record).toMatchObject({ _id: 'record', status: 'processing' });
     });
 
     it('a running reactive task whose source changed is refused to an instance whose clock is ahead', async () => {
