@@ -100,20 +100,22 @@ describe('cronTasks - a cronTaskCaller that does not wait for its task', () => {
         expect((await readTask()).runSince).toEqual(distantFuture());
     });
 
-    it('while the task runs: runCronTask settles with the result of the task', async () => {
-        let failTask!: (error: Error) => void;
+    it('while the task runs: runCronTask rejects at once, and a later error of the task is reported', async () => {
+        const gate = createGate();
         await init(async (task) => {
             void task();
             throw new Error('caller failed');
         });
-        await mongodash.cronTask('task', distantFuture, () => new Promise<void>((_resolve, reject) => (failTask = reject)));
+        await mongodash.cronTask('task', distantFuture, async () => {
+            await gate.pass();
+            throw new Error('task failed');
+        });
 
-        const outcome = mongodash.runCronTask('task').catch((error) => error.message);
-        await waitUntil(() => errors.length > 0, { intervalMs: 5, message: 'the caller has failed' });
-        failTask(new Error('task failed'));
+        await expect(mongodash.runCronTask('task')).rejects.toThrow('caller failed');
+        gate.open();
 
-        expect(await outcome).toBe('task failed');
-        expect(errors.map((error) => error.message)).toEqual(['caller failed']);
+        await waitUntil(() => errors.length > 1, { intervalMs: 5, message: 'the task has failed' });
+        expect(errors.map((error) => error.message)).toEqual(['caller failed', 'task failed']);
     });
 
     it('after the task has ended: the result of the task stays', async () => {
@@ -204,14 +206,13 @@ describe('cronTasks - a cronTaskCaller that does not wait for its task', () => {
             throw new Error('time limit');
         });
         await mongodash.cronTask('task', distantFuture, task.pass);
-        const run = mongodash.runCronTask('task');
-        await waitUntil(() => errors.length > 0, { message: 'the caller has given up' });
+        await expect(mongodash.runCronTask('task')).rejects.toThrow('time limit');
 
         const refused = Object.assign(new Error('refused'), { code: 121 });
         sandbox.stub(mongodash.getCollection('cronTasks'), 'updateOne').rejects(refused);
         task.open();
-        await run;
 
+        await waitUntil(() => errors.length > 1, { message: 'the outcome is refused' });
         expect(errors.map((error) => error.message)).toEqual(['time limit', 'refused']);
     });
 });

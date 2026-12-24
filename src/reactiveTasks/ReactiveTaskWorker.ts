@@ -12,6 +12,7 @@ import { toFailure } from '../toFailure';
 import { compileWatchProjection, orderFields } from './compileWatchProjection';
 import { getErrorText } from './getErrorText';
 import { LeaderState } from './leaderState';
+import { runOutsideOfReactiveHandler, runReactiveHandler } from './nestedReactiveCalls';
 import { BARRIER, selectByIds } from './queryFilter';
 import { ReactiveTaskRegistry } from './ReactiveTaskRegistry';
 import {
@@ -139,7 +140,8 @@ export class ReactiveTaskWorker {
         private taskFilter?: ReactiveTaskFilter,
         private metricsCollector?: MetricsCollector,
     ) {
-        this.taskCaller = taskCaller || ((task) => task());
+        const caller: ReactiveTaskCaller = taskCaller ?? ((task) => task());
+        this.taskCaller = (task) => runReactiveHandler(() => caller(() => runOutsideOfReactiveHandler(task)));
     }
 
     /** A poll that answers after stop() was called must not run what it found. */
@@ -525,7 +527,7 @@ export class ReactiveTaskWorker {
 
         let note = '';
         try {
-            await taskDef.handler(context);
+            await runReactiveHandler(() => taskDef.handler(context));
         } catch (rejection) {
             const error = toFailure(rejection);
             if (!(error instanceof TaskConditionFailedError)) {

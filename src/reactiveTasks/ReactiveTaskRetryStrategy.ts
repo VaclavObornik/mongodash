@@ -1,12 +1,15 @@
 import { inspect } from 'util';
-import { createCronFunction, isTooLongForDate, parseDuration, toMs } from '../parseInterval';
+import { createCronFunction, isTooLongForDate, readDuration, toMs } from '../parseInterval';
 import { readNumber } from '../readNumber';
 import { RetryPolicy } from './ReactiveTaskTypes';
 
 const LAST_DATE = new Date(8.64e15);
 
 export class ReactiveTaskRetryStrategy {
-    constructor(public readonly policy: RetryPolicy) {
+    constructor(
+        public readonly policy: RetryPolicy,
+        private readonly taskName?: string,
+    ) {
         // Validate policy at construction time
         this.validatePolicy();
     }
@@ -66,15 +69,7 @@ export class ReactiveTaskRetryStrategy {
         if (value === undefined || value === null || value === '') {
             throw new Error(`Retry policy requires '${fieldName}' to be specified.`);
         }
-        let parsed: number;
-        try {
-            parsed = Number.isFinite(value) ? (value as number) : parseDuration(value as string);
-        } catch (error) {
-            throw new Error(`Invalid duration format for '${fieldName}': ${(error as Error).message}`);
-        }
-        if (parsed < 0) {
-            throw new Error(`Duration '${fieldName}' must be non-negative, got '${value}'.`);
-        }
+        readDuration(fieldName, value);
     }
 
     /**
@@ -83,7 +78,7 @@ export class ReactiveTaskRetryStrategy {
      */
     public calculateNextRetry(attempts: number): Date {
         if (this.policy.type === 'cron') {
-            return createCronFunction(this.policy.expression)();
+            return createCronFunction(this.policy.expression, { hashSeed: this.taskName })();
         }
         const delay = this.getDelay(this.policy, attempts);
         return isTooLongForDate(delay) ? LAST_DATE : new Date(Date.now() + delay);
@@ -123,7 +118,7 @@ export class ReactiveTaskRetryStrategy {
 
         // Check Max Duration
         if (this.policy.maxDuration && firstErrorAt) {
-            const maxDurationMs = toMs(this.policy.maxDuration) || 0;
+            const maxDurationMs = toMs(this.policy.maxDuration);
             const elapsed = Date.now() - firstErrorAt.getTime();
             if (elapsed > maxDurationMs) {
                 return true;

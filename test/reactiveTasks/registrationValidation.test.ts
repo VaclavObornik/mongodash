@@ -52,6 +52,9 @@ describe('reactiveTasks - validation of the task options', () => {
             ['a keepFor of NaN', { cleanupPolicy: { keepFor: NaN } }, /'cleanupPolicy.keepFor' must be a non-negative number .* got NaN/],
             ['a negative text as keepFor', { cleanupPolicy: { keepFor: '-1h' } }, /'cleanupPolicy.keepFor': '-1h' is negative/],
             ['a negative text as debounce', { debounce: '-1s' }, /'debounce': '-1s' is negative/],
+            ['a debounce that is too long for a date', { debounce: Number.MAX_SAFE_INTEGER }, /^Task 'validated-\d+': 'debounce' is too long/],
+            ['such a text as debounce', { debounce: '9000000y' }, /'debounce' is too long/],
+            ['a wrong retry policy', { retryPolicy: { type: 'fixed', interval: '-1s' } }, /^Task 'validated-\d+': .*'interval': '-1s' is negative/],
             ['a watchProjection that is a list', { watchProjection: ['status'] }, /'watchProjection' must be an object .*, got \[ 'status' \]/],
             ['a watchProjection that is a text', { watchProjection: 'status' }, /'watchProjection' must be an object .*, got 'status'/],
             ['a nested watchProjection', { watchProjection: { address: { city: 1 } } }, /^Task 'validated-\d+': 'address.city' in the watchProjection is .* 1/],
@@ -108,6 +111,7 @@ describe('reactiveTasks - validation of the task options', () => {
             ['the default cleanup policy written as undefined', { cleanupPolicy: { deleteWhen: undefined, keepFor: undefined } }],
             ['a watchProjection of null', { watchProjection: null }],
             ['a watchProjection of false', { watchProjection: false }],
+            ['keeping the records for longer than a date can say', { cleanupPolicy: { keepFor: Number.MAX_SAFE_INTEGER } }],
             ['keeping the records forever', { cleanupPolicy: { keepFor: Infinity } }],
         ])('accepts %s', async (_name, options) => {
             await register(options);

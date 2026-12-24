@@ -148,7 +148,7 @@ describe('ReactiveTaskRetryStrategy', () => {
                     type: 'fixed',
                     interval: '-5s',
                 });
-            }).toThrow(/Duration 'interval' must be non-negative/);
+            }).toThrow(/'interval': '-5s' is negative/);
         });
 
         it.each<[string, RetryPolicy]>([
@@ -178,14 +178,14 @@ describe('ReactiveTaskRetryStrategy', () => {
     describe('numbers of the policy', () => {
         const createStrategy = (numbers: object) => new ReactiveTaskRetryStrategy({ type: 'exponential', min: '1s', max: '1d', ...numbers });
 
-        it.each([
-            ['factor', [NaN, 0, -2, Infinity, '', 'two', true]],
-            ['maxAttempts', [NaN, -2, 2.5, -Infinity, '', 'five', true]],
-            ['maxDuration', [NaN, Infinity]],
-        ])('refuses a %s that is no such number', (name, values) => {
-            for (const value of values) {
-                expect(() => createStrategy({ [name]: value })).toThrow(`'${name}'`);
-            }
+        const refusedValues = {
+            factor: [NaN, 0, -2, Infinity, '', 'two', true],
+            maxAttempts: [NaN, -2, 2.5, -Infinity, '', 'five', true],
+            maxDuration: [NaN, Infinity],
+        };
+        const refusals = Object.entries(refusedValues).flatMap(([name, values]) => values.map((value) => ({ name, value })));
+        it.each(refusals)('refuses the $name $value', ({ name, value }) => {
+            expect(() => createStrategy({ [name]: value })).toThrow(`'${name}'`);
         });
 
         it.each<[string, unknown, number]>([

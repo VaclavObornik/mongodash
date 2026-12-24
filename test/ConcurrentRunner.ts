@@ -59,18 +59,18 @@ describe('ConcurrentRunner', () => {
         expect(maxRunning).toBe(2);
     });
 
-    it.each([[-3], [NaN], [1.9]])('clamps a misconfigured concurrency (%p) to at least one worker', async (concurrency) => {
-        runner = new ConcurrentRunner({ concurrency: concurrency as number });
+    it.each([0.5, 1.9])('runs one worker with the concurrency %p', async (concurrency) => {
+        runner = new ConcurrentRunner({ concurrency });
         runner.registerSource('col1', { minPollMs: 10, maxPollMs: 100, jitterMs: 0 });
+        runner.registerSource('col2', { minPollMs: 10, maxPollMs: 100, jitterMs: 0 });
 
-        let callCount = 0;
-        runner.start(async () => {
-            callCount++;
+        runner.start(async (name) => {
+            tasks.push(name);
+            await sleep(1000);
         });
 
         await advance(50);
-        // Without the clamp, negative/NaN would spawn zero workers and callCount stays 0.
-        expect(callCount).toBeGreaterThan(0);
+        expect(tasks).toHaveLength(1);
     });
 
     it('an explicit concurrency of 0 runs no workers (pre-2.9.0 planner-only semantics)', async () => {

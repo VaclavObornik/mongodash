@@ -1,3 +1,4 @@
+import { noop } from 'lodash';
 import { CommandStartedEvent, Document, MongoClientOptions, Timestamp } from 'mongodb';
 import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
@@ -32,6 +33,7 @@ describe('Write concern of the planner', () => {
         writes.filter((write) => write.target === target && write.update.startsWith(update)).map(({ writeConcern }) => writeConcern);
 
     it('is the majority for everything that the change stream moves on from, also when the client writes with w: 1', async () => {
+        instance.setOnError(noop); // the history of the position is lost
         await init({ w: 1 });
         const { getCollection, reactiveTask, startReactiveTasks } = instance.mongodash;
         const items = getCollection<Item>('items');

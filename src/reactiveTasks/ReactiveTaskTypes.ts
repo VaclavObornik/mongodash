@@ -321,7 +321,7 @@ export type RetryPolicy = {
     | { type: 'linear'; interval: string }
     | { type: 'fixed'; interval: string }
     | { type: 'series'; intervals: string[] }
-    /** The time zone is `cronExpressionParserOptions.tz`, or the one of the process. */
+    /** The time zone is `cronExpressionParserOptions.tz`, or the one of the process. `H` is a different time for each task. */
     | { type: 'cron'; expression: string }
 );
 

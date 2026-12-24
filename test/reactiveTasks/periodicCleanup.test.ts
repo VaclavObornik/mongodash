@@ -49,13 +49,13 @@ describe('Reactive tasks - periodic cleanup', () => {
     }
 
     /** A new one stands for another process that became the leader. */
-    function createReconciler(interval: string | number = '24h'): ReactiveTaskReconciler {
+    function createReconciler(interval: string | number = '24h', registry = mongodash._scheduler.getRegistry()): ReactiveTaskReconciler {
         const { ReactiveTaskReconciler: Reconciler } = require('../../src/reactiveTasks/ReactiveTaskReconciler');
         const options = { batchSize: 1000, batchIntervalMs: 10, minBatchIntervalMs: 10, getNextCleanupDate: createIntervalFunction(interval) };
         return new Reconciler(
             'instance',
             globals,
-            mongodash._scheduler.getRegistry(),
+            registry,
             {},
             (info: Document) => infos.push(info),
             options,
@@ -452,6 +452,26 @@ describe('Reactive tasks - periodic cleanup', () => {
             await cleanUp();
 
             expect(await records.countDocuments({ task: 'task' })).toBe(0);
+        });
+
+        it('leaves no collection out when the next leader has registered them in another order', async () => {
+            await register('task');
+            await register('task of another collection', { collection: 'other' });
+            await records.insertMany(Array.from({ length: 1.5 * PAGE }, (_, i) => createRecord('task', `deleted${i}`)));
+            const otherRecords = mongodash.getCollection('other_tasks');
+            await otherRecords.insertOne(createRecord('task of another collection', 'deleted'));
+            const registry = mongodash._scheduler.getRegistry();
+            const nextRegistry = Object.assign(Object.create(registry), { getAllEntries: () => registry.getAllEntries().reverse() });
+            makeStepsSlow();
+
+            await cleanUp();
+            expect((await readState()).cleanupProgress.tasksCollection).toBe(`${SOURCE}_tasks`);
+            const nextLeader = createReconciler('24h', nextRegistry);
+            for (let round = 0; round < 3; round++) await cleanUp(nextLeader);
+
+            expect((await readState()).lastCleanupAt).toEqual(expect.any(Date));
+            expect(await records.countDocuments()).toBe(0);
+            expect(await otherRecords.countDocuments()).toBe(0);
         });
 
         it('starts from the beginning when the collection of the saved position is not registered any more', async () => {
