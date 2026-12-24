@@ -30,7 +30,12 @@ describe('Lock bookkeeping of a reactive task in processing', () => {
 
     it('is not in the list of the dashboard', async () => {
         let body = '';
-        const response = { setHeader: () => undefined, end: (data: string) => (body = data) } as unknown as ServerResponse;
+        const response = {
+            getHeader: () => undefined,
+            hasHeader: () => false,
+            setHeader: () => undefined,
+            end: (data: string) => (body = data),
+        } as unknown as ServerResponse;
         await mongodash.serveDashboard({ url: '/api/reactive/list', method: 'GET' } as IncomingMessage, response);
 
         const { items } = JSON.parse(body);
