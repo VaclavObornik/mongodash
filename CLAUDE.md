@@ -56,9 +56,18 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
 
 ### Key invariants that are easy to break
 
-1. **`stopCronTasks` return type must stay `void`** — users passed it where
-   `() => void` is expected. The internal parallel-runner stop is
-   fire-and-forget via `runnerStopPromise`.
+1. **`stopCronTasks` stops synchronously and returns the drain promise** —
+   many callers do not await it, so `runCronTasks` and `runnerStarted` must
+   flip before it returns, and the promise must never reject. It is the same
+   `runnerStopPromise` that `ensureStarted` chains on, so a repeated call
+   during the drain waits too. It also cancels a start requested meanwhile
+   (`restartAfterStop`): nothing may run after the promise has resolved,
+   the same as after `stopReactiveTasks()`.
+   It waits without a limit only for running tasks (`runningTasks`), and 2 s
+   for polls that the database does not answer. Such a poll is given up
+   (`polling.isGivenUp`): its late answer gives the claimed task back.
+   Inside a cron task (`isCalledByCronHandler`) the call returns a resolved
+   promise, because the task would wait for itself.
 
 2. **A poll's `setNextRunAt()` never pushes a fresher schedule later.**
    The runner hands each `tryRunATask` call a `PollContext`; its
@@ -358,7 +367,7 @@ Root `mongodash`:
   `ReactiveTaskSchedulerOptions`, `RetryPolicy`, `EvolutionConfig`,
   `CleanupPolicy`, `CleanupDeleteWhen`, `DocumentFilter`,
   `UntypedDocumentFilter`, `AnyIdDocumentFilter`, `_scheduler` (@internal).
-- Cron: `cronTask`, `startCronTasks`, `stopCronTasks` (**void!**),
+- Cron: `cronTask`, `startCronTasks`, `stopCronTasks` (resolves when running tasks finished),
   `runCronTask` (awaits completion, test helper),
   `scheduleCronTaskImmediately`, `triggerCronTask` (**@deprecated** alias),
   `getCronTasksList`, `getRegisteredCronTaskIds`, plus types: `Interval`,

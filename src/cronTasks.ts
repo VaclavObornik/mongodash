@@ -12,6 +12,8 @@ import { reportNestedCall, runCronHandler } from './nestedCronCalls';
 import { onError } from './OnError';
 import { onInfo } from './OnInfo';
 import { createIntervalFunction } from './parseInterval';
+import { isClientClosedError } from './reactiveTasks/ReactiveTaskTypes';
+import { waitForInFlight } from './reactiveTasks/waitForInFlight';
 
 export interface InitOptions {
     runCronTasks: boolean;
@@ -131,6 +133,9 @@ class TaskDocument implements Document {
 
 type LockedRun = { task: Task; startedAt: Date };
 
+/** One start of the runner. The database can answer a poll long after the stop, when nobody waits for it any more. */
+type Polling = { isGivenUp: boolean };
+
 type EnforcedTask = {
     taskId: TaskId;
     resolve: () => void;
@@ -152,7 +157,11 @@ const state = {
     // runnerStarted=true but no live workers.
     runner: <ConcurrentRunner | null>null,
     runnerStarted: false,
+    polling: <Polling>{ isGivenUp: false },
+    runningTasks: new Set<Promise<void>>(),
     runnerStopPromise: <Promise<void> | null>null,
+    // A start requested during the drain; a later stopCronTasks() cancels it.
+    restartAfterStop: false,
 
     _collection: <Collection<TaskDocument> | null>null,
 
@@ -292,7 +301,7 @@ function getTasksToProcessFilter() {
     };
 }
 
-async function findATaskToRun(enforcedTask: EnforcedTask | null): Promise<LockedRun | null> {
+async function findATaskToRun(enforcedTask: EnforcedTask | null, polling: Polling): Promise<LockedRun | null> {
     let filter: Filter<TaskDocument>;
 
     if (enforcedTask) {
@@ -348,7 +357,7 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null): Promise<Locked
     }
     const run: LockedRun = { task, startedAt };
 
-    if (!enforcedTask && !state.runCronTasks) {
+    if (polling.isGivenUp || (!enforcedTask && !state.runCronTasks)) {
         // the stopCronTasks has been called during finding a task, rollback the lock
         // we update runImmediately back only if it was truthy before
         const runImmediatelyUpdate = document.runImmediately ? { runImmediately: true } : null;
@@ -360,6 +369,7 @@ async function findATaskToRun(enforcedTask: EnforcedTask | null): Promise<Locked
             $unset: { [serverFieldOf('lockedTill')]: '' },
             $pop: { runLog: -1 }, // remove last runLog entry (0 index)
         });
+        enforcedTask?.reject(new Error(`The cron tasks were stopped before the task '${run.task.taskId}' could start.`));
         return null;
     }
 
@@ -496,19 +506,21 @@ async function getWaitTimeByNextTask(): Promise<number> {
 // quickly; setNextRunAt on an empty poll defers the next tick to the
 // known runSince of the soonest task.
 
-async function runATask(poll: PollContext): Promise<void> {
+async function runATask(poll: PollContext, polling: Polling): Promise<void> {
     await initPromise;
     const enforcedTask = state.enforcedTasks.shift() || null;
     let run: LockedRun | null = null;
 
     try {
-        run = await findATaskToRun(enforcedTask);
+        run = await findATaskToRun(enforcedTask, polling);
         if (!run) {
             debug('no pending task found');
             return;
         }
 
-        await processTask(run, enforcedTask);
+        const processing = processTask(run, enforcedTask);
+        state.runningTasks.add(processing);
+        await processing.finally(() => state.runningTasks.delete(processing));
         // A task just completed - there may be another ready right now, so
         // poll again immediately instead of applying back-off.
         state.runner?.speedUp(CRON_SOURCE_NAME);
@@ -516,11 +528,11 @@ async function runATask(poll: PollContext): Promise<void> {
         debug(`Catch error ${error}`);
         if (enforcedTask) {
             enforcedTask.reject(error as Error);
-        } else {
+        } else if (!(polling.isGivenUp && isClientClosedError(error))) {
             onError(error as Error);
         }
     } finally {
-        if (!run && state.runner && state.runnerStarted && state.enforcedTasks.length === 0) {
+        if (!run && !polling.isGivenUp && state.runner && state.runnerStarted && state.enforcedTasks.length === 0) {
             if (state.runCronTasks) {
                 const waitMs = await getWaitTimeByNextTask();
                 poll.setNextRunAt(Date.now() + waitMs);
@@ -529,16 +541,29 @@ async function runATask(poll: PollContext): Promise<void> {
                 // enforced task to run we stop polling entirely. A later
                 // runCronTask() / startCronTasks() will re-enter
                 // ensureStarted which restarts the runner.
-                state.runnerStarted = false;
-                // Track the stop promise here too so a rapid runCronTask()
+                // The stop promise is tracked here too, so a rapid runCronTask()
                 // call that arrives mid-drain chains on it in ensureStarted
                 // (see the same race covered by stopCronTasks).
-                state.runnerStopPromise = state.runner.stop().catch((err) => {
-                    onError(err as Error);
-                });
+                stopRunner(state.runner);
             }
         }
     }
+}
+
+function stopRunner(runner: ConcurrentRunner): void {
+    state.runnerStarted = false;
+    // ensureStarted chains on this promise if cron is restarted before the teardown completes.
+    state.runnerStopPromise = drainRunner(runner, state.polling).catch((err) => onError(err as Error));
+}
+
+/** Waits for running tasks without a limit, but for a poll that the database does not answer only for a short time. */
+async function drainRunner(runner: ConcurrentRunner, polling: Polling): Promise<void> {
+    const stopping = runner.stop();
+    do {
+        await Promise.allSettled(state.runningTasks);
+        await waitForInFlight(stopping);
+    } while (state.runningTasks.size > 0);
+    polling.isGivenUp = true;
 }
 
 function ensureStarted(): void {
@@ -547,15 +572,15 @@ function ensureStarted(): void {
     // would no-op (isRunning still true) and we would end up with
     // runnerStarted=true but no actual workers.
     if (state.runnerStopPromise) {
+        state.restartAfterStop = true;
         const pending = state.runnerStopPromise;
         pending
             .then(() => {
                 if (state.runnerStopPromise === pending) {
                     state.runnerStopPromise = null;
                 }
-                // Re-evaluate: cron may have been stopped again in the
-                // meantime or runCronTasks may have flipped off.
-                if (state.runCronTasks || state.enforcedTasks.length > 0) {
+                if (state.restartAfterStop) {
+                    state.restartAfterStop = false;
                     ensureStarted();
                 }
             })
@@ -573,27 +598,26 @@ function ensureStarted(): void {
     if (!state.runnerStarted) {
         debug('STARTING RUNNER');
         state.runnerStarted = true;
-        state.runner!.start((_sourceName, poll) => runATask(poll));
+        const polling = { isGivenUp: false };
+        state.polling = polling;
+        state.runner!.start((_sourceName, poll) => runATask(poll, polling));
     } else {
         state.runner!.speedUp(CRON_SOURCE_NAME);
     }
 }
 
-export function stopCronTasks(): void {
+/**
+ * Stops starting cron tasks. The returned promise resolves when the running ones have finished; it never rejects.
+ * Do not await it inside a cron task: the task would wait for itself.
+ */
+export function stopCronTasks(): Promise<void> {
     debug('STOPPING CRON TASKS');
     state.runCronTasks = false;
+    state.restartAfterStop = false;
     if (state.runner && state.runnerStarted) {
-        state.runnerStarted = false;
-        // Fire and forget: the public API is synchronous (returns void).
-        // Any in-flight tasks will finish on their own; further polls will
-        // not happen because runnerStarted is already cleared. Track the
-        // stop promise so ensureStarted can chain on it if the caller
-        // restarts cron before teardown completes - see the race Copilot
-        // flagged on PR #460.
-        state.runnerStopPromise = state.runner.stop().catch((err) => {
-            onError(err as Error);
-        });
+        stopRunner(state.runner);
     }
+    return state.runnerStopPromise ?? Promise.resolve();
 }
 
 export function startCronTasks(): void {

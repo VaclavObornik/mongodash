@@ -47,7 +47,7 @@ What you can rely on:
 ## First task registration also starts the internal loop
 
 First task registration also starts the internal loop watching for a task to run.
-This can be prevented by calling [`stopCronTasks()`](#stopcrontasks-void) or passing `runCronTasks: false` option to [mongodash init](#initialization-options-optional).
+This can be prevented by calling [`stopCronTasks()`](#stopcrontasks--promise) or passing `runCronTasks: false` option to [mongodash init](#initialization-options-optional).
 
 ## Valid values for interval argument
 
@@ -109,7 +109,7 @@ Run a task and return a promise. The promise is resolved as soon as the task is 
 
 The promise is rejected when the task throws, when the task is not registered in this process, or when it is running right now. The error of the task goes only to the promise, not to `onError`.
 
-If [`stopCronTasks()`](#stopcrontasks-void) is called before the task has started, the promise stays pending until `startCronTasks()` or another `runCronTask()` call starts the processing again.
+If [`stopCronTasks()`](#stopcrontasks--promise) is called before the task has started, the promise stays pending until `startCronTasks()` or another `runCronTask()` call starts the processing again. It is rejected when the database did not answer in the 2 seconds for which the stop waits.
 
 ```typescript
 import { runCronTask } from 'mongodash';
@@ -123,20 +123,24 @@ Use non-blocking [`scheduleCronTaskImmediately`](#schedulecrontaskimmediately-ta
 
 The called task needs a free worker, and by default there is only one: the one that runs the calling task. If the calling task waits for the called one, both wait forever, and no other cron task runs. A call before the first `await` of the task is rejected. Later calls are only reported to [`onError`](./error-handling.md#onerror), once per calling task. Version 3.0 rejects all of them.
 
-## stopCronTasks() => void
+## stopCronTasks() => Promise
 
 ```typescript
-stopCronTasks() => void
+stopCronTasks() => Promise<void>
 ```
 
-Stop triggering registered tasks. Useful for automated tests, where is usually not desired to run tasks in the background. Calling stopCronTasks function before the first cronTask registration will prevent running any task. It also works while `init()` is still running, but a call made before `init()` has no effect.
+Stop triggering registered tasks. No scheduled task starts after the call. The promise resolves when the tasks that are already running have finished, so you can wait for them before you close the database connection. `stopReactiveTasks()` works the same way. It never rejects; errors of the running tasks go to `onError` as usual.
 
-**It does not wait for anything.** It returns at once, and a task that is running at that moment continues to its end. If you close the database connection right after the call, such a task fails. For a clean shutdown, wait for your running tasks yourself before you close the connection.
+It waits for running tasks however long they take. When nothing runs and the database does not answer, it waits for 2 seconds at most.
 
 ```typescript
 import { stopCronTasks } from 'mongodash'; 
-stopCronTasks();
+await stopCronTasks();
 ```
+
+You do not have to await it. This is useful for automated tests, where it is usually not desired to run tasks in the background. Calling `stopCronTasks` before the first `cronTask` registration prevents running any task. It also works while `init()` is still running, but a call made before `init()` has no effect.
+
+Inside a cron task the promise resolves at once, because the task would wait for itself.
 
 ## startCronTasks() => void
 

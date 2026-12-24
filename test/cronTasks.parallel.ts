@@ -212,7 +212,7 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
         });
     });
 
-    it('stopCronTasks halts parallel execution and returns void', async () => {
+    it('stopCronTasks halts parallel execution', async () => {
         await withInstance(4, async ({ mongodash, collection }) => {
             const trackers = times(3, () => makeTrackedHandler());
 
@@ -227,15 +227,12 @@ describe('cronTasks - parallel runner + baseline sanity-checks', () => {
                 message: 'each task fired at least twice (scheduler actively running)',
             });
 
-            const result: void = mongodash.stopCronTasks();
-            assert.strictEqual(result, undefined, 'stopCronTasks must return void');
+            await mongodash.stopCronTasks();
+            const runsAtStop = trackers.map((t) => t.callTimes.length);
 
-            // Once every task is due and unlocked, the runs that were in flight are over.
             await waitUntil(async () => (await collection.countDocuments({ lockedTill: null, runSince: { $lte: new Date() } })) === trackers.length, {
                 message: 'all tasks are due',
             });
-            const runsAtStop = trackers.map((t) => t.callTimes.length);
-
             // Several re-fire intervals
             await wait(500);
             assert.deepStrictEqual(
