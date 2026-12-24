@@ -41,8 +41,9 @@ export function watchForAbort(transaction: unknown): void {
     watchedTransactions.add(watched);
     const transition = watched.transition;
     watched.transition = function (state: string) {
+        // Throws when the commit was faster than an abort by a closed client.
+        transition.call(this, state);
         if (state === ABORTED) abortedTransactions.add(watched);
-        return transition.call(this, state);
     };
 }
 

@@ -1,5 +1,5 @@
-import { CommandStartedEvent, Document, MongoClient } from 'mongodb';
-import { getNewInstance, waitUntil } from '../testHelpers';
+import { ClientSession, CommandStartedEvent, Document, MongoClient } from 'mongodb';
+import { getNewInstance, Instance, waitUntil } from '../testHelpers';
 
 const { getConnectionString } = require('../../tools/testingDatabase');
 
@@ -54,5 +54,50 @@ describe('Reactive tasks - a client that reads old versions', () => {
         expect(reads.filter(({ mode, level }) => (mode && mode !== 'primary') || level !== 'local')).toEqual([]);
         await mongodash.getCollection('items').find().toArray();
         expect(reads[reads.length - 1]).toEqual({ command: 'find items', mode: 'secondaryPreferred', level: 'majority' });
+    });
+
+    type Mongodash = Instance['mongodash'];
+    type Work = (session: ClientSession) => Promise<void>;
+    it.each([
+        ['withTransaction()', ({ withTransaction }: Mongodash, work: Work) => withTransaction(work)],
+        [
+            'a session of the app',
+            ({ getMongoClient }: Mongodash, work: Work) =>
+                getMongoClient().withSession(async (session) => void (await session.withTransaction(() => work(session)))),
+        ],
+    ])('completes a task in a transaction that is repeated by %s', async (_name, runTransaction) => {
+        instance = getNewInstance();
+        const errors: Error[] = [];
+        instance.setOnError((error) => errors.push(error));
+        await instance.initInstance({ runCronTasks: false, onInfo: () => {}, clientOptions });
+        const { mongodash } = instance;
+        const { MongoError } = require('mongodb');
+        let runs = 0;
+        let attempts = 0;
+        await mongodash.reactiveTask({
+            task: 'task',
+            collection: 'items',
+            debounce: 0,
+            retryPolicy: { type: 'fixed', interval: '10ms' },
+            handler: async ({ markCompleted }) => {
+                runs++;
+                await runTransaction(mongodash, async (session) => {
+                    attempts++;
+                    await markCompleted({ session });
+                    if (attempts === 1) {
+                        const conflict = new MongoError('write conflict');
+                        conflict.addErrorLabel('TransientTransactionError');
+                        throw conflict;
+                    }
+                });
+            },
+        });
+        await mongodash.startReactiveTasks();
+        await mongodash.getCollection<any>('items').insertOne({ _id: 'item' });
+
+        const isCompleted = async () => (await mongodash.getCollection('items_tasks').findOne())?.status === 'completed';
+        await waitUntil(isCompleted, { timeoutMs: 20_000, message: 'the task is completed' });
+
+        expect({ runs, attempts, errors }).toEqual({ runs: 1, attempts: 2, errors: [] });
     });
 });
