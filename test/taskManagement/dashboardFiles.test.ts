@@ -1,3 +1,4 @@
+import { once } from 'events';
 import * as fs from 'fs';
 import { IncomingHttpHeaders, request } from 'http';
 import { connect, Socket } from 'net';
@@ -96,8 +97,9 @@ describe('dashboard files', () => {
     });
 
     const itWithHandleList = fs.existsSync('/dev/fd') ? it : it.skip;
+    const pageRequest = 'GET /dashboard HTTP/1.1\r\nHost: localhost\r\n\r\n';
 
-    itWithHandleList('closes the file when the client leaves during the download', async () => {
+    function writeLargePage() {
         const file = path.join(dashboardPath!, 'index.html');
         fs.writeFileSync(file, Buffer.alloc(20_000_000));
         const { dev, ino } = fs.statSync(file);
@@ -109,11 +111,14 @@ describe('dashboard files', () => {
                 return false;
             }
         };
-        const countHandles = () => fs.readdirSync('/dev/fd').filter(isHandleOfFile).length;
+        return { countHandles: () => fs.readdirSync('/dev/fd').filter(isHandleOfFile).length };
+    }
 
+    itWithHandleList('closes the file when the client leaves during the download', async () => {
+        const { countHandles } = writeLargePage();
         const startDownload = () =>
             new Promise<Socket>((resolve, reject) => {
-                const socket = connect(http.port, '127.0.0.1', () => socket.write('GET /dashboard HTTP/1.1\r\nHost: localhost\r\n\r\n'));
+                const socket = connect(http.port, '127.0.0.1', () => socket.write(pageRequest));
                 socket.on('error', reject);
                 socket.once('data', () => resolve(socket.pause()));
             });
@@ -123,6 +128,26 @@ describe('dashboard files', () => {
         sockets.forEach((socket) => socket.destroy());
         await waitUntil(() => countHandles() === 0, { intervalMs: 20, message: 'files stay open' });
         expect(onError).not.toHaveBeenCalled();
+    });
+
+    itWithHandleList('opens no file for a client that has already left', async () => {
+        const { countHandles } = writeLargePage();
+        let served = 0;
+        serveDashboard = async (req, res, options) => {
+            await once(res, 'close');
+            const isServed = await instance.mongodash.serveDashboard(req, res, options);
+            served++;
+            return isServed;
+        };
+        for (let i = 0; i < 5; i++) {
+            const socket = connect(http.port, '127.0.0.1', () => socket.write(pageRequest, () => socket.destroy()));
+        }
+        await waitUntil(() => served === 5, { intervalMs: 20, message: 'the requests are not served' });
+
+        // Files that would be opened for these clients are open when a later download ends
+        serveDashboard = instance.mongodash.serveDashboard;
+        expect((await send('/dashboard')).body).toHaveLength(20_000_000);
+        await waitUntil(() => countHandles() === 0, { intervalMs: 20, message: 'files stay open' });
     });
 
     describe('response headers', () => {

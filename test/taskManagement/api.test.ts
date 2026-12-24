@@ -74,6 +74,11 @@ describe('OperationalTaskController', () => {
             );
         });
 
+        it('should count the records of the task, whatever status or error is selected', async () => {
+            await controller.getReactiveTasks({ task: 'test-task', status: 'failed', errorMessage: 'error', hasError: 'true' });
+            expect(taskManager.getTaskStats).toHaveBeenCalledWith({ task: 'test-task' });
+        });
+
         it('should use defaults for limit and skip', async () => {
             await controller.getReactiveTasks({});
             expect(taskManager.getTasks).toHaveBeenCalledWith(
@@ -255,6 +260,7 @@ describe('OperationalTaskController', () => {
 
             const info = await controller.getInfo();
 
+            expect(getCronTasksList).toHaveBeenCalledWith({ limit: 1000 });
             expect(info.databaseName).toBe('unit-test-db');
             expect(info.reactiveTasks).toEqual([
                 { name: 'alpha', collection: 'users', stats: { success: 0, failed: 0, processing: 0, pending: 0, error: 0 } },

@@ -237,7 +237,7 @@ function getStatusCount(status: string) {
             </td>
             <td>
               <div class="id-cell">
-                <router-link class="detail-link clamped" :to="linkTo(String(item._id))" replace :title="formatId(item.sourceDocId)"><code>{{ formatId(item.sourceDocId) }}</code></router-link>
+                <router-link class="detail-link clamped" aria-current="false" :to="linkTo(String(item._id))" replace :title="formatId(item.sourceDocId)"><code>{{ formatId(item.sourceDocId) }}</code></router-link>
                 <CopyButton :value="item.sourceDocId" />
               </div>
             </td>
@@ -299,6 +299,9 @@ function getStatusCount(status: string) {
       @close="select('')"
       @retry="reloadDetail"
     >
+      <template v-if="detail" #actions>
+        <ActionButton :action="() => retrySingle(detail!)">Retry now</ActionButton>
+      </template>
       <ReactiveTaskDetail v-if="detail" :record="detail" />
     </DetailDialog>
 
@@ -310,7 +313,7 @@ function getStatusCount(status: string) {
           </template>
           <template v-else>
             <p>Are you sure you want to retry all tasks matching the current filter?</p>
-            <div class="filter-summary" style="background: #f8fafc; padding: 12px; border-radius: 6px; margin-top: 12px; font-size: 13px; border: 1px solid #e2e8f0;">
+            <div class="filter-summary">
                <div v-if="retryConfirmation.filter.task"><strong>Task:</strong> {{ retryConfirmation.filter.task }}</div>
                <div v-if="retryConfirmation.filter.collection"><strong>Collection:</strong> {{ retryConfirmation.filter.collection }}</div>
                <div v-if="retryConfirmation.filter.status"><strong>Statuses:</strong> {{ toShownStatuses(retryConfirmation.filter.status).join(', ') }}</div>
@@ -368,6 +371,16 @@ function getStatusCount(status: string) {
   color: var(--text-secondary);
   border-bottom: 1px solid var(--border-color);
   outline: none;
+}
+
+.filter-summary {
+  margin-top: 12px;
+  padding: 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
 }
 
 .filter-chip {

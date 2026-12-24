@@ -63,7 +63,8 @@ onUnmounted(() => {
 // ]
 
 const reactiveTasksByCollection = computed(() => {
-  const groups: Record<string, typeof refreshState.reactiveTasks.value> = {}
+  // A plain {} already has properties such as `constructor`, which can also be the name of a collection
+  const groups: Record<string, typeof refreshState.reactiveTasks.value> = Object.create(null)
   refreshState.reactiveTasks.value.forEach(t => {
     if (!groups[t.collection]) groups[t.collection] = []
     groups[t.collection].push(t)
@@ -88,6 +89,17 @@ function toggleSidebar() {
   isSidebarOpen.value = !isSidebarOpen.value
   sessionStorage.setItem(SIDEBAR_KEY, String(isSidebarOpen.value))
 }
+
+const statBadges = [
+  { key: 'pending', label: 'pending', kind: 'pending' },
+  { key: 'processing', label: 'processing', kind: 'processing' },
+  { key: 'success', label: 'completed', kind: 'success' },
+  { key: 'failed', label: 'failed', kind: 'error' },
+  { key: 'error', label: 'with an error', kind: 'warning' }
+] as const
+
+// The router compares only the path, so without this every link of the open view would be the current page
+const linkState = (isCurrent: boolean) => ({ class: { active: isCurrent }, 'aria-current': isCurrent ? 'page' as const : undefined })
 
 const isCronTaskSelected = computed(() => refreshState.cronTasks.value.some(task => task.id === route.query.filter))
 const isReactiveTaskSelected = computed(() =>
@@ -139,40 +151,9 @@ const isReactiveTaskSelected = computed(() =>
         <div v-if="infoError" class="load-error sidebar-error" role="alert"><strong>Failed to load the overview. These numbers can be old.</strong> {{ infoError }}</div>
         <div class="sidebar-section">
           <router-link
-            to="/cron"
-            class="sidebar-title-link"
-            :class="{ active: route.path === '/cron' && !isCronTaskSelected }"
-          >
-            Cron Tasks
-          </router-link>
-          <div class="sidebar-links">
-            <router-link
-              v-for="t in refreshState.cronTasks.value"
-              :key="t.id"
-              :to="{ path: '/cron', query: { filter: t.id } }"
-              class="sidebar-link"
-              :class="{
-                active: route.path === '/cron' && route.query.filter === t.id,
-                'status-failed': t.status === 'failed'
-              }"
-            >
-              <span class="link-bullet">•</span>
-              <span class="link-content">
-                <span class="link-label">{{ t.id }}</span>
-                <span v-if="t.status === 'failed'" class="link-note status-badge error" title="Failed">!</span>
-                <span v-else-if="t.status === 'running'" class="link-note status-badge processing" title="Running">⋯</span>
-                <small v-else-if="t.status === 'scheduled'" class="link-note cron-next-run">runs now</small>
-                <small v-else-if="parseDate(t.nextRunAt)" class="link-note cron-next-run"><LiveTimeAgo :date="parseDate(t.nextRunAt)!" /></small>
-              </span>
-            </router-link>
-          </div>
-        </div>
-
-        <div class="sidebar-section">
-          <router-link
             to="/reactive"
             class="sidebar-title-link"
-            :class="{ active: route.path === '/reactive' && !isReactiveTaskSelected }"
+            v-bind="linkState(route.path === '/reactive' && !isReactiveTaskSelected)"
           >
             Reactive Tasks
           </router-link>
@@ -180,7 +161,7 @@ const isReactiveTaskSelected = computed(() =>
             <router-link
               :to="{ path: '/reactive', query: { collection: collection } }"
               class="collection-title-link"
-              :class="{ active: route.path === '/reactive' && route.query.collection === collection }"
+              v-bind="linkState(route.path === '/reactive' && route.query.collection === collection)"
             >
               {{ collection }}
             </router-link>
@@ -190,22 +171,51 @@ const isReactiveTaskSelected = computed(() =>
                 :key="t.name"
                 :to="{ path: '/reactive', query: { task: t.name } }"
                 class="sidebar-link"
-                :class="{ active: route.path === '/reactive' && route.query.task === t.name }"
+                v-bind="linkState(route.path === '/reactive' && route.query.task === t.name)"
               >
-                <span class="link-bullet">•</span>
+                <span class="link-bullet" aria-hidden="true">•</span>
                 <span class="link-content">
                   <span class="link-label">{{ t.name }}</span>
                   <span class="link-note sidebar-stats">
-                    <span v-if="t.stats.pending > 0" class="stat-badge pending">{{ t.stats.pending }}</span>
-                    <span v-if="t.stats.processing > 0" class="stat-badge processing">{{ t.stats.processing }}</span>
-                    <span v-if="t.stats.success > 0" class="stat-badge success">{{ t.stats.success }}</span>
-                    <span v-if="t.stats.failed > 0" class="stat-badge error">{{ t.stats.failed }}</span>
-                    <span v-if="t.stats.error > 0" class="stat-pipe">|</span>
-                    <span v-if="t.stats.error > 0" class="stat-badge warning">{{ t.stats.error }}</span>
+                    <template v-for="{ key, label, kind } in statBadges" :key="key">
+                      <template v-if="t.stats[key] > 0">
+                        <span v-if="key === 'error'" class="stat-pipe" aria-hidden="true">|</span>
+                        <span class="stat-badge" :class="kind" :title="`${t.stats[key]} ${label}`" :aria-label="`${t.stats[key]} ${label}`">{{ t.stats[key] }}</span>
+                      </template>
+                    </template>
                   </span>
                 </span>
               </router-link>
             </div>
+          </div>
+        </div>
+
+        <div class="sidebar-section">
+          <router-link
+            to="/cron"
+            class="sidebar-title-link"
+            v-bind="linkState(route.path === '/cron' && !isCronTaskSelected)"
+          >
+            Cron Tasks
+          </router-link>
+          <div class="sidebar-links">
+            <router-link
+              v-for="t in refreshState.cronTasks.value"
+              :key="t.id"
+              :to="{ path: '/cron', query: { filter: t.id } }"
+              class="sidebar-link"
+              :class="{ 'status-failed': t.status === 'failed' }"
+              v-bind="linkState(route.path === '/cron' && route.query.filter === t.id)"
+            >
+              <span class="link-bullet" aria-hidden="true">•</span>
+              <span class="link-content">
+                <span class="link-label">{{ t.id }}</span>
+                <span v-if="t.status === 'failed'" class="link-note status-badge error" title="Failed" aria-label="Failed">!</span>
+                <span v-else-if="t.status === 'running'" class="link-note status-badge processing" title="Running" aria-label="Running">⋯</span>
+                <small v-else-if="t.status === 'scheduled'" class="link-note cron-next-run">runs now</small>
+                <small v-else-if="parseDate(t.nextRunAt)" class="link-note cron-next-run"><LiveTimeAgo :date="parseDate(t.nextRunAt)!" /></small>
+              </span>
+            </router-link>
           </div>
         </div>
       </aside>
@@ -331,6 +341,8 @@ header { margin-bottom: 24px; }
 
 .header-row {
   display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
   justify-content: space-between;
   align-items: center;
   margin-bottom: 16px;
@@ -360,6 +372,7 @@ header { margin-bottom: 24px; }
 }
 
 .db-name {
+  overflow-wrap: anywhere;
   color: var(--primary-color);
 }
 

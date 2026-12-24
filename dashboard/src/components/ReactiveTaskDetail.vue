@@ -4,6 +4,7 @@ import type { ReactiveTaskRecord } from '@shared/types'
 import { formatId, refreshState } from '../store'
 import CopyButton from './CopyButton.vue'
 import DetailTime from './DetailTime.vue'
+import LastRuns from './LastRuns.vue'
 import TaskStatus from './TaskStatus.vue'
 
 const props = defineProps<{ record: ReactiveTaskRecord }>()
@@ -48,14 +49,6 @@ const times = computed(() => {
       <pre>{{ record.lastError }}</pre>
     </template>
 
-    <h4>Last runs</h4>
-    <p v-if="runs.length === 0">No run is recorded yet.</p>
-    <ol v-else>
-      <li v-for="(run, index) in runs" :key="index">
-        <span class="status-badge" :class="`status-${run.status}`">{{ run.status }}</span>
-        <DetailTime :at="run.at" /><small>, took {{ run.durationMs }} ms</small>
-        <pre v-if="run.error">{{ run.error }}</pre>
-      </li>
-    </ol>
+    <LastRuns :runs="runs" />
   </div>
 </template>

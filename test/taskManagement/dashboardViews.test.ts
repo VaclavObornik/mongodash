@@ -15,7 +15,7 @@ interface SentRequest {
     let answer: (request: SentRequest) => unknown;
     let timeLimits: Array<{ delay: number; expire: () => void }>;
     let timers: Map<number, { callback: () => void; delay: number }>;
-    let intervals: Array<{ callback: () => void; delay: number }>;
+    let intervals: Map<number, { callback: () => void; delay: number }>;
     let dashboard: Awaited<ReturnType<typeof mountDashboard>>;
 
     const reactive = () => dashboard.views['ReactiveView.vue'];
@@ -54,6 +54,8 @@ interface SentRequest {
     const runTimers = () => act(() => timers.forEach(({ callback }) => callback()));
     // The other timers remove the success notices
     const followUps = () => [...timers.values()].map(({ delay }) => delay).filter((delay) => delay !== 6000);
+    // The other intervals of the page are clocks
+    const autoRefreshes = () => [...intervals.values()].filter(({ delay }) => delay >= 5000);
 
     const emptyInfo = { databaseName: 'db', reactiveTasks: [], cronTasks: [] };
     const answerLists = (answerList: (request: SentRequest) => unknown) => {
@@ -72,8 +74,8 @@ interface SentRequest {
         pendingRequests = 0;
         timeLimits = [];
         timers = new Map();
+        intervals = new Map();
         let lastTimer = 0;
-        intervals = [];
         const fetch = async (target: string, { method = 'GET', body, signal }: { method?: string; body?: string; signal?: AbortSignal }) => {
             const isAborted = new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(signal.reason)));
             const { origin, pathname, searchParams } = new URL(target, browserPage.location.href);
@@ -108,7 +110,11 @@ interface SentRequest {
                     return lastTimer;
                 },
                 clearTimeout: (id: number) => timers.delete(id),
-                setInterval: (callback: () => void, delay: number) => intervals.push({ callback, delay }),
+                setInterval: (callback: () => void, delay: number) => {
+                    intervals.set(++lastTimer, { callback, delay });
+                    return lastTimer;
+                },
+                clearInterval: (id: number) => intervals.delete(id),
             },
         });
         await waitUntil(() => (url.startsWith('/cron') ? cron() : reactive()), { pollIntervalMs: 5 });
@@ -653,7 +659,7 @@ interface SentRequest {
     });
 
     it.each<[string, () => unknown]>([
-        ['auto refresh', () => act(() => intervals.find(({ delay }) => delay === 7000)!.callback())],
+        ['auto refresh', () => act(() => autoRefreshes()[0].callback())],
         ['button Refresh', () => click('Refresh')],
     ])('reloads the sidebar and the table by the %s', async (_name, reload) => {
         await open('/reactive');
@@ -672,8 +678,59 @@ interface SentRequest {
         expect(start).not.toBe(opened);
         await act(() => dashboard.store.refreshAfterAction());
         expect(lastTick.value).toBe(start);
-        await act(() => intervals.find(({ delay }) => delay === 7000)!.callback());
+        await act(() => autoRefreshes()[0].callback());
         expect(lastTick.value).not.toBe(start);
+    });
+
+    describe('the settings', () => {
+        const shownSettings = () => {
+            const { autoRefresh, intervalSeconds, timezone, locale } = dashboard.store.refreshState;
+            return { autoRefresh: autoRefresh.value && intervalSeconds.value, timezone: timezone.value, locale: locale.value };
+        };
+
+        it('have a select in the header for the auto refresh, which has one timer or none', async () => {
+            await open('/reactive');
+            const delays = ['10', '30', '0'].map((seconds) => {
+                const [select] = all('.auto-refresh-select');
+                select.value = seconds;
+                select.dispatchEvent(new browserPage.Event('change'));
+                return autoRefreshes().map(({ delay }) => delay);
+            });
+            expect(delays).toEqual([[10_000], [30_000], []]);
+        });
+
+        it('stay after a reload of the page', async () => {
+            await open('/reactive');
+            const first = dashboard;
+            first.store.setAutoRefresh(30);
+            first.store.setTimezone('utc');
+            first.store.setLocale('cs-CZ');
+
+            await open('/reactive');
+            expect(shownSettings()).toEqual({ autoRefresh: 30, timezone: 'utc', locale: 'cs-CZ' });
+            expect(autoRefreshes().map(({ delay }) => delay)).toEqual([30_000]);
+            first.unmount();
+        });
+
+        it('of another version are ignored', async () => {
+            const stored = { version: '1', autoRefreshSeconds: 5, timezone: 'utc', locale: 'cs-CZ' };
+            browserPage.localStorage.setItem('mongodash_prefs', JSON.stringify(stored));
+            await open('/reactive');
+            expect(shownSettings()).toEqual({ autoRefresh: false, timezone: 'local', locale: 'auto' });
+        });
+
+        it.each([
+            ['utc', 'UTC'],
+            ['local', undefined],
+        ])('choose the time zone of the shown times (%s)', async (timezone, timeZone) => {
+            await open('/reactive');
+            const toLocaleString = jest.spyOn(Date.prototype, 'toLocaleString').mockReturnValue('shown time');
+            dashboard.store.setTimezone(timezone);
+            expect(dashboard.store.formatDateTime('2026-06-01T12:30:00.000Z')).toBe('shown time');
+            const [, options] = toLocaleString.mock.lastCall!;
+            toLocaleString.mockRestore();
+            expect(options!.timeZone).toBe(timeZone);
+        });
     });
 
     it('applies a filter that was typed while the timer found a request in flight', async () => {
@@ -849,6 +906,19 @@ interface SentRequest {
         expect(all('.sidebar-link').map((link) => textOf(link).includes('runs now'))).toEqual([true, false]);
     });
 
+    it('says in the row that a cron task should run already', async () => {
+        const items = ['2020', '2100'].map((year) => ({
+            _id: year,
+            status: 'idle',
+            nextRunAt: `${year}-01-01T00:00:00.000Z`,
+            isRegistered: true,
+            lastRun: null,
+        }));
+        answer = ({ path }) => (path === '/info' ? emptyInfo : { items, total: 2 });
+        await open('/cron');
+        expect(shownRows().map((row) => row.includes('Should run already'))).toEqual([true, false]);
+    });
+
     describe.each([
         ['/reactive', 'Retry now', '/reactive/retry', { task: 't', _id: '1' }, 'Retry triggered for t (a)', 'processing'],
         ['/cron', 'Run Now', '/cron/trigger', { taskId: '1' }, 'Triggered the task 1', 'running'],
@@ -912,6 +982,43 @@ interface SentRequest {
             const keydown = new browserPage.KeyboardEvent('keydown', { key: 'Enter', repeat, bubbles: true, cancelable: true });
             rowButton(1).dispatchEvent(keydown);
             expect(keydown.defaultPrevented).toBe(repeat);
+        });
+    });
+
+    describe.each([
+        ['/reactive', 'Retry now', '/reactive/retry', { task: 't', _id: '1' }, 'pending'],
+        ['/cron', 'Run Now', '/cron/trigger', { taskId: '1' }, 'running'],
+    ])('the button in the details (%s)', (url, label, path, body, nextStatus) => {
+        const statusOf = () => textOf(all('dt', dialog()).find((term) => textOf(term) === 'Status').nextElementSibling);
+
+        beforeEach(async () => {
+            let status = 'failed';
+            answer = ({ method, path, query }) => {
+                if (method === 'POST') status = nextStatus;
+                return path === '/info' ? emptyInfo : { ...page(3, query), items: [{ ...row, _id: '1', status }] };
+            };
+            await open(`${url}?detail=1`);
+        });
+
+        it('acts on the shown task, and the dialog stays open with the new state', async () => {
+            expect(statusOf()).toBe('failed');
+            await click(label, dialog());
+            expect(sent('POST', path).map((request) => request.body)).toEqual([body]);
+            expect(currentUrl()).toBe(`${url}?detail=1`);
+            expect(statusOf()).toBe(nextStatus);
+            expect(isDisabled(button(label, dialog()))).toBe(nextStatus === 'running');
+        });
+
+        it('shows a failure in the dialog', async () => {
+            const working = answer;
+            answer = (request) => (request.method === 'POST' ? Promise.reject(new Error('down')) : working(request));
+            await click(label, dialog());
+            expect(all('.notice', dialog()).map(textOf)).toEqual([expect.stringMatching(/^Failed to trigger .*: API Error 503: down/)]);
+            expect(statusOf()).toBe('failed');
+        });
+
+        it('comes after the close button, which gets the focus, so that a second Enter does not start the task', () => {
+            expect(all('button', dialog()).map(nameOf).slice(0, 2)).toEqual(['Close', label]);
         });
     });
 
@@ -980,6 +1087,55 @@ interface SentRequest {
         const link = all('.sidebar a').find((element) => textOf(element).replace('•', '') === name);
         await act(() => link.click());
         expect(currentUrl()).toBe(url);
+    });
+
+    describe('the sidebar', () => {
+        const stats = { pending: 3, processing: 1, success: 4, failed: 2, error: 5 };
+        const reactiveTasks = [
+            { name: 'ship', collection: 'orders', stats },
+            { name: 'bill', collection: 'orders', stats: {} },
+        ];
+        const cronTasks = ['failed', 'running'].map((status) => ({ id: `${status}-task`, status }));
+
+        beforeEach(() => {
+            answer = ({ path, query }) => (path === '/info' ? { ...emptyInfo, reactiveTasks, cronTasks } : page(1, query));
+        });
+
+        it('shows the reactive tasks first', async () => {
+            await open('/cron');
+            expect(all('.sidebar-title-link').map(textOf)).toEqual(['Reactive Tasks', 'Cron Tasks']);
+        });
+
+        it('shows a collection with the name of a built-in property', async () => {
+            const names = ['constructor', '__proto__', 'orders'];
+            const tasks = names.map((collection) => ({ name: `watch ${collection}`, collection, stats: {} }));
+            answer = ({ path, query }) => (path === '/info' ? { ...emptyInfo, reactiveTasks: tasks } : page(1, query));
+            await open('/reactive');
+            expect(all('.collection-title-link').map(textOf)).toEqual(names);
+            expect(all('.link-label').map(textOf)).toEqual(tasks.map(({ name }) => name));
+        });
+
+        it('says what its numbers and marks mean, not only by a color', async () => {
+            await open('/reactive');
+            const badges = all('.sidebar .stat-badge, .sidebar .status-badge');
+            const names = ['Failed', 'Running', '3 pending', '1 processing', '4 completed', '2 failed', '5 with an error'];
+            expect(badges.map((badge) => badge.getAttribute('aria-label')).sort()).toEqual(names.sort());
+            expect(badges.map((badge) => badge.title).sort()).toEqual(names.sort());
+        });
+
+        it.each([
+            ['/reactive', 'Reactive Tasks'],
+            ['/reactive?status=failed', 'Reactive Tasks'],
+            ['/reactive?collection=orders', 'orders'],
+            ['/reactive?task=ship', 'ship'],
+            ['/cron', 'Cron Tasks'],
+            ['/cron?filter=failed-task', 'failed-task'],
+        ])('marks one link as the current page of %s', async (url, name) => {
+            await open(url);
+            const current = all('[aria-current=page]').map(textOf);
+            expect(current).toEqual([expect.stringContaining(name)]);
+            expect(all('.sidebar .active').map(textOf)).toEqual(current);
+        });
     });
 
     it.each([
@@ -1157,15 +1313,12 @@ interface SentRequest {
     describe('the detail of a cron task', () => {
         const error = `<img src=x onerror=alert(1)> ${'long '.repeat(200)}end`;
         const finished = { startedAt: '2026-01-01T00:00:00.000Z', finishedAt: '2026-01-01T00:00:01.500Z', durationMs: 1500, error };
-        const lastRuns: Record<string, object | null> = {
-            'nightly-report': null,
-            report: finished,
-            import: { startedAt: '2026-01-01T00:00:00.000Z', finishedAt: null, error: null },
-        };
+        const unfinished = { startedAt: '2026-01-01T00:00:00.000Z', finishedAt: null, error: null };
+        const newestRuns: Record<string, object | null> = { 'nightly-report': null, report: finished, import: unfinished };
 
         beforeEach(() => {
             const nextRunAt = '2100-01-01T00:00:00.000Z';
-            const tasks = Object.entries(lastRuns).map(([_id, lastRun]) => ({ _id, status: 'failed', nextRunAt, isRegistered: true, lastRun }));
+            const tasks = Object.entries(newestRuns).map(([_id, lastRun]) => ({ _id, status: 'failed', nextRunAt, isRegistered: true, lastRun }));
             answer = ({ path, query }) => {
                 const items = tasks.filter(({ _id }) => _id.includes(query.filter ?? ''));
                 return path === '/info' ? emptyInfo : { items, total: items.length };
@@ -1207,13 +1360,28 @@ interface SentRequest {
         });
 
         it.each([
-            ['report', ['Duration1500 ms', 'Last error<img src=x onerror=alert(1)>', 'long end']],
-            ['import', ['Last end-Duration-']],
-            ['nightly-report', ['Last start-Last end-Duration-']],
-        ])('shows the last run of "%s"', async (id, expected) => {
+            ['report', ['Duration1500 ms', 'Last runsfailed', 'took 1500 ms<img src=x onerror=alert(1)>', 'long end']],
+            ['import', ['Last end-Duration-', 'Last runsno resultstarted']],
+            ['nightly-report', ['Last start-Last end-Duration-', 'No run is recorded yet.']],
+        ])('shows the last run of "%s", also when an instance of 2.x answers', async (id, expected) => {
             await open(`/cron?detail=${id}`);
             expected.forEach((text) => expect(textOf(dialog())).toContain(text));
             expect(all('img', dialog())).toEqual([]);
+        });
+
+        it.each([
+            ['running', [/^runningstarted .* ago$/, /^no resultstarted .* ago$/]],
+            ['scheduled', [/^no resultstarted .* ago$/, /^no resultstarted .* ago$/]],
+        ])('shows its last runs, and which of them has no result (%s)', async (status, unfinishedRuns) => {
+            const successful = { ...finished, durationMs: 11, error: null };
+            const lastRuns = [unfinished, unfinished, successful, { ...finished, error: 'Timeout <b>' }];
+            const task = { _id: 'report', status, nextRunAt: '2100-01-01T00:00:00.000Z', isRegistered: true, lastRun: unfinished, lastRuns };
+            answer = ({ path }) => (path === '/info' ? emptyInfo : { items: [task], total: 1 });
+            await open('/cron?detail=report');
+            const shownRuns = all('li', dialog()).map(textOf);
+            const finishedRuns = [/^completed\d.* took 11 ms$/, /^failed\d.* took 1500 msTimeout <b>$/];
+            expect(shownRuns).toEqual([...unfinishedRuns, ...finishedRuns].map((shown) => expect.stringMatching(shown)));
+            expect(all('pre', dialog()).map(textOf)).toEqual(['Timeout <b>']);
         });
     });
 

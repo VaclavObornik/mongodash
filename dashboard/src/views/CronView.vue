@@ -106,7 +106,7 @@ onUnmounted(() => {
           <tr v-for="item in items" :key="item._id" class="clickable" @click="openFromRow($event, item._id)">
             <td>
               <div class="id-cell">
-                <router-link class="detail-link clamped" :to="linkTo(item._id)" replace :title="item._id"><strong>{{ item._id }}</strong></router-link>
+                <router-link class="detail-link clamped" aria-current="false" :to="linkTo(item._id)" replace :title="item._id"><strong>{{ item._id }}</strong></router-link>
                 <span v-if="!item.isRegistered" title="Not registered on this instance">⚠️</span>
               </div>
             </td>
@@ -169,6 +169,9 @@ onUnmounted(() => {
       @close="select('')"
       @retry="reloadDetail"
     >
+      <template v-if="detail" #actions>
+        <ActionButton :action="() => triggerTask(selected)" :disabled="isRunning(detail)">Run Now</ActionButton>
+      </template>
       <CronTaskDetail v-if="detail" :record="detail" />
     </DetailDialog>
   </div>
