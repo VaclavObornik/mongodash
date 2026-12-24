@@ -30,7 +30,6 @@ describe('cronTasksList', () => {
         // Add a "dead" task in DB (not registered)
         await cronCollection.insertOne({
             _id: 'dead-task' as any,
-            interval: '1m',
             runSince: new Date(),
             runLog: [],
         });
@@ -63,7 +62,6 @@ describe('cronTasksList', () => {
         await cronCollection.insertMany([
             {
                 _id: failedTask as any,
-                interval: '1m',
                 runSince: new Date(now.getTime() - 60000),
                 runLog: [
                     {
@@ -75,14 +73,12 @@ describe('cronTasksList', () => {
             },
             {
                 _id: runningTask as any,
-                interval: '1m',
                 runSince: new Date(now.getTime() - 10000),
                 lockedTill: new Date(now.getTime() + 20000),
                 runLog: [],
             },
             {
                 _id: scheduledTask as any,
-                interval: '1m',
                 runSince: new Date(now.getTime() + 30000),
                 runImmediately: true,
                 runLog: [],
@@ -118,7 +114,6 @@ describe('cronTasksList', () => {
         await cronCollection.insertMany(
             taskIds.map((id, i) => ({
                 _id: id as any,
-                interval: '1m',
                 runSince: new Date(now.getTime() + i * 3600000),
                 runLog: [],
             })),

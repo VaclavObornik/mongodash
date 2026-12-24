@@ -1,247 +1,137 @@
-import { Document, ObjectId } from 'mongodb';
+import { noop } from 'lodash';
+import { Document } from 'mongodb';
 import * as sinon from 'sinon';
-import { createReusableWaitableStub, getNewInstance, waitUntil } from '../testHelpers';
+import { getNewInstance, waitUntil } from '../testHelpers';
 
 describe('Reactive Task Worker Context', () => {
     let instance: ReturnType<typeof getNewInstance>;
 
     beforeEach(async () => {
         instance = getNewInstance();
-        await instance.initInstance({
-            onInfo: () => {}, // silence info
-        });
+        await instance.initInstance({ onInfo: noop });
     }, 10000);
 
     afterEach(async () => {
         await instance.cleanUpInstance();
     });
 
-    it('should support lazy fetching with session', async () => {
-        const collection = instance.mongodash.getCollection('lazyFetchTask');
-        const taskId = 'lazyFetchTask';
-
-        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (context: any) => {
-            // Verify docId availability
-            expect(context.docId).toBeDefined();
-
-            // Start a session
-            const session = instance.mongodash.getMongoClient().startSession();
-            try {
-                // Fetch with session
-                const doc = await context.getDocument({ session });
-                expect(doc).toBeDefined();
-                expect(doc.status).toBe('pending');
-            } finally {
-                await session.endSession();
-            }
-        });
-
-        await instance.mongodash.reactiveTask({
+    it('reads the document in the session that the handler gives to getDocument()', async () => {
+        const { mongodash } = instance;
+        const collection = mongodash.getCollection<any>('sessionTask');
+        const documents: Document[] = [];
+        await mongodash.reactiveTask({
             collection,
-            task: taskId,
-            handler,
+            task: 'sessionTask',
             debounce: 0,
+            watchProjection: { status: 1 },
+            handler: async ({ docId, getDocument }) => {
+                const document = await mongodash.withTransaction(async (session) => {
+                    await collection.updateOne({ _id: docId }, { $set: { note: 'written in the transaction' } }, { session });
+                    return getDocument({ session });
+                });
+                documents.push(document);
+            },
         });
+        await mongodash.startReactiveTasks();
 
-        await instance.mongodash.startReactiveTasks();
+        const document = { _id: 'watched', status: 'pending' };
+        await collection.insertOne(document);
+        await waitUntil(() => documents.length > 0, { message: 'the task ran' });
 
-        const docId = new ObjectId();
-        await collection.insertOne({ _id: docId, status: 'pending' } as Document);
-
-        await waitForNextCall();
-        sinon.assert.calledOnce(handler);
+        expect(documents).toEqual([{ ...document, note: 'written in the transaction' }]);
     });
 
-    it('should skip task if filter no longer matches (Race Condition Guard)', async () => {
-        const collection = instance.mongodash.getCollection('raceConditionTask');
-        const taskId = 'raceConditionTask';
-
-        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (context: any) => {
-            // Simulate race: Document changed BEFORE we fetch
-            await collection.updateOne({ _id: context.docId }, { $set: { status: 'processed' } });
-
-            // This should throw TaskConditionFailedError internally
-            await context.getDocument();
-        });
-
+    it('gives the handler the watched values of a dotted path as nested objects', async () => {
+        const collection = instance.mongodash.getCollection<any>('dottedPathTask');
+        const runs: Document[] = [];
         await instance.mongodash.reactiveTask({
             collection,
-            task: taskId,
-            handler,
+            task: 'dottedPathTask',
+            debounce: 0,
+            watchProjection: { 'meta.version': 1 },
+            handler: async ({ watchedValues, getDocument }) => {
+                runs.push({ watchedValues, document: await getDocument() });
+            },
+        });
+        await instance.mongodash.startReactiveTasks();
+
+        const document = { _id: 'watched', meta: { version: 1, other: 'ignore' } };
+        await collection.insertOne(document);
+        await waitUntil(() => runs.length > 0, { message: 'the task ran' });
+
+        expect(runs).toEqual([{ watchedValues: { meta: { version: 1 } }, document }]);
+    });
+
+    it('ends the task without a failure when getDocument() finds that the filter does not match any more', async () => {
+        const collection = instance.mongodash.getCollection('changedStatusTask');
+        const documents: Document[] = [];
+        await instance.mongodash.reactiveTask({
+            collection,
+            task: 'changedStatusTask',
             filter: { status: 'pending' },
             debounce: 0,
-            retryPolicy: { type: 'linear', interval: '10ms' }, // fast retry if it failed (but it shouldn't)
-        });
-
-        await instance.mongodash.startReactiveTasks();
-
-        await collection.insertOne({ _id: new ObjectId(), status: 'pending' } as Document);
-
-        // Fetch verification:
-        // The handler is called.
-        // inside handler: update happens.
-        // getDocument throws.
-        // Worker catches and logs "Skipped".
-        // Task marked as completed.
-
-        await waitForNextCall();
-
-        // Verify task status in DB is 'completed' (not failed)
-        // Use waitUntil because the update inside the handler might trigger re-planning
-        const tasksCol = instance.mongodash.getCollection(`${taskId}_tasks`);
-        await waitUntil(
-            async () => {
-                const task = await tasksCol.findOne({});
-                return task?.status === 'completed';
+            handler: async ({ docId, getDocument }) => {
+                await collection.updateOne({ _id: docId }, { $set: { status: 'processed' } });
+                documents.push(await getDocument());
             },
-            { timeoutMs: 5000, message: 'Task should eventually be completed (skipped due to filter mismatch)' },
-        );
-    }, 15000);
-
-    it('should skip task if watched values mismatch (Optimistic Locking)', async () => {
-        const collection = instance.mongodash.getCollection('optimisticLockTask');
-        const taskId = 'optimisticLockTask';
-
-        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (context: any) => {
-            // Verify watched values presence
-            expect(context.watchedValues).toBeDefined();
-
-            if (context.watchedValues.version === 1) {
-                // Simulate race: Document version changed
-                await collection.updateOne({ _id: context.docId }, { $set: { version: 2 } });
-
-                // This should throw because context.watchedValues (v1) != sourceDoc (v2)
-                await context.getDocument();
-            }
         });
-
-        await instance.mongodash.reactiveTask({
-            collection,
-            task: taskId,
-            handler,
-            // Simple projection
-            watchProjection: { version: 1 },
-            debounce: 0,
-        });
-
         await instance.mongodash.startReactiveTasks();
 
-        await collection.insertOne({ _id: new ObjectId(), version: 1, data: 'foo' } as Document);
+        await collection.insertOne({ status: 'pending' });
+        const tasks = instance.mongodash.getCollection('changedStatusTask_tasks');
+        const task = await waitUntil(() => tasks.findOne({ status: 'completed' }), { message: 'the task was completed' });
 
-        await waitForNextCall();
-
-        // Verify task status is 'completed' (skipped)
-        // We use waitUntil because the update inside the handler might trigger another planning
-        // that could set the status back to pending temporarily if processing_dirty was reached.
-        const tasksCol = instance.mongodash.getCollection(`${taskId}_tasks`);
-        const task = await waitUntil(() => tasksCol.findOne({ status: 'completed' }), { message: 'Task should eventually be completed (skipped)' });
+        expect(documents).toEqual([]);
         expect(task.executionHistory.map((run: Document) => run.status)).not.toContain('failed');
-    }, 15000);
-
-    it('should handle complex watch projections (dotted paths)', async () => {
-        const collection = instance.mongodash.getCollection('complexProjectionTask');
-        const taskId = 'complexProjectionTask';
-
-        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (context: any) => {
-            expect(context.watchedValues).toEqual({ meta: { version: 1 } }); // Structure unflattened
-            const doc = await context.getDocument();
-            expect(doc.meta.version).toBe(1);
-        });
-
-        await instance.mongodash.reactiveTask({
-            collection,
-            task: taskId,
-            handler,
-            watchProjection: { 'meta.version': 1 },
-            debounce: 0,
-        });
-
-        await instance.mongodash.startReactiveTasks();
-
-        await collection.insertOne({ _id: new ObjectId(), meta: { version: 1, other: 'ignore' } } as Document);
-
-        await waitForNextCall();
-        sinon.assert.calledOnce(handler);
     });
 
-    it('hould detect mismatch in complex watch projections', async () => {
-        const collection = instance.mongodash.getCollection('complexMismatchTask');
-        const taskId = 'complexMismatchTask';
-
-        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (context: any) => {
-            if (context.watchedValues?.meta?.version === 1) {
-                // Change data
-                await collection.updateOne({ _id: context.docId }, { $set: { 'meta.version': 2 } });
-                await context.getDocument();
-            }
-        });
-
+    it.each<[string, Document, Document]>([
+        ['version', { version: 1 }, { version: 2 }],
+        ['meta.version', { meta: { version: 1 } }, { meta: { version: 2 } }],
+    ])('refuses a document whose watched value %s changed, and gives it to the next run', async (path, before, after) => {
+        const collection = instance.mongodash.getCollection<any>('changedVersionTask');
+        const _id = 'watched';
+        const runs: Document[] = [];
         await instance.mongodash.reactiveTask({
             collection,
-            task: taskId,
-            handler,
-            watchProjection: { 'meta.version': 1 },
+            task: 'changedVersionTask',
+            watchProjection: { [path]: 1 },
             debounce: 0,
-        });
-
-        await instance.mongodash.startReactiveTasks();
-        await collection.insertOne({ _id: new ObjectId(), meta: { version: 1 } } as Document);
-
-        await waitForNextCall();
-
-        const tasksCol = instance.mongodash.getCollection(`${taskId}_tasks`);
-        await waitUntil(
-            async () => {
-                const task = await tasksCol.findOne({});
-                return task?.status === 'completed';
+            handler: async ({ watchedValues, getDocument }) => {
+                await collection.updateOne({ _id }, { $set: after });
+                runs.push({ watchedValues, document: await getDocument() });
             },
-            { timeoutMs: 5000, message: 'Task should eventually be completed (it might retry if marked dirty during race)' },
-        );
-        // expect(task?.status).toBe('completed'); // skipped
-    }, 15000);
-    it('should log full error object via onError when task fails', async () => {
-        // Re-initialize for this test to control onError (beforeEach sets a custom one that bypasses setOnError)
-        await instance.cleanUpInstance();
-        instance = getNewInstance();
-        await instance.initInstance({
-            onInfo: () => {}, // silence info
-            // Do NOT pass onError, so it uses the wrapper from testHelpers that respects setOnError
         });
-
-        const collection = instance.mongodash.getCollection('errorLoggingTask');
-        const taskId = 'errorLoggingTask';
-
-        const errorToThrow = new Error('Intentional Failure for Logging Test');
-        (errorToThrow as any).customProperty = 'foobar';
-
-        const errorSpy = sinon.spy();
-        instance.setOnError(errorSpy);
-
-        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async () => {
-            throw errorToThrow;
-        });
-
-        await instance.mongodash.reactiveTask({
-            collection,
-            task: taskId,
-            handler,
-            retryPolicy: { type: 'linear', interval: '10ms', maxAttempts: 1 },
-            debounce: 0,
-        });
-
         await instance.mongodash.startReactiveTasks();
 
-        await collection.insertOne({ _id: new ObjectId(), status: 'pending' } as Document);
+        await collection.insertOne({ _id, ...before });
+        await waitUntil(() => runs.length > 0, { message: 'a run got the document' });
+        const tasks = instance.mongodash.getCollection('changedVersionTask_tasks');
+        const task = await waitUntil(() => tasks.findOne({ status: 'completed' }), { message: 'the task was completed' });
 
-        // Wait for handler to accept call (and fail)
-        await waitForNextCall();
+        expect(runs).toEqual([{ watchedValues: after, document: { _id, ...after } }]);
+        expect(task.executionHistory.map((run: Document) => run.status)).not.toContain('failed');
+    });
 
-        // Verify onError was called with the exact error object
-        await waitUntil(() => errorSpy.called, { message: 'onError was called' });
-        sinon.assert.calledWith(errorSpy, errorToThrow);
-        const loggedError = errorSpy.firstCall.args[0];
-        expect(loggedError).toBe(errorToThrow);
-        expect(loggedError.message).toBe('Intentional Failure for Logging Test');
-        expect(loggedError.customProperty).toBe('foobar');
-    }, 15000);
+    it('reports the error of a failed task to onError as it was thrown', async () => {
+        const error = new Error('Intentional failure');
+        const onError = sinon.spy();
+        instance.setOnError(onError);
+        const collection = instance.mongodash.getCollection('failingTask');
+        await instance.mongodash.reactiveTask({
+            collection,
+            task: 'failingTask',
+            debounce: 0,
+            retryPolicy: { type: 'linear', interval: '10ms', maxAttempts: 1 },
+            handler: async () => {
+                throw error;
+            },
+        });
+        await instance.mongodash.startReactiveTasks();
+
+        await collection.insertOne({});
+        await waitUntil(() => onError.called, { message: 'onError was called' });
+
+        expect(onError.firstCall.args[0]).toBe(error);
+    });
 });

@@ -9,17 +9,7 @@ const { getConnectionString } = require('../../tools/testingDatabase');
 describe('serveDashboard Integration', () => {
     const onError = jest.fn();
 
-    beforeAll(async () => {
-        try {
-            await init({
-                uri: getConnectionString(),
-                runCronTasks: false,
-                onError,
-            });
-        } catch {
-            // Might be already initialized by other tests
-        }
-    });
+    beforeAll(() => init({ uri: getConnectionString(), runCronTasks: false, onError }));
 
     it('should handle native Node.js http request', async () => {
         const req = {

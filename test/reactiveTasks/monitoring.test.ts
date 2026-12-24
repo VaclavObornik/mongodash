@@ -1,5 +1,5 @@
 import _debug from 'debug';
-import { find, noop, some } from 'lodash';
+import { find, noop, some, times } from 'lodash';
 import { Document } from 'mongodb';
 import type { Registry } from 'prom-client';
 import * as sinon from 'sinon';
@@ -180,8 +180,7 @@ describe('Reactive Task Monitoring', () => {
     });
 
     // --- SCENARIO: K8s / Pod Monitor (Local Metrics) ---
-    // 'instance' mode returns local metrics.
-    it('should return local metrics when scrapeMode is instance', async () => {
+    it('should return the metrics of the scraped instance in local mode', async () => {
         await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, scrapeMode: 'local' } });
 
         const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (_context: any) => {});
@@ -192,20 +191,25 @@ describe('Reactive Task Monitoring', () => {
             debounce: 0,
             handler,
         });
+        await instance.mongodash.getCollection<GlobalsRegistryDoc>(GLOBAL_COLLECTION_NAME).insertOne({
+            _id: 'reactive_tasks_metrics_registry',
+            instances: [
+                { id: 'other', lastSeen: new Date(), metrics: [{ name: 'other_metric', type: 'counter', help: 'h', aggregator: 'sum', values: [] }] as any },
+            ],
+        });
         await instance.mongodash.startReactiveTasks();
         await instance.mongodash.getCollection('instanceTask').insertOne({});
 
         await waitForNextCall(5000);
 
-        // Scrape 'instance' (local)
-        await waitForMetricValue('reactive_tasks_duration_seconds', { task_name: 'localInstanceTask', le: '+Inf' }, 1);
+        const { json } = await waitForMetricValue('reactive_tasks_duration_seconds', { task_name: 'localInstanceTask', le: '+Inf' }, 1);
+        expect(find(json, { name: 'other_metric' })).toBeUndefined();
 
         await instance.mongodash.stopReactiveTasks();
     });
 
     // --- SCENARIO: K8s / Leader Global Stats ---
-    // Leader scraping 'instance' should include Global Stats (Queue/Lag).
-    it('should include Global Stats for Leader in instance mode', async () => {
+    it('should include Global Stats for Leader in local mode', async () => {
         await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, pushIntervalMs: 100, scrapeMode: 'local' } });
         await instance.mongodash.reactiveTask({
             collection: 'k8sTask',
@@ -241,8 +245,7 @@ describe('Reactive Task Monitoring', () => {
     });
 
     // --- SCENARIO: K8s / Follower Local Stats ---
-    // Follower scraping 'instance' should NOT include Global Stats.
-    it('should NOT include Global Stats for Follower in instance mode', async () => {
+    it('should NOT include Global Stats for Follower in local mode', async () => {
         await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, pushIntervalMs: 100, scrapeMode: 'local' } });
         await instance.mongodash.startReactiveTasks();
 
@@ -363,23 +366,25 @@ describe('Reactive Task Monitoring', () => {
         expect(instances.map(({ id }) => id)).toEqual(['running']);
     });
 
-    it('should return local registry if global registry doc is missing with scrapeMode any', async () => {
-        await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, scrapeMode: 'local' } });
+    it('should answer every one of several concurrent scrapes in cluster mode', async () => {
+        await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true } });
+        await instance.mongodash.startReactiveTasks();
+
+        const answers = await Promise.all(times(10, () => scrape()));
+        answers.forEach((metrics) => expect(getMetric(metrics, 'reactive_tasks_queue_depth')).toBeDefined());
+    });
+
+    it('should return the queue in cluster mode when the registry document is missing', async () => {
+        await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, scrapeMode: 'cluster' } });
         await instance.mongodash.startReactiveTasks();
 
         const globalsCollection = instance.mongodash.getCollection<GlobalsRegistryDoc>(GLOBAL_COLLECTION_NAME);
 
-        // Ensure no registry doc exists
+        // The first push would create the document again.
+        await waitUntil(() => globalsCollection.findOne({ _id: 'reactive_tasks_metrics_registry' }), { message: 'the first push' });
         await globalsCollection.deleteOne({ _id: 'reactive_tasks_metrics_registry' });
-        const doc = await globalsCollection.findOne({ _id: 'reactive_tasks_metrics_registry' });
-        expect(doc).toBeNull();
 
-        const registry = await instance.mongodash.getPrometheusMetrics();
-        // scrapeMode 'any' returns local registry even without global doc
-        expect(registry).not.toBeNull();
-
-        const json = await registry!.getMetricsAsJSON();
-        expect(json).toBeDefined();
+        expect(getMetric(await scrape(), 'reactive_tasks_queue_depth')).toBeDefined();
     });
 
     // --- Metric Accuracy Tests ---

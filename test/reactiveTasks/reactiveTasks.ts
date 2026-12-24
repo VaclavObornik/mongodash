@@ -29,24 +29,7 @@ describe('reactiveTasks', () => {
     const sandbox = createSandbox();
     afterEach(() => sandbox.verifyAndRestore());
 
-    /*
-     1. watch collection for instant changes
-     2. works even without special emitter
-     3. separate mechanism
-            1. task creator
-                a) need to run regularly to not miss any document
-                    i) what if somebody insert a cursorField with old value?
-                    ii) is there any native mongodb way of collection cursor outside the documents?
-                b) we can use aggregation pipeline with emit ($out) of changed documents to tasks collection
-                    i) note the $out replaces existing documents, which might not be desired if it is locked by task a processor
-                c) can be speed up by watching origin collection changes
-                d) one thing is check if a document needs to check, another is to schedule task if necessary
-            2. task processor
-                a) how to detect there was a change needs processing?
-                b) use lock to prevent concurrent processing
-    */
-
-    it('should process concurrent tasks one by one', async () => {
+    it('runs the handler for an inserted document', async () => {
         await instance.initInstance();
         const collection = instance.mongodash.getCollection('loyaltyBenefitUsage');
 
@@ -58,7 +41,6 @@ describe('reactiveTasks', () => {
         await instance.mongodash.reactiveTask({
             collection,
             task: 'loyaltyPartnerWebhookSender',
-            // filter: { billStatus: 'pending', _id: { $gte: ObjectId.createFromTime(Date.now() / 1000 - 1000) } },
             handler,
             debounce: 0,
         });
