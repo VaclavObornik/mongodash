@@ -1,23 +1,24 @@
-/**
- * Creates a secure wrapper for a handler function.
- * The wrapped function will catch and suppress any errors thrown by the handler.
- */
+/** The wrapped function never throws or rejects. Instead, `onFailure` gets the reason and the arguments of the call. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function createSecureHandler<T extends (...args: any[]) => any>(handler: T): T {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return ((...args: any[]) => {
+export function createSecureHandler<T extends (...args: any[]) => any>(handler: T, onFailure: (reason: unknown, args: Parameters<T>) => void): T {
+    const reportFailure = (reason: unknown, args: Parameters<T>): void => {
+        try {
+            onFailure(reason, args);
+        } catch {
+            // nobody is left to tell
+        }
+    };
+
+    return ((...args: Parameters<T>) => {
         try {
             const result = handler(...args);
-            // An async handler (e.g. `onError: async e => await alerting.post(e)`)
-            // returns a promise; a rejection here would become an unhandled
-            // rejection and, on Node >=15, terminate the process. Swallow it too.
             // Promise.resolve adopts any thenable safely (even one without .catch).
-            if (result && typeof (result as { then?: unknown }).then === 'function') {
-                return Promise.resolve(result).catch(() => undefined);
+            if (result && typeof result.then === 'function') {
+                return Promise.resolve(result).catch((reason) => reportFailure(reason, args));
             }
             return result;
-        } catch {
-            // intentionally suppress
+        } catch (reason) {
+            return reportFailure(reason, args);
         }
     }) as T;
 }

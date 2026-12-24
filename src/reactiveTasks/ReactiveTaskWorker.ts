@@ -6,6 +6,7 @@ import { startStopwatch } from '../getRealTime';
 import { toClientValue } from '../mongoCompatibility';
 import { onError } from '../OnError';
 import { onInfo } from '../OnInfo';
+import { toFailure } from '../toFailure';
 import { compileWatchProjection, orderFields } from './compileWatchProjection';
 import { getErrorText } from './getErrorText';
 import { LeaderState } from './leaderState';
@@ -46,11 +47,6 @@ const SKIP_YIELDED_MS = 10 * 1000;
 const MAX_YIELD_MS = 60 * 60 * 1000;
 const NOTE_YIELDED_RUN_MS = 60 * 1000;
 const LOST_RUN_ERROR = 'The run did not finish. Its process probably stopped.';
-
-/** A rejection without an error must still count as a failure: an empty value means "no error" further on. */
-function toFailure(reason: unknown): Error {
-    return (reason || new Error('The handler rejected without an error.')) as Error;
-}
 
 /**
  * Responsible for executing reactive tasks.

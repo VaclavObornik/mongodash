@@ -4,7 +4,7 @@ import { assertMetricValue } from '../testHelpersReactive';
 
 const NO_ERROR_TEXT = 'The handler rejected without an error.';
 
-describe('Reactive tasks - handlers that reject without an error', () => {
+describe('Reactive tasks - handlers that reject with something else than an error', () => {
     let instance: ReturnType<typeof getNewInstance>;
     let mongodash: typeof instance.mongodash;
     let tasks: Collection;
@@ -63,6 +63,18 @@ describe('Reactive tasks - handlers that reject without an error', () => {
         expect(failures.map(({ reason }) => reason)).toEqual([NO_ERROR_TEXT, NO_ERROR_TEXT]);
         const metrics = await (await mongodash.getPrometheusMetrics())!.getMetricsAsJSON();
         assertMetricValue(metrics as any, 'reactive_tasks_duration_seconds', { task_name: 'rejecting', status: 'failed', le: '+Inf' }, 2);
+    });
+
+    it.each([
+        ['a text', 'boom', 'boom'],
+        ['an object', { code: 5 }, '{ code: 5 }'],
+    ])('gives onError an error with the original value as its cause when the handler rejects with %s', async (_name, value, text) => {
+        await start(() => Promise.reject(value));
+
+        expect(await waitForEnd()).toMatchObject({ status: 'failed', lastError: text });
+
+        expect(errors).toEqual([expect.any(Error), expect.any(Error)]);
+        expect(errors[0]).toMatchObject({ message: text, cause: value });
     });
 
     it('fails the task when reactiveTaskCaller rejects with undefined', async () => {

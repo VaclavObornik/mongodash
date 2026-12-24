@@ -11,9 +11,15 @@ export const defaultOnInfo: OnInfo = (info) => {
 
 let globalOnInfo: OnInfo = defaultOnInfo;
 
-/** An error of the handler itself is suppressed. */
+/** Only the first failure of the handler is printed, because a handler that always fails would fill the console. */
 export function setGlobalOnInfo(onInfo: OnInfo): void {
-    globalOnInfo = createSecureHandler(onInfo);
+    let isFailureReported = false;
+
+    globalOnInfo = createSecureHandler(onInfo, (reason) => {
+        if (isFailureReported) return;
+        isFailureReported = true;
+        console.error('The onInfo function of mongodash failed. Its next failures will not be reported:', reason);
+    });
 }
 
 /** Calls the handler that is configured at that moment. */
