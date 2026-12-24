@@ -10,7 +10,7 @@ const { promisify } = require('util');
 
 const run = promisify(execFile);
 
-const DRIVERS = ['mongodb@4.9.0', 'mongodb@5', 'mongodb@6', 'mongodb@7', 'mongodb@8'];
+const DRIVERS = ['mongodb@4.9.0', 'mongodb@4.17', 'mongodb@5', 'mongodb@6', 'mongodb@7', 'mongodb@8'];
 const PROMETHEUS_CLIENTS = [
     { name: 'none' },
     { name: 'prom-client@14', fixture: 'registry.prom-client.ts' },

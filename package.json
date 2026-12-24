@@ -26,9 +26,13 @@
     },
     "files": [
         "dist",
-        "docs",
+        "docs/**/*.md",
+        "CHANGELOG.md",
         "grafana"
     ],
+    "engines": {
+        "node": ">=20"
+    },
     "scripts": {
         "build": "tsc --sourceMap false && npm run build --prefix dashboard",
         "dev": "tsc --watch",

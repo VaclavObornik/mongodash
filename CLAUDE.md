@@ -387,7 +387,7 @@ Root `mongodash`:
   `module.exports` at the end of `src/index.ts` belong together: without the
   second one attw reports a CJS default export problem.
 - Event codes: `CODE_REACTIVE_TASK_*` (many, the newest is
-  `CODE_REACTIVE_TASK_YIELDED`), `CODE_CRON_TASK_*` (4),
+  `CODE_REACTIVE_TASK_YIELDED`), `CODE_CRON_TASK_*` (5),
   `CODE_MANUAL_TRIGGER` (dashboard actions).
   Every emitted code must be an exported constant - do not emit bare string
   literals (2.9.0 promoted `CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION` and
@@ -402,16 +402,21 @@ Package resolution tricks:
 - `exports` map has both `.` and `./testing` with `types`/`import`/`default`.
 - `typesVersions` mirrors `./testing` for node10 compat (attw would fail
   otherwise).
-- Metrics client: two optional peers, `prom-client` (tried first) and its
-  successor `@prometheus-io/client` (Node >= 22). Neither is loaded unless the
-  app sets `monitoring.enabled: true`. `loadPromClient` in
-  `MetricsCollector.ts` picks one.
+- Metrics client: two optional peers, `@prometheus-io/client` (tried first) and
+  the older `prom-client`. Neither is loaded unless the app sets
+  `monitoring.enabled: true`, nor when it passes `monitoring.client`.
+  `loadInstalledClient` in `MetricsCollector.ts` picks one. The new package
+  declares Node >= 22, but 0.16.1 works on Node 20; if a later version does not
+  load there, the fallback is `prom-client`.
 - The emitted typings must not import a metrics client: apps may have either
   one or none. Public signatures use `PrometheusRegistry`; type-only imports of
   `prom-client` are fine where they do not reach `dist/types`.
 - `type-tests/` is an example app that `npm run test:types` compiles against
   the packed library, for every driver line and metrics client, with
-  `skipLibCheck` off. Add new public exports to `type-tests/consumer.ts`.
+  `skipLibCheck` off. It also loads the package with `require` and `import`.
+  Add new public exports to `type-tests/consumer.ts`.
+- `files` ships `CHANGELOG.md` and only `docs/**/*.md`: agents and people read
+  them locally, the images and the site are on the web.
 
 ## Build / ESM pitfalls
 
@@ -464,10 +469,10 @@ So each version must meet the partners that can break it, not every partner:
 - **Drivers that still get releases (6.x and newer)** run once with each Node
   version they support (driver 8 does not support Node 20), and with the
   oldest and the newest server.
-- **Drivers without new releases (5.x and the oldest supported one)** run once,
-  with the newest Node and server. Only something newer can break them. 5.x
-  also stands in for 4.10 to 4.17 at run time: they take the same paths in
-  `mongoCompatibility.ts`.
+- **Drivers without new releases (4.9, 4.17 and 5.x)** run once, with the
+  newest Node and server. Only something newer can break them. 4.9 is the
+  oldest supported version. 4.17 is the last 4.x release and has about 80 % of
+  the 4.x downloads; the two stand in for the versions between them.
 - **Node 22** runs once, with driver 8: it is the oldest Node line that driver
   supports.
 - **The middle server (8)** runs with the two most used drivers. The drivers

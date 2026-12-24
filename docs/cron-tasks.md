@@ -47,7 +47,7 @@ What you can rely on:
 ## First task registration also starts the internal loop
 
 First task registration also starts the internal loop watching for a task to run.
-This can be prevented by calling [`stopCronTasks()`](#stopcrontasks--promise) or passing `runCronTasks: false` option to [mongodash init](#initialization-options-optional).
+This can be prevented by calling [`stopCronTasks()`](#stopcrontasks--promise) or passing `runCronTasks: false` option to [mongodash `init`](#initialization-options-optional).
 
 ## Valid values for interval argument
 
@@ -329,7 +329,7 @@ await init({ uri, runCronTasks: false });
 
 // Option B: stop after init. Useful for tests that register tasks and
 // then inspect state without running them.
-import { stopCronTasks, startCronTasks } from 'mongodash';
+import { startCronTasks, stopCronTasks } from 'mongodash';
 stopCronTasks();
 // ...
 startCronTasks(); // if a test needs it back

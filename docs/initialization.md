@@ -26,6 +26,8 @@ await init({
 });
 ```
 
+Named imports are the recommended style. The default import (`import mongodash from 'mongodash'`) gives you an object with the same functions.
+
 ### Options Reference
 
 #### Connection Options

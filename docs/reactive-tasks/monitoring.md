@@ -15,10 +15,19 @@ Monitoring is off by default. To turn it on:
 
 `@prometheus-io/client` is the new name of `prom-client`. The metrics are the same with both.
 
-- **Both installed**: Mongodash uses `prom-client`. To switch, remove `prom-client` from your app. Another dependency can still bring it in; check with `npm ls prom-client`.
-- **None installed**: With monitoring on, Mongodash reports one error at start through `onError` and turns monitoring off. Your tasks keep running.
+- **Pass your client** (recommended): Set the `client` option. Mongodash uses exactly this module and does not look for another one.
+  ```typescript
+  import * as client from '@prometheus-io/client'; // or 'prom-client'
+
+  await init({
+      // ...
+      monitoring: { enabled: true, client },
+  });
+  ```
+- **Without the `client` option**: Mongodash looks for an installed package. It tries `@prometheus-io/client` first, then `prom-client`. Another dependency can bring in either of them; check with `npm ls @prometheus-io/client prom-client`.
+- **No usable client**: With monitoring on, Mongodash reports one error at start through `onError` and turns monitoring off. Your tasks keep running.
 - **Switching a running cluster**: You can use a rolling deploy. Instances with different packages can share one cluster.
-- **webpack**: The build warns that it cannot find the package you did not install. You can ignore this warning.
+- **webpack**: The build warns that it cannot find the package you did not install. You can ignore this warning, also with the `client` option.
 
 ## Configuration
 
@@ -28,7 +37,8 @@ Monitoring is configured in the initialization options under the `monitoring` ke
 await init({
     // ...
     monitoring: {
-        enabled: true,           // Default: false
+        enabled: true,           // Required. Without it, init() throws.
+        client: require('@prometheus-io/client'), // Optional, see above
         scrapeMode: 'cluster',   // 'cluster' (default) or 'local'
         pushIntervalMs: 60000,   // How often instances synchronize metrics (default: 1m). Relevant only if scrapeMode is 'cluster'.
         readPreference: 'secondaryPreferred' // 'primary', 'secondaryPreferred' etc.
