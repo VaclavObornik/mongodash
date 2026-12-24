@@ -149,17 +149,18 @@ The copies need as much space as the records. Drop them when you are sure that y
 Instances of 2.12.0 or newer and of 3.0 can run at the same time. From an older version, stop all old instances before you start 3.0: they take tasks that only 3.0 selects, and finish them without any work. Without reactive tasks, a rolling deploy works from every 2.x version.
 
 1.  Follow [Before you upgrade](#before-you-upgrade).
-2.  **Do not change a `filter`, a `watchProjection` or a `handlerVersion` in the same deploy.** With a higher [`handlerVersion`](./reactive-tasks/evolution.md#a-new-handler), instances of 2.12 would run some of the tasks with the old handler. You can change the `cleanupPolicy`, the `reactiveTaskCleanupInterval` and `reconcileOnTriggerChange`. The easiest way is to set them already with 2.12.
-3.  Do some of your instances run no reactive tasks (`reactiveTaskConcurrency: 0`)? Then update the instances with workers first, or finish the deploy within an hour. Otherwise a 2.12 worker can finish the tasks that only 3.0 selects without a run. See [Rolling deploys](./reactive-tasks/evolution.md#rolling-deploys).
-4.  Deploy 3.0 as you always do. Finish before the first cleanup, by default 24 hours after the first start of 3.0.
+2.  **Do not raise a `handlerVersion` in the deploy from 2.12 to 3.0.** An instance of 2.12 that is still running takes some of the tasks that have to [run again](./reactive-tasks/evolution.md#a-new-handler), and finishes them with the old handler. The new handler then never runs them. Raise it in the next deploy, when all instances have 3.0.
+3.  Do not change a `filter` or a `watchProjection` in this deploy either. You can change the `cleanupPolicy`, the `reactiveTaskCleanupInterval` and `reconcileOnTriggerChange`. The easiest way is to set them already with 2.12.
+4.  Do some of your instances run no reactive tasks (`reactiveTaskConcurrency: 0`)? Then update the instances with workers first, or finish the deploy within an hour. Otherwise a 2.12 worker can finish the tasks that only 3.0 selects without a run. See [Rolling deploys](./reactive-tasks/evolution.md#rolling-deploys).
+5.  Deploy 3.0 as you always do. Finish before the first cleanup, by default 24 hours after the first start of 3.0.
 
-At its first start, 3.0 goes on from the point where 2.12 has stopped. The [leader](./reactive-tasks/core-concepts.md#the-leader-planner), the one instance that plans the tasks, scans a collection only when 3.0 selects documents that 2.12 does not. It asks the database for that first. It scans to be sure when the answer takes longer than 2 seconds for a task, and when a filter uses `$$NOW`. A document that has not changed does not run again because of a scan.
+At its first start, 3.0 goes on from the point where 2.12 has stopped. The [leader](./reactive-tasks/core-concepts.md#the-leader-planner), the one instance that plans the tasks, scans a collection only when 3.0 selects documents that 2.12 does not. It asks the database for that first. It scans to be sure when the answer takes longer than 2 seconds for a task or 10 seconds for all tasks, and when a filter uses `$$NOW`. A document that has not changed does not run again because of a scan.
 
 ### While both versions run
 
 | What | How it works |
 | :--- | :--- |
-| Reactive tasks | Any instance can lead. A 2.12 worker leaves a task to 3.0 when only 3.0 selects its document. When the lead goes back to 2.12, it scans the collections of all tasks with a `filter`. |
+| Reactive tasks | Any instance can lead. While 3.0 leads, 2.12 leaves a task to 3.0 when only 3.0 selects its document. While 2.12 leads, it can finish such a task without a run. Then the task runs when 3.0 leads again. With `reconcileOnTriggerChange: false`, it runs only at the next change of its document. When the lead goes back to 2.12, it scans the same collections as after a [rollback](#rollback). |
 | Cron tasks and `withLock()` | Work together with 2.x. Runs and locks do not overlap. |
 | The dashboard | Both versions show the same tasks. |
 | Metrics in the `cluster` mode | 2.12 and 3.0 answer with different totals. Ignore `rate()` and `increase()` until the last 2.12 instance has stopped. |
@@ -174,7 +175,9 @@ You can go back to 2.12 at any time, also with a rolling deploy:
 npm install mongodash@2.12
 ```
 
-2.12 goes on from the point where its last leader stopped, and it scans the collections of the tasks with a `filter` once. Documents that have not changed do not run again. When MongoDB does not have the old changes any more, 2.12 scans all collections.
+2.12 goes on from the point where its last leader stopped. It scans the collections of the tasks with a `filter` or a `handlerVersion` above 1 once. When MongoDB does not have the old changes any more, it scans all collections. Documents that have not changed do not run again.
+
+Did you raise a `handlerVersion` with 3.0? Then the tasks that still wait because of it run with 2.12, and once more when you deploy 3.0 again.
 
 Do not use query operators that 2.12 refuses, such as `$elemMatch` or `$mod`, in a `filter` until you are sure that you do not go back.
 
@@ -312,6 +315,7 @@ onError: (err) => log(err.code ?? err.cause?.code)
 | `The task caller ended without calling the task ...` | See [Callers](#a-caller-must-call-the-task-and-return-its-promise). |
 | `cronTaskFilter failed for the task ...`, the same for `reactiveTaskFilter` | Your filter threw. Only this task does not run on the instance. In 2.x no task ran. |
 | `The cron task '...' does not run, because its interval gives no next time ...` | The interval function failed. In 2.x you got only the error of the function. Now it is in `cause`. |
+| `Reactive task '...' was planned and skipped twice ...` | Its `filter` or `watchProjection` has a `$function` with random numbers or the current time. Take them out. |
 | `No reactive task can handle these documents ...` | The text in their `_id` is [not valid UTF-8](./reactive-tasks/guides.md#unusual-documents). In 2.x, one such document stopped all reactive tasks. |
 
 **A change that cannot be processed is not skipped any more.** 2.x went on without it, and nobody saw an error. 3.0 tries it again, and until this works, no later change of any reactive task is handled. `onError` gets `The change stream keeps failing, so reactive tasks do not see new changes ...` at once, and again every hour. Look at the original error, which is in `cause`.
@@ -778,6 +782,7 @@ Did you add a file with `declare module 'prom-client'` for an older 2.x? Delete 
 | A task has kept its name and moved to another collection | The new collection is scanned now. Waiting records in the old one stay `pending`. 2.x did not scan, and gave the old records to the new handler. [Delete them](./reactive-tasks/policy-cleanup.md#how-the-regular-cleanup-works) after the deploy. |
 | A task watches `orders_tasks`, and another one watches `orders` in the same process | It gets the task records now. In 2.x it got the documents of `orders`, or never ran. Delete its old records: `db.orders_tasks.deleteMany({ task: '<name of the watching task>' })`. |
 | You use `reconcileOnTriggerChange: false` | When the last leader did not have the task, its collection is scanned now, because changes were missed. The task then also runs for old documents that match and have no task record yet. |
+| You use `onHandlerVersionChange: 'reprocess_all'` | A task that is running when the leader resets the tasks runs once more, with the new handler. In 2.x the new handler never ran it. |
 | Your replica set has an arbiter | When its only secondary is down and a scan is due, `startReactiveTasks()` waits until the secondary is back. |
 | A script of yours reads the state of the planner | It is in the document `_mongodash_planner_state` now. The old one, `_mongodash_planner_meta`, still holds the lock of the leader. |
 | You installed `bson` only for Mongodash | You can remove it. Mongodash uses the one of your driver. |

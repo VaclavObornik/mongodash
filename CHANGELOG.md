@@ -6,7 +6,8 @@ what to write instead. It is also in the package:
 `node_modules/mongodash/docs/upgrade-3.md`.
 
 Upgrade to the newest 2.12 before. Then 2.12 and 3.0 can run at the same time
-during the deploy, and you can go back to 2.12.
+during the deploy, and you can go back to 2.12. Do not raise a `handlerVersion`
+[in this deploy](https://vaclavobornik.github.io/mongodash/upgrade-3#rolling-deploy).
 
 ### Breaking changes
 
@@ -185,6 +186,14 @@ Lost, repeated or late work of reactive tasks:
   while an instance without this task was the leader.
 - With some connection options, such as `readConcernLevel=local`, new changes
   were not handled at all.
+- A document that left the `filter` and came back while its task was being
+  skipped did not get another run.
+- With `reconcileOnTriggerChange: false`, tasks that were waiting when a new
+  `watchProjection` was deployed ended without a run.
+- In a deploy with a higher `handlerVersion`, instances with the old handler ran
+  some of the tasks that had to run again. Now they leave them to the new ones.
+- After such a deploy, the new handler never ran a task that was running during
+  the reset, and ran tasks twice when the reset was interrupted.
 - A change that could not be processed was skipped without an error; now
   `onError` gets it, and it is tried again. Until it works, later changes wait.
 - Finished work could be stored as `failed` when the connection was lost at the
