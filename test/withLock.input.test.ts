@@ -59,6 +59,15 @@ describe('withLock - arguments', () => {
         expect(callback).not.toHaveBeenCalled();
     });
 
+    describe.each(['maxWaitForLock', 'startingDelay'])('%s', (option) => {
+        it.each([[NaN], ['5000'], [true], [{}]])('refuses %p, also when the lock is free', async (value) => {
+            const callback = jest.fn();
+
+            await expect(withLock('key', callback, { [option]: value })).rejects.toThrow(new TypeError(`${option} must be a number of milliseconds.`));
+            expect(callback).not.toHaveBeenCalled();
+        });
+    });
+
     it.each([[undefined], [null], [1500.5], [DAY_MS], [200 * DAY_MS]])(
         'runs the callback with expireIn %p and starts no timer that would fire at once',
         async (expireIn) => {

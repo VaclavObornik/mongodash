@@ -21,11 +21,14 @@ describe('withLock - a holder that lost its lock', () => {
     let finishHolders: () => void;
     let endOfTest: Promise<void>;
     let holders: Promise<unknown>[];
+    let errors: string[];
 
     beforeEach(async () => {
         holders = [];
+        errors = [];
         endOfTest = new Promise((resolve) => (finishHolders = resolve));
         instance = getNewInstance();
+        instance.setOnError((error) => errors.push(error.message));
         await instance.initInstance({ runCronTasks: false });
         locks = instance.mongodash.getCollection('locks');
     });
@@ -112,5 +115,53 @@ describe('withLock - a holder that lost its lock', () => {
 
         await release();
         expect(await locks.countDocuments()).toBe(0);
+    });
+
+    const LOSS = `The lock '${KEY}' was lost while its callback was running, so another callback may have run at the same time.`;
+
+    it('is told about the loss once, and still gets the result of its callback', async () => {
+        const result = await instance.mongodash.withLock(KEY, async () => {
+            await takeOverByOldVersion();
+            return 'paid';
+        });
+
+        expect(result).toBe('paid');
+        expect(errors).toEqual([LOSS]);
+    });
+
+    it('is told only once when a renewal found the loss before', async () => {
+        const updateOne = sandbox.spy(locks, 'updateOne');
+        const release = await hold(SHORT_MS);
+        await takeOverByOldVersion();
+        await waitUntil(() => updateOne.returnValues.length > 0, { intervalMs: 10, message: 'the holder tries to renew' });
+        await updateOne.returnValues[0];
+
+        await release();
+
+        expect(errors).toEqual([LOSS]);
+    });
+
+    it('gets the error of its callback', async () => {
+        const failure = new Error('declined');
+        const result = instance.mongodash.withLock(KEY, async () => {
+            await takeOverByOldVersion();
+            throw failure;
+        });
+
+        await expect(result).rejects.toBe(failure);
+        expect(errors).toEqual([LOSS]);
+    });
+
+    it('is not a holder whose renewal arrives after the release', async () => {
+        const renewals = holdRenewals();
+        const release = await hold(SHORT_MS);
+        await waitUntil(() => renewals.results.length > 0, { intervalMs: 10, message: 'the holder tries to renew' });
+
+        const released = release();
+        await waitUntil(async () => (await readLock()) === null, { intervalMs: 10, message: 'the lock is released' });
+        renewals.open();
+        await released;
+
+        expect(errors).toEqual([]);
     });
 });
