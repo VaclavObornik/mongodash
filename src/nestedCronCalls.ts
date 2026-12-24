@@ -1,31 +1,23 @@
 import { AsyncLocalStorage } from 'async_hooks';
-import { onError } from './OnError';
 
-// A handler can start code that outlives it, so the store also says whether the handler is still running.
-const currentRun = new AsyncLocalStorage<{ taskId: string; isRunning: boolean }>();
-const reportedTaskIds = new Set<string>();
+// A handler can start code that outlives it, so the store says whether the handler is still running.
+const currentRun = new AsyncLocalStorage<{ isRunning: boolean } | undefined>();
 
-export async function runCronHandler(taskId: string, handler: () => unknown): Promise<void> {
-    const run = { taskId, isRunning: true };
+/** For everything of the app that a run of a cron task waits for: its handler, its interval function and `cronTaskCaller`. */
+export async function runCronHandler<T>(handler: () => T | Promise<T>): Promise<T> {
+    const run = { isRunning: true };
     try {
-        await currentRun.run(run, handler);
+        return await currentRun.run(run, handler);
     } finally {
         run.isRunning = false;
     }
 }
 
-/** Reports a call of runCronTask() made by a running cron handler, once per task of the handler. */
-export function reportNestedCall(calledTaskId: string): void {
-    const run = currentRun.getStore();
-    if (!run?.isRunning || reportedTaskIds.has(run.taskId)) {
-        return;
-    }
-    reportedTaskIds.add(run.taskId);
-    onError(
-        new Error(
-            `The cron task '${run.taskId}' called runCronTask('${calledTaskId}') while it was running. ` +
-                'If it waits for that call and no other worker is free, no cron task runs any more. ' +
-                'Use scheduleCronTaskImmediately() instead: version 3.0 rejects such calls.',
-        ),
-    );
+/** For the steps of a run between them, because the run does not wait for what `onInfo` and `onError` start. */
+export function runOutsideOfCronHandler<T>(step: () => T): T {
+    return currentRun.run(undefined, step);
+}
+
+export function isCalledByCronHandler(): boolean {
+    return currentRun.getStore()?.isRunning ?? false;
 }

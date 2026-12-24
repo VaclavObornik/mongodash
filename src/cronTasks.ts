@@ -8,7 +8,7 @@ import { getCollection } from './getCollection';
 import { initPromise } from './initPromise';
 import { isLockExpired, isWrittenByOldVersion, lockExpirationFields, serverFieldOf } from './lockExpiration';
 import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult } from './mongoCompatibility';
-import { reportNestedCall, runCronHandler } from './nestedCronCalls';
+import { isCalledByCronHandler, runCronHandler, runOutsideOfCronHandler } from './nestedCronCalls';
 import { onError } from './OnError';
 import { onInfo } from './OnInfo';
 import { createIntervalFunction } from './parseInterval';
@@ -246,7 +246,7 @@ async function getNextRunDate(intervalFunction: IntervalFunction, { recoverFromI
 }
 
 export async function runCronTask(taskId: TaskId): Promise<void> {
-    if (new Error().stack?.includes('mongoDashRunTaskNotCyclic')) {
+    if (isCalledByCronHandler()) {
         throw new Error('It is not possible to call runCronTask inside another running task. Use the scheduleCronTaskImmediately() function instead.');
     }
 
@@ -254,7 +254,6 @@ export async function runCronTask(taskId: TaskId): Promise<void> {
     if (!state.tasks.has(taskId)) {
         throw new Error(`Cannot run unknown task '${taskId}'.`);
     }
-    reportNestedCall(taskId);
     return new Promise((resolve, reject) => {
         state.enforcedTasks.push({ taskId, resolve, reject });
         ensureStarted();
@@ -407,12 +406,8 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
 
         const start = new Date();
         try {
-            // runCronTask() refuses a call with this name in its stack. Every frame between them counts, the stack holds only ten.
-            function mongoDashRunTaskNotCyclic(startInfo?: Parameters<typeof onInfo>[0]) {
-                return startInfo ? onInfo(startInfo) : task.task();
-            }
-            mongoDashRunTaskNotCyclic({ message: `Cron task '${task.taskId}' started.`, taskId: task.taskId, code: CODE_CRON_TASK_STARTED });
-            await runCronHandler(task.taskId, () => mongoDashRunTaskNotCyclic());
+            onInfo({ message: `Cron task '${task.taskId}' started.`, taskId: task.taskId, code: CODE_CRON_TASK_STARTED });
+            await runCronHandler<unknown>(() => task.task());
             const duration = Date.now() - start.getTime();
             onInfo({ message: `Cron task '${task.taskId}' finished in ${duration} ms.`, taskId: task.taskId, code: CODE_CRON_TASK_FINISHED, duration });
         } catch (rejection) {
@@ -428,7 +423,7 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
 
             // Reschedule path: never throw here (see getNextRunDate) - the write
             // below must happen or the task re-runs on every lock expiry.
-            nextRunDate = await getNextRunDate(task.intervalFunction, { recoverFromInvalid: true });
+            nextRunDate = await getNextRunDate(() => runCronHandler(task.intervalFunction), { recoverFromInvalid: true });
             debug(`scheduling task ${task.taskId} to run in ${nextRunDate.getTime() - Date.now()} ms`);
 
             const { matchedCount } = await state.collection.updateOne(ownerFilter, {
@@ -467,7 +462,7 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
     };
 
     try {
-        await state.cronTaskCaller!(processTheTask);
+        await runCronHandler<unknown>(() => state.cronTaskCaller!(() => runOutsideOfCronHandler(processTheTask)));
     } catch (err) {
         // A task that has not started keeps its due time, so it runs again once this lock expires.
         await stopContinuousLock();
@@ -608,7 +603,7 @@ function ensureStarted(): void {
 
 /**
  * Stops starting cron tasks. The returned promise resolves when the running ones have finished; it never rejects.
- * Do not await it inside a cron task: the task would wait for itself.
+ * Inside a cron task it resolves at once, because the task would wait for itself.
  */
 export function stopCronTasks(): Promise<void> {
     debug('STOPPING CRON TASKS');
@@ -617,7 +612,7 @@ export function stopCronTasks(): Promise<void> {
     if (state.runner && state.runnerStarted) {
         stopRunner(state.runner);
     }
-    return state.runnerStopPromise ?? Promise.resolve();
+    return isCalledByCronHandler() ? Promise.resolve() : (state.runnerStopPromise ?? Promise.resolve());
 }
 
 export function startCronTasks(): void {

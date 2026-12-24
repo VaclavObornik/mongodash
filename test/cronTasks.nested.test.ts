@@ -9,22 +9,24 @@ const distantFuture = () => new Date('2100-01-01');
 describe('runCronTask called from other tasks', () => {
     let instance: Instance;
     let mongodash: Instance['mongodash'];
-    let errors: string[];
+    let errors: Error[];
     let onInfo: (info: { code: string; taskId?: string }) => void;
-    let events: string[];
+    let innerRuns: number;
 
     async function init(options: Parameters<Instance['initInstance']>[0] = {}) {
-        await instance.initInstance({ onInfo: (info: any) => onInfo(info), ...options });
-        await mongodash.cronTask('inner', distantFuture, async () => void events.push('inner ran'));
+        await instance.initInstance({ runCronTasks: false, onInfo: (info: any) => onInfo(info), ...options });
+        await mongodash.cronTask('inner', distantFuture, async () => {
+            innerRuns++;
+        });
     }
 
     beforeEach(() => {
         errors = [];
-        events = [];
         onInfo = () => undefined;
+        innerRuns = 0;
         instance = getNewInstance();
         mongodash = instance.mongodash;
-        instance.setOnError(({ message }) => errors.push(message));
+        instance.setOnError((error) => errors.push(error));
     });
 
     afterEach(() => instance.cleanUpInstance());
@@ -39,120 +41,132 @@ describe('runCronTask called from other tasks', () => {
         return waitUntil(() => outcome, { intervalMs: 10, message: 'the call has settled' });
     }
 
-    const runInner = () => mongodash.runCronTask('inner');
-    const reportOf = (taskId: string) => expect.stringContaining(`The cron task '${taskId}' called runCronTask('inner') while it was running.`);
+    const steps: Record<string, (nestedCall: () => Promise<void>) => Promise<void>> = {
+        'at the start of the handler': (nestedCall) => nestedCall(),
+        'after an await': async (nestedCall) => {
+            await null;
+            await nestedCall();
+        },
+        'after a timer': async (nestedCall) => {
+            await wait(1);
+            await nestedCall();
+        },
+        'after a database query': async (nestedCall) => {
+            await mongodash.getCollection('anything').findOne({});
+            await nestedCall();
+        },
+        'in a promise chain': (nestedCall) => wait(1).then(nestedCall),
+    };
 
-    describe('before the first await of the handler', () => {
-        it.each([1, 2])('is rejected with %i workers', async (cronTaskConcurrency) => {
-            await init({ cronTaskConcurrency });
-            await mongodash.cronTask('outer', distantFuture, () => runInner());
+    describe.each([1, 2, 3])('with cronTaskConcurrency %i', (cronTaskConcurrency) => {
+        beforeEach(() => init({ cronTaskConcurrency }));
+
+        it.each(Object.keys(steps))('rejects a nested call %s', async (step) => {
+            await mongodash.cronTask('outer', distantFuture, () => steps[step](() => mongodash.runCronTask('inner')));
 
             expect(await outcomeOf(mongodash.runCronTask('outer'))).toBe(NESTED_CALL_ERROR);
+            expect(innerRuns).toBe(0);
 
             const cronTasks: Collection<any> = mongodash.getCollection('cronTasks');
             expect((await cronTasks.findOne({ _id: 'outer' })).lockedTill).toBeNull();
-            expect(events).toEqual([]);
-            expect(await outcomeOf(runInner())).toBe('resolved');
-            expect(errors).toEqual([]);
+            expect(await outcomeOf(mongodash.runCronTask('inner'))).toBe('resolved');
         });
     });
 
-    describe('later in the handler', () => {
-        const waitingHandlers: Record<string, () => Promise<unknown>> = {
-            'after an await': async () => {
-                await null;
-                await runInner();
-            },
-            'after a timer': async () => {
-                await wait(1);
-                await runInner();
-            },
-            'after a database query': async () => {
-                await mongodash.getCollection('anything').findOne({});
-                await runInner();
-            },
-            'in a promise chain': () => wait(1).then(runInner),
-        };
-
-        it.each(Object.keys(waitingHandlers))('is reported and runs in a free worker (%s)', async (name) => {
-            await init({ cronTaskConcurrency: 2 });
-            await mongodash.cronTask('outer', distantFuture, () => waitingHandlers[name]());
-
-            expect(await outcomeOf(mongodash.runCronTask('outer'))).toBe('resolved');
-            expect(events).toEqual(['inner ran']);
-            expect(errors).toEqual([reportOf('outer')]);
+    it('rejects also a nested call that the handler does not wait for', async () => {
+        await init();
+        let nested!: Promise<string>;
+        await mongodash.cronTask('outer', distantFuture, async () => {
+            await wait(1);
+            nested = outcomeOf(mongodash.runCronTask('inner'));
         });
 
-        it('is reported while the handler waits for it without a free worker, and is not rejected', async () => {
-            await init();
-            let stopWaiting!: () => void;
-            const isLongEnough = new Promise<void>((resolve) => (stopWaiting = resolve));
-            await mongodash.cronTask('outer', distantFuture, async () => {
-                await wait(1);
-                await Promise.race([runInner(), isLongEnough]);
-                events.push('outer ended');
-            });
-
-            const outer = outcomeOf(mongodash.runCronTask('outer'));
-            await waitUntil(() => errors.length > 0, { intervalMs: 5, message: 'the call is reported' });
-            stopWaiting();
-
-            expect(await outer).toBe('resolved');
-            await waitUntil(() => events.length === 2, { intervalMs: 5, message: 'the called task has run' });
-            expect(events).toEqual(['outer ended', 'inner ran']);
-            expect(errors).toEqual([reportOf('outer')]);
-        });
-
-        it('is reported also when the handler does not wait for it', async () => {
-            await init();
-            let nested!: Promise<string>;
-            await mongodash.cronTask('outer', distantFuture, async () => {
-                await wait(1);
-                nested = outcomeOf(runInner());
-            });
-
-            expect(await outcomeOf(mongodash.runCronTask('outer'))).toBe('resolved');
-            expect(await nested).toBe('resolved');
-            expect(errors).toEqual([reportOf('outer')]);
-        });
-
-        it('is reported once for every calling task', async () => {
-            await init({ cronTaskConcurrency: 2 });
-            for (const taskId of ['first', 'second']) {
-                await mongodash.cronTask(taskId, distantFuture, async () => {
-                    await wait(1);
-                    await runInner();
-                    await runInner();
-                });
-            }
-
-            for (const taskId of ['first', 'second', 'first']) await mongodash.runCronTask(taskId);
-
-            expect(events).toHaveLength(6);
-            expect(errors).toEqual([reportOf('first'), reportOf('second')]);
-        });
-
-        it('says what to do', async () => {
-            await init({ cronTaskConcurrency: 2 });
-            await mongodash.cronTask('outer', distantFuture, () => wait(1).then(runInner));
-
-            await mongodash.runCronTask('outer');
-
-            expect(errors[0]).toMatch(/waits for that call and no other worker is free.*scheduleCronTaskImmediately\(\).*3\.0 rejects such calls/);
-        });
+        expect(await outcomeOf(mongodash.runCronTask('outer'))).toBe('resolved');
+        expect(await nested).toBe(NESTED_CALL_ERROR);
+        expect(innerRuns).toBe(0);
     });
 
-    describe('is not reported', () => {
-        afterEach(() => expect(errors).toEqual([]));
+    it('a nested call does not stop the other tasks', async () => {
+        await init({ runCronTasks: true });
+        let otherRuns = 0;
+        await mongodash.cronTask(
+            'other',
+            () => 10,
+            async () => void otherRuns++,
+        );
+        let outerRuns = 0;
+        await mongodash.cronTask(
+            'outer',
+            () => (outerRuns ? distantFuture() : new Date()),
+            async () => {
+                outerRuns++;
+                await wait(1);
+                await mongodash.runCronTask('inner');
+            },
+        );
 
+        await waitUntil(() => errors.length > 0, { intervalMs: 10, message: 'the nested call is reported' });
+        const runsUntilError = otherRuns;
+        await waitUntil(() => otherRuns > runsUntilError + 2, { intervalMs: 10, message: 'the other task runs on' });
+        expect(errors.map(({ message }) => message)).toEqual([NESTED_CALL_ERROR]);
+    });
+
+    it('rejects also a call in the interval function that computes the next run', async () => {
+        await init({ runCronTasks: true });
+        let intervals = 0;
+        let otherRuns = 0;
+        await mongodash.cronTask(
+            'outer',
+            async () => {
+                if (++intervals > 1) await mongodash.runCronTask('inner');
+                return distantFuture();
+            },
+            async () => undefined,
+        );
+        await mongodash.scheduleCronTaskImmediately('outer');
+        await waitUntil(() => errors.length > 0, { intervalMs: 10, message: 'the nested call is reported' });
+        await mongodash.cronTask(
+            'other',
+            () => 10,
+            async () => void otherRuns++,
+        );
+
+        await waitUntil(() => otherRuns > 2, { intervalMs: 10, message: 'the other task runs' });
+        expect(errors.map(({ message }) => message)).toEqual([NESTED_CALL_ERROR]);
+        expect(innerRuns).toBe(0);
+        expect(await outcomeOf(mongodash.stopCronTasks())).toBe('resolved');
+    });
+
+    it('rejects also a call in cronTaskCaller, which the run waits for', async () => {
+        await init({
+            cronTaskCaller: async (task) => {
+                const result = await task();
+                await mongodash.runCronTask('inner');
+                return result;
+            },
+        });
+        let outerRuns = 0;
+        await mongodash.cronTask('outer', distantFuture, async () => void outerRuns++);
+
+        expect(await outcomeOf(mongodash.runCronTask('outer'))).toBe('resolved');
+        await waitUntil(() => errors.length > 0, { intervalMs: 10, message: 'the nested call is reported' });
+        expect(errors.map(({ message }) => message)).toEqual([NESTED_CALL_ERROR]);
+        expect([outerRuns, innerRuns]).toEqual([1, 0]);
+    });
+
+    describe('still works', () => {
         it('from outside while another task is running', async () => {
             await init({ cronTaskConcurrency: 2 });
             let finishOuter!: () => void;
-            await mongodash.cronTask('outer', distantFuture, () => new Promise<void>((resolve) => (finishOuter = resolve)));
+            let outerStarted = false;
+            await mongodash.cronTask('outer', distantFuture, () => {
+                outerStarted = true;
+                return new Promise<void>((resolve) => (finishOuter = resolve));
+            });
             const outer = mongodash.runCronTask('outer');
-            await waitUntil(() => finishOuter, { intervalMs: 10 });
+            await waitUntil(() => outerStarted, { intervalMs: 10 });
 
-            expect(await outcomeOf(runInner())).toBe('resolved');
+            expect(await outcomeOf(mongodash.runCronTask('inner'))).toBe('resolved');
 
             finishOuter();
             await outer;
@@ -166,7 +180,7 @@ describe('runCronTask called from other tasks', () => {
                 task: 'reactive',
                 debounce: 0,
                 handler: async () => {
-                    outcome = await outcomeOf(runInner());
+                    outcome = await outcomeOf(mongodash.runCronTask('inner'));
                 },
             });
             await mongodash.startReactiveTasks();
@@ -180,12 +194,13 @@ describe('runCronTask called from other tasks', () => {
             let continueLater!: () => void;
             let later!: Promise<void>;
             await mongodash.cronTask('outer', distantFuture, async () => {
-                later = new Promise<void>((resolve) => (continueLater = resolve)).then(runInner);
+                later = new Promise<void>((resolve) => (continueLater = resolve)).then(() => mongodash.runCronTask('inner'));
             });
             await mongodash.runCronTask('outer');
 
             continueLater();
             expect(await outcomeOf(later)).toBe('resolved');
+            expect(innerRuns).toBe(1);
         });
 
         it('from code that a failed handler started', async () => {
@@ -193,7 +208,7 @@ describe('runCronTask called from other tasks', () => {
             let continueLater!: () => void;
             let later!: Promise<void>;
             await mongodash.cronTask('outer', distantFuture, async () => {
-                later = new Promise<void>((resolve) => (continueLater = resolve)).then(runInner);
+                later = new Promise<void>((resolve) => (continueLater = resolve)).then(() => mongodash.runCronTask('inner'));
                 throw new Error('failed');
             });
             expect(await outcomeOf(mongodash.runCronTask('outer'))).toBe('failed');
@@ -202,40 +217,46 @@ describe('runCronTask called from other tasks', () => {
             expect(await outcomeOf(later)).toBe('resolved');
         });
 
-        it('from onInfo when another task has finished', async () => {
+        it('from onError when the interval function of another task fails', async () => {
             await init();
-            let chained: Promise<void> | undefined;
-            onInfo = ({ code, taskId }) => {
-                if (code === mongodash.CODE_CRON_TASK_FINISHED && taskId === 'outer') chained = runInner();
-            };
-            await mongodash.cronTask('outer', distantFuture, async () => wait(1));
-            await mongodash.runCronTask('outer');
-
-            expect(await outcomeOf(chained!)).toBe('resolved');
-        });
-
-        it('from code that onInfo started before the handler', async () => {
-            await init({ cronTaskConcurrency: 2 });
             let chained: Promise<string> | undefined;
-            onInfo = ({ code, taskId }) => {
-                if (code === mongodash.CODE_CRON_TASK_STARTED && taskId === 'outer') chained = outcomeOf(wait(1).then(runInner));
+            instance.setOnError((error) => {
+                if (error.message === 'no interval') chained = outcomeOf(mongodash.runCronTask('inner'));
+            });
+            let isRegistered = false;
+            const interval = () => {
+                if (isRegistered) throw new Error('no interval');
+                return distantFuture();
             };
-            await mongodash.cronTask('outer', distantFuture, async () => void (await chained));
+            await mongodash.cronTask('outer', interval, async () => undefined);
+            isRegistered = true;
             await mongodash.runCronTask('outer');
 
             expect(await chained).toBe('resolved');
         });
 
-        it('from onInfo when another task starts, where it is rejected', async () => {
+        it('from onInfo when another task starts', async () => {
             await init();
             let chained: Promise<string> | undefined;
             onInfo = ({ code, taskId }) => {
-                if (code === mongodash.CODE_CRON_TASK_STARTED && taskId === 'outer') chained = outcomeOf(runInner());
+                if (code === mongodash.CODE_CRON_TASK_STARTED && taskId === 'outer') chained = outcomeOf(mongodash.runCronTask('inner'));
             };
             await mongodash.cronTask('outer', distantFuture, async () => undefined);
             await mongodash.runCronTask('outer');
 
-            expect(await chained).toBe(NESTED_CALL_ERROR);
+            expect(await chained).toBe('resolved');
+        });
+
+        it('from onInfo when another task has finished', async () => {
+            await init();
+            let chained: Promise<void> | undefined;
+            onInfo = ({ code, taskId }) => {
+                if (code === mongodash.CODE_CRON_TASK_FINISHED && taskId === 'outer') chained = mongodash.runCronTask('inner');
+            };
+            await mongodash.cronTask('outer', distantFuture, async () => wait(1));
+            await mongodash.runCronTask('outer');
+
+            expect(await outcomeOf(chained!)).toBe('resolved');
         });
     });
 });
