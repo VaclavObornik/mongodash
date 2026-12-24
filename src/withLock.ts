@@ -15,7 +15,7 @@ export type LockCallback<T> = () => Promise<T>;
 interface LockDocument {
     _id: string;
     expiresAt: Date;
-    lockId: ObjectId;
+    lockId: string;
 }
 
 export type WithLockOptions = {
@@ -99,7 +99,8 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
     checkWaitingTime('maxWaitForLock', maxWaitForLock);
     checkWaitingTime('startingDelay', startingDelay);
 
-    const lockId = new ObjectId();
+    // A text, because a client from another major version of the driver refuses an ObjectId of this one.
+    const lockId = new ObjectId().toHexString();
     const stringKey = getLockName(key);
     const getWaitedMs = startStopwatch();
 
@@ -127,7 +128,7 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
                 [{ $replaceWith: { $cond: [isFree, newLock, '$$ROOT'] } }],
                 { upsert: true, returnDocument: 'after', includeResultMetadata: true } as CompatibleFindOneAndUpdateOptions,
             );
-            isAcquired = lockId.equals((result as unknown as CompatibleModifyResult<LockDocument>).value?.lockId as ObjectId);
+            isAcquired = (result as unknown as CompatibleModifyResult<LockDocument>).value?.lockId === lockId;
 
             for (let n = 0; isAcquired && getReplyMs() >= maxReplyMs; n++) {
                 const isWaitOver = getWaitedMs() >= maxWaitForLock;
