@@ -138,8 +138,7 @@ interface SentRequest {
     });
 
     describe('the address of the page', () => {
-        const usualAddress = browserPage.location.href;
-        afterEach(() => browserPage.happyDOM.setURL(usualAddress));
+        afterEach(() => browserPage.happyDOM.setURL('http://localhost/dashboard'));
 
         it.each([
             ['http://localhost/', 'http://localhost/api'],

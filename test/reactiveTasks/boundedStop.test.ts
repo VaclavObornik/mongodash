@@ -101,7 +101,8 @@ describe('Reactive Tasks - a stop while the server does not answer', () => {
         proxy.resume();
         await instance.mongodash.getMongoClient().close();
 
-        expect(errors).toEqual([]);
+        // For drivers 4 and 5, the closed client is a lost connection.
+        expect(errors.filter(({ message }) => !/^connection \d+ to .* closed$/.test(message))).toEqual([]);
     });
 
     it('still waits for a running handler, however long it runs', async () => {

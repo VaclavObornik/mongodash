@@ -86,17 +86,20 @@ describe('metrics saved when reactive tasks stop', () => {
     });
 
     it.each([
-        ['closed', async () => instance.mongodash.getMongoClient().close()],
-        ['closing', async () => void instance.mongodash.getMongoClient().close()],
-    ])('cause no error when the client is already %s', async (_state, close) => {
+        ['closed', async (closing: Promise<void>) => closing],
+        ['closing', async () => {}],
+    ])('cause no error when the client is already %s', async (_state, waitForClose) => {
         await init({ reactiveTaskConcurrency: 0 });
         const lock = { instanceId: 'another instance', expiresAt: new Date(Date.now() + 60000) };
         await globals().updateOne({ _id: REACTIVE_TASK_META_DOC_ID }, { $set: { lock } }, { upsert: true });
         await instance.mongodash.startReactiveTasks();
         await waitForRegularPush();
 
-        await close();
+        const closing = instance.mongodash.getMongoClient().close();
+        await waitForClose(closing);
         await instance.mongodash.stopReactiveTasks();
+        // Drivers 4 and 5 cannot close a client twice at the same time.
+        await closing;
 
         expect(errors).toEqual([]);
     });
