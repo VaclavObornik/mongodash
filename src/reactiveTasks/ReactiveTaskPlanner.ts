@@ -422,7 +422,9 @@ export class ReactiveTaskPlanner {
             if (this.changeStream !== stream) return;
             replies.noteReply();
             if (this.isEmpty) {
-                this.lastClusterTime = Date.now() / 1000;
+                // An empty reply does not say that the stream is up to date, because its server can be behind.
+                const time = getTokenTime(stream.resumeToken);
+                this.lastClusterTime = time ? getTimestampSeconds(time) : Date.now() / 1000;
             }
             repliesSinceClose += 1;
             // The first reply only opens the stream; reading can still fail.
