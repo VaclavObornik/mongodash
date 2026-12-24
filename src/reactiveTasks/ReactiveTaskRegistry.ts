@@ -8,17 +8,9 @@ import { findMetaKeyCollision } from './metaDocumentKeys';
 import { assertQueryFilter, findFilterRefusal, findWatchProjectionRefusal, isEmptyFilter, ServerCheckUnavailableError } from './queryFilter';
 import { ReactiveTaskRepository } from './ReactiveTaskRepository';
 import { ReactiveTaskRetryStrategy } from './ReactiveTaskRetryStrategy';
-import {
-    CODE_REACTIVE_TASK_INITIALIZED,
-    CODE_REACTIVE_TASK_UNKNOWN_OPTIONS,
-    EvolutionConfig,
-    ReactiveTask,
-    ReactiveTaskInternal,
-    ReactiveTaskRecord,
-    RetryPolicy,
-} from './ReactiveTaskTypes';
+import { CODE_REACTIVE_TASK_INITIALIZED, EvolutionConfig, ReactiveTask, ReactiveTaskInternal, ReactiveTaskRecord, RetryPolicy } from './ReactiveTaskTypes';
 import { createTriggerSignature, StoredTriggerConfig, toStoredConfig } from './triggerSignature';
-import { findUnknownOptions, toHistoryLimit, validateTaskDefinition } from './validateTaskDefinition';
+import { parseKeepFor, toHistoryLimit, validateTaskDefinition } from './validateTaskDefinition';
 const debug = _debug('mongodash:ReactiveTaskRegistry');
 
 const { Duration } = require('@sapphire/duration');
@@ -152,20 +144,20 @@ export class ReactiveTaskRegistry {
 
         // Parse cleanupPolicy
         const policy = taskDef.cleanupPolicy;
-        const deleteWhen = policy?.deleteWhen ?? 'sourceDocumentDeleted';
         const keepForInput = policy?.keepFor ?? '24h';
+        const deleteWhen = keepForInput === Infinity ? 'never' : (policy?.deleteWhen ?? 'sourceDocumentDeleted');
         let keepForMs: number;
 
         if (typeof keepForInput === 'number') {
             keepForMs = keepForInput;
         } else {
-            const parsed = new Duration(keepForInput).offset;
-            if (parsed === null || parsed === undefined || parsed < 0 || Number.isNaN(parsed)) {
+            keepForMs = parseKeepFor(keepForInput);
+            if (Number.isNaN(keepForMs)) {
                 throw new Error(
-                    `Task '${taskDef.task}': Invalid duration format for 'cleanupPolicy.keepFor': '${keepForInput}'. Use formats like '100ms', '1s', '5m', '1h', '24h'.`,
+                    `Task '${taskDef.task}': Invalid duration format for 'cleanupPolicy.keepFor': '${keepForInput}'. ` +
+                        `Use formats like '30m' (minutes), '24h', '7d' or '3mo' (months).`,
                 );
             }
-            keepForMs = parsed;
         }
 
         const retryStrategy = new ReactiveTaskRetryStrategy(retryPolicy);
@@ -221,17 +213,6 @@ export class ReactiveTaskRegistry {
 
         collectionsMapEntry.tasks.set(taskDef.task, internalTask);
         this.tasksByIdentifiers.set(taskDef.task, internalTask);
-
-        const unknownOptions = findUnknownOptions(taskDef);
-        if (unknownOptions.length > 0) {
-            const names = unknownOptions.map(({ name, similar }) => (similar ? `${name} (did you mean '${similar}'?)` : name));
-            this.onInfo({
-                message: `Task '${taskDef.task}': unknown options are ignored: ${names.join(', ')}.`,
-                code: CODE_REACTIVE_TASK_UNKNOWN_OPTIONS,
-                task: taskDef.task,
-                options: unknownOptions.map(({ name }) => name),
-            });
-        }
 
         // The task is already stored: an app can call startReactiveTasks() without awaiting its registrations.
         const check = () => this.checkExpressions(internalTask, watchExpression);

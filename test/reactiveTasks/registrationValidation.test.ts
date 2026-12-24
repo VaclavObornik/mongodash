@@ -2,23 +2,19 @@ import { ReactiveTaskRetryStrategy } from '../../src/reactiveTasks/ReactiveTaskR
 import { validateTaskDefinition } from '../../src/reactiveTasks/validateTaskDefinition';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
+const HOUR = 60 * 60 * 1000;
+
 describe('reactiveTasks - validation of the task options', () => {
     let instance: ReturnType<typeof getNewInstance>;
     let errors: string[];
-    let infos: Record<string, unknown>[];
 
     beforeAll(async () => {
         instance = getNewInstance();
-        await instance.initInstance({
-            onInfo: (info) => {
-                if (info.code === instance.mongodash.CODE_REACTIVE_TASK_UNKNOWN_OPTIONS) infos.push(info);
-            },
-        });
+        await instance.initInstance({ onInfo: () => undefined });
     }, 10000);
 
     beforeEach(() => {
         errors = [];
-        infos = [];
         instance.setOnError((error) => errors.push(error.message));
     });
 
@@ -51,6 +47,16 @@ describe('reactiveTasks - validation of the task options', () => {
             ['a cleanup policy that is a text', { cleanupPolicy: 'never' }, /'cleanupPolicy' must be an object, got 'never'/],
             ['a cleanup policy that is true', { cleanupPolicy: true }, /'cleanupPolicy' must be an object, got true/],
             ['an unknown deleteWhen', { cleanupPolicy: { deleteWhen: 'Never' } }, /'cleanupPolicy.deleteWhen' must be one of .*, got 'Never'/],
+            ['a cleanup policy that is a list', { cleanupPolicy: [] }, /'cleanupPolicy' must be an object, got \[\]/],
+            ['a negative keepFor', { cleanupPolicy: { keepFor: -1 } }, /'cleanupPolicy.keepFor' must be a non-negative number .* got -1/],
+            ['a keepFor of NaN', { cleanupPolicy: { keepFor: NaN } }, /'cleanupPolicy.keepFor' must be a non-negative number .* got NaN/],
+            ['a keepFor in months with a capital letter', { cleanupPolicy: { keepFor: '3M' } }, /'cleanupPolicy.keepFor': '3M'. .* or '3mo' \(months\)/],
+            ['such a keepFor with a space', { cleanupPolicy: { keepFor: '1y 3 M' } }, /'cleanupPolicy.keepFor'/],
+            ['a keepFor with an unknown unit', { cleanupPolicy: { keepFor: '2 weeks 3 foo' } }, /'cleanupPolicy.keepFor'/],
+            ['a keepFor without a unit', { cleanupPolicy: { keepFor: '5000' } }, /'cleanupPolicy.keepFor'/],
+            ['an ISO keepFor', { cleanupPolicy: { keepFor: 'P3D' } }, /'cleanupPolicy.keepFor'/],
+            ['a negative text as keepFor', { cleanupPolicy: { keepFor: '-1h' } }, /'cleanupPolicy.keepFor'/],
+            ['an empty keepFor', { cleanupPolicy: { keepFor: '' } }, /'cleanupPolicy.keepFor'/],
             ['a handler version of NaN', { evolution: { handlerVersion: NaN } }, /'evolution.handlerVersion' must be .* got NaN/],
         ])('refuses %s', async (_name, options, message) => {
             await expect(register(options)).rejects.toThrow(message);
@@ -89,37 +95,46 @@ describe('reactiveTasks - validation of the task options', () => {
             await register(options);
             expect(errors).toEqual([]);
         });
+
+        it.each([
+            ['24h', 24 * HOUR],
+            ['1h30m', 1.5 * HOUR],
+            ['.5 hours', HOUR / 2],
+            ['2 weeks 3 Days', 17 * 24 * HOUR],
+            ['0s', 0],
+            ['3mo', 3 * 730 * HOUR],
+        ])('reads the keepFor %j', async (keepFor, keepForMs) => {
+            const { cleanupPolicyParsed } = (await register({ cleanupPolicy: { keepFor } }))!;
+            expect(cleanupPolicyParsed.keepForMs).toBe(keepForMs);
+        });
+
+        it('reads an infinite keepFor as a policy that never deletes', async () => {
+            const { cleanupPolicyParsed } = (await register({ cleanupPolicy: { deleteWhen: 'sourceDocumentDeleted', keepFor: Infinity } }))!;
+            expect(cleanupPolicyParsed.deleteWhen).toBe('never');
+        });
     });
 
     describe('unknown options', () => {
-        it('are reported once for the task, with the most similar known option', async () => {
-            const task = await register({
+        it('are refused together, with the most similar known option', async () => {
+            const options = {
                 fliter: { status: 'paid' },
                 owner: 'team-x',
                 retryPolicy: { type: 'fixed', interval: '1s', maxAttemps: 3 },
-                cleanupPolicy: { keepfor: '1h' },
-            });
-            expect(infos).toEqual([
-                {
-                    message:
-                        `Task '${task!.task}': unknown options are ignored: fliter (did you mean 'filter'?), owner, ` +
-                        `retryPolicy.maxAttemps (did you mean 'maxAttempts'?), cleanupPolicy.keepfor (did you mean 'keepFor'?).`,
-                    code: instance.mongodash.CODE_REACTIVE_TASK_UNKNOWN_OPTIONS,
-                    task: task!.task,
-                    options: ['fliter', 'owner', 'retryPolicy.maxAttemps', 'cleanupPolicy.keepfor'],
-                },
-            ]);
-            expect(errors).toEqual([]);
+                cleanupPolicy: { deletewhen: 'never' },
+            };
+            await expect(register(options)).rejects.toThrow(
+                `unknown options: fliter (did you mean 'filter'?), owner, retryPolicy.maxAttemps (did you mean 'maxAttempts'?), ` +
+                    `cleanupPolicy.deletewhen (did you mean 'deleteWhen'?).`,
+            );
         });
 
         it.each(['description', 'owner', 'tag', 'name', 'meta', 'enabled'])('gives no hint for %s, which is no typo', async (option) => {
-            await register({ [option]: 'value' });
-            expect(infos).toEqual([expect.objectContaining({ message: expect.stringMatching(new RegExp(`ignored: ${option}\\.$`)) })]);
+            await expect(register({ [option]: 'value' })).rejects.toThrow(new RegExp(`unknown options: ${option}\\.$`));
         });
 
-        it('are not reported without a value', async () => {
+        it('are accepted without a value', async () => {
             await register({ fliter: undefined });
-            expect(infos).toEqual([]);
+            expect(errors).toEqual([]);
         });
     });
 
