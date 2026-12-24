@@ -172,65 +172,6 @@ describe('Reactive Task Monitoring', () => {
         await instance.mongodash.stopReactiveTasks();
     });
 
-    it('should aggregate metrics from multiple instances', async () => {
-        // Init leader
-        await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, pushIntervalMs: 1000 } });
-        // Simulate another instance pushing metrics to DB
-        const globalsCollection = instance.mongodash.getCollection<GlobalsRegistryDoc>(GLOBAL_COLLECTION_NAME);
-        await globalsCollection.updateOne(
-            { _id: 'reactive_tasks_metrics_registry' },
-            {
-                $push: {
-                    instances: {
-                        id: 'instance-2',
-                        lastSeen: new Date(Date.now() + 10000), // Future to prevent staling
-                        metrics: [
-                            {
-                                name: 'reactive_tasks_retries_total',
-                                type: 'counter',
-                                help: 'Total number of retries attempted.',
-                                aggregator: 'sum',
-                                values: [
-                                    {
-                                        value: 5,
-                                        labels: { task_name: 'remoteTask' },
-                                    },
-                                ],
-                            },
-                        ],
-                    },
-                } as any, // Cast to any because $push might complain about types in test
-            },
-            { upsert: true },
-        );
-
-        // Run local task
-        const { stub: handler, waitForNextCall } = createReusableWaitableStub(async (_context: any) => {});
-
-        await instance.mongodash.reactiveTask({
-            collection: instance.mongodash.getCollection('localTasks'),
-            task: 'localTask',
-            debounce: 0,
-            handler,
-        });
-
-        await instance.mongodash.startReactiveTasks();
-
-        await instance.mongodash.getCollection('localTasks').insertOne({});
-
-        // Ensure it runs
-        await waitForNextCall(5000);
-
-        // Check local task
-        // Use +Inf bucket for histogram
-        const { json } = await waitForMetricValue('reactive_tasks_duration_seconds', { task_name: 'localTask', le: '+Inf' }, 1);
-
-        // Check remote task (counter)
-        assertMetricValue(json, 'reactive_tasks_retries_total', { task_name: 'remoteTask' }, 5);
-
-        await instance.mongodash.stopReactiveTasks();
-    }, 15000);
-
     it('should return null when monitoring is disabled', async () => {
         await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: false } });
         // Even if we try to scrape
@@ -260,54 +201,6 @@ describe('Reactive Task Monitoring', () => {
         await waitForMetricValue('reactive_tasks_duration_seconds', { task_name: 'localInstanceTask', le: '+Inf' }, 1);
 
         await instance.mongodash.stopReactiveTasks();
-    });
-
-    // --- SCENARIO: LB / Heroku (Aggregated Metrics) ---
-    // 'any' mode returns aggregated metrics, regardless of instance role.
-    it('should return aggregated metrics when scrapeMode is any (LB/Heroku)', async () => {
-        // Init
-        await instance.initInstance({
-            globalsCollection: GLOBAL_COLLECTION_NAME,
-            monitoring: { enabled: true, pushIntervalMs: 100 }, // Fast push
-        });
-        await instance.mongodash.startReactiveTasks();
-
-        // Simulate another instance pushing metrics to DB
-        const globals = instance.mongodash.getCollection<GlobalsRegistryDoc>(GLOBAL_COLLECTION_NAME);
-        await globals.updateOne(
-            { _id: 'reactive_tasks_metrics_registry' } as any,
-            {
-                $push: {
-                    // Use push to append to instances array
-                    instances: {
-                        id: 'other-node',
-                        lastSeen: new Date(Date.now() + 10000), // Future to keep it fresh
-                        metrics: [
-                            {
-                                name: 'reactive_tasks_other_metric',
-                                type: 'counter',
-                                help: 'h',
-                                aggregator: 'sum',
-                                values: [{ value: 10, labels: { app: 'other' } }],
-                            },
-                        ],
-                    },
-                } as any,
-            },
-            { upsert: true },
-        );
-
-        // TEST: Scrape with 'any' mode. Even if we are a Follower (or Leader), we should get Aggregated results.
-        const registry = await instance.mongodash.getPrometheusMetrics();
-
-        expect(registry).not.toBeNull();
-        const json = await registry!.getMetricsAsJSON();
-
-        // Should contain OUR local metrics (even if empty) AND the other node's metrics
-        // We can check if the other metric is present
-        const otherMetric = getMetric(json, 'reactive_tasks_other_metric');
-        expect(otherMetric).toBeDefined();
-        expect(getMetricValue(otherMetric, { app: 'other' }).value).toBe(10);
     });
 
     // --- SCENARIO: K8s / Leader Global Stats ---
@@ -450,129 +343,24 @@ describe('Reactive Task Monitoring', () => {
 
     // --- Deep Edge Case Tests ---
 
-    it('should remove stale instances from registry document (leader only)', async () => {
+    it('the leader removes the old entries of version 2.x and adds none', async () => {
         await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true, pushIntervalMs: 500 } });
-
-        // Simulate stale data
         const globals = instance.mongodash.getCollection<GlobalsRegistryDoc>(GLOBAL_COLLECTION_NAME);
         await globals.insertOne({
             _id: 'reactive_tasks_metrics_registry',
             instances: [
-                { id: 'stale-1', lastSeen: new Date(Date.now() - 12000), metrics: [] },
-                { id: 'fresh-1', lastSeen: new Date(), metrics: [] },
+                { id: 'stopped', lastSeen: new Date(Date.now() - 12000), metrics: [] },
+                { id: 'running', lastSeen: new Date(Date.now() - 5000), metrics: [] },
             ],
-        } as any);
-
-        await instance.mongodash.startReactiveTasks();
-
-        // Internals access
-        const scheduler = (instance.mongodash as any)._scheduler;
-
-        expect(scheduler.leaderElector.isLeader).toBe(true);
-
-        const isListed = (doc: GlobalsRegistryDoc, id: string) => some(doc.instances, { id });
-        const doc = await waitUntil(
-            async () => {
-                const registryDoc = await globals.findOne({ _id: 'reactive_tasks_metrics_registry' });
-                return registryDoc && isListed(registryDoc, scheduler.instanceId) && registryDoc;
-            },
-            { message: 'the leader pushed its metrics' },
-        );
-        expect(isListed(doc, 'stale-1')).toBe(false);
-        expect(isListed(doc, 'fresh-1')).toBe(true);
-
-        await instance.mongodash.stopReactiveTasks();
-    });
-
-    it('should handle corrupt global registry data gracefully', async () => {
-        await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true } });
-        await instance.mongodash.startReactiveTasks();
-
-        const globalsCollection = instance.mongodash.getCollection<GlobalsRegistryDoc>(GLOBAL_COLLECTION_NAME);
-        await globalsCollection.updateOne(
-            { _id: 'reactive_tasks_metrics_registry' },
-            {
-                $set: {
-                    instances: [
-                        { id: 'corrupt-1', lastSeen: new Date(), metrics: 'NOT_AN_ARRAY' }, // Invalid type
-                        { id: 'corrupt-2', lastSeen: new Date() }, // Missing metrics
-                        { id: 'valid-1', lastSeen: new Date(), metrics: [] },
-                    ] as any,
-                },
-            },
-            { upsert: true },
-        );
-
-        const registry = await instance.mongodash.getPrometheusMetrics();
-        if (registry) {
-            expect(registry).toBeDefined();
-        } else {
-            expect(registry).toBeNull();
-        }
-    });
-
-    it('should handle conflicting metric types gracefully', async () => {
-        await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true } });
-        await instance.mongodash.startReactiveTasks();
-
-        const globalsCollection = instance.mongodash.getCollection<GlobalsRegistryDoc>(GLOBAL_COLLECTION_NAME);
-
-        await globalsCollection.updateOne(
-            { _id: 'reactive_tasks_metrics_registry' },
-            {
-                $set: {
-                    instances: [
-                        {
-                            id: 'inst-1',
-                            lastSeen: new Date(),
-                            metrics: [{ name: 'my_metric', type: 'counter', help: 'h', aggregator: 'sum', values: [] }],
-                        },
-                        {
-                            id: 'inst-2',
-                            lastSeen: new Date(),
-                            metrics: [{ name: 'my_metric', type: 'histogram', help: 'h', aggregator: 'sum', values: [] }],
-                        },
-                    ] as any,
-                },
-            },
-            { upsert: true },
-        );
-
-        const registry = await instance.mongodash.getPrometheusMetrics();
-
-        // Conflicting types usually cause aggregation error, caught by MetricsCollector -> returns null
-        if (registry) {
-            const json = await registry.getMetricsAsJSON();
-            expect(json).toBeDefined();
-        } else {
-            expect(registry).toBeNull();
-        }
-    });
-
-    it('should handle concurrent scrapes', async () => {
-        await instance.initInstance({ globalsCollection: GLOBAL_COLLECTION_NAME, monitoring: { enabled: true } });
-        await instance.mongodash.startReactiveTasks();
-
-        // We need global doc to exist for aggregation to happen
-        await instance.mongodash
-            .getCollection<GlobalsRegistryDoc>(GLOBAL_COLLECTION_NAME)
-            .updateOne(
-                { _id: 'reactive_tasks_metrics_registry' },
-                { $set: { instances: [{ id: 'test', lastSeen: new Date(), metrics: [] }] } },
-                { upsert: true },
-            );
-
-        // Trigger 10 parallel scrapes
-        const promises = [];
-        for (let i = 0; i < 10; i++) {
-            promises.push(instance.mongodash.getPrometheusMetrics());
-        }
-
-        const results = await Promise.all(promises);
-        results.forEach(() => {
-            // It's acceptable for getPrometheusMetrics to return null if aggregation fails
-            // or if there is contention. Verification is that it doesn't throw.
         });
+
+        await instance.mongodash.startReactiveTasks();
+
+        const { instances } = await waitUntil(async () => {
+            const doc = await globals.findOne({ _id: 'reactive_tasks_metrics_registry' });
+            return doc?.globalStats && doc;
+        });
+        expect(instances.map(({ id }) => id)).toEqual(['running']);
     });
 
     it('should return local registry if global registry doc is missing with scrapeMode any', async () => {

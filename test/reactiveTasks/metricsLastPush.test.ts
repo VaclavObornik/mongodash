@@ -1,4 +1,5 @@
 import { CommandStartedEvent } from 'mongodb';
+import { toMetricValues } from '../../src/reactiveTasks/clusterTotals';
 import { REACTIVE_TASK_META_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
@@ -47,11 +48,9 @@ describe('metrics saved when reactive tasks stop', () => {
     const waitForRegularPush = () => waitUntil(() => (instance.mongodash._scheduler as any).metricsCollector.pushInFlight === null);
 
     async function getSavedCount(): Promise<number> {
-        const doc = await globals().findOne({ _id: METRICS_DOC_ID });
-        expect(doc.instances).toHaveLength(1);
-        const duration = doc.instances[0].metrics.find(({ name }: { name: string }) => name === 'reactive_tasks_duration_seconds');
-        const count = duration.values.find(({ metricName }: { metricName: string }) => metricName === 'reactive_tasks_duration_seconds_count');
-        return count?.value ?? 0;
+        const { totals } = await globals().findOne({ _id: METRICS_DOC_ID });
+        const values = toMetricValues(totals, 'reactive_tasks_duration_seconds');
+        return values.find(({ metricName }) => metricName === 'reactive_tasks_duration_seconds_count')?.value ?? 0;
     }
 
     it('contain the tasks handled after the last regular push', async () => {
@@ -102,39 +101,26 @@ describe('metrics saved when reactive tasks stop', () => {
         expect(errors).toEqual([]);
     });
 
-    it('do not replace the values of the next run when they are written late', async () => {
+    it('are added to those of the next run when they are written late', async () => {
         await init();
-        const { updateOne } = globals();
+        const { bulkWrite } = globals();
         await instance.mongodash.startReactiveTasks();
         await waitForRegularPush();
         await instance.mongodash.getCollection('lastPush').insertOne({});
         await waitUntil(() => handled === 1);
         let writeLate: (() => Promise<unknown>) | undefined;
-        globals().updateOne = async function (this: unknown, ...args: any[]) {
-            if (writeLate || args[0]._id !== METRICS_DOC_ID) return updateOne.apply(this as any, args as any);
-            return new Promise((resolve) => (writeLate = async () => resolve(await updateOne.apply(this as any, args as any))));
-        } as any;
+        globals().bulkWrite = (...args: any[]) => {
+            globals().bulkWrite = bulkWrite;
+            return new Promise((resolve) => (writeLate = async () => resolve(await bulkWrite.apply(globals(), args as any)))) as any;
+        };
 
         await instance.mongodash.stopReactiveTasks();
         await instance.mongodash.startReactiveTasks();
         await waitForRegularPush();
-        const before = await globals().findOne({ _id: METRICS_DOC_ID });
+        expect(await getSavedCount()).toBe(0);
         await writeLate!();
 
-        expect(await globals().findOne({ _id: METRICS_DOC_ID })).toEqual(before);
-        expect(await getSavedCount()).toBe(0);
-    });
-
-    it('replace the values that an earlier process of the instance saved in a later run', async () => {
-        await init({ instanceId: 'pod-1' });
-        const earlier = { id: 'pod-1', processId: 'earlier process', run: 1000, lastSeen: new Date(), metrics: [] };
-        await globals().insertOne({ _id: METRICS_DOC_ID, instances: [earlier] });
-
-        await instance.mongodash.startReactiveTasks();
-        await waitForRegularPush();
-
-        const { instances } = await globals().findOne({ _id: METRICS_DOC_ID });
-        expect(instances).toEqual([expect.objectContaining({ id: 'pod-1', run: 1 })]);
+        expect(await getSavedCount()).toBe(1);
     });
 
     it('are written with a time limit', async () => {
@@ -148,7 +134,7 @@ describe('metrics saved when reactive tasks stop', () => {
         await waitForRegularPush();
         await instance.mongodash.stopReactiveTasks();
 
-        await waitUntil(() => limits.length === 2);
-        expect(limits).toEqual([300000, 300000]);
+        await waitUntil(() => limits.length >= 2);
+        expect(new Set(limits)).toEqual(new Set([300000]));
     });
 });

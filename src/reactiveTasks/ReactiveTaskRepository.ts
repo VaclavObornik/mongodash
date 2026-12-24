@@ -8,6 +8,7 @@ import {
     EXACT_VALUES,
     getNumberOptions,
     isDocumentRefused,
+    replyWithin,
 } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
@@ -610,7 +611,9 @@ export class ReactiveTaskRepository<T extends Document> {
 
         pipeline.push({ $project: projection });
 
-        const [result] = await this.tasksCollection.aggregate<ReactiveTaskStatsResult>(pipeline, { readPreference: options.readPreference }).toArray();
+        const [result] = await this.tasksCollection
+            .aggregate<ReactiveTaskStatsResult>(pipeline, { readPreference: options.readPreference, ...replyWithin() })
+            .toArray();
 
         return (
             result || {

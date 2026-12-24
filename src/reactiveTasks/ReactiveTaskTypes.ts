@@ -192,14 +192,12 @@ export interface PlannerState {
 
 export interface RegistryDocument {
     _id: string;
-    instances: Array<{
-        id: string;
-        /** With `run` tells apart the runs (start to stop) of one instance. Missing in entries of older versions. */
-        processId?: string;
-        run?: number;
-        lastSeen: Date | string; // Date or $$NOW string
-        metrics: unknown; // MetricObjectWithValues[]
-    }>;
+    /** Written only by version 2.x: the counts of each instance. */
+    instances?: Array<{ id: string; lastSeen: Date; metrics: unknown }>;
+    /** What all instances have counted together, see `Totals` in clusterTotals.ts. */
+    totals?: Record<string, Record<string, number>>;
+    /** The ids of the last saves of the totals: a save that is sent again must not count twice. */
+    saves?: number[];
     /**
      * Stats of the whole cluster, written only by the leader, so that a scrape of any instance is complete.
      * Not per instance: after a change of the leader they would count twice.
@@ -419,7 +417,7 @@ export interface ReactiveTaskSchedulerOptions {
          */
         client?: PrometheusClient;
         /**
-         * How often workers push local metrics to the global registry (ms).
+         * How often each instance saves what it has counted, and the leader the state of the queue (ms). Only for the cluster mode.
          * Default: 60000 (1m)
          */
         pushIntervalMs?: number;
@@ -429,7 +427,8 @@ export interface ReactiveTaskSchedulerOptions {
          */
         scrapeMode?: 'local' | 'cluster';
         /**
-         * Read preference for fetching the global registry and global stats.
+         * Read preference for the queries behind queue depth, lag and reconciliation.
+         * The totals of all instances always come from the primary.
          * Default: 'secondaryPreferred'
          */
         readPreference?: 'primary' | 'primaryPreferred' | 'secondary' | 'secondaryPreferred' | 'nearest';

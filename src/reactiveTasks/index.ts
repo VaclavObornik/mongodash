@@ -584,8 +584,9 @@ export async function startReactiveTasks(): Promise<void> {
 }
 
 /**
- * Returns the Prometheus metrics for the Reactive Tasks system, or `null` when monitoring is off.
- * Respects the 'scrapeMode' configuration.
+ * Returns the Prometheus metrics for the Reactive Tasks system, or `null` when monitoring is off
+ * or reactive tasks have not been started yet.
+ * Respects the 'scrapeMode' configuration. In the cluster mode, the registry is empty when the database cannot be read.
  *
  * Pass the `Registry` type of the installed client to use the rest of its API:
  * `getPrometheusMetrics<Registry>()`. The type is not checked against the package that is loaded at runtime.
