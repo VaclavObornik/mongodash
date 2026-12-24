@@ -2,6 +2,7 @@ import { Collection, ObjectId } from 'mongodb';
 import { createSandbox, SinonSpy } from 'sinon';
 import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
+import { insertInvalidText } from '../testHelpersReactive';
 
 jest.setTimeout(60_000);
 
@@ -55,6 +56,19 @@ describe('Reactive Tasks - a scan that is interrupted after every batch', () => 
     /** Calls from the change stream name no tasks. */
     const getScannedIds = () => plan.args.filter(([, , tasks]) => tasks).flatMap(([, ids]) => ids);
 
+    /** Stops the instance after every batch of the scan. */
+    async function restartUntilScanned(maxRuns: number) {
+        let stopping = Promise.resolve();
+        interrupt = () => {
+            stopping = instance.mongodash.stopReactiveTasks();
+        };
+        for (let runs = 0; runs < maxRuns && !(await isScanned()); runs++) {
+            await instance.mongodash.startReactiveTasks();
+            await stopping;
+        }
+        expect(await isScanned()).toBe(true);
+    }
+
     async function expectEveryIdOnceInOrder() {
         const ids = (await source.find().sort({ _id: 1 }).toArray()).map(({ _id }) => _id);
         expect(getScannedIds()).toEqual(ids);
@@ -72,17 +86,8 @@ describe('Reactive Tasks - a scan that is interrupted after every batch', () => 
         beforeEach(() => source.insertMany(ids.map((_id) => ({ _id }))));
 
         it('plans every document once, when the instance is stopped and started again', async () => {
-            let stopping = Promise.resolve();
-            interrupt = () => {
-                stopping = instance.mongodash.stopReactiveTasks();
-            };
+            await restartUntilScanned(ids.length + 1);
 
-            for (let runs = 0; runs <= ids.length && !(await isScanned()); runs++) {
-                await instance.mongodash.startReactiveTasks();
-                await stopping;
-            }
-
-            expect(await isScanned()).toBe(true);
             await expectEveryIdOnceInOrder();
             expect(errors).toEqual([]);
         });
@@ -103,5 +108,16 @@ describe('Reactive Tasks - a scan that is interrupted after every batch', () => 
 
             await expectEveryIdOnceInOrder();
         });
+    });
+
+    it('plans the documents behind an _id that is not valid UTF-8', async () => {
+        await source.insertMany([{ _id: 'b' }, { _id: 'b日' }]);
+        await insertInvalidText(source, { _id: 'b#' });
+
+        await restartUntilScanned(4);
+
+        const plannedIds = await instance.mongodash.getCollection(`${SOURCE}_tasks`).distinct('sourceDocId');
+        expect(plannedIds).toEqual(['b', 'b日']);
+        expect(errors.map(({ message }) => message)).toEqual([expect.stringContaining(`documents of the collection '${SOURCE}': 'b\uFFFD'.`)]);
     });
 });

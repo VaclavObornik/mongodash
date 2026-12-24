@@ -79,8 +79,14 @@ export function commandReplyWithin(client: MongoClient, limitMs = REPLY_LIMIT_MS
     return { ...replyWithin(limitMs), signal: AbortSignal.timeout(Math.min(limitMs + selectionMs, MAX_TIMER_MS)) };
 }
 
+/**
+ * MongoDB also stores text that is not valid UTF-8, and it cuts characters of valid text in some error messages.
+ * Without this option, the driver refuses the whole reply.
+ */
+export const ANY_TEXT = { enableUtf8Validation: false };
+
 /** For every id that is sent back to the server. A client with `promoteBuffers` reads a UUID as plain bytes, which is another id. */
-export const EXACT_IDS = { promoteBuffers: false };
+export const EXACT_IDS = { promoteBuffers: false, ...ANY_TEXT };
 
 /** Values as they are stored, whatever the options of the client are. The driver refuses `useBigInt64` together with raw values. */
 export const EXACT_VALUES = { ...EXACT_IDS, promoteValues: false, useBigInt64: false };

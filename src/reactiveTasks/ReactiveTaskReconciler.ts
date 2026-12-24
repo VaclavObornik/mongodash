@@ -26,6 +26,7 @@ import { readMetaDocument } from './readMetaDocument';
 import { RepeatedFailures } from './RepeatedFailures';
 import { getServerReason, isRefusedByServer } from './serverErrors';
 import { surviveFailover } from './surviveFailover';
+import { canBeUnreadable } from './unreadableIds';
 
 const debug = _debug('mongodash:reactiveTasks:reconciler');
 
@@ -71,6 +72,7 @@ export class ReactiveTaskReconciler {
     private nextCleanupTime: number | null = null;
     private scanFailures = new RepeatedFailures();
     private taskFailures = new Map<string, RepeatedFailures>();
+    private unreadableIds = new RepeatedFailures();
     /** Null when no scan is missing. */
     private nextScanAt: number | null = null;
     /** Tasks that MongoDB refuses for many documents, with the end of the rest after their last scan. */
@@ -196,14 +198,17 @@ export class ReactiveTaskReconciler {
             const options = { allowedTaskNames, isScan: true, isPatient, shouldStop };
             const result = await this.ops.executePlanningPipeline(sourceCollection.collectionName, ids, options);
             if (shouldStop()) return;
+            this.reportUnreadableIds(sourceCollection.collectionName, result.unreadableIds);
             await this.noteRefusedDocuments(result.refusedDocuments);
             result.refusedDocuments.forEach(({ task }) => tasksWithRefusedDocuments.add(task));
             this.noteUnfinishedTasks(result.unfinishedTasks);
             result.unfinishedTasks.forEach(({ task }) => remaining.delete(task));
             if (isOver()) return;
 
-            checkpoint = { lastId: ids[ids.length - 1] };
-            const { lastId } = checkpoint;
+            // A replaced character sorts in another place, so the next scan could leave out the documents between them.
+            const lastId = ids.filter((id) => !canBeUnreadable(id)).pop();
+            if (lastId === undefined) return;
+            checkpoint = { lastId };
             await this.saveProgress(remaining.keys(), (key) => ({
                 $set: { [`reconciliationState.${key}.lastId`]: lastId, [`reconciliationState.${key}.updatedAt`]: new Date() },
             }));
@@ -307,6 +312,19 @@ export class ReactiveTaskReconciler {
         const $set = Object.fromEntries(refused.map(({ task }) => [`tasks.${toMetaKey(task)}.hasRefusedDocuments`, true]));
         await this.updateState({ $set }, surviveFailover(this.globalsCollection));
         this.reportTaskFailures(refused, 'refuses some documents', `Such a document waits until it changes.`);
+    }
+
+    /** Names every one of them, because no later scan reads them again. */
+    public reportUnreadableIds(collectionName: string, ids: unknown[]): void {
+        const names = ids.map((id) => inspect(id, { breakLength: Infinity }));
+        const newNames = names.filter((name) => this.unreadableIds.shouldReport({ code: `${collectionName}: ${name}`, message: '' }));
+        if (newNames.length === 0) return;
+        this.onError(
+            new Error(
+                `No reactive task can handle these documents of the collection '${collectionName}': ${newNames.join(', ')}. ` +
+                    `The text in their _id is not valid UTF-8, so the driver cannot ask for them. All documents with a valid _id go on.`,
+            ),
+        );
     }
 
     public async markAsUnreconciled(taskNames: string[], options?: UpdateOptions): Promise<void> {

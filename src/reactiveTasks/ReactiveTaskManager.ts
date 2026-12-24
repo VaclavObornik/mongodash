@@ -1,7 +1,7 @@
 import { Document, Filter, ObjectId } from 'mongodb';
 import { blankToUndefined, refuseBlankFields, refuseUndefinedParts, refuseUnsentParts } from '../blankFilter';
 import { clientError } from '../clientError';
-import { getNumberOptions, replyWithin } from '../mongoCompatibility';
+import { ANY_TEXT, getNumberOptions, replyWithin } from '../mongoCompatibility';
 import { processIdsInBatches } from '../processInBatches';
 import { refuseUnknownFields, refuseUnknownValues } from '../unknownValues';
 import { isContainer } from './queryFilter';
@@ -116,7 +116,7 @@ export class ReactiveTaskManager {
                     { $unset: BLANK_MARK },
                 ],
                 // Everything in the first reply, because newer drivers do not limit the wait for the next ones.
-                { ...getNumberOptions(first.collection.sourceCollection), ...replyWithin(), ...(limit && { batchSize: limit + 1 }) },
+                { ...getNumberOptions(first.collection.sourceCollection), ...ANY_TEXT, ...replyWithin(), ...(limit && { batchSize: limit + 1 }) },
             )
             .toArray();
     }

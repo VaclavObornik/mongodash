@@ -420,10 +420,6 @@ export class ReactiveTaskRepository<T extends Document> {
         await this.tasksCollection.bulkWrite(operations, options || {});
     }
 
-    public async findTasks(filter: Filter<ReactiveTaskRecord<T>>, options: FindOptions = {}): Promise<ReactiveTaskRecord<T>[]> {
-        return this.tasksCollection.find(filter, options).toArray();
-    }
-
     public async countTasks(filter: Filter<ReactiveTaskRecord<T>>): Promise<number> {
         return this.tasksCollection.countDocuments(filter, replyWithin());
     }
