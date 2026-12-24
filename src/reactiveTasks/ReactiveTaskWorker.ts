@@ -195,7 +195,7 @@ export class ReactiveTaskWorker {
     /** Ends the task as if its handler had thrown in the last allowed attempt. */
     private async failAbandonedTask(
         taskRecord: ReactiveTaskRecord<Document>,
-        { repository, retryStrategy, debounceMs, executionHistoryLimit }: ReactiveTaskInternal<Document>,
+        { repository, retryStrategy, executionHistoryLimit }: ReactiveTaskInternal<Document>,
     ): Promise<void> {
         const { task, sourceDocId } = taskRecord;
         const error = new Error(
@@ -213,7 +213,7 @@ export class ReactiveTaskWorker {
         });
         this.metricsCollector?.recordTaskExecution(task, 'failed', 0);
 
-        const finalized = await repository.finalizeTask(taskRecord, retryStrategy, error, debounceMs, { durationMs: 0 }, executionHistoryLimit);
+        const finalized = await repository.finalizeTask(taskRecord, retryStrategy, error, { durationMs: 0 }, executionHistoryLimit);
         if (!finalized) {
             this.reportFailureNotSaved(taskRecord);
         }
@@ -426,7 +426,6 @@ export class ReactiveTaskWorker {
                 taskRecord,
                 taskDef.retryStrategy,
                 undefined,
-                taskDef.debounceMs,
                 { durationMs: duration },
                 taskDef.executionHistoryLimit,
                 { session, skippedWith: run.wasSkipped ? taskDef.triggerSignature : undefined },
@@ -650,7 +649,6 @@ export class ReactiveTaskWorker {
                 taskRecord,
                 taskDef.retryStrategy,
                 error,
-                taskDef.debounceMs,
                 { durationMs: duration },
                 taskDef.executionHistoryLimit,
             );

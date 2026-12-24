@@ -79,8 +79,8 @@ describe('Reactive Task Management', function () {
 
             const tasks = await API.getReactiveTasks({ task: taskName, sourceDocFilter: { _id: insertedId } });
             expect(tasks.items[0].status).toBe('pending');
-            expect(tasks.items[0].attempts).toBeGreaterThan(0);
-            expect(tasks.items[0].lastError).not.toBeNull();
+            expect(tasks.items[0]).toMatchObject({ attempts: 0, firstErrorAt: null, lastError: 'Intentional failure' });
+            expect(tasks.items[0].executionHistory).toHaveLength(1);
         });
     });
 
@@ -113,10 +113,10 @@ describe('Reactive Task Management', function () {
 
             const updatedTask = (await db.collection(tasksCollectionName).findOne({ sourceDocId })) as any;
             expect(updatedTask.status).toBe('processing_dirty');
-            expect(updatedTask.attempts).toBe(1);
+            expect(updatedTask.attempts).toBe(0);
         });
 
-        it('should preserve initialScheduledAt on retry', async () => {
+        it('counts the lag of a retried task from the retry', async () => {
             const db = API.getMongoClient().db();
             const sourceDocId = (await db.collection(sourceCollectionName).insertOne({})).insertedId;
             const pastDate = new Date(Date.now() - 10000);
@@ -136,9 +136,8 @@ describe('Reactive Task Management', function () {
 
             const task = (await db.collection(tasksCollectionName).findOne({ sourceDocId })) as any;
             expect(task.status).toBe('pending');
-            // Check dueAt
-            expect(new Date(task.dueAt).getTime()).toEqual(pastDate.getTime());
             expect(task.nextRunAt.getTime()).toBeGreaterThan(pastDate.getTime());
+            expect(task.dueAt).toEqual(task.nextRunAt);
         });
     });
 

@@ -1268,7 +1268,7 @@ interface SentRequest {
             await open('/reactive?detail=1');
             expect(all('dt', dialog()).map(textOf)).toEqual([
                 ...['Task', 'Collection', 'Source Doc ID', 'Status', 'Attempts'],
-                ...['First planned for', 'Next run', 'Last start', 'Last completed', 'Failing since'],
+                ...['Planned for', 'Next run', 'Last start', 'Last completed', 'Failing since'],
             ]);
             expect(all('dd', dialog()).slice(0, 5).map(textOf)).toEqual(['ship', 'orders', 'doc-1', 'failed', '3']);
             expect(all('pre', dialog()).map((element) => element.textContent)).toEqual([lastError, 'Timeout <b>']);

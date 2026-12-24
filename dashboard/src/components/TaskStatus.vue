@@ -7,7 +7,7 @@ defineProps<{ status: string }>()
 <template>
   <span class="task-status">
     <span class="status-badge" :class="`status-${toShownStatus(status)}`">{{ toShownStatus(status) }}</span>
-    <span v-if="status === 'processing_dirty'" class="stat-badge warning" title="The source document has changed during this run, so the task runs once more afterwards">runs again</span>
+    <span v-if="status === 'processing_dirty'" class="stat-badge warning" title="The source document changed or the task was retried during this run, so it runs once more afterwards">runs again</span>
   </span>
 </template>
 

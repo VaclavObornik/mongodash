@@ -358,7 +358,7 @@ describe('ReactiveTaskRepository', () => {
             expect(dirtyTask!.status).toBe('processing_dirty');
 
             // 4. Finalize task (worker finished)
-            await repository.finalizeTask(taskRecord!, new ReactiveTaskRetryStrategy({ type: 'fixed', interval: '1s', maxAttempts: 5 }), undefined, 100);
+            await repository.finalizeTask(taskRecord!, new ReactiveTaskRetryStrategy({ type: 'fixed', interval: '1s', maxAttempts: 5 }));
 
             // 5. Should be reset to pending, NOT completed
             const finalTask = await tasksCollection.findOne({ _id: taskId });
@@ -376,46 +376,28 @@ describe('ReactiveTaskRepository', () => {
             expect(finalTask!.attempts).toBe(1);
         });
 
-        it('should reschedule task immediately if updated while processing', async () => {
-            const doc = { _id: new ObjectId(), value: 1 };
-            const taskDef = createTaskDef();
+        it.each<[string, (record: ReactiveTaskRecord<any>) => Promise<boolean>]>([
+            ['a success', (record) => repository.finalizeTask(record, createTaskDef().retryStrategy)],
+            ['an error', (record) => repository.finalizeTask(record, createTaskDef().retryStrategy, new Error('failure'))],
+            ['a deferral', (record) => repository.deferTask(record, 60 * 60 * 1000)],
+        ])('plans a task that changed during its run at its dueAt after %s', async (_, end) => {
+            const dueAt = new Date(9000);
+            const startedAt = new Date();
+            const running = { task: 'test-task', sourceDocId: 'doc', attempts: 1, startedAt };
+            await tasksCollection.insertOne({ ...running, status: 'processing_dirty', dueAt, updatedAt: startedAt } as any);
 
-            // 1. Create task
-            const taskId = new ObjectId();
-            await tasksCollection.insertOne({
-                _id: taskId,
-                task: taskDef.task,
-                sourceDocId: doc._id,
-                status: 'pending',
-                attempts: 0,
-                nextRunAt: new Date(),
-                dueAt: new Date(),
-                createdAt: new Date(),
-                updatedAt: new Date(),
-                lastObservedValues: null,
-                lastError: null,
-            } as any);
+            await end({ ...running, ...(await tasksCollection.findOne()), status: 'processing' } as any);
 
-            // 2. Lock task
-            const taskRecord = await repository.findAndLockNextTask([taskDef], { visibilityTimeoutMs: 5000 });
-            expect(taskRecord).not.toBeNull();
+            expect(await tasksCollection.findOne()).toMatchObject({ status: 'pending', nextRunAt: dueAt, dueAt });
+        });
 
-            // 3. Simulate update while processing
-            await tasksCollection.updateOne({ _id: taskId }, { $set: { status: 'processing_dirty', updatedAt: new Date() } });
+        it('plans a changed task at once when its record has no dueAt', async () => {
+            const record = { task: 'test-task', sourceDocId: 'doc', status: 'processing_dirty', attempts: 1, startedAt: new Date() } as any;
+            await tasksCollection.insertOne(record);
 
-            // 4. Finalize
-            const debounceMs = 100;
-            await repository.finalizeTask(taskRecord!, new ReactiveTaskRetryStrategy({ type: 'fixed', interval: '1s', maxAttempts: 5 }), undefined, debounceMs);
+            await repository.finalizeTask(record, createTaskDef().retryStrategy);
 
-            // 5. Verify it is pending and nextRunAt is updatedAt + debounce (not delayed by backoff)
-            const finalTask = await tasksCollection.findOne({ _id: taskId });
-            expect(finalTask!.status).toBe('pending');
-
-            expect(finalTask!.nextRunAt!.getTime()).toBe(finalTask!.updatedAt.getTime() + debounceMs);
-
-            // 6. Should be lockable again (after debounce)
-            const nextTask = await waitUntil(() => repository.findAndLockNextTask([taskDef], { visibilityTimeoutMs: 5000 }));
-            expect(nextTask._id.toString()).toBe(taskId.toString());
+            expect(await waitUntil(() => repository.findAndLockNextTask([createTaskDef()], { visibilityTimeoutMs: 5000 }))).toMatchObject({ attempts: 2 });
         });
     });
 

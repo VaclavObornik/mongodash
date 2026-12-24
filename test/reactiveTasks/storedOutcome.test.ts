@@ -248,7 +248,7 @@ describe('Reactive tasks - storing the outcome of a run', () => {
         const finalize = (record: Document, error: Error, limit: number) => {
             const { ReactiveTaskRepository } = require('../../src/reactiveTasks/ReactiveTaskRepository');
             const strategy = new ReactiveTaskRetryStrategy({ type: 'fixed', interval: '1ms', maxAttempts: 1 });
-            return new ReactiveTaskRepository(records).finalizeTask(record, strategy, error, 0, { durationMs: 1 }, limit);
+            return new ReactiveTaskRepository(records).finalizeTask(record, strategy, error, { durationMs: 1 }, limit);
         };
 
         it.each([
@@ -355,7 +355,6 @@ describe('Reactive tasks - storing the outcome of a run', () => {
                 { _id: 'record', ...record },
                 strategy,
                 new Error('handler failed'),
-                0,
                 undefined,
                 5,
                 options,

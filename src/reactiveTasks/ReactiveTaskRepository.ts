@@ -40,6 +40,9 @@ const VALIDATION_FAILURE_CODE = 121;
 /** The planner may have set the attempts to 0 since the claim. */
 const ATTEMPTS_BEFORE_CLAIM = { $max: [0, { $subtract: ['$attempts', 1] }] };
 
+/** When a record that was changed or retried during its run starts again. Without a date nobody would ever claim it. */
+const DUE_AT = { $ifNull: ['$dueAt', '$$NOW'] };
+
 const isTooLarge = (error: unknown): boolean => isDocumentRefused(error) && getErrorCode(error) !== VALIDATION_FAILURE_CODE;
 
 /** With another `previousStatus` than `pending`, the last run ended without an outcome, e.g. because its process stopped. */
@@ -194,7 +197,7 @@ export class ReactiveTaskRepository<T extends Document> {
                 {
                     $set: {
                         status: { $cond: [{ $and: [hasChanged, { $not: [wasPending] }] }, 'processing_dirty', `${replaced}.status`] },
-                        nextRunAt: { $cond: [{ $and: [hasChanged, wasPending] }, '$dueAt', `${replaced}.nextRunAt`] },
+                        nextRunAt: { $cond: [{ $and: [hasChanged, wasPending] }, DUE_AT, `${replaced}.nextRunAt`] },
                         startedAt: { $ifNull: [`${replaced}.startedAt`, '$$REMOVE'] },
                         attempts: ATTEMPTS_BEFORE_CLAIM,
                     },
@@ -210,7 +213,6 @@ export class ReactiveTaskRepository<T extends Document> {
         taskRecord: ReactiveTaskRecord<T>,
         strategy: ReactiveTaskRetryStrategy,
         error?: Error,
-        debounceMs = 1000,
         executionStats?: { durationMs: number },
         executionHistoryLimit = 5,
         { session, skippedWith }: { session?: import('mongodb').ClientSession; skippedWith?: string } = {},
@@ -229,16 +231,12 @@ export class ReactiveTaskRepository<T extends Document> {
             };
         };
 
-        // Determine First Error At
-        let firstErrorAt = taskRecord.firstErrorAt;
-        if (isError && !firstErrorAt) {
-            firstErrorAt = new Date();
-        } else if (!isError) {
-            firstErrorAt = null; // Reset on success
-        }
+        const now = new Date();
+        // From the stored record, because a retry by hand during the run has cleared it.
+        const firstErrorAt = isError ? { $ifNull: ['$firstErrorAt', now] } : null;
 
         const attempts = taskRecord.attempts || 0;
-        const shouldFail = isError && strategy.shouldFail(attempts, firstErrorAt);
+        const shouldFail = isError && strategy.shouldFail(attempts, taskRecord.firstErrorAt ?? now);
         const nextRetryScheduledAt = isError && !shouldFail ? strategy.calculateNextRetry(attempts) : null;
 
         // The planner has already reset the history of a dirty record, unless the policy says to keep it.
@@ -255,7 +253,7 @@ export class ReactiveTaskRepository<T extends Document> {
             nextRunAt: {
                 $cond: {
                     if: { $eq: ['$status', 'processing_dirty'] },
-                    then: { $add: ['$updatedAt', debounceMs] },
+                    then: DUE_AT,
                     else: isError ? (shouldFail ? null : nextRetryScheduledAt) : null,
                 },
             },
@@ -371,15 +369,18 @@ export class ReactiveTaskRepository<T extends Document> {
             ? ({ _id: taskRecord._id, startedAt: taskRecord.startedAt, status: { $in: ['processing', 'processing_dirty'] } } as Filter<ReactiveTaskRecord<T>>)
             : ({ _id: taskRecord._id, status: { $in: ['processing', 'processing_dirty'] } } as Filter<ReactiveTaskRecord<T>>);
 
-        const update = {
-            $set: {
-                status: 'pending',
-                nextRunAt: nextRunAt,
-                // dueAt stays, so the lag counts the time of the deferral.
-                attempts: 0,
+        const update = [
+            {
+                $set: {
+                    status: 'pending',
+                    nextRunAt: { $cond: [{ $eq: ['$status', 'processing_dirty'] }, DUE_AT, nextRunAt] },
+                    // dueAt stays, so the lag counts the time of the deferral.
+                    attempts: 0,
+                    firstErrorAt: null,
+                },
             },
-            $unset: { [serverFieldOf('nextRunAt')]: '', ...(taskRecord.yieldedSince ? { yieldedSince: '' } : {}) },
-        } as UpdateFilter<ReactiveTaskRecord<T>>;
+            { $unset: [serverFieldOf('nextRunAt'), 'yieldedSince'] },
+        ];
         const result = await this.tasksCollection.updateOne(deferFilter, update, replyWithin());
 
         return result.matchedCount > 0;
@@ -416,6 +417,9 @@ export class ReactiveTaskRepository<T extends Document> {
             {
                 $set: {
                     updatedAt: '$$NOW',
+                    dueAt: '$$NOW',
+                    attempts: 0,
+                    firstErrorAt: null,
                     status: {
                         $cond: {
                             if: { $in: ['$status', ['processing', 'processing_dirty']] },
@@ -453,7 +457,7 @@ export class ReactiveTaskRepository<T extends Document> {
 
     /** When the document changed after the claim, the task is a plain new version with its own time. */
     private async giveBack(taskRecord: ReactiveTaskRecord<T>, nextRunAt: Date, yieldedSince: unknown): Promise<boolean> {
-        const ifUnchanged = (value: unknown, otherwise: string) => ({ $cond: [{ $eq: ['$status', 'processing'] }, value, otherwise] });
+        const ifUnchanged = (value: unknown, otherwise: unknown) => ({ $cond: [{ $eq: ['$status', 'processing'] }, value, otherwise] });
 
         const { _id, startedAt, nextRunAt: lockedTill } = taskRecord;
         const ownRun = { _id, startedAt, status: { $in: ['processing', 'processing_dirty'] } } as Filter<ReactiveTaskRecord<T>>;
@@ -462,7 +466,7 @@ export class ReactiveTaskRepository<T extends Document> {
                 $set: {
                     status: 'pending',
                     attempts: ATTEMPTS_BEFORE_CLAIM,
-                    nextRunAt: ifUnchanged(nextRunAt, '$dueAt'),
+                    nextRunAt: ifUnchanged(nextRunAt, DUE_AT),
                     yieldedSince: ifUnchanged(yieldedSince, '$$REMOVE'),
                 },
             },
@@ -634,59 +638,45 @@ export class ReactiveTaskRepository<T extends Document> {
     }
 
     public async getStatistics(filter: Filter<ReactiveTaskRecord<T>>, options: ReactiveTaskStatsOptions): Promise<ReactiveTaskStatsResult> {
-        const pipeline: object[] = [];
+        // Not a $facet: it keeps up to 100 MB of records in the memory of the server, and every collection has its own query.
+        const pipeline = [
+            { $match: filter },
+            {
+                $group: {
+                    _id: { task: '$task', status: '$status' },
+                    count: { $sum: 1 },
+                    errorCount: { $sum: { $cond: [{ $gt: ['$lastError', null] }, 1, 0] } },
+                    minScheduledAt: { $min: '$dueAt' },
+                },
+            },
+        ];
+        const rows = await this.tasksCollection.aggregate<StatisticsRow>(pipeline, { readPreference: options.readPreference, ...replyWithin() }).toArray();
 
-        if (Object.keys(filter).length > 0) {
-            pipeline.push({ $match: filter });
-        }
-
-        const facets: Record<string, object[]> = {};
-
+        const result: ReactiveTaskStatsResult = { statuses: [] };
         if (options.includeStatusCounts) {
-            const groupId = options.groupByTask ? { task: '$task', status: '$status' } : '$status';
-            facets.statuses = [{ $group: { _id: groupId, count: { $sum: 1 } } }];
+            result.statuses = options.groupByTask ? rows.map(({ _id, count }) => ({ _id, count })) : addUp(rows.map(({ _id, count }) => [_id.status, count]));
         }
-
         if (options.includeErrorCount) {
-            if (options.groupByTask) {
-                facets.errorCounts = [{ $match: { lastError: { $exists: true, $ne: null } } }, { $group: { _id: '$task', count: { $sum: 1 } } }];
-            } else {
-                facets.errorCount = [{ $match: { lastError: { $exists: true, $ne: null } } }, { $count: 'count' }];
-            }
+            const errorCounts = addUp(rows.filter((row) => row.errorCount > 0).map((row) => [row._id.task, row.errorCount]));
+            if (options.groupByTask) result.errorCounts = errorCounts;
+            else result.errorCount = errorCounts.reduce((sum, { count }) => sum + count, 0);
         }
-
         if (options.includeGlobalLag) {
-            facets.globalLag = [{ $match: { status: 'pending' } }, { $group: { _id: '$task', minScheduledAt: { $min: '$dueAt' } } }];
+            result.globalLag = rows.filter(({ _id }) => _id.status === 'pending').map(({ _id, minScheduledAt }) => ({ _id: _id.task, minScheduledAt }));
         }
-
-        pipeline.push({ $facet: facets });
-
-        const projection: Record<string, unknown> = { statuses: 1 };
-
-        if (options.includeErrorCount) {
-            if (options.groupByTask) {
-                projection.errorCounts = 1;
-            } else {
-                projection.errorCount = { $ifNull: [{ $arrayElemAt: ['$errorCount.count', 0] }, 0] };
-            }
-        }
-
-        if (options.includeGlobalLag) {
-            projection.globalLag = 1;
-        }
-
-        pipeline.push({ $project: projection });
-
-        const [result] = await this.tasksCollection
-            .aggregate<ReactiveTaskStatsResult>(pipeline, { readPreference: options.readPreference, ...replyWithin() })
-            .toArray();
-
-        return (
-            result || {
-                statuses: [],
-                errorCount: options.includeErrorCount ? 0 : undefined,
-                globalLag: options.includeGlobalLag ? [] : undefined,
-            }
-        );
+        return result;
     }
+}
+
+interface StatisticsRow {
+    _id: { task: string; status: string };
+    count: number;
+    errorCount: number;
+    minScheduledAt: Date | null;
+}
+
+function addUp(counts: [key: string, count: number][]): { _id: string; count: number }[] {
+    const sums = new Map<string, number>();
+    for (const [key, count] of counts) sums.set(key, (sums.get(key) ?? 0) + count);
+    return Array.from(sums, ([_id, count]) => ({ _id, count }));
 }
