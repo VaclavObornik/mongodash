@@ -631,9 +631,9 @@ export async function scheduleCronTaskImmediately(taskId: TaskId): Promise<void>
 }
 
 export async function cronTask(taskId: TaskId, interval: Interval, task: TaskFunction): Promise<void> {
-    // Numbers, booleans and null pass: they work for untyped callers. Other ids come back from the database changed.
-    if (taskId !== null && !['string', 'number', 'boolean'].includes(typeof taskId)) {
-        throw new TypeError(`The id of a cron task must be a string, not a value of the type ${typeof taskId}.`);
+    // Numbers and booleans pass: they work for untyped callers. Other ids come back from the database changed.
+    if (!['string', 'number', 'boolean'].includes(typeof taskId)) {
+        throw new TypeError(`The id of a cron task must be a string, not ${taskId === null ? 'null' : `a value of the type ${typeof taskId}`}.`);
     }
     if (typeof task !== 'function') {
         throw new TypeError(`The cron task '${taskId}' must be a function, not a value of the type ${typeof task}.`);
