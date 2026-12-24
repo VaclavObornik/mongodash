@@ -68,7 +68,7 @@ export type StaticInterval = ScalarInterval | Date;
 /**
  * Called at the registration and after every run. When it fails, the task does not run: `onError` gets the reason, and the function is
  * called again after 5 seconds, then after longer and longer pauses of up to 5 minutes. When it gives the same past date again, the task
- * runs again after such pauses. To run it again at once, return `new Date()`.
+ * runs again after 5 seconds, and after a failed run after such growing pauses. To run it again at once, return `new Date()`.
  */
 export type IntervalFunction = () => StaticInterval | Promise<StaticInterval>;
 export type Interval = ScalarInterval | IntervalFunction;
@@ -285,7 +285,7 @@ function reportMissingTime({ taskId, intervalFailures }: Task, cause: Error): vo
 function reportSameDate({ taskId, repeatedDates }: Task, date: Date): void {
     const message =
         `The interval function of the cron task '${taskId}' gave the same past date again after a successful run: ${date.toISOString()}. ` +
-        `The task runs again after longer and longer pauses of up to 5 minutes. Return a later date, or new Date() to run it again at once.`;
+        `The task runs again every 5 seconds until the function gives another date. Return a later date, or new Date() to run it again at once.`;
     if (repeatedDates.shouldReport({ message })) onError(new Error(message));
 }
 
@@ -306,9 +306,10 @@ async function planNextRun({ task, pastDate: lastPastDate }: LockedRun, lastRun:
     if (!isSameAgain) return { runSince: new Date(Date.now() + minNextRunMs), pastDate: { value: date, since: lastRun.finishedAt } };
 
     // Many functions read the date from a record that only a successful run changes, or take the time of the next open item.
-    if (!lastRun.hasFailed) reportSameDate(task, date);
     const pastDate = lastPastDate ?? { value: date, since: lastRun.finishedAt };
-    return { runSince: getNextTryAfter(pastDate.since), pastDate };
+    if (lastRun.hasFailed) return { runSince: getNextTryAfter(pastDate.since), pastDate };
+    reportSameDate(task, date);
+    return { runSince: new Date(Date.now() + noTaskWaitTime), pastDate };
 }
 
 /**

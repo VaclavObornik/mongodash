@@ -59,7 +59,7 @@ Cron tasks:
   refuses the id `null`, `undefined` or an object, the same id twice, and a task
   that is not a function.
 - [An interval function that returns the same past date again](https://vaclavobornik.github.io/mongodash/upgrade-3#an-interval-function-that-returns-a-past-date)
-  repeats the task after pauses of 5 seconds to 5 minutes, not 5 times a second.
+  repeats the task after 5 seconds, not 5 times a second.
 - [`triggerCronTask`](https://vaclavobornik.github.io/mongodash/upgrade-3#triggercrontask-is-gone)
   is gone; `scheduleCronTaskImmediately` does the same.
 - [`getCronTasksList()`](https://vaclavobornik.github.io/mongodash/upgrade-3#getcrontaskslist-sorts-only-by-some-fields)

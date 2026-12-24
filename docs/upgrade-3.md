@@ -248,6 +248,7 @@ In the lists below, **Who** says who is affected. If that is not you, go on with
 | `runCronTasks` or `monitoring.enabled` as a text, such as `'false'` or `'true'` | Read both texts as `true` | `true` or `false`, for example `process.env.RUN_CRON !== 'false'` |
 | `visibilityTimeoutMs` that is `NaN`, `0`, negative, `Infinity` or a text such as `'1m'` | Ran a task several times at once, or never | Milliseconds, such as `60000` |
 | `cronTaskConcurrency` that is `0`, negative or `NaN` | Ran one cron task at a time | `runCronTasks: false` for none |
+| `reactiveTaskConcurrency: null` | Ran no tasks. 3.0 does not refuse it: `null` means "not given", so the instance runs 5 tasks at a time | `0` for none |
 | `reactiveTaskConcurrency` that is negative, `NaN` or `''` | Ran one task at a time, or none for `''` | `0` for none |
 | `monitoring.pushIntervalMs` that is `NaN` or below `1` | Saved the metrics without a pause | `scrapeMode: 'local'` for no saves |
 | Another `monitoring.scrapeMode` or `readPreference` than the documented ones | Ignored it, or failed later | A [documented value](./reactive-tasks/monitoring.md#configuration) |
@@ -369,6 +370,7 @@ This change gives no error. [The script](#step-3-compare-your-filters) shows if 
 | `{ roles: { $ne: 'admin' } }`, with a list in `roles` | Selects every list | Does not select a list with `'admin'` |
 | `{ 'items.sku': 'A-1' }`, with a list in `items` | Selects nothing | Looks into every item |
 | `{ n: { $type: 'number' } }`, `{ name: { $in: [/^a/] } }` | Selects nothing | Works as in `find()` |
+| `{ 'items.0': { $exists: true } }` | Also selects empty lists | Only lists with at least one item |
 | `{ customerId: undefined }`, with `ignoreUndefined: true` in the options of the client | Selects documents without a customer | Selects **every** document, as in `find()`, because the driver leaves the condition out |
 | Any filter, in a collection with a default [collation](https://www.mongodb.com/docs/manual/reference/collation/) | The tasks of this collection never ran | They start to work, so the handler runs for every document that matches. The filter compares texts exactly, without the collation. |
 
@@ -631,7 +633,7 @@ A number as the id still works.
 
 -   **Who:** tasks with an interval function that can return the same past date after a run. This can be a fixed date, such as `() => new Date('2026-01-01')`, or the time of the next open item, when several items have the same time.
 -   **2.x:** ran the task again about 5 times a second.
--   **3.0:** runs it again after 5 seconds, then after longer and longer pauses of up to 5 minutes. After a successful run, `onError` also gets a report. No item gets lost, but a queue with one item per run gets slow: ten items with the same time take about 15 minutes, and a hundred take hours.
+-   **3.0:** runs it again after 5 seconds. After a successful run, `onError` also gets a report. After a failed run, the pauses get longer, up to 5 minutes. A queue with one item per run gets slower: a hundred items with the same time take about 8 minutes, not 20 seconds.
 -   **Do:** return a later date after each run, or `new Date()` while something is still due. Then the task runs again at once. The page about cron tasks has [examples](./cron-tasks.md#interval-as-a-function), also for a task that runs only once.
 
 ### triggerCronTask() is gone

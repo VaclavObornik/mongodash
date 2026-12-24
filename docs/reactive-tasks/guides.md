@@ -46,6 +46,7 @@ These filters work in `find()`, but not in a task:
 | `$near`, `$nearSphere` | `'$near' cannot be used in the filter of a task. Use $geoWithin instead.` |
 | `$sampleRate`, and `$rand`, `$createObjectId` or `$createUUID` inside `$expr` | `'$rand' cannot be used in the filter of a task. It gives another result every time.` To handle only a part of the documents, decide in the handler, or store a random number in the document and compare that. |
 | `$$USER_ROLES` inside `$expr` | `'$$USER_ROLES' cannot be used in the filter of a task. It describes the connection, not the document.` |
+| `$jsonSchema` inside `$elemMatch` | `'$jsonSchema' cannot be used inside $elemMatch. Put it at the top level of the filter.` |
 | `$alwaysTrue`, `$alwaysFalse` | `'$alwaysTrue' does not start a query.` For a task without a condition, leave the `filter` out. |
 | `$meta` and `$$SEARCH_META` inside `$expr` | `MongoDB cannot run the filter:` and the reason of the server. They need a text search. |
 

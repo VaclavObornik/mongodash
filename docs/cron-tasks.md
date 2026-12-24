@@ -91,11 +91,11 @@ The interval can also be a function that returns one of the values above, or a `
 The function is called at the registration and after every run. Return a **later** date each time.
 
 -   **When it returns `new Date()`**, the task runs again at once. A function that always does this keeps the task running without a pause.
--   **When it returns the same past date again**, the task runs again after 5 seconds, then after longer and longer pauses of up to 5 minutes. After a successful run, `onError` also gets a report, at most once an hour.
--   **When it fails**, the task does not run. `onError` gets a report with the id of the task, and the error of the function is in its `cause`. The function is called again after the same pauses.
+-   **When it returns the same past date again**, the task runs again after 5 seconds. After a successful run, `onError` also gets a report, at most once an hour. After a failed run, the pauses get longer and longer, up to 5 minutes.
+-   **When it fails**, the task does not run. `onError` gets a report with the id of the task, and the error of the function is in its `cause`. The function is called again after 5 seconds, then after longer and longer pauses of up to 5 minutes.
 -   **Give it a time limit** when it asks another service. The task does not run anywhere until the function has answered.
 
-**Does your task handle one item in each run?** Then many items can have the same time, and the pauses add up: ten such items take about 15 minutes, and each further one 5 minutes more. So handle all due items in one run, or return `new Date()` while something is still due:
+**Does your task handle one item in each run?** Then many items can have the same time, and there is a pause of 5 seconds between them. So handle all due items in one run, or return `new Date()` while something is still due:
 
 ```typescript
 async () => {
