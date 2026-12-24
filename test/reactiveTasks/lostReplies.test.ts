@@ -87,4 +87,55 @@ describe('Reactive tasks - replies that never come', () => {
 
         expect(await mongodash.getCollection('orders_tasks').findOne()).toMatchObject({ status: 'completed', attempts: 1 });
     });
+
+    describe('for a list, a count or a retry', () => {
+        const COUNT = 1500;
+
+        beforeEach(async () => {
+            await mongodash.reactiveTask({ task: 'pay', collection: 'orders', handler: async () => undefined });
+            const records = Array.from({ length: COUNT }, (_, sourceDocId) => ({ task: 'pay', sourceDocId, status: 'completed', nextRunAt: null }));
+            await mongodash.getCollection('orders_tasks').insertMany(records);
+        });
+
+        it('do not hold getReactiveTasks()', async () => {
+            for (const part of ['__mongodashBlank', '$group']) {
+                const silenced = proxy.silenceNext(request('aggregate', 'orders_tasks', part));
+
+                expect(await mongodash.getReactiveTasks({}, { limit: 1 })).toMatchObject({ items: [{ task: 'pay' }], total: COUNT });
+                await silenced;
+            }
+        });
+
+        it('do not hold countReactiveTasks()', async () => {
+            const silenced = proxy.silenceNext(request('aggregate', 'orders_tasks', '$group'));
+
+            expect(await mongodash.countReactiveTasks({})).toBe(COUNT);
+            await silenced;
+        });
+
+        it('are asked for only once by getReactiveTasks(), also with a high limit', async () => {
+            proxy.cutEvery('getMore');
+
+            const { items } = await mongodash.getReactiveTasks({}, { limit: 1200 });
+
+            expect(items).toHaveLength(1200);
+        });
+
+        it.each<[string, Document]>([
+            ['of a task', { task: 'pay' }],
+            ['by a condition on the documents', { sourceDocFilter: { isPaid: true } }],
+        ])('end a retry %s with an error, and the next call reaches all tasks', async (_, query) => {
+            const documents = Array.from({ length: COUNT }, (_, _id) => ({ _id, isPaid: true }));
+            await mongodash.getCollection<{ _id: number }>('orders').insertMany(documents);
+            let writes = 0;
+            const silenced = proxy.silenceNext((data) => request('update', 'orders_tasks', 'dueAt')(data) && ++writes === 2);
+
+            await expect(mongodash.retryReactiveTasks(query)).rejects.toThrow(/timed out/);
+            await silenced;
+
+            expect(await mongodash.countReactiveTasks({ status: 'pending' })).toBe(1000);
+            expect(await mongodash.retryReactiveTasks(query)).toEqual({ modifiedCount: COUNT });
+            expect(await mongodash.countReactiveTasks({ status: 'pending' })).toBe(COUNT);
+        });
+    });
 });

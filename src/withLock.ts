@@ -1,6 +1,7 @@
 'use strict';
 
 import { Collection, MongoError, ObjectId } from 'mongodb';
+import { inspect } from 'util';
 import { createContinuousLock, getRenewalDelay } from './createContinuousLock';
 import { getOwnCollection } from './getCollection';
 import { startStopwatch } from './getRealTime';
@@ -77,20 +78,20 @@ function getLockName(key: unknown): string {
     // Every object without its own toString() would share one lock, "[object Object]".
     const toText = typeof key === 'symbol' ? undefined : (key as object | null | undefined)?.toString;
     if (!toText || toText === Object.prototype.toString) {
-        throw new TypeError('The lock key must be a string, a number or an ObjectId.');
+        throw new TypeError(`withLock(): the key must be a string, a number or an ObjectId, got ${inspect(key)}.`);
     }
     return `${key}`;
 }
 
 function checkExpireIn(expireIn: unknown): void {
     if (typeof expireIn !== 'number' || !(expireIn > 0) || isTooLongForDate(expireIn)) {
-        throw new TypeError('expireIn must be a positive, finite number of milliseconds.');
+        throw new TypeError(`withLock(): 'expireIn' must be a positive, finite number of milliseconds, got ${inspect(expireIn)}.`);
     }
 }
 
 function checkWaitingTime(name: string, value: unknown): void {
     if (typeof value !== 'number' || Number.isNaN(value)) {
-        throw new TypeError(`${name} must be a number of milliseconds.`);
+        throw new TypeError(`withLock(): '${name}' must be a number of milliseconds, got ${inspect(value)}.`);
     }
 }
 

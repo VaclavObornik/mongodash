@@ -2,6 +2,7 @@ const CronParser = require('cron-parser');
 
 const { Duration } = require('@sapphire/duration');
 import { CronExpressionOptions } from 'cron-parser';
+import { inspect } from 'util';
 
 const DURATION_PART = /(?:\d+(?:\.\d+)?|\.\d+)(?:e-?\d+)?\s*([a-zμ]+)/gi;
 
@@ -87,51 +88,48 @@ export function createIntervalFunction(
     options: CronOptions = {},
 ): (referenceDate?: Date) => Date {
     if (typeof interval === 'number') {
-        if (!Number.isFinite(interval)) {
-            throw new Error(`Error: Interval number has to be finite.`);
-        }
-        if (interval <= 0) {
-            // A non-positive interval makes the task perpetually due; combined
-            // with the post-run speedUp() this busy-loops a worker.
-            throw new Error(`Error: Interval number has to be a positive number of milliseconds.`);
+        // With one that is not positive, the task would always be due and keep a worker busy.
+        if (!(interval > 0 && interval < Infinity)) {
+            throw new Error(`Invalid interval. It must be a positive, finite number of milliseconds, got ${interval}.`);
         }
         return createDelayFunction(interval);
     }
 
     if (typeof interval !== 'string') {
-        throw new Error('Error: Invalid interval.');
+        throw new Error(
+            `Invalid interval. It must be a number of milliseconds, a duration such as '5m' or a cron expression such as 'CRON 0 3 * * *', ` +
+                `got ${inspect(interval, { depth: 0 })}.`,
+        );
     }
 
     if (isCronExpression(interval)) {
         try {
             return createCronFunction(interval.slice('CRON '.length), options);
         } catch (err) {
-            throw new Error(`Error: Invalid interval. ${(err as Error).message}.`);
+            throw new Error(`Invalid interval. '${interval}': ${(err as Error).message}.`);
         }
     }
 
     // Safety check: if it looks like a cron expression but missing prefix, throw
     if (interval.includes('*') && interval.split(' ').length >= 5) {
-        throw new Error("Error: Invalid interval. Cron expressions must start with 'CRON '.");
+        throw new Error(`Invalid interval. Cron expressions must start with 'CRON ': write 'CRON ${interval.trim()}'.`);
     }
 
     let duration: number;
     try {
         duration = parseDuration(interval);
     } catch (err) {
-        throw new Error(`Error: Invalid interval. ${(err as Error).message}`);
+        throw new Error(`Invalid interval. ${(err as Error).message}`);
     }
     if (duration <= 0) {
-        // See the non-positive numeric guard above: a zero/negative duration
-        // ('0s', '-1h') would make the task perpetually due and busy-loop it.
-        throw new Error(`Error: Invalid interval. Duration '${interval}' must be positive.`);
+        throw new Error(`Invalid interval. Duration '${interval}' must be positive.`);
     }
     return createDelayFunction(duration);
 }
 
 function createDelayFunction(ms: number): (referenceDate?: Date) => Date {
     if (isTooLongForDate(ms)) {
-        throw new Error(`Error: Invalid interval. ${ms} milliseconds from now is too far for a date.`);
+        throw new Error(`Invalid interval. ${ms} milliseconds from now is too far for a date.`);
     }
     return (referenceDate?: Date) => new Date((referenceDate?.getTime() ?? Date.now()) + ms);
 }

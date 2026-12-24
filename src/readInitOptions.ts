@@ -5,6 +5,7 @@ import type { InitOptions } from '.';
 import { createCronFunction, createIntervalFunction, isTooLongForDate } from './parseInterval';
 import { readNumber } from './readNumber';
 import { findUnknownOptions } from './unknownValues';
+import { withContext } from './withContext';
 
 type KeyOfUnion<T> = T extends unknown ? keyof T : never;
 type MonitoringOptions = NonNullable<InitOptions['monitoring']>;
@@ -78,6 +79,9 @@ const INIT_OPTIONS: Rules<KeyOfUnion<InitOptions>> = {
 
 /** Runs before init() has any effect, so that init() can be called again after a mistake. */
 export function readInitOptions(options: InitOptions): InitOptions {
+    if (typeof options !== 'object' || options === null) {
+        throw new Error(`init(): the options must be an object such as { uri: 'mongodb://localhost:27017/app' }, got ${inspect(options)}.`);
+    }
     return readOptions(options, INIT_OPTIONS) as InitOptions;
 }
 
@@ -105,7 +109,7 @@ function readGroup(name: string, value: unknown, rules: Record<string, Rule>): o
 
 function readMonitoring(monitoring: MonitoringOptions): object | undefined {
     if (typeof monitoring === 'object' && (monitoring.enabled ?? null) === null) {
-        throw new Error("The option 'monitoring' needs 'enabled: true' or 'enabled: false'. Monitoring is off by default since version 3.0.");
+        throw new Error("init(): 'monitoring' needs 'enabled: true' or 'enabled: false'. Monitoring is off by default since version 3.0.");
     }
     const isSaving = monitoring.enabled && monitoring.scrapeMode !== 'local';
     return readGroup('monitoring', monitoring, isSaving ? MONITORING_OPTIONS : { ...MONITORING_OPTIONS, pushIntervalMs: ANYTHING });
@@ -117,12 +121,8 @@ function readInstanceId(id: unknown): string | undefined {
 }
 
 function readCleanupInterval(interval: number | string): number | string {
-    try {
-        createIntervalFunction(interval);
-        return interval;
-    } catch (error) {
-        throw new Error(`init(): 'reactiveTaskCleanupInterval': ${(error as Error).message}`);
-    }
+    withContext(`init(): 'reactiveTaskCleanupInterval'`, () => createIntervalFunction(interval));
+    return interval;
 }
 
 function isTimeZone(tz: string): boolean {

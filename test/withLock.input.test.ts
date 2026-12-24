@@ -1,5 +1,6 @@
 import { ObjectId } from 'mongodb';
 import { createSandbox } from 'sinon';
+import { inspect } from 'util';
 import { getNewInstance, Instance } from './testHelpers';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -48,14 +49,15 @@ describe('withLock - arguments', () => {
     ])('refuses %s as the key', async (_name, key) => {
         const callback = jest.fn();
 
-        await expect(withLock(key as string, callback)).rejects.toThrow('The lock key must be a string, a number or an ObjectId');
+        await expect(withLock(key as string, callback)).rejects.toThrow('withLock(): the key must be a string, a number or an ObjectId, got ');
         expect(callback).not.toHaveBeenCalled();
     });
 
     it.each([[0], [-1], [NaN], [Infinity], [8.64e15], ['1000'], [true], [{}]])('refuses expireIn %p', async (expireIn) => {
         const callback = jest.fn();
 
-        await expect(withLock('key', callback, { expireIn: expireIn as number })).rejects.toThrow('expireIn must be a positive, finite number of milliseconds');
+        const message = `withLock(): 'expireIn' must be a positive, finite number of milliseconds, got ${inspect(expireIn)}.`;
+        await expect(withLock('key', callback, { expireIn: expireIn as number })).rejects.toThrow(message);
         expect(callback).not.toHaveBeenCalled();
     });
 
@@ -63,7 +65,8 @@ describe('withLock - arguments', () => {
         it.each([[NaN], ['5000'], [true], [{}]])('refuses %p, also when the lock is free', async (value) => {
             const callback = jest.fn();
 
-            await expect(withLock('key', callback, { [option]: value })).rejects.toThrow(new TypeError(`${option} must be a number of milliseconds.`));
+            const error = new TypeError(`withLock(): '${option}' must be a number of milliseconds, got ${inspect(value)}.`);
+            await expect(withLock('key', callback, { [option]: value })).rejects.toThrow(error);
             expect(callback).not.toHaveBeenCalled();
         });
     });

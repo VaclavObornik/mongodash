@@ -53,10 +53,10 @@ export async function init(options: InitOptions): Promise<void> {
     const { mongoClient, uri, clientOptions } = options as Partial<ReadyClientOptions & UriOptions>;
     if (mongoClient !== undefined) {
         if (clientOptions !== undefined) {
-            throw new Error('It is not possible use clientOptions with ready mongoClient instance.');
+            throw new Error("init(): 'clientOptions' cannot change a ready 'mongoClient'. Set them where you create the client.");
         }
         if (uri !== undefined) {
-            throw new Error('It is not possible use uri with ready mongoClient instance.');
+            throw new Error("init(): give either 'uri' or 'mongoClient', not both.");
         }
         refuseUnacknowledgedWrites(mongoClient);
         mongoClientInstance = mongoClient;
@@ -76,6 +76,6 @@ export async function init(options: InitOptions): Promise<void> {
         mongoClientInstance = client;
         clientIsSelfCreated = true;
     } else {
-        throw new Error('The `mongoClient` or the connection `uri` parameter has to be specified.');
+        throw new Error("init(): 'uri' or 'mongoClient' is required.");
     }
 }

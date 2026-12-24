@@ -46,8 +46,12 @@ describe('init - values of the options', () => {
         }
     });
 
+    it.each([undefined, null, 'mongodb://localhost'])('refuses %j in the place of the options', (options) => {
+        expect(() => read(options as any)).toThrow('init(): the options must be an object such as { uri: ');
+    });
+
     it.each([0, NaN, '1M', '5000', '', 'CRON 61 * * * *', true])('refuses the cleanup interval %j', (reactiveTaskCleanupInterval) => {
-        expect(() => read({ reactiveTaskCleanupInterval })).toThrow(/^init\(\): 'reactiveTaskCleanupInterval': .*[Ii]nterval/);
+        expect(() => read({ reactiveTaskCleanupInterval })).toThrow(/^init\(\): 'reactiveTaskCleanupInterval': Invalid interval\. /);
     });
 
     it.each<[string, unknown, unknown]>([

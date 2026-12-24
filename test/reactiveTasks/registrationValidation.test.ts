@@ -1,3 +1,4 @@
+import { Code, Decimal128, ObjectId } from 'mongodb';
 import { ReactiveTaskRetryStrategy } from '../../src/reactiveTasks/ReactiveTaskRetryStrategy';
 import { validateTaskDefinition } from '../../src/reactiveTasks/validateTaskDefinition';
 import { getNewInstance, waitUntil } from '../testHelpers';
@@ -82,6 +83,35 @@ describe('reactiveTasks - validation of the task options', () => {
             });
         });
 
+        const now = () => new Date();
+        const paid = Symbol('paid');
+
+        it.each<[string, Record<string, unknown>]>([
+            ['filter.at', { filter: { at: now } }],
+            ['filter.at', { filter: { status: 'paid', at: now } }],
+            ['filter.at.$gte', { filter: { at: { $gte: now } } }],
+            ['filter.at.$in.1', { filter: { at: { $in: [null, now] } } }],
+            ['filter.$or.1.at', { filter: { $or: [{ n: 1 }, { at: now }] } }],
+            ['filter.items.$elemMatch.at.$lt', { filter: { items: { $elemMatch: { at: { $lt: now } } } } }],
+            ['filter.size.at', { filter: { size: new Map([['at', now]]) } }],
+            ['filter.$expr', { filter: { $expr: now } }],
+            ['filter.$expr.$eq.1.at', { filter: { $expr: { $eq: ['$last', { at: now }] } } }],
+            ['filter', { filter: now }],
+            ['watchProjection.last.$mergeObjects.1.at', { watchProjection: { last: { $mergeObjects: ['$last', { at: now }] } } }],
+        ])('refuses a function as %s', async (path, options) => {
+            await expect(register(options)).rejects.toThrow(`'${path}' is [Function: now], which cannot be sent to MongoDB. Write the value itself.`);
+        });
+
+        it.each<[string, string, Record<string, unknown>]>([
+            ['Symbol(paid)', 'filter.status', { filter: { status: paid } }],
+            ['Symbol(paid)', 'filter.status.$in.0', { filter: { status: { $in: [paid] } } }],
+            ['Symbol(paid)', 'watchProjection.isPaid.$eq.1', { watchProjection: { isPaid: { $eq: ['$status', paid] } } }],
+            ['Invalid Date', 'filter.at.$gte', { filter: { at: { $gte: new Date(NaN) } } }],
+            ['Promise { 5 }', 'filter.shopId', { filter: { shopId: Promise.resolve(5) } }],
+        ])('refuses %s as %s', async (value, path, options) => {
+            await expect(register(options)).rejects.toThrow(`'${path}' is ${value}, which cannot be sent to MongoDB. Write the value itself.`);
+        });
+
         it('refuses a collection of another database', async () => {
             const collection = instance.mongodash.getMongoClient().db('mongodashOther').collection('validated');
             await expect(register({ collection })).rejects.toThrow(`in the database 'mongodashOther', but reactive tasks watch only the default database`);
@@ -105,6 +135,8 @@ describe('reactiveTasks - validation of the task options', () => {
             ['a name with a dollar sign inside', { task: 'orders.usd$' }],
             ['a name that starts with a dollar sign', { task: '$paid' }],
             ['a name with an empty part', { task: 'orders..paid' }],
+            ['a filter with BSON values', { filter: { code: new Code('x'), price: { $in: [Decimal128.fromString('5'), new ObjectId()] } } }],
+            ['a filter with own toBSON() methods', { filter: { price: { toBSON: () => 5 }, at: Object.assign(() => 5, { toBSON: () => 5 }) } }],
             ['no history', { executionHistoryLimit: 0 }],
             ['the longest history', { executionHistoryLimit: 2 ** 31 }],
             ['a debounce of zero', { debounce: 0 }],

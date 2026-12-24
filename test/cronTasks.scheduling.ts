@@ -153,7 +153,10 @@ describe('cronTasks - scheduling semantics', () => {
         it('rejects invalid CRON expressions at registration time', async () => {
             const taskId = nextTaskId();
 
-            await assert.rejects(() => cronTask(taskId, 'CRON x c 1 1 *', sinon.spy()), /Error: Invalid interval\. Invalid characters, got value: x\./);
+            await assert.rejects(
+                () => cronTask(taskId, 'CRON x c 1 1 *', sinon.spy()),
+                new RegExp(`Cron task '${taskId}': Invalid interval\\. 'CRON x c 1 1 \\*': Invalid characters, got value: x\\.`),
+            );
         });
 
         it('rejects init() with cronExpressionParserOptions.endDate (not supported)', async () => {
@@ -247,7 +250,7 @@ describe('cronTasks - scheduling semantics', () => {
         it('rejects an interval function returning NaN', async () => {
             const taskId = nextTaskId();
 
-            await assert.rejects(() => cronTask(taskId, <never>(() => Number.NaN), sinon.spy()), /Interval number has to be finite\./);
+            await assert.rejects(() => cronTask(taskId, <never>(() => Number.NaN), sinon.spy()), /positive, finite number of milliseconds, got NaN\./);
         });
 
         it.each([{}, undefined, null, ''])('rejects an interval function returning "%s"', async (value) => {
@@ -259,13 +262,13 @@ describe('cronTasks - scheduling semantics', () => {
         it('rejects an invalid duration string at registration', async () => {
             const taskId = nextTaskId();
 
-            await assert.rejects(() => cronTask(taskId, '1hx', sinon.spy()), /Error: Invalid interval\./);
+            await assert.rejects(() => cronTask(taskId, '1hx', sinon.spy()), /: Invalid interval\./);
         });
 
         it('rejects NaN passed directly as the interval value', async () => {
             const taskId = nextTaskId();
 
-            await assert.rejects(() => cronTask(taskId, Number.NaN, sinon.spy()), /Error: Interval number has to be finite\./);
+            await assert.rejects(() => cronTask(taskId, Number.NaN, sinon.spy()), /positive, finite number of milliseconds, got NaN\./);
         });
 
         it('rejects an interval function returning an Invalid Date at registration', async () => {

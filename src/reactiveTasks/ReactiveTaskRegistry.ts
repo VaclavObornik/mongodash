@@ -1,11 +1,13 @@
 import * as _debug from 'debug';
 import { Collection, Document } from 'mongodb';
+import { refuseUnsentParts } from '../blankFilter';
 import { getOwnCollection, getPrimaryCollection } from '../getCollection';
 import { getMongoClient } from '../getMongoClient';
 import { assertClientOfSameDriver, replyWithin } from '../mongoCompatibility';
 import { defaultOnError, OnError } from '../OnError';
 import { defaultOnInfo, OnInfo } from '../OnInfo';
 import { isTooLongForDate, readDuration } from '../parseInterval';
+import { withContext } from '../withContext';
 import { compileWatchProjection } from './compileWatchProjection';
 import { findMetaKeyCollision } from './metaDocumentKeys';
 import { assertQueryFilter, findFilterRefusal, findWatchProjectionRefusal, isEmptyFilter, ServerCheckUnavailableError } from './queryFilter';
@@ -24,14 +26,7 @@ export interface TaskMapEntry {
     repository: ReactiveTaskRepository<Document>;
 }
 
-/** Adds the name of the task to the error of a function that does not know it. */
-function withTaskName<T>(task: string, read: () => T): T {
-    try {
-        return read();
-    } catch (error) {
-        throw new Error(`Task '${task}': ${(error as Error).message}`);
-    }
-}
+const withTaskName = <T>(task: string, read: () => T): T => withContext(`Task '${task}'`, read);
 
 /**
  * Registry for managing reactive task definitions and their associated collections.
@@ -111,8 +106,10 @@ export class ReactiveTaskRegistry {
         validateTaskDefinition(taskDef);
         assertClientOfSameDriver(getMongoClient());
 
-        assertQueryFilter(taskDef.filter, taskDef.task);
-        const watchExpression = withTaskName(taskDef.task, () => compileWatchProjection(taskDef.watchProjection));
+        const { filter, watchProjection } = taskDef;
+        withTaskName(taskDef.task, () => refuseUnsentParts({ filter, watchProjection }));
+        assertQueryFilter(filter, taskDef.task);
+        const watchExpression = withTaskName(taskDef.task, () => compileWatchProjection(watchProjection));
 
         const debounceMs = withTaskName(taskDef.task, () => readDuration('debounce', taskDef.debounce ?? 1000));
         if (isTooLongForDate(debounceMs)) {

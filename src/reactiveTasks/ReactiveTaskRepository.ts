@@ -1,4 +1,4 @@
-import { Collection, Document, Filter, FindOptions, MongoError, Timestamp, UpdateFilter } from 'mongodb';
+import { Collection, Document, Filter, FindOptions, MongoError, Timestamp, UpdateFilter, UpdateOptions } from 'mongodb';
 import { createClaim } from '../createClaim';
 import { getRealTime } from '../getRealTime';
 import { isLockExpired, serverFieldOf } from '../lockExpiration';
@@ -425,7 +425,7 @@ export class ReactiveTaskRepository<T extends Document> {
     }
 
     public async countTasks(filter: Filter<ReactiveTaskRecord<T>>): Promise<number> {
-        return this.tasksCollection.countDocuments(filter);
+        return this.tasksCollection.countDocuments(filter, replyWithin());
     }
 
     public async updateTasks(
@@ -439,7 +439,7 @@ export class ReactiveTaskRepository<T extends Document> {
         };
     }
 
-    public async resetTasks(filter: Filter<ReactiveTaskRecord<T>>): Promise<{ matchedCount: number; modifiedCount: number }> {
+    public async resetTasks(filter: Filter<ReactiveTaskRecord<T>>, options?: UpdateOptions): Promise<{ matchedCount: number; modifiedCount: number }> {
         const updatePipeline: Document[] = [
             {
                 $set: {
@@ -466,7 +466,7 @@ export class ReactiveTaskRepository<T extends Document> {
             },
         ];
 
-        const result = await this.tasksCollection.updateMany(filter, updatePipeline);
+        const result = await this.tasksCollection.updateMany(filter, updatePipeline, options);
         return {
             matchedCount: result.matchedCount,
             modifiedCount: result.modifiedCount,

@@ -245,7 +245,7 @@ export class ReactiveTaskScheduler {
 
     public async addTask<T extends Document>(taskDef: ReactiveTask<T>): Promise<void> {
         if (this.isRunning) {
-            throw new Error('Cannot add task after scheduler has started.');
+            throw new Error(`Task '${taskDef.task}': register all reactive tasks before startReactiveTasks().`);
         }
 
         if (this.registry.getTask(taskDef.task)) {
@@ -269,7 +269,7 @@ export class ReactiveTaskScheduler {
         }
 
         if (!this.concurrentRunner) {
-            throw new Error('Scheduler is not configured. Call configure() first.');
+            throw new Error('The mongodash.init() has to be called first.');
         }
 
         const run: SchedulerRun = { stopped: false, launching: null, checking: null };
@@ -622,7 +622,10 @@ export async function countReactiveTasks(query: ReactiveTaskQuery): Promise<numb
     return scheduler.getTaskManager().countTasks(query);
 }
 
-/** Runs the selected tasks again. `{}` selects all tasks, also the completed ones. */
+/**
+ * Runs the selected tasks again. `{}` selects all tasks, also the completed ones.
+ * When it rejects because of the connection, it may have reached a part of the tasks. Call it again then.
+ */
 export async function retryReactiveTasks(query: ReactiveTaskQuery): Promise<{ modifiedCount: number }> {
     return scheduler.getTaskManager().retryTasks(query);
 }

@@ -55,7 +55,7 @@ describe('ReactiveTaskScheduler - Error Handling', () => {
                         handler: async () => {},
                         debounce: 0,
                     }),
-                ).rejects.toThrow('Cannot add task after scheduler has started.');
+                ).rejects.toThrow("Task 'secondTask': register all reactive tasks before startReactiveTasks().");
             } finally {
                 await instance.mongodash.stopReactiveTasks();
             }
@@ -126,7 +126,7 @@ describe('ReactiveTaskScheduler - Error Handling', () => {
             const { ReactiveTaskScheduler } = require('../../src/reactiveTasks/index');
             const freshScheduler = new ReactiveTaskScheduler();
 
-            await expect(freshScheduler.start()).rejects.toThrow('Scheduler is not configured. Call configure() first.');
+            await expect(freshScheduler.start()).rejects.toThrow('The mongodash.init() has to be called first.');
         }, 10000);
 
         it('should reject when the server is not a member of a replica set', async () => {

@@ -1,7 +1,7 @@
 import { Document, Filter, ObjectId } from 'mongodb';
-import { blankToUndefined, refuseBlankFields, refuseUndefinedParts } from '../blankFilter';
+import { blankToUndefined, refuseBlankFields, refuseUndefinedParts, refuseUnsentParts } from '../blankFilter';
 import { clientError } from '../clientError';
-import { getNumberOptions } from '../mongoCompatibility';
+import { getNumberOptions, replyWithin } from '../mongoCompatibility';
 import { processIdsInBatches } from '../processInBatches';
 import { refuseUnknownFields, refuseUnknownValues } from '../unknownValues';
 import { isContainer } from './queryFilter';
@@ -29,6 +29,8 @@ const queryFields: Record<keyof ReactiveTaskQuery, true> = {
 const queryFieldNames = Object.keys(queryFields) as (keyof ReactiveTaskQuery)[];
 
 const BLANK_MARK = '__mongodashBlank';
+
+const BATCHES = { batchSize: 1000 };
 
 type TaskGroup = { collection: ReturnType<ReactiveTaskRegistry['getEntry']>; mongoQuery: Filter<ReactiveTaskRecord<Document>> };
 type RecordField = keyof ReactiveTaskRecord;
@@ -113,7 +115,8 @@ export class ReactiveTaskManager {
                     ...(limit ? [{ $limit: limit }] : []),
                     { $unset: BLANK_MARK },
                 ],
-                getNumberOptions(first.collection.sourceCollection),
+                // Everything in the first reply, because newer drivers do not limit the wait for the next ones.
+                { ...getNumberOptions(first.collection.sourceCollection), ...replyWithin(), ...(limit && { batchSize: limit + 1 }) },
             )
             .toArray();
     }
@@ -198,33 +201,22 @@ export class ReactiveTaskManager {
         let totalModified = 0;
 
         for (const taskName of taskNames) {
-            const entry = this.registry.getEntry(this.registry.getTask(taskName)!.sourceCollection.collectionName);
-            const taskQuery = { ...query, task: taskName }; // Ensure we filter by task name in the collection
+            const { sourceCollection, tasksCollection, repository } = this.registry.getEntry(this.registry.getTask(taskName)!.sourceCollection.collectionName);
+            const isAboutDocuments = this.isComplexSourceFilter(query.sourceDocFilter);
+            const recordQuery = this.buildDirectQuery({ ...query, task: taskName, ...(isAboutDocuments && { sourceDocFilter: undefined }) });
 
-            // Handle Source Doc Filter
-            // If complex filter, use batching
-            if (this.isComplexSourceFilter(query.sourceDocFilter)) {
-                const sourceCollection = entry.sourceCollection;
-                await processIdsInBatches(
-                    sourceCollection,
-                    [{ $match: query.sourceDocFilter }],
-                    '_id',
-                    async (batchIds) => {
-                        const batchQuery = this.buildDirectQuery({ ...taskQuery, sourceDocFilter: undefined });
-                        batchQuery.sourceDocId = { $in: batchIds };
-                        // Safety: ensure we are targeting the right task
-                        batchQuery.task = taskName;
-
-                        const res = await entry.repository.resetTasks(batchQuery);
-                        totalModified += res.modifiedCount;
-                    },
-                    { batchSize: 1000 },
-                );
+            // The driver does not repeat such a write after a lost reply. One write for all records could take longer than the limit.
+            const resetBatch = async (batch: Filter<ReactiveTaskRecord<Document>>) => {
+                const { modifiedCount } = await repository.resetTasks({ $and: [recordQuery, batch] }, replyWithin());
+                totalModified += modifiedCount;
+            };
+            if (isAboutDocuments) {
+                const documents = [{ $match: query.sourceDocFilter }];
+                await processIdsInBatches(sourceCollection, documents, '_id', (ids) => resetBatch({ sourceDocId: { $in: ids } }), BATCHES);
             } else {
-                // Direct Update
-                const mongoQuery = this.buildDirectQuery(taskQuery);
-                const res = await entry.repository.resetTasks(mongoQuery);
-                totalModified += res.modifiedCount;
+                // Sorted, because an index on a changed field would give the same record again.
+                const records = [{ $match: recordQuery }, { $sort: { _id: 1 } }];
+                await processIdsInBatches(tasksCollection, records, '_id', (ids) => resetBatch({ _id: { $in: ids } }), BATCHES);
             }
         }
 
@@ -241,6 +233,7 @@ export class ReactiveTaskManager {
         const query: ReactiveTaskQuery<Document> = Object.fromEntries(givenNames.map((name) => [name, requested[name]]));
         refuseBlankFields(query);
         refuseUndefinedParts(query);
+        refuseUnsentParts(query);
         const { _id, status, sourceDocFilter, hasError } = query;
         if (status !== undefined) refuseUnknownStatus(status);
         refuseUnclearHasError(hasError);
