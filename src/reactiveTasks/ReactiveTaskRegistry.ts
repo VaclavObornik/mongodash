@@ -256,8 +256,7 @@ export class ReactiveTaskRegistry {
     }
 
     public getAllEntries(): TaskMapEntry[] {
-        // Filter out duplicates (map has entries for both source and tasks collection names)
-        // We can iterate over source collection names if we knew them, or filter by unique tasksCollection
+        // The map has every entry twice, under the names of both collections.
         const uniqueEntries = new Set<TaskMapEntry>();
         for (const entry of this.map.values()) {
             uniqueEntries.add(entry);

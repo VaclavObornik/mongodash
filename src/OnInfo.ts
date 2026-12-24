@@ -9,23 +9,14 @@ export const defaultOnInfo: OnInfo = (info) => {
     }
 };
 
-// Global variable to hold the current onInfo handler
 let globalOnInfo: OnInfo = defaultOnInfo;
 
-/**
- * Updates the global onInfo handler.
- * Automatically wraps the provided handler with secureOnInfo for safety.
- */
+/** An error of the handler itself is suppressed. */
 export function setGlobalOnInfo(onInfo: OnInfo): void {
     globalOnInfo = createSecureHandler(onInfo);
 }
 
-/**
- * Global wrapper that delegates to the currently configured onInfo handler.
- * Can be imported and used directly by any component.
- */
+/** Calls the handler that is configured at that moment. */
 export const onInfo: OnInfo = (info) => {
     globalOnInfo(info);
 };
-
-// secureOnInfo removed

@@ -1,3 +1,117 @@
+## [3.0.0](https://github.com/VaclavObornik/mongodash/compare/v2.12.1...v3.0.0) (2026-12-23)
+
+The [upgrade guide](https://vaclavobornik.github.io/mongodash/upgrade-3) says
+who is affected by each breaking change, how to check it and what to change. It
+is also in the package: `node_modules/mongodash/docs/upgrade-3.md`.
+
+Upgrade to 2.12.0 or a later 2.x version first. Then instances of 2.12 and 3.0
+can run at the same time during the deploy, and you can go back to 2.12. From an
+older version, stop all the old instances before you start 3.0.
+
+### Breaking changes
+
+Reactive tasks:
+
+- **The regular cleanup deletes old task records.** It never ran in 2.x, because
+  of a bug, and it cannot be undone. The first one runs 24 hours after the first
+  start of 3.0, so you have time to count the records and to decide. In exchange,
+  a scan of the documents deletes no records any more.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#cleanup-of-task-records))
+- **The `filter` of a task is a query, exactly as in `find()`.** An aggregation
+  expression goes inside `$expr`. Ranges, arrays and paths through arrays can
+  select other documents than in 2.x.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#filters-of-reactive-tasks))
+- `reactiveTask()` throws for the wrong options that 2.12 only reported, for
+  every option with an unknown name such as `fliter`, for a `keepFor` such as
+  `'3M'`, and for views and time-series collections. The event code
+  `CODE_REACTIVE_TASK_UNKNOWN_OPTIONS` is gone.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#options-of-reactive-tasks))
+- A run that never finished uses up an attempt. When `maxAttempts` is reached,
+  the task is `failed`, unless its document changed during the run.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#a-run-that-never-finished-counts-as-an-attempt))
+- `getDocument()` ignores `sort`, `skip`, `limit`, `readPreference` and
+  `readConcern`. It always reads the newest version from the primary.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#getdocument-ignores-sort-skip-and-limit))
+- `retryReactiveTasks()`, `getReactiveTasks()`, `countReactiveTasks()` and the
+  retry of the dashboard API refuse an unknown `status`.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#retryreactivetasks-refuses-an-unknown-status))
+- Monitoring is off until you set `monitoring.enabled: true`, and `init()`
+  refuses `monitoring` without `enabled`.
+  `@prometheus-io/client` wins over `prom-client` when both are installed, and
+  `getPrometheusMetrics()` returns the type `PrometheusRegistry`.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#prometheus-metrics))
+
+Cron tasks and locks:
+
+- `stopCronTasks()` returns a promise that resolves when the running cron tasks
+  have finished. Inside a cron task it resolves at once.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#stopcrontasks-returns-a-promise))
+- `triggerCronTask` is gone. Use `scheduleCronTaskImmediately`.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#triggercrontask-is-gone))
+- `runCronTask()` inside a cron task is always rejected, also in `cronTaskCaller`
+  and in the function that computes its interval.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#runcrontask-inside-a-cron-task-is-always-refused))
+- `cronTask()` refuses an id that is not a string and a task that is not a
+  function.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#crontask-refuses-a-wrong-id-or-a-wrong-task))
+- `withLock()` refuses the keys `undefined`, `null` and plain objects, and an
+  `expireIn` that is not a positive, finite number.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#locks))
+
+Dashboard:
+
+- Only a page on the same origin can show the dashboard in a frame, unless you
+  set `frameAncestors`.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#only-the-same-origin-can-show-it-in-a-frame))
+- `Access-Control-Allow-Origin: *` no longer lets another site send commands to
+  the dashboard. Name the exact origin.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#a-command-from-another-site-needs-its-exact-origin))
+- The task list of the dashboard API returns only the documented fields.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#the-list-returns-only-documented-fields))
+
+Packages:
+
+- The MongoDB driver must be 4.9 or newer. `engines` declares Node.js 20.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#node-js-and-the-mongodb-driver))
+- The testing helpers are only in `mongodash/testing`.
+  ([Guide](https://vaclavobornik.github.io/mongodash/upgrade-3#testing-helpers))
+
+### New features
+
+- A changed `filter` causes a scan only when it selects a document that the
+  previous one did not. A scan reads only the documents that match, and it can
+  use an index.
+- New option `monitoring.client` for the Prometheus client module of your app.
+- New options of `serveDashboard`: `frameAncestors`, and `ui: false` for the
+  API without the page.
+- The package contains an OpenAPI document of the dashboard API,
+  `dist/openapi.json`.
+- New event `CODE_REACTIVE_TASK_RUN_LOST` for a run that never finished. The
+  execution history has an entry for it too.
+- New event `CODE_REACTIVE_TASK_CLEANUP_SCHEDULED` with the date of the first
+  cleanup.
+- New option `collation` of `processInBatches`.
+- `import mongodash from 'mongodash'` works in CommonJS TypeScript too.
+- New exports: `PrometheusRegistry`, `PrometheusClient`, `CODE_MANUAL_TRIGGER`
+  and `mongodash/package.json`.
+
+### Fixes
+
+- An expression that fails on one document no longer stops all reactive tasks.
+  Only this document is left out, and `onError` reports it. The next change of
+  the document plans it again.
+- Tasks of a collection with a default collation work. 2.x planned nothing for
+  them.
+- Reactive tasks work for documents with a UUID as `_id` when the client has the
+  option `promoteBuffers: true`.
+- A very large `skip` no longer makes a list of the dashboard API fail.
+- The sidebar of the dashboard shows more of a long task name.
+- The types compile without a Prometheus client, also with
+  `skipLibCheck: false`.
+- `LockAlreadyAcquiredError` has its own `name`.
+- The npm package is much smaller. It keeps the Markdown docs and contains this
+  changelog, but no images and no website files.
+
 ## [2.12.1](https://github.com/VaclavObornik/mongodash/compare/v2.12.0...v2.12.1) (2026-12-23)
 
 Reactive tasks ([#541](https://github.com/VaclavObornik/mongodash/pull/541)).

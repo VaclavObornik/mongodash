@@ -165,15 +165,6 @@ export class ReactiveTaskManager {
     }
 
     public async retryTasks(query: ReactiveTaskQuery<Document>): Promise<{ modifiedCount: number }> {
-        // Validation: Task name is required for retry if sourceDocFilter is complex
-        // to identify the source collection.
-        // If task name is NOT provided, we can only support simple status/id filters across ALL tasks?
-        // Actually, the registry stores tasks by name.
-        // If 'query.task' is missing, we might need to iterate ALL registered tasks?
-        // Let's support 'task' being optional:
-        // 1. If 'task' is provided: target that task's collection.
-        // 2. If 'task' is NOT provided: iterate all registered tasks and apply logic.
-
         this.validateRetryQuery(query);
         const taskNames = this.resolveTaskNames(query.task);
 
@@ -351,10 +342,7 @@ export class ReactiveTaskManager {
             if (query.hasError) {
                 lastErrorFilters.push({ lastError: { $exists: true, $ne: null } });
             } else {
-                // finalizeTask writes `lastError: null` on success, so completed
-                // tasks HAVE the field. `{ $exists: false }` matched only
-                // never-run tasks and hid every healthy completed task; `null`
-                // matches both missing and explicit-null.
+                // `null` also matches a missing field.
                 lastErrorFilters.push({ lastError: null });
             }
         }

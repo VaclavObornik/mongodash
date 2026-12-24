@@ -1,4 +1,3 @@
-// import * as _debug from 'debug';
 import { CronExpressionOptions } from 'cron-parser';
 import { Collection, Document, Filter } from 'mongodb';
 import { clientError } from './clientError';
@@ -70,7 +69,6 @@ export const CODE_CRON_TASK_SCHEDULED = 'cronTaskScheduled';
 export const CODE_CRON_TASK_FAILED = 'cronTaskFailed';
 export const CODE_CRON_TASK_LOCK_LOST = 'cronTaskLockLost';
 
-// const debug = _debug('mongodash:cronTasks');
 const debug = (..._args: unknown[]) => {};
 
 export type TaskFunction = () => Promise<unknown> | void;
@@ -147,18 +145,11 @@ const noTaskWaitTime = 5 * 1000;
 const state = {
     tasks: new Map<string, Task>(),
 
-    // Runner state. `runner` is created in init() and reused across
-    // start/stop cycles. `runnerStarted` tracks whether workers are
-    // currently looping. `runnerStopPromise` is non-null while a previous
-    // stop is still draining; ensureStarted chains on it so a rapid
-    // stop + start sequence waits for the previous teardown before firing
-    // a new start - otherwise ConcurrentRunner.start() is a no-op
-    // (isRunning still true) and the scheduler would stall with
-    // runnerStarted=true but no live workers.
     runner: <ConcurrentRunner | null>null,
     runnerStarted: false,
     polling: <Polling>{ isGivenUp: false },
     runningTasks: new Set<Promise<void>>(),
+    // Not null while a stop is in progress. A new start waits for it, or more tasks than cronTaskConcurrency would run at once.
     runnerStopPromise: <Promise<void> | null>null,
     // A start requested during the drain; a later stopCronTasks() cancels it.
     restartAfterStop: false,
@@ -192,12 +183,6 @@ export interface CronTaskCaller {
 export interface CronTaskFilter {
     ({ taskId }: { taskId: TaskId }): boolean;
 }
-
-// Removed module-level vars that are now in state or imported
-// let taskCaller: CronTaskCaller;
-// let taskFilter: CronTaskFilter;
-// let onError: OnError;
-// let onInfo: OnInfo;
 
 function createIntervalFunctionFromScalar(interval: ScalarInterval): () => Date {
     return createIntervalFunction(interval, { cronOptions: state.cronExpressionParserOptions });
@@ -443,7 +428,6 @@ async function processTask(run: LockedRun, enforcedTask: EnforcedTask | null) {
                 onError(taskError);
             }
 
-            // we want to inform about the scheduling after the
             if (nextRunScheduled) {
                 onInfo({
                     message: `Cron task '${task.taskId}' scheduled to ${nextRunDate!.toISOString()}.`,
@@ -556,10 +540,6 @@ async function drainRunner(runner: ConcurrentRunner, polling: Polling): Promise<
 }
 
 function ensureStarted(): void {
-    // If a previous stopCronTasks() is still draining the runner, wait
-    // for it before (re)starting. Without this the inner start() call
-    // would no-op (isRunning still true) and we would end up with
-    // runnerStarted=true but no actual workers.
     if (state.runnerStopPromise) {
         state.restartAfterStop = true;
         const pending = state.runnerStopPromise;

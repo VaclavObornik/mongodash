@@ -163,7 +163,7 @@ export class ReactiveTaskPlanner {
 
     public updateOptions(options: Partial<typeof this.internalOptions>): void {
         this.internalOptions = { ...this.internalOptions, ...omitUndefined(options) };
-        // If batch interval changes, we might want to reset timers, but it's fine for now (next batch will pick it up)
+        // The reconciler keeps the options from the constructor.
     }
 
     public setForceDebounce(debounceMs: number | undefined): void {
@@ -192,10 +192,9 @@ export class ReactiveTaskPlanner {
                 await this.claimState(run);
                 if (this.isStopped(run)) return;
 
-                // 0. Heal records written by pre-2.3.1 versions before anything polls.
+                // Before anything polls.
                 await this.migrateLegacyTaskRecords(run);
 
-                // 1. Check for schema/logic evolution (Filter changes, Version upgrades)
                 await this.checkEvolutionStrategies(run);
 
                 await this.openStreamAndScan(run);
@@ -227,7 +226,10 @@ export class ReactiveTaskPlanner {
         clearTimeout(this.batchFlushTimer ?? undefined);
     }
 
-    /** Every step of the background work asks this after each reply of the server. */
+    /**
+     * Every step of the background work asks this after each reply of the server, because it also notes the progress
+     * for `silentMs`. Everything else reads `run.stopped`, or it would start a clock that nobody ends.
+     */
     private isStopped(run: PlannerRun): boolean {
         this.backgroundReplies.noteReply();
         return run.stopped;
@@ -325,10 +327,7 @@ export class ReactiveTaskPlanner {
     }
 
     private async saveIdlePosition(): Promise<void> {
-        // Save resume token if stream is running and idle.
-        // Skip if the previous flush failed: advancing the token would cause
-        // the un-planned events to be lost forever on resume.
-        // The token is missing before the first server reply, and in driver 4.1 also while it resumes the stream.
+        // After a failed flush, the token would move past events that are not planned. It is missing before the first reply of the server.
         const token = this.changeStream?.resumeToken;
         if (token && this.isEmpty && !this.streamProgress.flushFailed) {
             await this.saveResumeToken(token, this.lastClusterTime ? new Date(this.lastClusterTime * 1000) : undefined);
@@ -570,10 +569,7 @@ export class ReactiveTaskPlanner {
             this.lastClusterTime = getTimestampSeconds(change.clusterTime);
         }
 
-        // Key by collection + document id. Keying by _id alone collapses two
-        // documents that share an _id across different collections (a common
-        // pattern, e.g. a shared primary key) into one batch entry, silently
-        // dropping one document's planning.
+        // With the collection, because documents of two collections can have the same _id.
         const collectionName = change.ns?.coll ?? '';
         const docId = `${collectionName}\u0000${EJSON.stringify(change.documentKey._id, { relaxed: false })}`;
         this.taskBatch.set(docId, change);
@@ -581,26 +577,21 @@ export class ReactiveTaskPlanner {
 
         const now = Date.now();
 
-        // Immediate flush if batch size reached
         if (this.taskBatch.size >= this.internalOptions.batchSize) {
             this.flushTaskBatch();
             return;
         }
 
-        // Sliding Window with Max Wait Logic
+        // Waits for a pause of minBatchIntervalMs between the events, but only for about batchIntervalMs.
         if (!this.batchFirstEventTime) {
-            // First event of the batch
             this.batchFirstEventTime = now;
             this.batchFlushTimer = setTimeout(() => this.flushTaskBatch(), this.internalOptions.minBatchIntervalMs);
         } else {
-            // Subsequent event
             const elapsedSinceFirst = now - this.batchFirstEventTime;
 
             if (elapsedSinceFirst >= this.internalOptions.batchIntervalMs) {
-                // Max wait reached
                 this.flushTaskBatch();
             } else {
-                // Reset sliding window timer
                 if (this.batchFlushTimer) {
                     clearTimeout(this.batchFlushTimer);
                 }
@@ -613,15 +604,8 @@ export class ReactiveTaskPlanner {
     private queuedFlush: Promise<void> | null = null;
 
     /**
-     * Serialize flushes. Two flushes can otherwise overlap (the sliding-window
-     * timer firing while a batch-size-triggered flush is still awaiting its DB
-     * write, or stopChangeStream flushing during an in-flight flush). Overlap
-     * makes the shared `isFlushing` boolean clear early, so `isEmpty` reports
-     * true while a flush is still writing - and a heartbeat landing there would
-     * save a resume token past events that flush has not durably planned,
-     * losing them if it later fails.
-     *
-     * One queued flush is enough: it takes everything that is in the batch when it starts.
+     * One flush at a time. Otherwise the first one to end clears `isFlushing`, and a heartbeat saves a token past events that
+     * the other one has not planned yet. One queued flush is enough: it takes everything that is in the batch when it starts.
      */
     private flushTaskBatch(): Promise<void> {
         this.queuedFlush ??= this.runningFlush.then(() => {
@@ -766,10 +750,7 @@ export class ReactiveTaskPlanner {
     private getValues<T>(results: PromiseSettledResult<T>[], context: string, labels: string[]): T[] {
         if (results.every((r) => r.status !== 'rejected')) return results.map((r) => (r as PromiseFulfilledResult<T>).value);
 
-        // Build a single aggregated error so the caller (flushTaskBatch) reports it once.
-        // Calling onError here for each failure would duplicate the report since flushTaskBatch
-        // also calls onError on the thrown error. We zip each result with its label (taskName /
-        // collectionName) so operators can immediately identify the failing pipeline or delete.
+        // One error for all of them, because the caller reports it once.
         const failures: string[] = [];
         for (let i = 0; i < results.length; i += 1) {
             const r = results[i];
@@ -887,14 +868,7 @@ export class ReactiveTaskPlanner {
         });
     }
 
-    /**
-     * One-time migration of pre-2.3.1 records (mapping: ReactiveTaskRepository.
-     * migrateLegacyScheduledFields). Leader-run and marker-gated PER TASK
-     * COLLECTION in the meta doc: the query is always a collection scan (must
-     * stay off instance startup), and a leader only sees its own registered
-     * collections - per-collection markers let a later leader finish the rest.
-     * Best-effort: a failure is reported and must not stop the planner.
-     */
+    /** Once per collection, see migrateLegacyScheduledFields(). A failure is reported and does not stop the planner. */
     private async migrateLegacyTaskRecords(run: PlannerRun): Promise<void> {
         try {
             const metaDoc = await readMetaDocument(this.globalsCollection, PLANNER_STATE_DOC_ID);

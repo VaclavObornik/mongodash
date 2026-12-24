@@ -1,10 +1,8 @@
-import { ReactiveTaskScheduler } from '../reactiveTasks/index';
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore
 import { Document, ObjectId } from 'mongodb';
 import { CronTaskQuery, getCronTasksList, scheduleCronTaskImmediately } from '../cronTasks';
 import { getMongoClient } from '../getMongoClient';
 import { onInfo } from '../OnInfo';
+import { ReactiveTaskScheduler } from '../reactiveTasks/index';
 import { CODE_MANUAL_TRIGGER, ReactiveTaskQuery, ReactiveTaskStatus } from '../reactiveTasks/ReactiveTaskTypes';
 import { apiRoutes, pageFields, reactiveTaskSchema, Route, taskFilterFields } from './apiDefinition';
 import { applyBlankRule, readFields } from './apiInput';

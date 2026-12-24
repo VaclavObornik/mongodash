@@ -72,11 +72,8 @@ export class ReactiveTaskRetryStrategy {
     }
 
     /**
-     * Calculates the timestamp for the next retry attempt.
-     * @param attempts Current number of attempts (will be incremented for next check) called AFTER failure
-     * @param lastError Timestamp of the last error or last attempt? No, policies are usually "after X time".
-     *                  For linear/exp/fixed, we add delay to NOW.
-     *                  For Cron, we find next date after NOW.
+     * When the next attempt starts, counted from now.
+     * @param attempts Number of attempts consumed so far (including the one that just failed)
      */
     public calculateNextRetry(attempts: number): Date {
         const now = new Date();
@@ -91,26 +88,11 @@ export class ReactiveTaskRetryStrategy {
             const min = toMs(this.policy.min) || 0;
             const max = toMs(this.policy.max ?? Infinity) || Infinity;
             const factor = this.policy.factor ?? 2;
-            // min * (factor ^ (attempts - 1))?
-            // Standard exp backoff:
-            // attempt 1: min
-            // attempt 2: min * factor
             const delay = Math.min(max, min * Math.pow(factor, attempts - 1));
             return new Date(now.getTime() + delay);
         } else if (this.policy.type === 'series') {
             const intervals = this.policy.intervals;
-            // If attempts > intervals, use the last one (or maybe fail? usually last one)
-            // attempts is 1-based index of the *next* attempt?
-            // if we just failed attempt #1, we are scheduling attempt #2?
-            // Let's assume 'attempts' passed here is how many attempts have FAILED so far.
-            // So we are scheduling for attempt = attempts + 1.
-            // Series index should be attempts (0-based) ?
-            // If attempts=1 (1 failure), we want the 1st interval (index 0)?
-            // Wait.
-            // Policy: [1m, 5m]
-            // Fail attempt 1 -> wait 1m (index 0)
-            // Fail attempt 2 -> wait 5m (index 1)
-            // Fail attempt 3 -> wait 5m (index 1 - clamp)
+            // Failure number n waits for interval number n. After the last interval, the last one repeats.
             const index = Math.min(Math.max(0, attempts - 1), intervals.length - 1);
             const delay = toMs(intervals[index]) || 0;
             return new Date(now.getTime() + delay);

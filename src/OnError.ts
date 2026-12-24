@@ -6,23 +6,14 @@ export const defaultOnError: OnError = (error) => {
     console.error(error);
 };
 
-// Global variable to hold the current onError handler
 let globalOnError: OnError = defaultOnError;
 
-/**
- * Updates the global onError handler.
- * Automatically wraps the provided handler with secureOnError for safety.
- */
+/** An error of the handler itself is suppressed. */
 export function setGlobalOnError(onError: OnError): void {
     globalOnError = createSecureHandler(onError);
 }
 
-/**
- * Global wrapper that delegates to the currently configured onError handler.
- * Can be imported and used directly by any component.
- */
+/** Calls the handler that is configured at that moment. */
 export const onError: OnError = (error) => {
     globalOnError(error);
 };
-
-// secureOnError removed

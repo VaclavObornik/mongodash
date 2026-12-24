@@ -1,6 +1,5 @@
 'use strict';
 
-// import * as _debug from 'debug';
 import { Collection, MongoError, ObjectId } from 'mongodb';
 import { createContinuousLock, getRenewalDelay } from './createContinuousLock';
 import { getCollection } from './getCollection';
@@ -8,8 +7,6 @@ import { startStopwatch } from './getRealTime';
 import { isLockExpired, lockExpirationFields } from './lockExpiration';
 import { CompatibleFindOneAndUpdateOptions, CompatibleModifyResult } from './mongoCompatibility';
 import { onError } from './OnError';
-
-// const debug = _debug('mongodash:withLock');
 
 export type LockKey = string | number | ObjectId;
 
@@ -39,11 +36,7 @@ async function getLockerCollection() {
             await collection.createIndex({ [expirationKey]: 1 }, { name: 'expiresAtIndex', expireAfterSeconds: 0 });
             return collection;
         })().catch((err) => {
-            // Do not cache a failed setup. A transient createIndex failure (e.g.
-            // a primary election on first use) would otherwise leave a rejected
-            // promise memoized and disable ALL locking for the process lifetime.
-            // Only clear if we are still the current memo, so a stale rejection
-            // does not wipe a newer setup started by reset() + a concurrent call.
+            // A failed setup is not kept, or no lock would work until the process restarts. A newer one stays.
             if (collectionPromise === setup) {
                 collectionPromise = null;
             }
@@ -99,7 +92,6 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
     const lockId = new ObjectId();
     const stringKey = getLockName(key);
     const maxDate = new Date(Date.now() + maxWaitForLock);
-    // maxDate is lowered for a queryDurationEstimate because we will try to acquire the lock after last wait
 
     const collection = await getLockerCollection();
 
@@ -113,7 +105,6 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
 
     let lastAcquireDuration = 0;
     const acquireLock = async () => {
-        // debug('acquireLock called');
         const start = Date.now();
         let getReplyMs = startStopwatch();
         let isAcquired: boolean;
@@ -149,7 +140,6 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
             throw err;
         } finally {
             lastAcquireDuration = Date.now() - start;
-            // debug(`lastAcquireDuration: ${lastAcquireDuration}`);
         }
         if (!isAcquired) {
             throw new LockAlreadyAcquiredError(key);
@@ -170,12 +160,9 @@ export async function withLock<T>(key: LockKey, callback: LockCallback<T>, optio
             const ultimateAttemptStart = new Date(maxDate.getTime() - lastAcquireDuration);
             const restTime = ultimateAttemptStart.getTime() - Date.now();
             if (nextTime >= ultimateAttemptStart && restTime >= startingDelay) {
-                // debug(`optimizing last wait time`);
                 waitTime = restTime;
                 nextTime = ultimateAttemptStart;
             }
-
-            // debug(`wait time ${waitTime} for ${n}`);
 
             if (isLockAlreadyAcquiredError(err, key) && nextTime <= ultimateAttemptStart) {
                 await new Promise((resolve) => setTimeout(resolve, waitTime));

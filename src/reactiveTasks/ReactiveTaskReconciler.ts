@@ -116,10 +116,7 @@ export class ReactiveTaskReconciler {
             } catch (error) {
                 debug(`[Scheduler ${this.instanceId}] Error reconciling collection: ${entry.sourceCollection.collectionName}`, error);
                 this.planScan();
-                // A closed client after a requested stop is the normal shutdown
-                // race, not an operator-visible failure (same rule as LeaderElector).
-                // Reconciliation is the recovery mechanism after oplog loss, so any other
-                // swallowed error would mean missed tasks that nobody notices.
+                // Without a report, nobody would notice the missing tasks. Only the closed client after a stop is normal.
                 if (!(shouldStop() && isClientClosedError(error)) && this.scanFailures.shouldReport(error as Error)) {
                     this.onError(error as Error);
                 }
