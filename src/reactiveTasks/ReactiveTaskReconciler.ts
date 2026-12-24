@@ -41,7 +41,9 @@ interface MissingScan {
     isPatient: boolean;
 }
 
-const CLEANUP_PAGE_SIZE = 1000;
+/** Every task needs its own queries for its part of a page, so small parts would make the cleanup slow. */
+const CLEANUP_PAGE_SIZE_PER_TASK = 1000;
+const MAX_CLEANUP_PAGE_SIZE = 20_000;
 const CLEANUP_ROUND_MS = 3000;
 const CLEANUP_RETRY_MS = 5 * 60 * 1000;
 const CLEANUP_DOCS_URL = 'https://vaclavobornik.github.io/mongodash/reactive-tasks/policy-cleanup';
@@ -408,7 +410,8 @@ export class ReactiveTaskReconciler {
         try {
             while (index < entries.length) {
                 const { repository, tasks } = entries[index];
-                const step = await repository.cleanUpNextRecords([...tasks.values()], lastId, CLEANUP_PAGE_SIZE, shouldStop);
+                const pageSize = Math.min(CLEANUP_PAGE_SIZE_PER_TASK * tasks.size, MAX_CLEANUP_PAGE_SIZE);
+                const step = await repository.cleanUpNextRecords([...tasks.values()], lastId, pageSize, shouldStop);
                 step.deletedByTask.forEach((count, task) => deletedCounts.set(task, (deletedCounts.get(task) ?? 0) + count));
                 if (shouldStop()) return;
                 lastId = step.lastId;

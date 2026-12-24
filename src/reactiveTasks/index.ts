@@ -29,6 +29,7 @@ import {
 } from './ReactiveTaskTypes';
 import { ReactiveTaskWorker } from './ReactiveTaskWorker';
 import { UnplannedTasks } from './UnplannedTasks';
+import { SpeedUpTimers } from './SpeedUpTimers';
 import { StopLimit, waitForInFlight } from './waitForInFlight';
 
 const debug = _debug('mongodash:reactiveTasks');
@@ -126,10 +127,7 @@ export class ReactiveTaskScheduler {
     // Settles when the last stop() has finished; never rejects.
     private stopPromise: Promise<void> = Promise.resolve();
 
-    // Outstanding debounce timers scheduled by onTaskPlanned. Tracked so stop()
-    // can clear them; unref'd so a large debounce cannot keep the process alive
-    // after a graceful shutdown.
-    private plannedSpeedUpTimers = new Set<NodeJS.Timeout>();
+    private plannedSpeedUpTimers = new SpeedUpTimers((tasksCollectionName) => this.concurrentRunner?.speedUp(tasksCollectionName));
 
     private taskFilter: TaskFilter | undefined;
     private concurrentRunner: ConcurrentRunner | undefined;
@@ -437,16 +435,7 @@ export class ReactiveTaskScheduler {
                     });
                     this.metricsCollector?.recordStreamError();
                 },
-                onTaskPlanned: (tasksCollectionName, debounceMs) => {
-                    const timer = setTimeout(() => {
-                        this.plannedSpeedUpTimers.delete(timer);
-                        this.concurrentRunner?.speedUp(tasksCollectionName);
-                    }, debounceMs);
-                    if (typeof timer.unref === 'function') {
-                        timer.unref();
-                    }
-                    this.plannedSpeedUpTimers.add(timer);
-                },
+                onTaskPlanned: (tasksCollectionName, debounceMs) => this.plannedSpeedUpTimers.add(tasksCollectionName, debounceMs),
                 onFlushFailure: () => {
                     this.metricsCollector?.recordFlushFailure();
                 },
@@ -528,9 +517,6 @@ export class ReactiveTaskScheduler {
         this.taskPlanner?.abandon();
 
         // After the last flush of the planner, which can set new timers.
-        for (const timer of this.plannedSpeedUpTimers) {
-            clearTimeout(timer);
-        }
         this.plannedSpeedUpTimers.clear();
 
         debug(`[Scheduler ${this.instanceId}] Stopped.`);

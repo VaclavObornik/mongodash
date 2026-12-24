@@ -404,6 +404,18 @@ describe('Reactive tasks - periodic cleanup', () => {
             expect(state.cleanupProgress).toBeUndefined();
         });
 
+        it('needs no more queries per task when many tasks share the collection', async () => {
+            const tasks = Array.from({ length: 10 }, (_, i) => `task${i}`);
+            for (const task of tasks) await register(task);
+            await records.insertMany(Array.from({ length: 3 * PAGE }, (_, i) => createRecord(tasks[i % tasks.length], `deleted${i}`)));
+            const deleteMany = sinon.spy(records, 'deleteMany');
+
+            await cleanUp();
+
+            expect(await records.countDocuments()).toBe(0);
+            expect(deleteMany.callCount).toBe(tasks.length);
+        });
+
         it('deletes nothing more after a stop, and leaves the place to the next leader', async () => {
             await register('task');
             await records.insertMany(Array.from({ length: 1.5 * PAGE }, (_, i) => createRecord('task', `deleted${i}`)));
