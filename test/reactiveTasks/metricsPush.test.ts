@@ -24,18 +24,24 @@ describe('MetricsCollector - pushes slower than the push interval', () => {
     let errors: Error[];
     let collector: InstanceType<typeof MetricsCollector>;
 
-    function createCollector(updateOne: (...args: any[]) => Promise<unknown>, monitoring: object = {}, Collector = MetricsCollector) {
-        return new Collector(
+    /** During each write a retry is counted, so that the next push has something to save. */
+    function createCollector(bulkWrite: (...args: any[]) => Promise<unknown>, monitoring: object = {}, Collector = MetricsCollector) {
+        const countAndWrite = (...args: any[]) => {
+            created.recordRetry('task');
+            return bulkWrite(...args);
+        };
+        const created = new Collector(
             'instance',
             {} as any,
-            { updateOne } as any,
+            { bulkWrite: countAndWrite } as any,
             { isLeader: false } as any,
             { enabled: true, pushIntervalMs: PUSH_INTERVAL_MS, ...monitoring },
             (error) => errors.push(error),
         );
+        return created;
     }
 
-    const pendingWrite = (_filter: unknown, _update: unknown, options: PendingWrite['options']) =>
+    const pendingWrite = (_operations: unknown, options: PendingWrite['options']) =>
         new Promise<void>((finish, fail) => writes.push({ finish, fail, options }));
 
     beforeEach(() => {
@@ -207,7 +213,7 @@ describe('MetricsCollector - pushes slower than the push interval', () => {
             expect(errors).toEqual([]);
 
             advance(20 * PUSH_INTERVAL_MS);
-            expect(getMessages()).toEqual(['A push of reactive task metrics has been running for 7000 ms. This instance saves no metrics until it ends.']);
+            expect(getMessages()).toEqual(['A push of reactive task metrics has been running for 7000 ms. No other push starts until it ends.']);
         });
 
         it('is reported with its real duration when it started between two intervals', async () => {
@@ -289,24 +295,28 @@ describe('MetricsCollector - pushes slower than the push interval', () => {
         });
     });
 
-    describe('errors while the leader collects the metrics of all instances', () => {
+    describe('while the leader collects the metrics of all instances', () => {
         const failure = new Error('connection closed');
         let failCollection: () => void;
+        let leaderElector: { isLeader: boolean };
+        let saveStats: jest.Mock;
 
         beforeEach(() => {
             const statistics = new Promise((_resolve, reject) => (failCollection = () => reject(failure)));
             statistics.catch(() => undefined);
+            leaderElector = { isLeader: true };
+            saveStats = jest.fn(async () => undefined);
             collector = new MetricsCollector(
                 'instance',
                 { getAllEntries: () => [{ repository: { getStatistics: () => statistics }, tasks: new Map() }] } as any,
-                { updateOne: pendingWrite, findOne: () => statistics } as any,
-                { isLeader: true } as any,
+                { bulkWrite: async () => undefined, updateOne: saveStats, findOne: () => statistics } as any,
+                leaderElector as any,
                 { enabled: true, pushIntervalMs: PUSH_INTERVAL_MS },
                 (error) => errors.push(error),
             );
         });
 
-        it('are reported while the collector runs', async () => {
+        it('errors are reported', async () => {
             collector.start();
             await settle();
 
@@ -317,18 +327,30 @@ describe('MetricsCollector - pushes slower than the push interval', () => {
             expect(new Set(errors)).toEqual(new Set([failure]));
         });
 
-        it('are not reported once a stop was asked for', async () => {
+        it('errors are not reported once a stop was asked for', async () => {
             collector.start();
             await settle();
             const stopping = collector.stop();
             await settle();
 
             failCollection();
-            await settle();
-            writes.splice(0).forEach(({ finish }) => finish());
             await stopping;
 
             expect(errors).toEqual([]);
+        });
+
+        it.each([
+            ['the lead is lost', () => void (leaderElector.isLeader = false)],
+            ['stop() gives up on it', () => collector.stop()],
+        ])('nothing is saved when %s', async (_name, interrupt) => {
+            collector.start();
+            await settle();
+
+            await interrupt();
+            failCollection();
+            await settle();
+
+            expect(saveStats).not.toHaveBeenCalled();
         });
     });
 

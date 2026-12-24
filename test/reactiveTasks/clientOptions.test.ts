@@ -193,9 +193,8 @@ describe('Options of the client that change what is read, or how', () => {
             const globals = client.db().collection<any>('_mongodash_globals', clientOptions);
             const givenCollection = kind === 'a given' ? { globalsCollection: globals } : {};
             const mongodash = await init(clientOptions, { monitoring: { enabled: true }, ...givenCollection });
-            const retries = { name: 'reactive_tasks_retries_total', help: 'Retries', type: 'counter', aggregator: 'sum' };
-            const metrics = [{ ...retries, values: [{ value: 7, labels: { task_name: 'task' } }] }];
-            await globals.insertOne({ _id: 'reactive_tasks_metrics_registry', instances: [{ id: 'other', lastSeen: new Date(), metrics }] });
+            const retries = JSON.stringify(['reactive_tasks_retries_total', { task_name: 'task' }]);
+            await globals.insertOne({ _id: 'reactive_tasks_metrics_registry', saves: [], totals: { [retries]: { '""': Long.fromNumber(7) } } });
             await source.insertMany(createDocuments('scanned'));
             await mongodash.startReactiveTasks();
             await waitForRuns(6);

@@ -14,6 +14,7 @@ export interface GlobalsRegistryDoc extends Document {
         lastSeen: Date | string;
         metrics: MetricObjectWithValues<MetricValue<string>>[];
     }>;
+    totals?: Record<string, Record<string, number>>;
     globalStats?: {
         updatedAt: Date | string;
         leaderId: string;

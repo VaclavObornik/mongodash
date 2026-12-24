@@ -1,12 +1,13 @@
-import { randomUUID } from 'crypto';
 import type { Document } from 'mongodb';
 import type * as PromClient from 'prom-client';
 import type { Counter, Gauge, Histogram, MetricObjectWithValues, MetricValue, Registry } from 'prom-client';
 import { OWN_COLLECTION_OPTIONS } from '../getCollection';
 import { getRealTime } from '../getRealTime';
 import { GlobalsCollection } from '../globalsCollection';
+import { replyWithin } from '../mongoCompatibility';
 import { omitUndefined } from '../omitUndefined';
 import { defaultOnError, OnError } from '../OnError';
+import { NewCounts, Save, toMetricValues } from './clusterTotals';
 import { LeaderElector } from './LeaderElector';
 import { ReactiveTaskRegistry, TaskMapEntry } from './ReactiveTaskRegistry';
 import { PLANNER_STATE_DOC_ID, PlannerState, PrometheusClient, PrometheusRegistry, ReactiveTaskSchedulerOptions, RegistryDocument } from './ReactiveTaskTypes';
@@ -29,13 +30,49 @@ const METRIC_NAMES = {
     FLUSH_FAILURES: 'reactive_tasks_flush_failures_total',
 };
 
+/** Every instance counts these. In the cluster mode their values come from the database. */
+const COUNTED_METRICS = [
+    { name: METRIC_NAMES.DURATION, type: 'histogram', help: 'Distribution of task execution durations.', labelNames: ['task_name', 'status'] },
+    { name: METRIC_NAMES.RETRIES, type: 'counter', help: 'Total number of retries attempted.', labelNames: ['task_name'] },
+    {
+        name: METRIC_NAMES.LEADER_ELECTIONS,
+        type: 'counter',
+        help: 'Number of times this instance became leader. A high rate indicates leader flapping.',
+        labelNames: [],
+    },
+    {
+        name: METRIC_NAMES.LOCK_LOST,
+        type: 'counter',
+        help: 'Number of tasks whose execution lock was stolen by another worker (CAS detection). Indicates visibility-timeout pressure or a slow worker.',
+        labelNames: ['task_name'],
+    },
+    { name: METRIC_NAMES.STREAM_ERRORS, type: 'counter', help: 'Number of change-stream errors observed by this instance.', labelNames: [] },
+    {
+        name: METRIC_NAMES.FLUSH_FAILURES,
+        type: 'counter',
+        help: 'Number of planner flush batches that failed and required a stream restart.',
+        labelNames: [],
+    },
+];
+
 const REGISTRY_DOC_ID = 'reactive_tasks_metrics_registry';
 
-/** Entries of instances older than this many push intervals are not in a scrape any more, and the leader removes them. */
+/** The leader removes the entries that instances of version 2.x saved more than this many push intervals ago, as 2.x does. */
 const STALE_THRESHOLD_MULTIPLIER = 20;
 
-/** The same for the stats of the leader. They get old sooner, because they describe one moment. One missed push is tolerated. */
+/** Older stats of the leader are not in a scrape any more, because they describe one moment. One missed push is tolerated. */
 const GLOBAL_STATS_STALE_MULTIPLIER = 2;
+
+const REGISTRY_READ_OPTIONS = {
+    // Also from the primary, because a secondary that is behind would let the totals go back.
+    ...OWN_COLLECTION_OPTIONS,
+    // The saved times are of the server, so only its clock can tell their age.
+    projection: { totals: 1, globalStats: 1, serverTime: '$$NOW' },
+    ...replyWithin(),
+};
+
+/** A save whose reply was lost is sent again with the next push, so only the last ones can come twice. */
+const REMEMBERED_SAVES = 200;
 
 const DEFAULT_PUSH_INTERVAL = 60000;
 
@@ -50,15 +87,7 @@ const MIN_LIMIT_INTERVAL_MS = 1000;
 
 const MAX_INT32 = 2 ** 31 - 1;
 
-const PROCESS_ID = randomUUID();
-let lastRunNumber = 0;
-
-/**
- * Shape returned by `Registry.getMetricsAsJSON()` and consumed by
- * `AggregatorRegistry.aggregate()`. Used for both local-instance
- * metrics pushed into `instances[].metrics` and the Leader's bundled
- * global stats stored under `globalStats.metrics`.
- */
+/** Shape returned by `Registry.getMetricsAsJSON()` and consumed by `AggregatorRegistry.aggregate()`. */
 type MetricsJson = MetricObjectWithValues<MetricValue<string>>[];
 
 /** `@prometheus-io/client` keeps `AggregatorRegistry` only as a deprecated alias of `ClusterRegistry`. */
@@ -115,7 +144,7 @@ function getMissingParts(client: Partial<PromClientModule>): string[] {
  * Collects and aggregates metrics for Reactive Tasks.
  *
  * Supports two scrape modes:
- * - **cluster**: Returns aggregated metrics from ALL instances (via DB registry).
+ * - **cluster**: Returns what ALL instances have counted together, from the database.
  *   Use when Prometheus scrapes a single endpoint (e.g., behind a load balancer).
  * - **local**: Returns metrics from THIS instance only.
  *   Use when Prometheus scrapes each pod individually (K8s Pod Monitors).
@@ -160,7 +189,10 @@ export class MetricsCollector {
     private stopped = false;
     private stopRequested = false;
     private collectingForPush = false;
-    private readonly runNumber = ++lastRunNumber;
+    private readonly newCounts = new NewCounts();
+    private runningSave: Promise<void> = Promise.resolve();
+    private queuedSave: Promise<void> | null = null;
+    private unfinishedSave: Save | null = null;
     private queueMetricsPromise: Promise<void> | null = null;
     /** The last known values of each collection: a query that fails must not hide a backlog. */
     private readonly queueValues = new Map<TaskMapEntry, QueueValues>();
@@ -222,52 +254,18 @@ export class MetricsCollector {
     }
 
     private initLocalMetrics(): void {
-        const promClient = this.promClientModule!;
+        const { Counter, Histogram } = this.promClientModule!;
+        const registry = this.localPromRegistry!;
+        for (const { type, ...config } of COUNTED_METRICS) {
+            new (type === 'histogram' ? Histogram : Counter)({ ...config, registers: [registry] });
+        }
 
-        this.metricDuration = this.getOrCreateMetric(
-            METRIC_NAMES.DURATION,
-            promClient.Histogram,
-            { help: 'Distribution of task execution durations.', labelNames: ['task_name', 'status'] },
-            this.localPromRegistry!,
-        );
-
-        this.metricRetries = this.getOrCreateMetric(
-            METRIC_NAMES.RETRIES,
-            promClient.Counter,
-            { help: 'Total number of retries attempted.', labelNames: ['task_name'] },
-            this.localPromRegistry!,
-        );
-
-        this.metricLeaderElections = this.getOrCreateMetric(
-            METRIC_NAMES.LEADER_ELECTIONS,
-            promClient.Counter,
-            { help: 'Number of times this instance became leader. A high rate indicates leader flapping.', labelNames: [] },
-            this.localPromRegistry!,
-        );
-
-        this.metricLockLost = this.getOrCreateMetric(
-            METRIC_NAMES.LOCK_LOST,
-            promClient.Counter,
-            {
-                help: 'Number of tasks whose execution lock was stolen by another worker (CAS detection). Indicates visibility-timeout pressure or a slow worker.',
-                labelNames: ['task_name'],
-            },
-            this.localPromRegistry!,
-        );
-
-        this.metricStreamErrors = this.getOrCreateMetric(
-            METRIC_NAMES.STREAM_ERRORS,
-            promClient.Counter,
-            { help: 'Number of change-stream errors observed by this instance.', labelNames: [] },
-            this.localPromRegistry!,
-        );
-
-        this.metricFlushFailures = this.getOrCreateMetric(
-            METRIC_NAMES.FLUSH_FAILURES,
-            promClient.Counter,
-            { help: 'Number of planner flush batches that failed and required a stream restart.', labelNames: [] },
-            this.localPromRegistry!,
-        );
+        this.metricDuration = registry.getSingleMetric(METRIC_NAMES.DURATION) as Histogram;
+        this.metricRetries = registry.getSingleMetric(METRIC_NAMES.RETRIES) as Counter;
+        this.metricLeaderElections = registry.getSingleMetric(METRIC_NAMES.LEADER_ELECTIONS) as Counter;
+        this.metricLockLost = registry.getSingleMetric(METRIC_NAMES.LOCK_LOST) as Counter;
+        this.metricStreamErrors = registry.getSingleMetric(METRIC_NAMES.STREAM_ERRORS) as Counter;
+        this.metricFlushFailures = registry.getSingleMetric(METRIC_NAMES.FLUSH_FAILURES) as Counter;
     }
 
     private initGlobalStatsMetrics(): void {
@@ -321,8 +319,6 @@ export class MetricsCollector {
         if (!this.enabled || this.options.scrapeMode === 'local') return;
 
         this.pushInterval = setInterval(() => this.onPushTick(), this.options.pushIntervalMs);
-
-        // Push immediately to register presence
         this.startPush();
     }
 
@@ -338,9 +334,7 @@ export class MetricsCollector {
         const hangs = this.ticksDuringPush >= HUNG_PUSH_INTERVALS && runningMs >= HUNG_PUSH_INTERVALS * this.limitIntervalMs;
         if (hangs && !this.hangReported) {
             this.hangReported = true;
-            this.onError(
-                new Error(`A push of reactive task metrics has been running for ${Math.round(runningMs)} ms. This instance saves no metrics until it ends.`),
-            );
+            this.onError(new Error(`A push of reactive task metrics has been running for ${Math.round(runningMs)} ms. No other push starts until it ends.`));
         }
     }
 
@@ -353,7 +347,7 @@ export class MetricsCollector {
         this.pushStartedAt = getRealTime();
         this.ticksDuringPush = 0;
         this.hangReported = false;
-        this.pushInFlight = this.pushLocalMetrics().finally(() => {
+        this.pushInFlight = this.push().finally(() => {
             this.pushInFlight = null;
             // Without waiting for the next tick, by which followers may already drop the leader's values as stale.
             if (this.pushInterval && this.ticksDuringPush > 0) {
@@ -371,18 +365,13 @@ export class MetricsCollector {
 
         await workersDone;
         if (wasPushing) {
-            await waitForInFlight(this.pushLastMetrics(), limit);
+            await waitForInFlight(Promise.all([this.saveCounts(), this.pushInFlight]), limit);
         }
         this.stopped = true;
 
         // Extra safety: Clear registries to release references to Metric objects
         this.localPromRegistry?.clear();
         this.globalStatsRegistry?.clear();
-    }
-
-    private async pushLastMetrics(): Promise<void> {
-        await this.pushInFlight;
-        await this.publishMetricsToGlobalRegistry(await this.localPromRegistry!.getMetricsAsJSON(), null);
     }
 
     // ========================================================================
@@ -434,41 +423,20 @@ export class MetricsCollector {
     // ========================================================================
 
     /**
-     * Returns aggregated metrics from ALL instances.
-     * Fetches other instances' metrics from DB and merges with fresh local metrics.
-     * Global stats: leader computes fresh; followers read the leader's last
-     * push from the registry doc (so a scrape that hits a follower still
-     * returns queue depth / lag / reconciliation / stream-lag gauges).
+     * Any instance gives the same answer: the totals of the database, with its own counts added first. A sum of
+     * other values could be lower than the last one, and Prometheus would take that for a restart of the counter.
      */
-    private async getClusterMetrics(): Promise<Registry | null> {
-        const allMetrics: MetricsJson[] = [];
+    private async getClusterMetrics(): Promise<Registry> {
+        await waitForInFlight(this.saveCounts());
 
-        // 1. Fetch other instances' local metrics AND last-pushed global stats.
-        const { otherInstancesMetrics, pushedGlobalStats } = await this.fetchClusterStateFromDb();
-        allMetrics.push(...otherInstancesMetrics);
-
-        // 2. Add fresh local metrics from this instance.
-        const localMetrics = await this.getLocalMetricsAsJson();
-        if (localMetrics) allMetrics.push(localMetrics);
-
-        // 3. Global stats: leader uses fresh on-the-fly values; followers
-        //    fall back to what the current leader last pushed.
-        if (this.leaderElector.isLeader) {
-            const freshGlobalStats = await this.getGlobalStatsAsJson();
-            if (freshGlobalStats) allMetrics.push(freshGlobalStats);
-        } else if (pushedGlobalStats) {
-            allMetrics.push(pushedGlobalStats);
-        }
-
-        // 4. Aggregate all
-        if (allMetrics.length === 0) return null;
-
+        const { Registry, ClusterRegistry, AggregatorRegistry } = this.promClientModule!;
         try {
-            const { ClusterRegistry, AggregatorRegistry } = this.promClientModule!;
-            return await (ClusterRegistry ?? AggregatorRegistry).aggregate(allMetrics);
+            const saved = await this.readSavedMetrics();
+            const globalStats = (await this.getGlobalStatsAsJson()) ?? saved.globalStats;
+            return await (ClusterRegistry ?? AggregatorRegistry).aggregate([saved.totals, globalStats]);
         } catch (e) {
             this.onError(e as Error);
-            return null;
+            return new Registry();
         }
     }
 
@@ -498,56 +466,13 @@ export class MetricsCollector {
     // Metrics Data Fetching
     // ========================================================================
 
-    private async fetchClusterStateFromDb(): Promise<{ otherInstancesMetrics: MetricsJson[]; pushedGlobalStats: MetricsJson | null }> {
-        try {
-            const registryDoc = (await this.globalsCollection.findOne(
-                { _id: REGISTRY_DOC_ID },
-                // The saved times are of the server, so only its clock can tell their age.
-                { ...OWN_COLLECTION_OPTIONS, readPreference: this.options.readPreference, projection: { instances: 1, globalStats: 1, serverTime: '$$NOW' } },
-            )) as (RegistryDocument & { serverTime: Date }) | null;
+    private async readSavedMetrics(): Promise<{ totals: MetricsJson; globalStats: MetricsJson }> {
+        const doc = (await this.globalsCollection.findOne({ _id: REGISTRY_DOC_ID }, REGISTRY_READ_OPTIONS)) as (RegistryDocument & { serverTime: Date }) | null;
 
-            if (!registryDoc) {
-                return { otherInstancesMetrics: [], pushedGlobalStats: null };
-            }
-
-            const now = registryDoc.serverTime.getTime();
-            const staleThreshold = STALE_THRESHOLD_MULTIPLIER * this.options.pushIntervalMs;
-
-            const otherInstancesMetrics: MetricsJson[] = Array.isArray(registryDoc.instances)
-                ? registryDoc.instances
-                      .filter((inst) => {
-                          const age = now - new Date(inst.lastSeen).getTime();
-                          const isStale = age > staleThreshold;
-                          const isSelf = inst.id === this.instanceId;
-                          return !isStale && !isSelf && Array.isArray(inst.metrics);
-                      })
-                      .map((inst) => inst.metrics as MetricsJson)
-                : [];
-
-            let pushedGlobalStats: MetricsJson | null = null;
-            if (registryDoc.globalStats && Array.isArray(registryDoc.globalStats.metrics)) {
-                const age = now - new Date(registryDoc.globalStats.updatedAt).getTime();
-                if (age <= GLOBAL_STATS_STALE_MULTIPLIER * this.options.pushIntervalMs) {
-                    pushedGlobalStats = registryDoc.globalStats.metrics as MetricsJson;
-                }
-            }
-
-            return { otherInstancesMetrics, pushedGlobalStats };
-        } catch (e) {
-            this.onError(e as Error);
-            return { otherInstancesMetrics: [], pushedGlobalStats: null };
-        }
-    }
-
-    private async getLocalMetricsAsJson(): Promise<MetricsJson | null> {
-        if (!this.localPromRegistry) return null;
-
-        try {
-            return await this.localPromRegistry.getMetricsAsJSON();
-        } catch (e) {
-            this.onError(e as Error);
-            return null;
-        }
+        const totals = COUNTED_METRICS.map((metric) => ({ ...metric, aggregator: 'sum', values: toMetricValues(doc?.totals ?? {}, metric.name) }));
+        const maxAge = GLOBAL_STATS_STALE_MULTIPLIER * this.options.pushIntervalMs;
+        const isRecent = doc?.globalStats && doc.serverTime.getTime() - new Date(doc.globalStats.updatedAt).getTime() <= maxAge;
+        return { totals: totals as unknown as MetricsJson, globalStats: isRecent ? (doc.globalStats!.metrics as MetricsJson) : [] };
     }
 
     private async getGlobalStatsAsJson(): Promise<MetricsJson | null> {
@@ -565,67 +490,74 @@ export class MetricsCollector {
     // Push to Global Registry (Cluster Mode)
     // ========================================================================
 
-    /** Never rejects. */
-    private async pushLocalMetrics(): Promise<void> {
-        if (!this.localPromRegistry) return;
-
-        try {
-            const localMetrics = await this.localPromRegistry.getMetricsAsJSON();
-            const globalStatsToPush = this.leaderElector.isLeader ? await this.collectGlobalStatsForPush() : null;
-            await this.publishMetricsToGlobalRegistry(localMetrics, globalStatsToPush);
-        } catch (e) {
-            this.onError(e as Error);
-        }
+    /**
+     * Never rejects. The leader saves its stats also when the counts cannot be saved, because the
+     * same update removes the old entries of 2.x, and they can be what fills the document.
+     */
+    private async push(): Promise<void> {
+        await this.saveCounts();
+        await this.saveGlobalStats().catch((error) => this.reportPushError(error));
     }
 
-    private async publishMetricsToGlobalRegistry(localMetrics: MetricsJson, globalStats: MetricsJson | null): Promise<void> {
+    /**
+     * Never rejects. Saves everything that was counted before the call. It does not wait for a push,
+     * because the leader can need longer to read the queue than a scrape or a stop may wait.
+     */
+    private saveCounts(): Promise<void> {
+        this.queuedSave ??= this.runningSave.then(() => {
+            this.queuedSave = null;
+            this.runningSave = this.saveNewCounts().catch((error) => this.reportPushError(error));
+            return this.runningSave;
+        });
+        return this.queuedSave;
+    }
+
+    /** A save that failed may have been written. It is repeated with its old id before newer counts are saved. */
+    private async saveNewCounts(): Promise<void> {
+        if (this.unfinishedSave) await this.addToTotals(this.unfinishedSave);
+        this.unfinishedSave = this.newCounts.take(await this.localPromRegistry!.getMetricsAsJSON());
+        if (this.unfinishedSave) await this.addToTotals(this.unfinishedSave);
+    }
+
+    private async addToTotals({ id, increments }: Save): Promise<void> {
         // stop() gives up on a slow push, and the client may be closed by now.
         if (this.stopped) return;
 
-        try {
-            const threshold = STALE_THRESHOLD_MULTIPLIER * this.options.pushIntervalMs;
+        const update: Document = { $inc: increments, $push: { saves: { $each: [id], $slice: -REMEMBERED_SAVES } } };
+        await this.globalsCollection.bulkWrite(
+            [
+                { updateOne: { filter: { _id: REGISTRY_DOC_ID }, update: { $setOnInsert: { saves: [] } }, upsert: true } },
+                { updateOne: { filter: { _id: REGISTRY_DOC_ID, saves: { $ne: id } }, update } },
+            ],
+            { maxTimeMS: this.maxWriteMs, ...replyWithin() },
+        );
+        this.unfinishedSave = null;
+    }
 
-            // The lead can have changed while the stats were collected.
-            const stillLeader = this.leaderElector.isLeader;
+    private async saveGlobalStats(): Promise<void> {
+        const metrics = await this.collectGlobalStatsForPush();
+        // The lead can have changed while the stats were collected.
+        if (!metrics || !this.leaderElector.isLeader || this.stopped) return;
 
-            // Instance ids and task names (in metric labels) may start with "$", which means a field path here.
-            const instanceId = { $literal: this.instanceId };
+        const age = { $subtract: ['$$NOW', '$$entry.lastSeen'] };
+        const isRecent = { $lt: [age, STALE_THRESHOLD_MULTIPLIER * this.options.pushIntervalMs] };
+        const instances = { $filter: { input: { $ifNull: ['$instances', []] }, as: 'entry', cond: isRecent } };
+        // Instance ids and task names (in metric labels) may start with "$", which means a field path here.
+        const globalStats = { updatedAt: '$$NOW', leaderId: { $literal: this.instanceId }, metrics: { $literal: metrics } };
+        await this.globalsCollection.updateOne({ _id: REGISTRY_DOC_ID }, [{ $set: { instances, globalStats } }], {
+            upsert: true,
+            maxTimeMS: this.maxWriteMs,
+            ...replyWithin(),
+        });
+    }
 
-            // Leader cleans up stale instances; followers only update self
-            const keepCondition = stillLeader
-                ? { $and: [{ $ne: ['$$inst.id', instanceId] }, { $lt: [{ $subtract: ['$$NOW', '$$inst.lastSeen'] }, threshold] }] }
-                : { $ne: ['$$inst.id', instanceId] };
+    private get maxWriteMs(): number {
+        return Math.min(Math.ceil(MAX_WRITE_INTERVALS * this.limitIntervalMs), MAX_INT32);
+    }
 
-            const instances = { $ifNull: ['$instances', []] };
-            const update: Document = {
-                instances: {
-                    $concatArrays: [
-                        { $filter: { input: instances, as: 'inst', cond: keepCondition } },
-                        [{ id: instanceId, processId: PROCESS_ID, run: this.runNumber, lastSeen: '$$NOW', metrics: { $literal: localMetrics } }],
-                    ],
-                },
-            };
-            if (globalStats && stillLeader) {
-                update.globalStats = { updatedAt: '$$NOW', leaderId: instanceId, metrics: { $literal: globalStats } };
-            }
-
-            // A write that stop() gave up on can land after a restart. It must not replace the entry of the newer run.
-            const isNewerRun = {
-                $and: [{ $eq: ['$$inst.id', instanceId] }, { $eq: ['$$inst.processId', PROCESS_ID] }, { $gt: ['$$inst.run', this.runNumber] }],
-            };
-            const hasNewerRun = { $anyElementTrue: [{ $map: { input: instances, as: 'inst', in: isNewerRun } }] };
-            const pipeline = [{ $replaceWith: { $cond: [hasNewerRun, '$$ROOT', { $mergeObjects: ['$$ROOT', update] }] } }];
-
-            await this.globalsCollection.updateOne({ _id: REGISTRY_DOC_ID }, pipeline, {
-                upsert: true,
-                maxTimeMS: Math.min(Math.ceil(MAX_WRITE_INTERVALS * this.limitIntervalMs), MAX_INT32),
-            });
-        } catch (e) {
-            // During a stop a push is only best effort: the client may be closing already. A hanging push was reported.
-            if (this.pushInterval && !this.hangReported) {
-                this.onError(e as Error);
-            }
-        }
+    private reportPushError(error: Error): void {
+        // During a stop a push is only best effort: the client may be closing already. A hanging push was reported.
+        if (this.pushInterval && !this.hangReported) this.onError(error);
     }
 
     // ========================================================================
@@ -733,21 +665,6 @@ export class MetricsCollector {
 
     private async readPlannerState(): Promise<PlannerState | null> {
         const { readPreference } = this.options;
-        return (await this.globalsCollection.findOne({ _id: PLANNER_STATE_DOC_ID }, { readPreference })) as PlannerState | null;
-    }
-
-    // ========================================================================
-    // Helpers
-    // ========================================================================
-
-    private getOrCreateMetric<M extends Counter | Histogram | Gauge>(
-        name: string,
-        MetricClass: new (config: { name: string; help: string; labelNames: string[]; registers: Registry[] }) => M,
-        config: { help: string; labelNames: string[] },
-        registry: Registry,
-    ): M {
-        const existing = registry.getSingleMetric(name);
-        if (existing) return existing as M;
-        return new MetricClass({ name, ...config, registers: [registry] });
+        return (await this.globalsCollection.findOne({ _id: PLANNER_STATE_DOC_ID }, { readPreference, ...replyWithin() })) as PlannerState | null;
     }
 }
