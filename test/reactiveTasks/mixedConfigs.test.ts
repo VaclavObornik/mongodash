@@ -53,7 +53,7 @@ describe('Reactive tasks - instances with different filters at the same time', (
         const yielded: string[] = [];
         instance.setOnError((error) => errors.push(error.message));
         const onInfo = ({ code, taskId }: Document) => code === CODE_REACTIVE_TASK_YIELDED && yielded.push(taskId);
-        await instance.initInstance({ runCronTasks: false, reactiveTaskConcurrency, onInfo, clientOptions } as any, isDatabaseClean);
+        await instance.initInstance({ runCronTasks: false, reactiveTaskConcurrency, onInfo, clientOptions } as any, { keepDatabase: isDatabaseClean });
         isDatabaseClean = true;
         instances.push(instance);
         const { mongodash } = instance;

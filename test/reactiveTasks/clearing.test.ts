@@ -338,64 +338,24 @@ describe('Reactive Tasks Clearing', () => {
         }, 20000);
     });
 
-    describe('reactiveTaskCleanupInterval configuration', () => {
-        it('should parse duration string for cleanup interval', () => {
+    describe('reactiveTaskCleanupInterval', () => {
+        const configure = (reactiveTaskCleanupInterval: number | string) => {
             const { ReactiveTaskScheduler } = require('../../src/reactiveTasks/index');
             const scheduler = new ReactiveTaskScheduler();
-            scheduler.configure({
-                reactiveTaskCleanupInterval: '12h',
-            });
+            scheduler.configure({ reactiveTaskCleanupInterval });
+            return scheduler.internalOptions;
+        };
 
-            expect(scheduler.internalOptions.getNextCleanupDate).toBeDefined();
-            // Check calling it
-            const next = scheduler.internalOptions.getNextCleanupDate();
-            expect(next.getTime()).toBeGreaterThan(Date.now());
+        it.each([
+            ['12h', new Date(2031, 0, 1, 22)],
+            [60 * 60 * 1000, new Date(2031, 0, 1, 11)],
+            ['CRON 0 3 * * *', new Date(2031, 0, 2, 3)],
+        ])('plans the next cleanup for the interval %j', (interval, expected) => {
+            expect(configure(interval).getNextCleanupDate(new Date(2031, 0, 1, 10))).toEqual(expected);
         });
 
-        it('should parse milliseconds for cleanup interval', () => {
-            const { ReactiveTaskScheduler } = require('../../src/reactiveTasks/index');
-            const scheduler = new ReactiveTaskScheduler();
-            scheduler.configure({
-                reactiveTaskCleanupInterval: 3600000, // 1 hour
-            });
-
-            expect(scheduler.internalOptions.getNextCleanupDate).toBeDefined();
-        });
-
-        it('should parse cron expression for cleanup interval', () => {
-            const { ReactiveTaskScheduler } = require('../../src/reactiveTasks/index');
-            const scheduler = new ReactiveTaskScheduler();
-            scheduler.configure({
-                reactiveTaskCleanupInterval: 'CRON 0 3 * * *', // Daily at 3 AM
-            });
-
-            expect(scheduler.internalOptions.getNextCleanupDate).toBeDefined();
-        });
-
-        it('should throw error for invalid cron expression', () => {
-            jest.resetModules();
-
-            const { ReactiveTaskScheduler } = require('../../src/reactiveTasks/index');
-            const scheduler = new ReactiveTaskScheduler();
-
-            expect(() => {
-                scheduler.configure({
-                    reactiveTaskCleanupInterval: 'CRON invalid',
-                });
-            }).toThrow(/Invalid interval/);
-        });
-
-        it('should throw error for invalid duration string', () => {
-            jest.resetModules();
-
-            const { ReactiveTaskScheduler } = require('../../src/reactiveTasks/index');
-            const scheduler = new ReactiveTaskScheduler();
-
-            expect(() => {
-                scheduler.configure({
-                    reactiveTaskCleanupInterval: 'invalid',
-                });
-            }).toThrow(/Invalid interval/);
+        it.each(['CRON invalid', 'invalid'])('refuses the interval %j', (interval) => {
+            expect(() => configure(interval)).toThrow(/Invalid interval/);
         });
     });
 });

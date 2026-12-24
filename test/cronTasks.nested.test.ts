@@ -1,10 +1,10 @@
 import { Collection } from 'mongodb';
 import { getNewInstance, Instance, wait, waitUntil } from './testHelpers';
+import { distantFuture } from './testHelpersCron';
 
 jest.setTimeout(20_000);
 
 const NESTED_CALL_ERROR = 'It is not possible to call runCronTask inside another running task. Use the scheduleCronTaskImmediately() function instead.';
-const distantFuture = () => new Date('2100-01-01');
 
 describe('runCronTask called from other tasks', () => {
     let instance: Instance;

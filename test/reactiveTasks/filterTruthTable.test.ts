@@ -219,7 +219,7 @@ describe(`Task filters against find(): ${filters.length} filters, ${VALUE_IDS.le
         }
     };
 
-    const start = async (concurrency: number, createHandler: (name: string) => ReactiveTaskHandler<Document>, skipClean = true) => {
+    const start = async (concurrency: number, createHandler: (name: string) => ReactiveTaskHandler<Document>, { keepDatabase = true } = {}) => {
         await instance?.cleanUpInstance();
         errors = [];
         infos = [];
@@ -232,7 +232,7 @@ describe(`Task filters against find(): ${filters.length} filters, ${VALUE_IDS.le
                 collectionFactory: null,
                 onInfo: ({ message }: { message: string }) => infos.push(message),
             } as any,
-            skipClean,
+            { keepDatabase },
         );
         const { mongodash } = instance;
         db = mongodash.getMongoClient().db();
@@ -283,7 +283,7 @@ describe(`Task filters against find(): ${filters.length} filters, ${VALUE_IDS.le
     };
 
     beforeAll(async () => {
-        await start(0, () => async () => {}, false);
+        await start(0, () => async () => {}, { keepDatabase: false });
         const { localTime } = await db.command({ hello: 1 });
         serverClockOffsetMs = localTime.getTime() - Date.now();
         await forEachFilter(({ collection }) =>

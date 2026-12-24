@@ -10,15 +10,6 @@ async function waitUntilLeader(scheduler: any): Promise<void> {
     await waitUntil(() => scheduler.leaderElector?.isLeader, { timeoutMs: 10000, message: 'this instance became the leader' });
 }
 
-/**
- * Iter 3: Integration coverage for the four event counters added in iter 4.
- *
- * Each test exercises a specific recording path end-to-end:
- *   leader_elections_total   – onBecomeLeader fires on startup
- *   stream_errors_total      – the change stream closes unexpectedly
- *   flush_failures_total     – batch planning throws and flushTaskBatch catches it
- *   lock_lost_total          – CAS renewal detects nextRunAt was changed by another actor
- */
 describe('Reactive Task Observability Metrics', () => {
     let instance: ReturnType<typeof getNewInstance>;
 

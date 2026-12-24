@@ -253,7 +253,7 @@ describe('reactiveTasks - validation of the task options', () => {
 
     it('stores the history of a task that keeps no entries', async () => {
         const other = getNewInstance();
-        await other.initInstance({}, true);
+        await other.initInstance({}, { keepDatabase: true });
         require('../../src/testing').configureForTesting();
         await other.mongodash.reactiveTask({ task: 'noHistory', collection: 'noHistory', executionHistoryLimit: 0, handler: async () => {} });
         await other.mongodash.startReactiveTasks();

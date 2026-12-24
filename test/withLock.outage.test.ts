@@ -27,7 +27,7 @@ describe('withLock - when a connection was cut without a word', () => {
         first = getNewInstance();
         await first.initInstance({ uri: await proxy.start(), runCronTasks: false, onError: ({ message }) => errors.push(message) });
         second = getNewInstance();
-        await second.initInstance({ runCronTasks: false }, true);
+        await second.initInstance({ runCronTasks: false }, { keepDatabase: true });
     });
 
     afterEach(async () => {

@@ -15,9 +15,9 @@ describe('Reactive tasks - order of the fields in a watchProjection', () => {
     });
     afterEach(() => instance.cleanUpInstance());
 
-    async function registerTask(watchProjection: Document, { concurrency = 1, skipClean = false } = {}) {
+    async function registerTask(watchProjection: Document, { concurrency = 1, keepDatabase = false } = {}) {
         instance = getNewInstance();
-        await instance.initInstance({ runCronTasks: false, reactiveTaskConcurrency: concurrency, onInfo: () => {} }, skipClean);
+        await instance.initInstance({ runCronTasks: false, reactiveTaskConcurrency: concurrency, onInfo: () => {} }, { keepDatabase });
         const { mongodash } = instance;
         source = mongodash.getCollection('items') as any;
         tasks = mongodash.getCollection('items_tasks');
@@ -45,7 +45,7 @@ describe('Reactive tasks - order of the fields in a watchProjection', () => {
         await tasks.updateOne({ sourceDocId: 3 }, { $set: { status: 'completed', nextRunAt: null } });
         await instance.cleanUpInstance();
 
-        const mongodash = await registerTask({ 'a.c': 1, 'a.b': 1, n: 1 }, { skipClean: true });
+        const mongodash = await registerTask({ 'a.c': 1, 'a.b': 1, n: 1 }, { keepDatabase: true });
         await mongodash.startReactiveTasks();
         await waitForRecords(3, { status: 'completed' });
         expect(runs.sort()).toEqual([1, 2]);

@@ -1,9 +1,9 @@
 import { createSandbox } from 'sinon';
 import { CODE_CRON_TASK_SCHEDULED, CODE_CRON_TASK_STARTED } from '../src';
 import { createGate, getNewInstance, Instance, wait, waitUntil } from './testHelpers';
+import { distantFuture } from './testHelpersCron';
 
 const LOCK_RENEWAL_MS = 60 * 1000;
-const distantFuture = () => new Date('2100-01-01');
 
 describe('cronTasks - a cronTaskCaller that does not wait for its task', () => {
     const sandbox = createSandbox();

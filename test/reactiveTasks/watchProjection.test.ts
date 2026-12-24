@@ -226,7 +226,7 @@ describe('reactiveTasks - watchedFields', () => {
             expect(doc3.watchedValues.simple).toBe('B');
             sinon.assert.calledThrice(handler);
 
-            // 4. Update ignored deep value (if we had one, but let's update 'mixed.array' which is ignored)
+            // 4. Update an ignored deep value
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { 'mixed.array': [2] } });
 
             // Should NOT run

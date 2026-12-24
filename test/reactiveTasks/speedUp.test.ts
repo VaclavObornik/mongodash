@@ -16,21 +16,15 @@ describe('Reactive Tasks SpeedUp', () => {
         });
         sourceCollection = instance.mongodash.getCollection('speedup_source');
 
-        // Access the scheduler instance (it's a singleton in index.ts, but we want a fresh one if possible,
-        // or we use the exported class to create a new one for testing if exported)
-        // We need to require it here to get the version that uses the initialized mongo client from getNewInstance
+        // Loaded after getNewInstance(), which resets the modules, so that it uses the client of this instance.
         const { ReactiveTaskScheduler } = require('../../src/reactiveTasks/index');
         scheduler = new ReactiveTaskScheduler();
         scheduler.configure({ reactiveTaskConcurrency: 2 });
         // Regular polling never gets to the task during the test, only speedUp can.
         (scheduler as any).internalOptions.minPollMs = 60000;
         (scheduler as any).internalOptions.maxPollMs = 60000;
-
-        // Mock globals collection for the new scheduler instance
+        // init() would set it only for the scheduler that the library exports.
         (scheduler as any).globalsCollection = instance.mongodash.getCollection('globals');
-        // We need to init the scheduler with the globals collection manually or via init()
-        // But init() sets the singleton.
-        // Let's just set the private property as we did above.
     }, 10000);
 
     afterEach(async () => {
@@ -56,12 +50,9 @@ describe('Reactive Tasks SpeedUp', () => {
 
         await scheduler.start();
 
-        // Spy on speedUp
-        // We need to wait for start() to initialize concurrentRunner
         const concurrentRunner = (scheduler as any).concurrentRunner;
         const speedUpSpy = sandbox.spy(concurrentRunner, 'speedUp');
 
-        // Insert a document to trigger planning
         await sourceCollection.insertOne({ value: 1 });
 
         await waitUntil(() => speedUpSpy.called, { message: 'speedUp was called' });

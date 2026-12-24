@@ -21,7 +21,7 @@ describe('cronTasks - start and stop while init is pending', () => {
 
     afterEach(() => instance.cleanUpInstance());
 
-    const beginInit = () => instance.initInstance({ onInfo: () => undefined }, true);
+    const beginInit = () => instance.initInstance({ onInfo: () => undefined }, { keepDatabase: true });
 
     async function registerDueTask() {
         const { cronTask, scheduleCronTaskImmediately } = instance.mongodash;

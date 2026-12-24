@@ -4,16 +4,9 @@ import { Collection } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { CODE_CRON_TASK_FINISHED, CODE_CRON_TASK_LOCK_LOST, CODE_CRON_TASK_SCHEDULED } from '../src';
 import { createContinuousLock } from '../src/createContinuousLock';
-import { createGate, getNewInstance, Instance, waitUntil } from './testHelpers';
+import { createGate, getNewInstance, Instance, wait, waitUntil } from './testHelpers';
 import { shiftClientClock } from './testHelpersClock';
-
-interface TaskDocument {
-    _id: string;
-    runSince: Date;
-    runImmediately: boolean;
-    lockedTill: null | Date;
-    runLog: { startedAt: Date; finishedAt: Date | null; error: string | null }[];
-}
+import { distantFuture, TaskDocument } from './testHelpersCron';
 
 jest.setTimeout(20_000);
 
@@ -21,7 +14,6 @@ const TASK_ID = 'task';
 const LOCK_TIME_MS = 5 * 60 * 1000;
 const LOCK_RENEWAL_MS = LOCK_TIME_MS / 5;
 const TEN_MINUTES_MS = 10 * 60 * 1000;
-const distantFuture = () => new Date(Date.now() + 24 * 60 * 60 * 1000);
 
 describe('cronTasks - lock ownership', () => {
     const sandbox = createSandbox();
@@ -41,7 +33,7 @@ describe('cronTasks - lock ownership', () => {
         };
         await first.initInstance({ runCronTasks: false, onInfo });
         second = getNewInstance();
-        await second.initInstance({ runCronTasks: false }, true);
+        await second.initInstance({ runCronTasks: false }, { keepDatabase: true });
         collection = first.mongodash.getCollection('cronTasks');
     });
 
@@ -124,6 +116,22 @@ describe('cronTasks - lock ownership', () => {
         assert(runLog[0].finishedAt);
         assert(firstInfoCodes.includes(CODE_CRON_TASK_SCHEDULED));
         assert.deepStrictEqual(lostLocks, []);
+    });
+
+    it('an instance does not ask again and again for a due task that another instance runs', async () => {
+        const run = createGate();
+        await first.mongodash.cronTask(TASK_ID, distantFuture, run.pass);
+        await second.mongodash.cronTask(TASK_ID, distantFuture, run.pass);
+        await first.mongodash.scheduleCronTaskImmediately(TASK_ID);
+        first.mongodash.startCronTasks();
+        await run.reached;
+        const claims = sandbox.spy(second.mongodash.getCollection('cronTasks'), 'findOneAndUpdate');
+
+        second.mongodash.startCronTasks();
+        await waitUntil(() => claims.called, { message: 'the second instance polls' });
+        await wait(300);
+
+        assert(claims.callCount < 5, `${claims.callCount} polls in 300 ms`);
     });
 
     it('a run that was ordered is repeated by another instance when its process dies', async () => {

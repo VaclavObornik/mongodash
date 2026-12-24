@@ -59,17 +59,8 @@ describe('reactiveTasks filtering', () => {
         await instance.mongodash.startReactiveTasks();
 
         try {
-            // 1. Insert document for allowed task
-            // Note: Both tasks watch the same collection, so inserting one doc triggers both tasks (conceptually)
-            // But since we filter by task name, only 'allowedTask' should be processed.
-            // Wait, reactiveTask definitions are separate.
-            // If I insert a document, both tasks are "triggered" in the sense that they are in the registry.
-            // The planner will plan both tasks (create task records).
-            // The worker should only pick up 'allowedTask'.
-
+            // Both tasks are planned for the document, but the worker may only take one of them.
             await collection.insertOne({ _id: 'doc1' } as Document);
-
-            // Expect allowedHandler to be called
             await waitForAllowed();
             sinon.assert.calledOnce(allowedHandler);
 

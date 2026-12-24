@@ -53,9 +53,9 @@ export function getNewInstance() {
 
     const usedCollections: { [key: string]: Collection } = {};
 
-    const initInstance = async (initOptions: Partial<InitOptions> = {}, skipClean = false) => {
+    const initInstance = async (initOptions: Partial<InitOptions> = {}, { keepDatabase = false } = {}) => {
         debug('initInstance');
-        if (!skipClean) {
+        if (!keepDatabase) {
             await cleanTestingDatabases();
         }
 

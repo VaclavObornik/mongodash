@@ -24,7 +24,7 @@ describe('Reactive tasks - a crash while a new trigger config is stored', () => 
         const { mongodash } = instance;
         const errors: string[] = [];
         instance.setOnError((error) => errors.push(error.message));
-        await instance.initInstance({ runCronTasks: false, onInfo: () => {} }, !cleanDatabase);
+        await instance.initInstance({ runCronTasks: false, onInfo: () => {} }, { keepDatabase: !cleanDatabase });
         await mongodash.reactiveTask({ task: 'evolving', collection: 'evolving', filter, handler: async () => {} });
 
         if (cleanDatabase) {

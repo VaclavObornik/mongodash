@@ -2,6 +2,7 @@ import { range } from 'lodash';
 import { Collection, Document } from 'mongodb';
 import { createSandbox, SinonSpy } from 'sinon';
 import { getNewInstance, waitUntil } from '../testHelpers';
+import { isScan, waitForScan } from '../testHelpersReactive';
 
 describe('Planning of many tasks on one collection', () => {
     jest.setTimeout(60000);
@@ -38,7 +39,7 @@ describe('Planning of many tasks on one collection', () => {
         );
     const start = async () => {
         await mongodash.startReactiveTasks();
-        await waitUntil(() => infos.includes('Reconciliation complete.'), { timeoutMs: 30000, message: 'the startup scan is complete' });
+        await waitForScan(infos);
     };
     const isPlanning = (pipeline: Document[]) => pipeline.some((stage) => stage.$merge);
     const getPlannings = (aggregate: SinonSpy) => aggregate.args.map(([pipeline]) => pipeline as Document[]).filter(isPlanning);
@@ -113,7 +114,7 @@ describe('Planning of many tasks on one collection', () => {
         const planned = await tasks.distinct('task', { sourceDocId: 'doc' });
         expect(planned.sort()).toEqual(range(40, 51).map((index) => `task${index}`));
 
-        const scans = aggregate.args.filter(([pipeline]) => (pipeline as Document[]).some((stage) => stage.$sort));
+        const scans = aggregate.args.filter(([pipeline]) => isScan(pipeline));
         expect(scans).toEqual([]);
 
         const lateToken = await token();

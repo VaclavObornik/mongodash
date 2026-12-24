@@ -89,5 +89,6 @@ export async function mountDashboard(options: { url: string; globals: { fetch: u
     };
     const loadModule = (name: string) => load(path.join(srcDir, name));
     const { notices } = loadModule('notices.ts');
-    return { router, views, store: loadModule('store.ts'), notices, root, loadModule, warnings, unmount };
+    const shownNotices = () => notices.value.map(({ kind, text }: { kind: string; text: string }) => [kind, text]);
+    return { router, views, store: loadModule('store.ts'), shownNotices, root, loadModule, warnings, unmount };
 }

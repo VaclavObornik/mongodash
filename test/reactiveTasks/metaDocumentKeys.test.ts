@@ -3,14 +3,14 @@ import * as sinon from 'sinon';
 import { ReactiveTask } from '../../src';
 import { toMetricValues } from '../../src/reactiveTasks/clusterTotals';
 import { toMetaKey } from '../../src/reactiveTasks/metaDocumentKeys';
+import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getConnectionString } from '../../tools/testingDatabase';
 import { getNewInstance, waitUntil } from '../testHelpers';
-import { createPlanningProbe, GlobalsRegistryDoc } from '../testHelpersReactive';
+import { createPlanningProbe, GlobalsRegistryDoc, isScan } from '../testHelpersReactive';
 
 jest.setTimeout(60_000);
 
 const GLOBALS_COLLECTION = '_mongodash_globals';
-const META_DOC_ID = '_mongodash_planner_state';
 const META_DOC_ID_OF_2X = '_mongodash_planner_meta';
 
 type TestTask = Partial<ReactiveTask<Document>> & { task: string; collection?: string };
@@ -35,7 +35,7 @@ describe('toMetaKey', () => {
     });
 });
 
-describe('Reactive tasks - names with special characters in the meta document', () => {
+describe('Reactive tasks - names with special characters in the state of the planner', () => {
     let client: MongoClient;
     let db: Db;
     let globals: Collection<Document & { _id: string }>;
@@ -77,7 +77,7 @@ describe('Reactive tasks - names with special characters in the meta document', 
         instance.setOnError((error) => errors.push(error));
         const { mongodash } = instance;
         const runs: string[] = [];
-        await instance.initInstance({ globalsCollection: GLOBALS_COLLECTION, onInfo: () => {}, monitoring }, true);
+        await instance.initInstance({ globalsCollection: GLOBALS_COLLECTION, onInfo: () => {}, monitoring }, { keepDatabase: true });
         for (const definition of tasks) {
             await mongodash.reactiveTask({
                 collection: 'documents',
@@ -100,7 +100,7 @@ describe('Reactive tasks - names with special characters in the meta document', 
         const scans = aggregate
             .getCalls()
             .map((call) => call.args[0] as Document[])
-            .filter((pipeline) => pipeline.some((stage) => stage.$sort));
+            .filter(isScan);
         return { instance, runs, scans };
     }
 
@@ -112,7 +112,7 @@ describe('Reactive tasks - names with special characters in the meta document', 
 
     const insertDocuments = (count: number, collection = 'documents') =>
         db.collection<{ _id: string }>(collection).insertMany(Array.from({ length: count }, (_, i) => ({ _id: `d${i + 1}` })));
-    const readMetaDocument = () => globals.findOne({ _id: META_DOC_ID });
+    const readPlannerState = () => globals.findOne({ _id: PLANNER_STATE_DOC_ID });
 
     const reprocessAll = (handlerVersion: number) => ({ handlerVersion, onHandlerVersionChange: 'reprocess_all' as const });
 
@@ -181,7 +181,7 @@ describe('Reactive tasks - names with special characters in the meta document', 
 
             expect(handled).toEqual([]);
             expect(scans).toHaveLength(0);
-            const { tasks, reconciliation } = (await readMetaDocument())!;
+            const { tasks, reconciliation } = (await readPlannerState())!;
             expect(tasks[toMetaKey(task)]).toEqual({ triggerConfig: { filter: '', watchProjection: '{}' }, collection: 'documents', handlerVersion: 2 });
             expect(reconciliation[toMetaKey(task)]).toBe(true);
             expect(tasks.orders?.sync ?? tasks.$orders ?? {}).toEqual({});
@@ -234,7 +234,7 @@ describe('Reactive tasks - names with special characters in the meta document', 
 
             expect(scans.map(([firstStage]) => firstStage)).toEqual([{ $match: { $expr: { $gt: ['$_id', { $literal: 'd1' }] } } }]);
             expect(handled).toEqual(['sync:d2', 'sync:d3']);
-            expect((await readMetaDocument())!.reconciliationState).toEqual({});
+            expect((await readPlannerState())!.reconciliationState).toEqual({});
         });
 
         it('starts from the beginning when the filter changed in the meantime', async () => {
@@ -264,7 +264,10 @@ describe('Reactive tasks - names with special characters in the meta document', 
     it('stores metrics of a leader whose id starts with "$"', async () => {
         const instance = getNewInstance();
         instances.push(instance);
-        await instance.initInstance({ globalsCollection: GLOBALS_COLLECTION, runCronTasks: false, instanceId: '$pod', monitoring: { enabled: true } }, true);
+        await instance.initInstance(
+            { globalsCollection: GLOBALS_COLLECTION, runCronTasks: false, instanceId: '$pod', monitoring: { enabled: true } },
+            { keepDatabase: true },
+        );
         await instance.mongodash.reactiveTask({ collection: 'dummy', task: 'dummy', handler: async () => undefined });
         await instance.mongodash.startReactiveTasks();
 

@@ -34,7 +34,7 @@ describe('Reactive Tasks - the position of the first change stream', () => {
     async function createInstance(globalsCollection?: Collection<any>) {
         const instance = getNewInstance();
         instance.setOnError((error) => errors.push(error));
-        await instance.initInstance({ runCronTasks: false, onInfo: () => undefined, globalsCollection }, instances.length > 0);
+        await instance.initInstance({ runCronTasks: false, onInfo: () => undefined, globalsCollection }, { keepDatabase: instances.length > 0 });
         instances.push(instance);
         const scheduler = instance.mongodash._scheduler as any;
         scheduler.updateInternalOptions({ lockHeartbeatMs: 200, minPollMs: 10, maxPollMs: 50, jitterMs: 1, minBatchIntervalMs: 10, batchIntervalMs: 20 });

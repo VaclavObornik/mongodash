@@ -23,7 +23,7 @@ describe('Leader lock - processes with the same instanceId', () => {
     async function startProcess(): Promise<Instance> {
         const process = getNewInstance();
         const isFirst = processes.push(process) === 1;
-        await process.initInstance({ runCronTasks: false, instanceId: 'the same' }, !isFirst);
+        await process.initInstance({ runCronTasks: false, instanceId: 'the same' }, { keepDatabase: !isFirst });
         process.mongodash._scheduler.updateInternalOptions({ lockHeartbeatMs: 50 });
         await process.mongodash.reactiveTask({ collection: 'leads', task: 'leads', handler: async () => undefined });
         await process.mongodash.startReactiveTasks();

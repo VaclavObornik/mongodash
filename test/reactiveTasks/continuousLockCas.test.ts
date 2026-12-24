@@ -2,12 +2,6 @@ import { Collection, ObjectId } from 'mongodb';
 import { createContinuousLock } from '../../src/createContinuousLock';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
-/**
- * Covers the opt-in CAS mode of createContinuousLock added in Iter 2.
- * Without CAS, a slow worker whose lock expires would keep overwriting the
- * new claimant's lock value during background renewal. With CAS, we detect
- * the loss and call onLockLost.
- */
 describe('createContinuousLock - CAS mode', () => {
     let instance: ReturnType<typeof getNewInstance>;
     let collection: Collection<{ _id: ObjectId; lockUntil: Date | null }>;

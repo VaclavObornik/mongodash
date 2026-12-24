@@ -23,16 +23,6 @@ describe('waitUntilReactiveTasksIdle', () => {
 
     beforeEach(async () => {
         instance = getNewInstance();
-        // Do NOT init yet, we need to setup collections first?
-        // No, getNewInstance provides collectionFactory which uses getCollection.
-        // We can get collections from mongodash object before init?
-        // getCollection usually requires init.
-        // BUT getNewInstance's collectionFactory handles it or we use instance.mongodash.getCollection AFTER init.
-
-        // Wait, getNewInstance's initInstance calls init.
-        // We passed collectionFactory hook in getNewInstance.
-
-        // Let's Init FIRST.
         await instance.initInstance({ globalsCollection: 'globals', reactiveTaskConcurrency: 2 });
 
         const mongodash = instance.mongodash;
@@ -41,8 +31,7 @@ describe('waitUntilReactiveTasksIdle', () => {
         stopReactiveTasks = mongodash.stopReactiveTasks;
         reactiveTask = mongodash.reactiveTask;
 
-        // Load helper strictly after resetModules (which happened in getNewInstance)
-        // We need to re-require the helper so it binds to the SAME reactiveTasks module instance
+        // Loaded after getNewInstance(), which resets the modules, so that it belongs to this instance.
         waitUntilReactiveTasksIdle = require('../../src/testing/waitUntilReactiveTasksIdle').waitUntilReactiveTasksIdle;
         ObjectId = require('mongodb').ObjectId;
 
@@ -309,8 +298,6 @@ describe('waitUntilReactiveTasksIdle', () => {
                 const slowDoc = { _id: new ObjectId() };
                 await slowCollection.insertOne(slowDoc);
 
-                // Wait for tasks creation (approximate, since we have 2 collections)
-                // We can check the tasks collections which are likely test_idle_source_fast_tasks and test_idle_source_slow_tasks
                 const fastTasksCol = instance.mongodash.getCollection('test_idle_source_fast_tasks');
                 const slowTasksCol = instance.mongodash.getCollection('test_idle_source_slow_tasks');
 

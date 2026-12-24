@@ -250,7 +250,9 @@ describe('ReactiveTaskOps.executePlanningPipeline with an error of the server', 
     });
 
     it('rejects when a temporary error interrupts the search for a document', async () => {
-        const { planning } = run(range(100), (_, __, call) => ({ code: call < 6 ? 2 : 11601 }));
+        let failures = 0;
+        const { planning } = run(range(100), (filter) => (filter === '{"n":2}' ? { code: ++failures < 6 ? 2 : 11601 } : undefined));
+
         await expect(planning).rejects.toMatchObject({ code: 11601 });
     });
 });

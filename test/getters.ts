@@ -1,7 +1,8 @@
 import * as assert from 'assert';
+import { noop } from 'lodash';
 import { MongoClient } from 'mongodb';
 import { getNewInstance } from './testHelpers';
-const { getConnectionString } = require('../tools/testingDatabase');
+const { cleanTestingDatabases, getConnectionString } = require('../tools/testingDatabase');
 
 describe('getters', () => {
     describe('getCollection', function () {
@@ -87,26 +88,20 @@ describe('getters', () => {
         });
     });
 
-    describe('init with custom globalsCollection', function () {
-        it('should accept a Collection instance as globalsCollection', async () => {
-            const instance = getNewInstance();
-            try {
-                const mongoClient = new MongoClient(getConnectionString());
-                await mongoClient.connect();
-                const db = mongoClient.db();
-                const customGlobalsCollection = db.collection('custom_globals');
+    it('init() keeps the state of the library in the Collection given as globalsCollection', async () => {
+        await cleanTestingDatabases();
+        const mongoClient = await new MongoClient(getConnectionString()).connect();
+        const globalsCollection = mongoClient.db().collection('custom_globals');
+        const instance = getNewInstance();
+        try {
+            await instance.mongodash.init({ mongoClient, globalsCollection, onInfo: noop });
+            await instance.mongodash.reactiveTask({ task: 'task', collection: 'orders', handler: async () => undefined });
+            await instance.mongodash.startReactiveTasks();
 
-                await instance.mongodash.init({
-                    mongoClient,
-                    globalsCollection: customGlobalsCollection as any,
-                });
-
-                // Verify the client is initialized
-                const client = instance.mongodash.getMongoClient();
-                assert.strictEqual(client, mongoClient);
-            } finally {
-                await instance.cleanUpInstance();
-            }
-        });
+            assert.ok(await globalsCollection.findOne({}), 'nothing is in the given collection');
+            assert.strictEqual(await mongoClient.db().collection('_mongodash_globals').findOne({}), null);
+        } finally {
+            await instance.cleanUpInstance();
+        }
     });
 });

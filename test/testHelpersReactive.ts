@@ -82,6 +82,13 @@ export async function createPlanningProbe(mongodash: typeof Mongodash) {
     return { waitUntilPlanned, waitUntilSettled };
 }
 
+/** Only a scan sorts the documents of the source collection. */
+export const isScan = (pipeline: Document[] = []): boolean => pipeline.some((stage) => stage.$sort);
+
+/** @param infos The messages that `onInfo` got since the start. */
+export const waitForScan = (infos: string[]) =>
+    waitUntil(() => infos.includes('Reconciliation complete.'), { timeoutMs: 30_000, message: 'the scan is complete' });
+
 /**
  * Finds a metric by name from the JSON array returned by registry.getMetricsAsJSON()
  */

@@ -93,27 +93,20 @@ describe('Reactive Task Management', function () {
             await API.startReactiveTasks();
         });
 
-        it('should mark processing task as processing_dirty when retried', async () => {
+        it('lets a retried task run again after its current run, and keeps the lock of that run', async () => {
             const db = API.getMongoClient().db();
             const sourceDocId = (await db.collection(sourceCollectionName).insertOne({})).insertedId;
+            const lockedTill = new Date(Date.now() + 60_000);
+            const running = { task: taskName, sourceDocId, status: 'processing', attempts: 1, nextRunAt: lockedTill, dueAt: new Date() };
+            await db.collection(tasksCollectionName).insertOne({ ...running, createdAt: new Date(), updatedAt: new Date() });
 
-            await db.collection(tasksCollectionName).insertOne({
-                task: taskName,
-                sourceDocId,
-                status: 'processing',
-                attempts: 1,
-                nextRunAt: new Date(),
-                dueAt: new Date(),
-                createdAt: new Date(),
-                updatedAt: new Date(),
-            } as any);
+            for (const retry of ['first', 'second']) {
+                const { modifiedCount } = await API.retryReactiveTasks({ task: taskName, sourceDocFilter: { _id: sourceDocId } });
 
-            const res = await API.retryReactiveTasks({ task: taskName, sourceDocFilter: { _id: sourceDocId } });
-            expect(res.modifiedCount).toBe(1);
-
-            const updatedTask = (await db.collection(tasksCollectionName).findOne({ sourceDocId })) as any;
-            expect(updatedTask.status).toBe('processing_dirty');
-            expect(updatedTask.attempts).toBe(0);
+                expect([retry, modifiedCount]).toEqual([retry, 1]);
+                const record = await db.collection(tasksCollectionName).findOne({ sourceDocId });
+                expect(record).toMatchObject({ status: 'processing_dirty', attempts: 0, nextRunAt: lockedTill });
+            }
         });
 
         it('counts the lag of a retried task from the retry', async () => {
@@ -155,7 +148,6 @@ describe('Reactive Task Management', function () {
                 sourceDocId: id,
                 status: 'failed',
                 attempts: 5,
-                scheduledAt: new Date(), // Wait, scheduledAt is gone? Yes. nextRunAt.
                 nextRunAt: new Date(),
                 createdAt: new Date(),
                 updatedAt: new Date(),
@@ -193,6 +185,7 @@ describe('Reactive Task Management', function () {
         });
 
         it('should retry ALL tasks if no filter provided', async () => {
+            await API.stopReactiveTasks();
             const db = API.getMongoClient().db();
             await db.collection(tasksCollectionName).insertOne({
                 task: taskName,

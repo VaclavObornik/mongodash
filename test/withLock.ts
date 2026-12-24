@@ -1,12 +1,9 @@
 import * as assert from 'assert';
-import _debug from 'debug';
 import { isEqual, times } from 'lodash';
 import { Document } from 'mongodb';
 import { createSandbox } from 'sinon';
 import { getNewInstance, wait, waitUntil } from './testHelpers';
 import { getLaterClock } from './testHelpersClock';
-
-const debug = _debug('mongodash:withLockTests');
 
 describe('withLock', () => {
     let instance: ReturnType<typeof getNewInstance>;
@@ -33,21 +30,13 @@ describe('withLock', () => {
         const stubs = times(10, () =>
             sandbox.spy(async () => {
                 const startedAt = new Date();
-                debug('Called method');
                 await wait(jobTime);
                 callTimes.push({ startedAt, finishedAt: new Date() });
                 return expectedReturnValue;
             }),
         );
 
-        const jobs = stubs.map((stub) =>
-            withLock(key, stub, { maxWaitForLock, startingDelay: 50, expireIn: 15 * 1000 }).then(
-                (result: number) => debug(`Result ${result}`),
-                (err: Error) => debug(`Thrown ${err}`), // Need to suppress error, NodeJS 10 cannot Promise.allSettled()
-            ),
-        );
-
-        await Promise.all(jobs);
+        await Promise.allSettled(stubs.map((stub) => withLock(key, stub, { maxWaitForLock, startingDelay: 50, expireIn: 15 * 1000 })));
 
         const successfulJobs = stubs.filter((stub) => stub.called);
         const maxSuccessfulJobs = maxWaitForLock / jobTime;
@@ -66,75 +55,39 @@ describe('withLock', () => {
         );
     }, 7000);
 
-    it.each([100, 500, 1000])('should throw if the lock cannot be acquired in a %i ms', async (time) => {
+    it.each([100, 500, 1000])('refuses a second caller while another one holds the lock for the whole maxWaitForLock (%i ms)', async (maxWaitForLock) => {
         const { withLock, getCollection, isLockAlreadyAcquiredError, LockAlreadyAcquiredError } = instance.mongodash;
-        const key = `key-${time}`;
-
-        let lockAcquiredResolver: () => void;
-        const lockAcquiredPromise = new Promise<void>((resolve) => {
-            lockAcquiredResolver = resolve;
+        const collection = getCollection('locks');
+        const findOneAndUpdate = collection.findOneAndUpdate.bind(collection);
+        let slowestAttempt = 0;
+        sandbox.stub(collection, 'findOneAndUpdate').callsFake(async (...args: Parameters<typeof findOneAndUpdate>) => {
+            const attemptStart = Date.now();
+            try {
+                return await findOneAndUpdate(...args);
+            } finally {
+                slowestAttempt = Math.max(slowestAttempt, Date.now() - attemptStart);
+            }
         });
-        let releaseLock: () => void;
-        const lockHeldPromise = new Promise<void>((resolve) => {
-            releaseLock = resolve;
+        const startingDelay = 50;
+        let waitedMs = 0;
+
+        const error = await withLock('key', async () => {
+            slowestAttempt = 0;
+            const start = Date.now();
+            const refusal = await withLock('key', async () => undefined, { maxWaitForLock, startingDelay }).catch((reason) => reason);
+            waitedMs = Date.now() - start;
+            return refusal;
         });
 
-        const promise = withLock(key, async () => {
-            lockAcquiredResolver();
-            await lockHeldPromise;
-        });
-
-        // wait for the lock to be acquired
-        await Promise.race([lockAcquiredPromise, promise]);
-
-        try {
-            const collection = getCollection('locks');
-            const findOneAndUpdate = collection.findOneAndUpdate.bind(collection);
-            let slowestAttempt = 0;
-            sandbox.stub(collection, 'findOneAndUpdate').callsFake(async (...args: Parameters<typeof findOneAndUpdate>) => {
-                const attemptStart = Date.now();
-                try {
-                    return await findOneAndUpdate(...args);
-                } finally {
-                    slowestAttempt = Math.max(slowestAttempt, Date.now() - attemptStart);
-                }
-            });
-
-            const startingDelay = 50;
-            const start = new Date();
-            let caughtError: any;
-            await assert.rejects(async () => {
-                try {
-                    await withLock(
-                        key,
-                        async () => {
-                            /* noop */
-                        },
-                        { maxWaitForLock: time, startingDelay },
-                    );
-                } catch (err) {
-                    caughtError = err;
-                    throw err;
-                }
-            }, /The lock is already acquired./);
-
-            const end = new Date();
-            const realWait = end.getTime() - start.getTime();
-            debug(`start at ${start.toISOString()}, end at ${end.toISOString()}, difference ${realWait}`);
-            const tolerance = 100;
-
-            // withLock gives up early when another attempt, expected to last as long as the previous one, would not fit into maxWaitForLock
-            assert(realWait >= time - startingDelay - slowestAttempt - tolerance, `The wait time was not long enough (${realWait}).`);
-
-            assert.strictEqual(caughtError instanceof LockAlreadyAcquiredError, true);
-            assert.strictEqual((caughtError as Error).name, 'LockAlreadyAcquiredError');
-            assert.strictEqual(isLockAlreadyAcquiredError(caughtError), true);
-            assert.strictEqual(isLockAlreadyAcquiredError(caughtError, key), true);
-            assert.strictEqual(isLockAlreadyAcquiredError(caughtError, 'anotherKey'), false);
-        } finally {
-            releaseLock!();
-            await promise;
-        }
+        assert(error instanceof LockAlreadyAcquiredError);
+        assert.strictEqual(error.name, 'LockAlreadyAcquiredError');
+        assert.strictEqual(error.message, 'The lock is already acquired.');
+        assert.strictEqual(isLockAlreadyAcquiredError(error), true);
+        assert.strictEqual(isLockAlreadyAcquiredError(error, 'key'), true);
+        assert.strictEqual(isLockAlreadyAcquiredError(error, 'anotherKey'), false);
+        // withLock gives up early when another attempt, expected to last as long as the previous one, would not fit into maxWaitForLock
+        const tolerance = 100;
+        assert(waitedMs >= maxWaitForLock - startingDelay - slowestAttempt - tolerance, `The wait time was not long enough (${waitedMs}).`);
     });
 
     it('should acquire lock immediately', async () => {
@@ -155,17 +108,9 @@ describe('withLock', () => {
     it('should propagate error and release the lock on failure', async () => {
         const { withLock, LockAlreadyAcquiredError, isLockAlreadyAcquiredError } = instance.mongodash;
         const key = 3;
-        let caughtError: any;
-        await assert.rejects(async () => {
-            try {
-                await withLock(key, async () => {
-                    throw new Error('Some error!!!');
-                });
-            } catch (err) {
-                caughtError = err;
-                throw err;
-            }
-        }, /Some error!!!/);
+        const failure = new Error('Some error!!!');
+        const caughtError = await withLock(key, () => Promise.reject(failure)).catch((error) => error);
+        assert.strictEqual(caughtError, failure);
 
         const startingDelay = 2000;
         const start = new Date();

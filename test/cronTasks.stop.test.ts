@@ -1,4 +1,5 @@
 import { noop, times, uniqueId } from 'lodash';
+import { CODE_CRON_TASK_STARTED } from '../src';
 import { getNewInstance, Instance, wait, waitUntil } from './testHelpers';
 
 jest.setTimeout(20_000);
@@ -413,6 +414,40 @@ describe('the promise returned by stopCronTasks', () => {
             await stopped;
             expect(task.runs).toBe(0);
             expect(await getDocuments()).toEqual([expect.objectContaining({ lockedTill: null, runLog: [] })]);
+        });
+
+        it('reports the late error of a poll that has another reason than the closed client', async () => {
+            await start();
+            const { mongodash } = instance;
+            const poll = await holdNext('findOneAndUpdate', () => {
+                throw new Error('late failure');
+            });
+            await mongodash.cronTask('task', inAnHour, noop);
+            await waitUntil(() => poll.isWaiting, { message: 'the scheduler polls' });
+
+            await mongodash.stopCronTasks();
+            poll.release();
+
+            await waitUntil(() => errors.length > 0, { message: 'the error is reported' });
+            expect(errors.map(({ message }) => message)).toEqual(['late failure']);
+        });
+
+        it('waits for a task that was just about to start', async () => {
+            let stopped: Promise<void> | undefined;
+            const onInfo = ({ code, taskId }: { code: string; taskId?: string }) => {
+                if (code === CODE_CRON_TASK_STARTED && taskId) stopped = instance.mongodash.stopCronTasks();
+            };
+            await start(1, { onInfo } as any);
+            const task = makeBlockedTask();
+            await runNow(task);
+            const tracked = trackResolution(stopped!);
+
+            await wait(1.5 * LIMIT_MS);
+            expect(tracked.resolved).toBe(false);
+            task.release();
+            await stopped;
+
+            expect(task.finished).toBe(1);
         });
 
         it('does not end the process when nobody waits for such a call and the client is closed after the stop', async () => {

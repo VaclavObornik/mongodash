@@ -48,9 +48,9 @@ describe('Reactive Task metrics packages', () => {
 
     async function createInstance(monitoring?: InitOptions['monitoring']): Promise<Instance> {
         const instance = getNewInstance();
-        const skipClean = instances.length > 0;
+        const keepDatabase = instances.length > 0;
         instances.push(instance);
-        await instance.initInstance({ globalsCollection, onError: (e) => errors.push(e), onInfo: noop, monitoring }, skipClean);
+        await instance.initInstance({ globalsCollection, onError: (e) => errors.push(e), onInfo: noop, monitoring }, { keepDatabase });
         return instance;
     }
 

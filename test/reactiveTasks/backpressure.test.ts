@@ -111,6 +111,21 @@ describe('Reactive Tasks - reading faster than planning', () => {
         expect(progress).toEqual([...progress].sort());
     });
 
+    it('does not save the position of a change that still waits behind the running planning', async () => {
+        await insertMany(0, 1);
+        await waitUntil(() => firstPlanning.started, { message: 'the first change is being planned' });
+        await insertMany(1, 1);
+        await waitUntil(() => planner().taskBatch.size === 1, { message: 'the second change waits' });
+        const waitingToken = planner().streamProgress.lastToken._data;
+
+        settleFirstPlanning();
+        await waitUntil(() => planned.size === 2, { message: 'both changes are planned' });
+
+        const tokensAfterTheFirst = savedTokens.filter((saved) => saved.planned === 1).map(({ token }) => token);
+        expect(tokensAfterTheFirst).toHaveLength(1);
+        expect(tokensAfterTheFirst[0] < waitingToken).toBe(true);
+    });
+
     it('does not save a position past a failed batch while others are waiting', async () => {
         instance.setOnError(noop);
         await insertMany(0, BACKLOG);

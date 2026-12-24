@@ -4,6 +4,7 @@ import { createSandbox, SinonSpy } from 'sinon';
 import { ReactiveTask } from '../../src';
 import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
+import { isScan, waitForScan } from '../testHelpersReactive';
 
 type Source = Document & { _id: string };
 type Options = Partial<ReactiveTask<Document>>;
@@ -26,19 +27,19 @@ describe('Reactive Tasks - an expression that fails on a document', () => {
 
     beforeEach(async () => {
         handled = [];
-        await init(false);
+        await init();
     });
     afterEach(async () => {
         sandbox.restore();
         await instance.cleanUpInstance();
     });
 
-    async function init(skipClean: boolean) {
+    async function init({ keepDatabase = false } = {}) {
         errors = [];
         infos = [];
         instance = getNewInstance();
         instance.setOnError((error) => errors.push(error.message));
-        await instance.initInstance({ runCronTasks: false, onInfo: ({ message }) => infos.push(message) }, skipClean);
+        await instance.initInstance({ runCronTasks: false, onInfo: ({ message }) => infos.push(message) }, { keepDatabase });
         instance.mongodash._scheduler.updateInternalOptions({ minBatchIntervalMs: 50, lockHeartbeatMs: 100, minPollMs: 10, maxPollMs: 50, jitterMs: 1 });
         source = instance.mongodash.getCollection('items') as any;
         other = instance.mongodash.getCollection('others') as any;
@@ -59,7 +60,7 @@ describe('Reactive Tasks - an expression that fails on a document', () => {
         } as ReactiveTask<Document>);
     const start = async () => {
         await instance.mongodash.startReactiveTasks();
-        await waitUntil(() => infos.includes('Reconciliation complete.'), { timeoutMs: 20000, message: 'the startup scan is complete' });
+        await waitForScan(infos);
     };
     const waitForRun = (...runs: string[]) =>
         waitUntil(() => runs.every((run) => handled.includes(run)), { timeoutMs: 20000, message: `${runs} were handled, not only ${handled}` });
@@ -122,11 +123,11 @@ describe('Reactive Tasks - an expression that fails on a document', () => {
         const getScansAfterChange = async (filter: Document) => {
             await instance.cleanUpInstance();
             sandbox.restore();
-            await init(true);
+            await init({ keepDatabase: true });
             const aggregate = sandbox.spy(source, 'aggregate');
             await register('failing', { filter, watchProjection });
             await start();
-            return aggregate.args.filter(([pipeline]) => pipeline!.some((stage) => stage.$sort)).length;
+            return aggregate.args.filter(([pipeline]) => isScan(pipeline)).length;
         };
 
         expect(await getScansAfterChange({ n: { $gte: 1 } })).toBe(1);
@@ -174,7 +175,7 @@ describe('Reactive Tasks - an expression that fails on a document', () => {
         await waitUntil(async () => !(await readState()).reconciliation?.failing, { timeoutMs: 20000, message: 'the task waits for a scan' });
         await instance.cleanUpInstance();
         sandbox.restore();
-        await init(true);
+        await init({ keepDatabase: true });
         // The position is past the documents, so only a scan can find them.
         await globals.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $set: { 'streamState.startOperationTime': await getServerTime() } });
 
