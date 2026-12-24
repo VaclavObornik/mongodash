@@ -1,11 +1,13 @@
 import * as _debug from 'debug';
-import { Document, Filter, FindOptions } from 'mongodb';
+import { ClientSession, Document, Filter, FindOptions } from 'mongodb';
 import { inspect } from 'util';
+import { callTask } from '../callTask';
 import { createContinuousLock, getRenewalDelay } from '../createContinuousLock';
 import { startStopwatch } from '../getRealTime';
 import { replyWithin, toClientValue } from '../mongoCompatibility';
 import { onError } from '../OnError';
 import { onInfo } from '../OnInfo';
+import { repeatWrite } from '../repeatWrite';
 import { toFailure } from '../toFailure';
 import { compileWatchProjection, orderFields } from './compileWatchProjection';
 import { getErrorText } from './getErrorText';
@@ -27,9 +29,11 @@ import {
     ReactiveTaskFilter,
     ReactiveTaskInternal,
     ReactiveTaskRecord,
+    ReactiveTaskStatus,
     TaskConditionFailedError,
 } from './ReactiveTaskTypes';
 import { readDocument } from './readDocument';
+import { STOP_WAIT_MS } from './waitForInFlight';
 
 import { MetricsCollector } from './MetricsCollector';
 
@@ -47,6 +51,45 @@ const SKIP_YIELDED_MS = 10 * 1000;
 const MAX_YIELD_MS = 60 * 60 * 1000;
 const NOTE_YIELDED_RUN_MS = 60 * 1000;
 const LOST_RUN_ERROR = 'The run did not finish. Its process probably stopped.';
+
+/** Made by markCompleted(). */
+interface Completion {
+    durationMs: number;
+    isInTransaction: boolean;
+    /** In a transaction, and after an error, only the record shows whether the completion is there. */
+    isUncertain: boolean;
+}
+
+/** What is known about one run of a task. */
+interface TaskRun {
+    taskRecord: ReactiveTaskRecord<Document>;
+    taskDef: ReactiveTaskInternal<Document>;
+    startedAt: number;
+    /** An outcome changes `nextRunAt`, and the next renewal would take that for a lost lock. So this comes before every outcome. */
+    stopLock: () => Promise<void>;
+    isLockLost: boolean;
+    /** The last getDocument() has found no document. */
+    wasSkipped: boolean;
+    isFailureReported: boolean;
+    deferredTo?: Date;
+    throttledUntil?: Date;
+    completion?: Completion;
+}
+
+const createRun = (taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): TaskRun => ({
+    taskRecord,
+    taskDef,
+    startedAt: Date.now(),
+    stopLock: async () => {},
+    isLockLost: false,
+    wasSkipped: false,
+    isFailureReported: false,
+});
+
+const describeTask = ({ task, sourceDocId }: ReactiveTaskRecord<Document>): string =>
+    `the reactive task '${task}' for the document ${inspect(sourceDocId, { breakLength: Infinity })}`;
+
+const isOpen = (status?: ReactiveTaskStatus): boolean => status === 'processing' || status === 'processing_dirty';
 
 /**
  * Responsible for executing reactive tasks.
@@ -193,30 +236,21 @@ export class ReactiveTaskWorker {
     }
 
     /** Ends the task as if its handler had thrown in the last allowed attempt. */
-    private async failAbandonedTask(
-        taskRecord: ReactiveTaskRecord<Document>,
-        { repository, retryStrategy, executionHistoryLimit }: ReactiveTaskInternal<Document>,
-    ): Promise<void> {
-        const { task, sourceDocId } = taskRecord;
+    private async failAbandonedTask(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>): Promise<void> {
         const error = new Error(
-            `Abandoned: the last run of the reactive task '${task}' for the document ${inspect(sourceDocId, { breakLength: Infinity })} did not finish ` +
-                `(its process probably stopped), and no attempt is left (maxAttempts: ${retryStrategy.policy.maxAttempts}).`,
+            `Abandoned: the last run of ${describeTask(taskRecord)} did not finish ` +
+                `(its process probably stopped), and no attempt is left (maxAttempts: ${taskDef.retryStrategy.policy.maxAttempts}).`,
         );
 
         onError(error);
         onInfo({
-            message: `Reactive task '${task}' failed without a run.`,
+            message: `Reactive task '${taskRecord.task}' failed without a run.`,
             taskId: taskRecord._id.toString(),
             code: CODE_REACTIVE_TASK_FAILED,
             reason: error.message,
             duration: 0,
         });
-        this.metricsCollector?.recordTaskExecution(task, 'failed', 0);
-
-        const finalized = await repository.finalizeTask(taskRecord, retryStrategy, error, { durationMs: 0 }, executionHistoryLimit);
-        if (!finalized) {
-            this.reportFailureNotSaved(taskRecord);
-        }
+        await this.endRun(createRun(taskRecord, taskDef), 0, error);
     }
 
     /**
@@ -238,8 +272,8 @@ export class ReactiveTaskWorker {
             // Straight after the claim, a task runs also with a slow database and a short visibility timeout.
             const hasWaited = wasRunLost || !hasOwnConfig || !!taskRecord.yieldedSince;
             await this.runTask(taskRecord, taskDef, hasWaited ? getClaimAgeMs : () => 0, async () => {
-                const run = { wasSkipped: false };
-                await this.processTask(taskRecord, taskDef, run);
+                const run = createRun(taskRecord, taskDef);
+                await this.processTask(run);
                 if (run.wasSkipped) await this.takeBackSkip(taskRecord, taskDef);
             });
             return;
@@ -249,7 +283,7 @@ export class ReactiveTaskWorker {
         const waitingSince = Math.max(taskRecord.yieldedSince?.getTime() ?? now, leader?.yieldedRunAt?.getTime() ?? 0);
         if (leader && now - waitingSince >= MAX_YIELD_MS) {
             this.reportAbandonedConfig(taskRecord.task);
-            await this.runTask(taskRecord, taskDef, getClaimAgeMs, () => this.processTask(taskRecord, taskDef));
+            await this.runTask(taskRecord, taskDef, getClaimAgeMs, () => this.processTask(createRun(taskRecord, taskDef)));
             return;
         }
 
@@ -370,333 +404,240 @@ export class ReactiveTaskWorker {
         );
     }
 
-    private async isCompletedByThisRun(
-        taskRecord: ReactiveTaskRecord<Document>,
-        { tasksCollection }: ReactiveTaskInternal<Document>,
-        session: import('mongodb').ClientSession,
-    ): Promise<boolean> {
-        const { _id, startedAt } = taskRecord;
-        const status: Filter<ReactiveTaskRecord<Document>>['status'] = { $nin: ['processing', 'processing_dirty'] };
-        return (await tasksCollection.findOne({ _id, startedAt, status }, { session, readPreference: 'primary', ...replyWithin() })) !== null;
-    }
-
-    private async processTask(taskRecord: ReactiveTaskRecord<Document>, taskDef: ReactiveTaskInternal<Document>, run = { wasSkipped: false }): Promise<void> {
-        const tasksCollection = taskDef.tasksCollection;
-
-        let deferredTo: Date | undefined;
-        let throttledUntil: Date | undefined;
-
-        let isManuallyFinalized = false;
-        let lockLost = false;
-        /** Duration of a transactional markCompleted() whose success sample is not recorded yet. */
-        let pendingSuccessSample: number | null = null;
-        // Set by the outer flow once the continuous-lock is stopped; used by
-        // markCompleted below so we can halt renewal *before* the finalize
-        // write changes nextRunAt. Without this the next CAS renewal would
-        // see its expected value no longer present and falsely report
-        // onLockLost for a completion the same worker performed.
-        let stopLock: () => Promise<void> = async () => {};
-
-        const finalizeTaskSuccess = async (duration: number, session?: import('mongodb').ClientSession) => {
-            if (lockLost) {
-                // Lock was stolen mid-handler. The new owner's claim rewrote
-                // nextRunAt; writing completion here would either clobber that
-                // claim or violate the at-least-once contract by marking the
-                // task complete before the new owner finishes.
-                return;
-            }
-
-            // Record the metric eagerly so scrapes that happen between the
-            // handler returning and this DB write observing the success are
-            // not misled. The finalize CAS below is a second line of defence
-            // against a stolen lock; if it fires we surface lock-lost but
-            // keep the duration sample (the handler did run successfully).
-            //
-            // Exception: inside a transaction the completion is not durable yet.
-            // If the transaction later aborts, the error path records a failure
-            // for the same execution - so hold the sample until the handler has
-            // returned (i.e. the transaction committed) and record it there.
-            if (session) {
-                pendingSuccessSample = duration;
-            } else {
-                this.metricsCollector?.recordTaskExecution(taskRecord.task, 'success', duration);
-            }
-
-            const finalized = await taskDef.repository.finalizeTask(
-                taskRecord,
-                taskDef.retryStrategy,
-                undefined,
-                { durationMs: duration },
-                taskDef.executionHistoryLimit,
-                { session, skippedWith: run.wasSkipped ? taskDef.triggerSignature : undefined },
-            );
-
-            if (!finalized && !lockLost) {
-                // Silent lock loss: startedAt changed out from under us
-                // between the continuous-lock CAS renewal ticks. Flip the
-                // flag so later paths skip their own writes, bump the
-                // lock-lost counter, and emit onInfo for operator visibility.
-                lockLost = true;
-                this.metricsCollector?.recordLockLost(taskRecord.task);
-                onInfo({
-                    message: `Reactive task '${taskRecord.task}' finalize skipped - lock lost (startedAt mismatch). Another worker is handling this task.`,
-                    taskId: taskRecord._id.toString(),
-                    code: CODE_REACTIVE_TASK_LOCK_LOST,
-                });
-            }
-        };
-
-        const context: ReactiveTaskContext<Document> = {
-            docId: toClientValue(taskRecord.sourceDocId, taskDef.sourceCollection),
-            watchedValues: toClientValue(taskRecord.lastObservedValues || null, taskDef.sourceCollection),
-            getDocument: async (options?: FindOptions) => {
-                const sourceDoc = await readDocument(taskDef.sourceCollection, taskRecord.sourceDocId, this.createDocumentStages(taskRecord, taskDef), options);
-
-                run.wasSkipped = !sourceDoc;
-                if (!sourceDoc) {
-                    throw new TaskConditionFailedError();
-                }
-
-                return sourceDoc;
-            },
-            deferCurrent: (delay: number | Date) => {
-                deferredTo = typeof delay === 'number' ? new Date(Date.now() + delay) : delay;
-            },
-            throttleAll: (until: number | Date) => {
-                throttledUntil = typeof until === 'number' ? new Date(Date.now() + until) : until;
-            },
-            markCompleted: async (options?: { session?: import('mongodb').ClientSession }) => {
-                const session = options?.session;
-                // The driver repeats a transaction after a temporary error. The first completion is
-                // rolled back then, and another worker may have taken the task meanwhile.
-                if (isManuallyFinalized && (!session || (await this.isCompletedByThisRun(taskRecord, taskDef, session)))) {
-                    return; // Idempotent
-                }
-
-                isManuallyFinalized = true;
-                const duration = Date.now() - start;
-
-                // Stop the continuous-lock renewal *before* finalize writes a
-                // new nextRunAt. Otherwise an in-flight renewal CAS would see
-                // its expected value overwritten and report a false
-                // onLockLost for a completion the same worker performed.
-                await stopLock();
-
-                try {
-                    await finalizeTaskSuccess(duration, session);
-                } catch (error) {
-                    isManuallyFinalized = false;
-                    throw error;
-                }
-                if (lockLost && session) {
-                    // The new owner of the task repeats the work, so this transaction must not commit it as well.
-                    throw new Error(`Reactive task '${taskRecord.task}' lost its lock. The transaction has to be aborted.`);
-                }
-            },
-        };
-
-        stopLock = createContinuousLock(tasksCollection, taskRecord._id, 'nextRunAt', this.internalOptions.visibilityTimeoutMs, {
+    private async processTask(run: TaskRun): Promise<void> {
+        const { taskRecord, taskDef } = run;
+        // Before the lock: nobody would stop the renewals if this threw.
+        const context = this.createContext(run);
+        run.stopLock = createContinuousLock(taskDef.tasksCollection, taskRecord._id, 'nextRunAt', this.internalOptions.visibilityTimeoutMs, {
             expectedInitialValue: taskRecord.nextRunAt,
-            onLockLost: () => {
-                lockLost = true;
-                this.metricsCollector?.recordLockLost(taskRecord.task);
-                onInfo({
-                    message: `Reactive task '${taskRecord.task}' lock lost - another worker took over (likely visibility timeout elapsed). Skipping finalize to preserve new claim.`,
-                    taskId: taskRecord._id.toString(),
-                    code: CODE_REACTIVE_TASK_LOCK_LOST,
-                });
-            },
+            onLockLost: () => this.loseLock(run),
         });
-
-        const processTheTask = async () => {
-            const start = Date.now();
-            onInfo({
-                message: `Reactive task '${taskRecord.task}' started.`,
-                taskId: taskRecord._id.toString(),
-                code: CODE_REACTIVE_TASK_STARTED,
-            });
-
-            try {
-                await taskDef.handler(context);
-
-                const duration = Date.now() - start;
-                onInfo({
-                    message: `Reactive task '${taskRecord.task}' finished in ${duration}ms.`,
-                    taskId: taskRecord._id.toString(),
-                    code: CODE_REACTIVE_TASK_FINISHED,
-                    duration,
-                });
-            } catch (rejection) {
-                const err = toFailure(rejection);
-                if (err instanceof TaskConditionFailedError) {
-                    const duration = Date.now() - start;
-                    debug(
-                        `[Scheduler ${this.instanceId}] Source document ${taskRecord.sourceDocId} not found or does not match filter for task ${taskRecord._id}. Marking as completed (skipped).`,
-                    );
-                    onInfo({
-                        message: `Reactive task '${taskRecord.task}' finished in ${duration}ms (skipped - filter mismatch).`,
-                        taskId: taskRecord._id.toString(),
-                        code: CODE_REACTIVE_TASK_FINISHED,
-                        duration,
-                    });
-                    // Treat as success
-                    return;
-                }
-
-                onError(err);
-
-                const duration = Date.now() - start;
-                const reason = getErrorText(err);
-                onInfo({
-                    message: `Reactive task '${taskRecord.task}' failed in ${duration}ms.`,
-                    taskId: taskRecord._id.toString(),
-                    code: CODE_REACTIVE_TASK_FAILED,
-                    reason,
-                    duration,
-                });
-                throw err;
-            }
-        };
-
-        const start = Date.now();
 
         if (taskRecord.attempts > 1) {
             this.metricsCollector?.recordRetry(taskRecord.task);
         }
 
+        let error: Error | undefined;
         try {
-            await this.taskCaller(processTheTask);
-            await stopLock();
-            const duration = Date.now() - start;
-
-            if (throttledUntil) {
-                this.throttledUntil.set(taskRecord.task, throttledUntil);
-                debug(`[Scheduler ${this.instanceId}] Throttling task '${taskRecord.task}' until ${throttledUntil.toISOString()}`);
-            }
-
-            if (lockLost) {
-                // Another worker took over this task. Skip state transitions to
-                // avoid stomping on the new owner's updates. Side effects done
-                // by the handler have executed (at-least-once), the replacement
-                // worker will run the task again and finalize it.
-                return;
-            }
-
-            if (deferredTo) {
-                if (isManuallyFinalized) {
-                    if (pendingSuccessSample !== null) {
-                        // The handler returned, so a transactional markCompleted()
-                        // committed; the ignored defer must not drop its sample.
-                        this.metricsCollector?.recordTaskExecution(taskRecord.task, 'success', pendingSuccessSample);
-                        pendingSuccessSample = null;
-                    }
-                    onInfo({
-                        message: `[ReactiveTask] Task '${taskRecord.task}' (ID: ${taskRecord._id}) was manually marked as completed, but deferCurrent() was also called. Ignoring defer request.`,
-                        code: CODE_REACTIVE_TASK_DEFER_IGNORED,
-                        taskId: taskRecord._id.toString(),
-                    });
-                    return;
-                }
-
-                debug(`[Scheduler ${this.instanceId}] Deferring task '${taskRecord.task}' until ${deferredTo.toISOString()}`);
-                const deferred = await taskDef.repository.deferTask(taskRecord, deferredTo);
-                if (!deferred) {
-                    // Same silent lock loss the finalize path reports: the CAS
-                    // refused because another worker owns the record now, so the
-                    // caller's deferCurrent() did not take effect.
-                    this.metricsCollector?.recordLockLost(taskRecord.task);
-                    onInfo({
-                        message: `Reactive task '${taskRecord.task}' defer skipped - lock lost (startedAt mismatch). Another worker is handling this task.`,
-                        taskId: taskRecord._id.toString(),
-                        code: CODE_REACTIVE_TASK_LOCK_LOST,
-                    });
-                }
-                return;
-            }
-
-            if (!isManuallyFinalized) {
-                await finalizeTaskSuccess(duration);
-            } else if (pendingSuccessSample !== null) {
-                // The handler returned normally, so a transactional
-                // markCompleted() did commit: the deferred sample is now real.
-                this.metricsCollector?.recordTaskExecution(taskRecord.task, 'success', pendingSuccessSample);
-                pendingSuccessSample = null;
-            }
+            await this.callHandler(run, context);
         } catch (rejection) {
-            const error = toFailure(rejection);
-            // Logging is already done in processTheTask via onInfo
-            await stopLock();
-            const duration = Date.now() - start;
+            error = toFailure(rejection);
+        }
+        const durationMs = Date.now() - run.startedAt;
+        // The caller failed itself. One that wraps the error of the handler does not count.
+        if (error && !run.isFailureReported) this.reportFailedRun(taskRecord, error, durationMs);
+        await run.stopLock();
 
-            if (lockLost) {
-                // Skip both metrics and finalize: the new owner will execute
-                // and record its own metrics. See the success branch above
-                // for the reasoning behind skipping finalize.
-                return;
+        if (run.throttledUntil && !error) this.throttledUntil.set(taskRecord.task, run.throttledUntil);
+        // The new owner of the task stores its own outcome.
+        if (!run.isLockLost) await this.endRun(run, durationMs, error);
+    }
+
+    private createContext(run: TaskRun): ReactiveTaskContext<Document> {
+        const { taskRecord, taskDef } = run;
+        return {
+            docId: toClientValue(taskRecord.sourceDocId, taskDef.sourceCollection),
+            watchedValues: toClientValue(taskRecord.lastObservedValues || null, taskDef.sourceCollection),
+            getDocument: async (options?: FindOptions) => {
+                const sourceDoc = await readDocument(taskDef.sourceCollection, taskRecord.sourceDocId, this.createDocumentStages(taskRecord, taskDef), options);
+                run.wasSkipped = !sourceDoc;
+                if (!sourceDoc) throw new TaskConditionFailedError();
+                return sourceDoc;
+            },
+            deferCurrent: (delay: number | Date) => {
+                run.deferredTo = typeof delay === 'number' ? new Date(Date.now() + delay) : delay;
+            },
+            throttleAll: (until: number | Date) => {
+                run.throttledUntil = typeof until === 'number' ? new Date(Date.now() + until) : until;
+            },
+            markCompleted: (options?: { session?: ClientSession }) => this.markCompleted(run, options?.session),
+        };
+    }
+
+    private async markCompleted(run: TaskRun, session?: ClientSession): Promise<void> {
+        // The driver repeats a transaction after a temporary error. The first completion is
+        // rolled back then, and another worker may have taken the task meanwhile.
+        if (run.completion && (!run.completion.isUncertain || (await this.isOutcomeStored(run, session)))) return;
+
+        const completion = { durationMs: Date.now() - run.startedAt, isInTransaction: !!session, isUncertain: !!session };
+        run.completion = completion;
+        await run.stopLock();
+        if (!run.isLockLost) {
+            const complete = () => this.finalizeTask(run, completion.durationMs, undefined, session);
+            try {
+                if (!(await (session ? complete() : this.repeatUntilStored(run, complete)))) this.loseLock(run);
+            } catch (error) {
+                completion.isUncertain = true;
+                throw error;
             }
-
-            // Record eagerly - as the success path does - so a scrape landing
-            // between the handler returning and the CAS below is not misled.
-            // The exception is a handler that already called markCompleted():
-            // that recorded a success, and whether this throw is really a
-            // failure depends on whether the completion survived (an aborted
-            // transaction rolls it back). Decided after the CAS instead.
-            if (!isManuallyFinalized) {
-                this.metricsCollector?.recordTaskExecution(taskRecord.task, 'failed', duration);
-            }
-
-            const finalized = await taskDef.repository.finalizeTask(
-                taskRecord,
-                taskDef.retryStrategy,
-                error,
-                { durationMs: duration },
-                taskDef.executionHistoryLimit,
-            );
-
-            if (finalized) {
-                if (isManuallyFinalized) {
-                    // The record was still in-flight, so the manual completion
-                    // did not survive (the canonical case: markCompleted() ran
-                    // inside a transaction that then aborted). This is a real
-                    // failed execution and has just been scheduled for retry.
-                    this.metricsCollector?.recordTaskExecution(taskRecord.task, 'failed', duration);
-                }
-                return;
-            }
-
-            if (isManuallyFinalized) {
-                // The completion is durable (the status CAS refused to revert a
-                // record that is no longer processing) and the handler threw
-                // afterwards. Nothing was stolen, so reporting lock-lost would
-                // be wrong. The throw itself has already reached onError.
-                if (pendingSuccessSample !== null) {
-                    // Transactional markCompleted(): its sample is still pending
-                    // and the completion committed - the throw must not drop it.
-                    this.metricsCollector?.recordTaskExecution(taskRecord.task, 'success', pendingSuccessSample);
-                    pendingSuccessSample = null;
-                }
-                onInfo({
-                    message: `Reactive task '${taskRecord.task}' threw after markCompleted(); the task stays completed and is not retried.`,
-                    taskId: taskRecord._id.toString(),
-                    code: CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION,
-                    reason: getErrorText(error),
-                });
-                return;
-            }
-
-            // Silent lock loss (startedAt no longer matches): another worker has
-            // re-claimed the task. The failure metric is kept (the handler did
-            // throw) but we surface lock-lost so operators can see why retry
-            // scheduling / dead-letter transitions did not persist.
-            this.reportFailureNotSaved(taskRecord);
+        }
+        if (run.isLockLost && session) {
+            // The new owner of the task repeats the work, so this transaction must not commit it as well.
+            throw new Error(`Reactive task '${run.taskRecord.task}' lost its lock. The transaction has to be aborted.`);
         }
     }
 
-    private reportFailureNotSaved(taskRecord: ReactiveTaskRecord<Document>): void {
-        this.metricsCollector?.recordLockLost(taskRecord.task);
+    private async callHandler(run: TaskRun, context: ReactiveTaskContext<Document>): Promise<void> {
+        const { task } = run.taskRecord;
+        let hasCallerEnded = false;
+        const caller = async (runTask: () => Promise<void>) => {
+            try {
+                await this.taskCaller(runTask);
+            } finally {
+                hasCallerEnded = true;
+            }
+        };
+        const runTask = async () => {
+            if (!hasCallerEnded) return this.runHandler(run, context);
+            // The outcome of the run is already decided. Nobody waits for this call, so its rejection could end the process.
+            onError(new Error(`The task caller called the reactive task '${task}' after it had ended, so the handler did not start.`));
+        };
+        await callTask(caller, runTask, task);
+    }
+
+    private async runHandler(run: TaskRun, context: ReactiveTaskContext<Document>): Promise<void> {
+        const { taskRecord, taskDef } = run;
+        const { task } = taskRecord;
+        const taskId = taskRecord._id.toString();
+        // A caller can repeat the task, and only its last call counts.
+        run.wasSkipped = false;
+        run.isFailureReported = false;
+        run.deferredTo = undefined;
+        // Without the time that the `reactiveTaskCaller` needs before it calls the handler.
+        const startedAt = Date.now();
+        onInfo({ message: `Reactive task '${task}' started.`, taskId, code: CODE_REACTIVE_TASK_STARTED });
+
+        let note = '';
+        try {
+            await taskDef.handler(context);
+        } catch (rejection) {
+            const error = toFailure(rejection);
+            if (!(error instanceof TaskConditionFailedError)) {
+                run.isFailureReported = true;
+                this.reportFailedRun(taskRecord, error, Date.now() - startedAt);
+                throw error;
+            }
+            debug(`[Scheduler ${this.instanceId}] Source document ${taskRecord.sourceDocId} not found or does not match filter for task ${taskId}.`);
+            note = ' (skipped - filter mismatch)';
+        }
+        const duration = Date.now() - startedAt;
+        onInfo({ message: `Reactive task '${task}' finished in ${duration}ms${note}.`, taskId, code: CODE_REACTIVE_TASK_FINISHED, duration });
+    }
+
+    private reportFailedRun({ _id, task }: ReactiveTaskRecord<Document>, error: Error, duration: number): void {
+        onError(error);
+        const reason = getErrorText(error);
+        onInfo({ message: `Reactive task '${task}' failed in ${duration}ms.`, taskId: _id.toString(), code: CODE_REACTIVE_TASK_FAILED, reason, duration });
+    }
+
+    private async endRun(run: TaskRun, durationMs: number, error?: Error): Promise<void> {
+        try {
+            await this.storeOutcome(run, durationMs, error);
+        } catch (reason) {
+            // The lock ends without an outcome then. A failure would be wrong: the handler may have done its work.
+            const message = `The outcome of ${describeTask(run.taskRecord)} could not be stored, so the run counts as lost: ${getErrorText(reason)}`;
+            throw Object.assign(new Error(message), { cause: reason });
+        }
+    }
+
+    private async storeOutcome(run: TaskRun, durationMs: number, handlerError?: Error): Promise<void> {
+        const { taskRecord, taskDef, completion, deferredTo } = run;
+
+        const isCompleted = completion && !(completion.isUncertain && isOpen(await this.repeatWhileLocked(() => this.readOwnStatus(run))));
+        if (isCompleted) {
+            this.reportCompletion(run, completion, handlerError);
+            return;
+        }
+
+        let store: () => Promise<boolean>;
+        if (deferredTo && !handlerError) {
+            store = () => taskDef.repository.deferTask(taskRecord, deferredTo);
+        } else {
+            const error = handlerError ?? this.reportRollback(run, durationMs);
+            // Before the write, so that a scrape in between sees the run.
+            this.metricsCollector?.recordTaskExecution(taskRecord.task, error ? 'failed' : 'success', durationMs);
+            store = () => this.finalizeTask(run, durationMs, error);
+        }
+        if (!(await this.repeatUntilStored(run, store))) this.loseLock(run);
+    }
+
+    /** Returns the reported error when the work of the handler was rolled back together with its completion. */
+    private reportRollback({ taskRecord, completion, wasSkipped }: TaskRun, durationMs: number): Error | undefined {
+        if (!completion?.isInTransaction || wasSkipped) return undefined;
+        const error = new Error(
+            `Reactive task '${taskRecord.task}': markCompleted() was called in a transaction that was rolled back, but the handler ended without an error.`,
+        );
+        this.reportFailedRun(taskRecord, error, durationMs);
+        return error;
+    }
+
+    private reportCompletion({ taskRecord, deferredTo }: TaskRun, { durationMs }: Completion, error?: Error): void {
+        const { task } = taskRecord;
+        const taskId = taskRecord._id.toString();
+        this.metricsCollector?.recordTaskExecution(task, 'success', durationMs);
+
+        if (error) {
+            onInfo({
+                message: `Reactive task '${task}' threw after markCompleted(); the task stays completed and is not retried.`,
+                taskId,
+                code: CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION,
+                reason: getErrorText(error),
+            });
+        } else if (deferredTo) {
+            onInfo({
+                message: `[ReactiveTask] Task '${task}' (ID: ${taskId}) was manually marked as completed, but deferCurrent() was also called. Ignoring defer request.`,
+                code: CODE_REACTIVE_TASK_DEFER_IGNORED,
+                taskId,
+            });
+        }
+    }
+
+    private finalizeTask(run: TaskRun, durationMs: number, error?: Error, session?: ClientSession): Promise<boolean> {
+        const { repository, retryStrategy, executionHistoryLimit, triggerSignature } = run.taskDef;
+        const skippedWith = run.wasSkipped && !error ? triggerSignature : undefined;
+        return repository.finalizeTask(run.taskRecord, retryStrategy, error, { durationMs }, executionHistoryLimit, { session, skippedWith });
+    }
+
+    /** Returns `false` when another worker has taken the task. */
+    private repeatUntilStored(run: TaskRun, store: () => Promise<boolean>): Promise<boolean> {
+        let isRepeated = false;
+        return this.repeatWhileLocked(async () => {
+            // The write that failed can still have been stored.
+            if (isRepeated && (await this.isOutcomeStored(run))) return true;
+            isRepeated = true;
+            return store();
+        });
+    }
+
+    /**
+     * Safe also for a write that comes too late: it changes only a record that still belongs to its run. A stop does not wait until
+     * the database is back, but a short fault during a deploy must not repeat finished work.
+     */
+    private repeatWhileLocked<T>(request: () => Promise<T>): Promise<T> {
+        const getElapsedMs = startStopwatch();
+        const { visibilityTimeoutMs } = this.internalOptions;
+        return repeatWrite(request, () => getElapsedMs() < (this.isRefusingTasks ? Math.min(STOP_WAIT_MS, visibilityTimeoutMs) : visibilityTimeoutMs));
+    }
+
+    private async isOutcomeStored(run: TaskRun, session?: ClientSession): Promise<boolean> {
+        const status = await this.readOwnStatus(run, session);
+        return status !== undefined && !isOpen(status);
+    }
+
+    /** Undefined when another worker has taken the task meanwhile. */
+    private async readOwnStatus({ taskRecord, taskDef }: TaskRun, session?: ClientSession): Promise<ReactiveTaskStatus | undefined> {
+        const { _id, startedAt } = taskRecord;
+        const options = { session, projection: { status: 1 }, readPreference: 'primary' as const, ...replyWithin() };
+        return (await taskDef.tasksCollection.findOne({ _id, startedAt }, options))?.status;
+    }
+
+    private loseLock(run: TaskRun): void {
+        const { _id, task } = run.taskRecord;
+        run.isLockLost = true;
+        this.metricsCollector?.recordLockLost(task);
         onInfo({
-            message: `Reactive task '${taskRecord.task}' error-finalize skipped - lock lost (startedAt mismatch). Another worker is handling this task.`,
-            taskId: taskRecord._id.toString(),
+            message: `Reactive task '${task}' lost its lock. The task does not belong to this run any more, so its outcome is not stored.`,
+            taskId: _id.toString(),
             code: CODE_REACTIVE_TASK_LOCK_LOST,
         });
     }

@@ -1,4 +1,5 @@
-const STOP_WAIT_MS = 2000;
+/** For everything that a stop waits for, except the running handlers. */
+export const STOP_WAIT_MS = 2000;
 
 /** The time that all steps of one stop may wait for the database together. */
 export class StopLimit {

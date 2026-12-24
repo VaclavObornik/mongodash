@@ -1,13 +1,20 @@
 import { noop } from 'lodash';
-import { ClientSession } from 'mongodb';
+import { ClientSession, Document } from 'mongodb';
+import { CODE_REACTIVE_TASK_DEFER_IGNORED, CODE_REACTIVE_TASK_RUN_LOST } from '../../src';
+import { ReactiveTaskHandler } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 describe('reactiveTasks - completion inside a transaction', () => {
     let instance: ReturnType<typeof getNewInstance>;
+    let errors: string[];
+    let infoCodes: (string | undefined)[];
 
     beforeEach(async () => {
+        errors = [];
+        infoCodes = [];
         instance = getNewInstance();
-        await instance.initInstance({ visibilityTimeoutMs: 1000 });
+        instance.setOnError(({ message }) => errors.push(message));
+        await instance.initInstance({ visibilityTimeoutMs: 1000, onInfo: ({ code }) => infoCodes.push(code) });
         require('../../src/testing').configureForTesting();
         // A transaction cannot always create collections.
         await instance.mongodash.getCollection<any>('orders').insertOne({ _id: 'seed', ignored: true });
@@ -146,5 +153,86 @@ describe('reactiveTasks - completion inside a transaction', () => {
         await waitUntil(async () => (await record())?.status === 'completed', { message: 'the next run completed the task' });
 
         expect(await invoices()).toHaveLength(1);
+    });
+
+    describe('that is rolled back', () => {
+        type Context = Parameters<ReactiveTaskHandler<Document>>[0];
+        let runs: number;
+
+        async function start(handler: (context: Context) => Promise<unknown>, maxAttempts = 1) {
+            runs = 0;
+            await instance.mongodash.reactiveTask({
+                task: 'invoice',
+                collection: 'orders',
+                filter: { status: 'paid' },
+                retryPolicy: { type: 'fixed', interval: '10ms', maxAttempts },
+                handler: async (context) => {
+                    runs++;
+                    await handler(context);
+                },
+            });
+            await instance.mongodash.startReactiveTasks();
+            await instance.mongodash.getCollection<any>('orders').insertOne({ _id: 'order', status: 'paid' });
+        }
+
+        const invoice = ({ markCompleted }: Context, afterCompletion: () => unknown = () => undefined) =>
+            instance.mongodash.withTransaction(async (session) => {
+                await instance.mongodash.getCollection<any>('invoices').insertOne({ orderId: 'order' }, { session });
+                await markCompleted({ session });
+                await afterCompletion();
+            });
+        const rollBack = () => {
+            throw new Error('rate limited');
+        };
+        const waitForCompletion = () => waitUntil(async () => (await record())?.status === 'completed', { message: 'the task is completed' });
+
+        it('ends as a skip when the document does not match any more in the repeated transaction', async () => {
+            const { MongoError } = require('mongodb');
+            await start(({ getDocument, markCompleted }) =>
+                instance.mongodash.withTransaction(async (session) => {
+                    await getDocument({ session });
+                    await markCompleted({ session });
+                    await instance.mongodash.getCollection<any>('orders').updateOne({ _id: 'order' }, { $set: { status: 'refunded' } });
+                    const error = new MongoError('write conflict');
+                    error.addErrorLabel('TransientTransactionError');
+                    throw error;
+                }),
+            );
+
+            await waitForCompletion();
+
+            expect(await record()).toMatchObject({ attempts: 1 });
+            expect(infoCodes).not.toContain(CODE_REACTIVE_TASK_RUN_LOST);
+        });
+
+        it('leaves the task to deferCurrent()', async () => {
+            await start((context) => invoice(context, rollBack).catch(() => context.deferCurrent(60_000)));
+
+            await waitUntil(async () => runs === 1 && (await record()).status === 'pending', { message: 'the task is deferred' });
+
+            expect(await record()).toMatchObject({ attempts: 0, nextRunAt: expect.any(Date) });
+            expect(infoCodes).not.toContain(CODE_REACTIVE_TASK_DEFER_IGNORED);
+        });
+
+        it('leaves the task to a later markCompleted() without a session', async () => {
+            await start(async (context) => {
+                await invoice(context, rollBack).catch(() => undefined);
+                await context.markCompleted();
+            });
+
+            await waitForCompletion();
+
+            expect(await record()).toMatchObject({ attempts: 1 });
+        });
+
+        it('is a failed run when the handler ends without an error', async () => {
+            await start((context) => invoice(context, runs === 1 ? rollBack : undefined).catch(() => undefined), 2);
+
+            await waitForCompletion();
+
+            expect(await record()).toMatchObject({ attempts: 2, executionHistory: [{ status: 'failed' }, { status: 'completed' }] });
+            expect(await invoices()).toHaveLength(1);
+            expect(errors).toEqual([expect.stringContaining('markCompleted() was called in a transaction that was rolled back')]);
+        });
     });
 });

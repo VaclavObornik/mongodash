@@ -485,7 +485,9 @@ export interface ReactiveTaskFilter {
 }
 
 /**
- * Caller function to wrap task execution.
+ * Must call the task and return its promise: an error of the task counts also when the caller hides it, and a caller that does not call
+ * the task fails the run. To leave tasks out, use `reactiveTaskFilter`. When it rejects while the task still runs, for example because of
+ * a time limit, the run is given up as failed.
  */
 export interface ReactiveTaskCaller {
     <T>(task: () => Promise<T>): Promise<T> | T;
