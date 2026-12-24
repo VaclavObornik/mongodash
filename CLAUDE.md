@@ -389,7 +389,7 @@ Root `mongodash`:
   literals (2.9.0 promoted `CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION` and
   `CODE_REACTIVE_TASK_DEFER_IGNORED` for exactly this reason).
 
-Subpath `mongodash/testing`:
+Subpath `mongodash/testing` (not re-exported from the root):
 - `waitUntil` (generic poller), `waitUntilReactiveTasksIdle`,
   `assertNoReactiveTaskErrors`, `configureForTesting`,
   `resolveWhitelistFilter`, `WhitelistRule`.

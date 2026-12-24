@@ -36,7 +36,7 @@ describe('reactiveTasks - filter checks that the database cannot run at first', 
                 onInfo(code);
             },
         });
-        instance.mongodash.configureForTesting();
+        require('../../src/testing').configureForTesting();
         (instance.mongodash._scheduler as any).internalOptions.lockHeartbeatMs = 100;
     });
 

@@ -89,7 +89,6 @@ export {
     UntypedDocumentFilter,
 } from './reactiveTasks';
 export { OperationalTaskController, serveDashboard, ServeDashboardOptions } from './task-management';
-export * from './testing';
 export { isLockAlreadyAcquiredError, LockAlreadyAcquiredError, LockCallback, LockKey, withLock, WithLockOptions } from './withLock';
 export { PostCommitHook, registerPostCommitHook, withTransaction } from './withTransaction';
 

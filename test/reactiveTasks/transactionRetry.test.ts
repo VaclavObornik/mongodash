@@ -7,7 +7,7 @@ describe('reactiveTasks - completion inside a transaction', () => {
     beforeEach(async () => {
         instance = getNewInstance();
         await instance.initInstance({ visibilityTimeoutMs: 1000 });
-        instance.mongodash.configureForTesting();
+        require('../../src/testing').configureForTesting();
         // A transaction cannot always create collections.
         await instance.mongodash.getCollection<any>('orders').insertOne({ _id: 'seed', ignored: true });
         await instance.mongodash.getCollection<any>('invoices').insertOne({ _id: 'seed' });

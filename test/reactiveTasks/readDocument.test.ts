@@ -98,7 +98,7 @@ describe('getDocument', () => {
     it('does not evaluate the filter on other documents, whatever the handler wants to read', async () => {
         const { mongodash } = instance;
         const handled: unknown[] = [];
-        mongodash.configureForTesting();
+        require('../../src/testing').configureForTesting();
         for (const [index, projection] of [undefined, { note: 1 }, { list: { $slice: 1 } }].entries()) {
             await mongodash.reactiveTask({
                 task: `reading-${index}`,

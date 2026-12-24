@@ -1,14 +1,17 @@
+import type { configureForTesting as ConfigureForTesting } from '../../src/testing';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 jest.setTimeout(20_000);
 
 describe('configureForTesting - options that were not passed', () => {
     let instance: ReturnType<typeof getNewInstance>;
+    let configureForTesting: typeof ConfigureForTesting;
     let scheduler: any;
     let attempts: number;
 
     beforeEach(async () => {
         instance = getNewInstance();
+        ({ configureForTesting } = require('../../src/testing'));
         await instance.initInstance({ runCronTasks: false });
         scheduler = instance.mongodash._scheduler;
         attempts = 0;
@@ -44,7 +47,7 @@ describe('configureForTesting - options that were not passed', () => {
         await instance.mongodash.startReactiveTasks();
         const { maxPollMs, jitterMs } = getSource().options;
 
-        instance.mongodash.configureForTesting();
+        configureForTesting();
 
         expect(getSource().options).toEqual({ minPollMs: 10, maxPollMs, jitterMs });
         await expectRegularPolling();
@@ -52,7 +55,7 @@ describe('configureForTesting - options that were not passed', () => {
 
     it('still runs retries when called on a running scheduler', async () => {
         await instance.mongodash.startReactiveTasks();
-        instance.mongodash.configureForTesting();
+        configureForTesting();
 
         await instance.mongodash.getCollection('partialOptions').insertOne({});
 
@@ -63,7 +66,7 @@ describe('configureForTesting - options that were not passed', () => {
         await instance.mongodash.startReactiveTasks();
         const { batchSize, batchIntervalMs, getNextCleanupDate } = scheduler.taskPlanner.internalOptions;
 
-        instance.mongodash.configureForTesting();
+        configureForTesting();
 
         expect(scheduler.taskPlanner.internalOptions).toEqual({ batchSize, batchIntervalMs, minBatchIntervalMs: 10, getNextCleanupDate });
     });
@@ -71,14 +74,14 @@ describe('configureForTesting - options that were not passed', () => {
     it('keeps polling after a restart', async () => {
         await instance.mongodash.startReactiveTasks();
         await instance.mongodash.stopReactiveTasks();
-        instance.mongodash.configureForTesting();
+        configureForTesting();
         await instance.mongodash.startReactiveTasks();
 
         await expectRegularPolling();
     });
 
     it('treats an undefined option like one that was not passed', async () => {
-        instance.mongodash.configureForTesting({ minPollMs: undefined, minBatchIntervalMs: undefined, debounce: undefined });
+        configureForTesting({ minPollMs: undefined, minBatchIntervalMs: undefined, debounce: undefined });
         await instance.mongodash.startReactiveTasks();
 
         expect(getSource().options.minPollMs).toBe(10);

@@ -19,7 +19,7 @@ describe('reactiveTasks - getDocument() of a document with values that look like
         instance = getNewInstance();
         instance.setOnError((error) => errors.push(error.message));
         await instance.initInstance({ runCronTasks: false, onInfo: () => {} });
-        instance.mongodash.configureForTesting();
+        require('../../src/testing').configureForTesting();
     });
     afterEach(() => instance.cleanUpInstance());
 
