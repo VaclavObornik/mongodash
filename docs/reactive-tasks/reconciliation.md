@@ -13,7 +13,7 @@ A normal restart does not scan anything. The leader scans a collection when:
 5.  **The history is lost.** The leader stores its position in the change stream. When the oplog of MongoDB does not reach back to this position, for example because no instance was running for a long time, `onError` reports it, and all tasks are scanned. This also happens when there is no position, or when it comes from [another cluster](#a-copy-of-the-database).
 6.  **An expression fails on many documents at once.** See [Expressions that fail on a document](./guides.md#expressions-that-fail-on-a-document).
 
-With [`reconcileOnTriggerChange: false`](./evolution.md#a-new-filter-or-watchprojection), points 2 and 3 do not start a scan.
+With [`reconcileOnTriggerChange: false`](./evolution.md#a-new-filter-or-watchprojection), point 2 does not start a scan. All the other points still do.
 
 ## What the scan does
 
@@ -25,7 +25,7 @@ With [`reconcileOnTriggerChange: false`](./evolution.md#a-new-filter-or-watchpro
 
 ## When a scan is interrupted
 
-The leader saves its progress after every batch of matching documents. After a restart or a crash, the scan goes on from there.
+The leader saves its progress after every batch of matching documents. After a restart or a crash, the scan goes on from there. Only when the history gets lost during a scan (point 5), it begins again. So make the oplog large enough for your bulk writes and for the longest pause of your app.
 
 When a scan fails, `onError` reports it, and the leader tries again every few seconds until the scan is complete. The scans of other tasks do not wait for it.
 
@@ -37,7 +37,7 @@ When a scan fails, `onError` reports it, and the leader tries again every few se
 
 ## A copy of the database
 
-A copy in another cluster, for example made with `mongodump` and `mongorestore`, also has the stored position of the original. In most cases Mongodash notices this, reports it through `onError` and scans everything. To be sure, remove the position before the first start of your app on the copy. If you have set `globalsCollection`, use its name here:
+A copy in another cluster, for example made with `mongodump` and `mongorestore`, also has the stored position of the original. In most cases Mongodash notices this, reports it through `onError` and scans everything. It does the same when MongoDB cannot tell in a few seconds where the position comes from. To be sure, remove the position before the first start of your app on the copy. If you have set `globalsCollection`, use its name here:
 
 ```javascript
 db.getCollection('_mongodash_globals').updateOne(

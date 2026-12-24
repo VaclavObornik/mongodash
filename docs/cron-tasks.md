@@ -16,7 +16,7 @@ await cronTask('my-task-id', '5m 20s', async () => {
 });
 ```
 
-The task runs every 5 minutes and 20 seconds. The id must be a string.
+The task runs every 5 minutes and 20 seconds. The id is a text of your choice.
 
 **Await `cronTask`, `scheduleCronTaskImmediately` and `runCronTask`**, as in the examples. Their promises are rejected when something is wrong, and Node.js ends the process when nobody handles that. `cronTask` rejects when the id is already used, when the interval is not valid, or when `taskFunction` is not a function.
 
@@ -45,7 +45,7 @@ What you can rely on:
 | The task throws | It is not repeated. The next run comes at the usual time. The error goes to [`onError`](./error-handling.md#onerror). |
 | The process dies during a run, also one that you started with `scheduleCronTaskImmediately` | The run is repeated from the start when the lock of the task expires, 5 minutes later at most. So the task must be safe to run again. |
 | The process dies during a run that you started with `runCronTask` | The run is not repeated. The task runs next at its stored time. Use `scheduleCronTaskImmediately` for work that must not get lost. |
-| The interval function fails after a run | The task does not run again. Only the function is [called again](#interval-as-a-function). |
+| The interval function fails, or returns the same past date again | See [Interval as a function](#interval-as-a-function). |
 | A connection to the database is lost | The request is sent again on another connection, after about 30 seconds when the connection was cut without a word. The task is late, but not lost. |
 | The database is away when a run ends | The result is stored when the database is back, if this takes less than about 4 minutes. After that, the run is repeated. |
 
@@ -65,7 +65,7 @@ The interval can be specified in several formats:
     ```typescript
     5 * 60 * 1000
     ```
-*   **CRON expression**: supported by [cron-parser](https://www.npmjs.com/package/cron-parser). **Must start with the `CRON ` prefix**.
+*   **CRON expression**: read by [cron-parser](https://www.npmjs.com/package/cron-parser), with 5 fields, or with 6 when the first one is for seconds. Names such as `CRON @daily` work too. **Must start with the `CRON ` prefix**.
     ```typescript
     "CRON */5 * * * *"
     ```
@@ -88,9 +88,28 @@ The interval can also be a function that returns one of the values above, or a `
 () => new Date(Date.now() + 60 * 60 * 1000) // in one hour
 ```
 
-The function is called at the registration and after every run. It must return a **later** date each time. A function such as `() => new Date()` always means "now", so the task runs again and again without a pause.
+The function is called at the registration and after every run. Return a **later** date each time.
 
-If the function fails, or returns the same past date after a successful run, the task does not run and `onError` gets the reason. The function is called again after 5 seconds, then less often, at most every 5 minutes. After a failed run, the same date means "try again".
+-   **When it returns `new Date()`**, the task runs again at once. A function that always does this keeps the task running without a pause.
+-   **When it returns the same past date again**, the task runs again after 5 seconds, then after longer and longer pauses of up to 5 minutes. After a successful run, `onError` also gets a report, at most once an hour.
+-   **When it fails**, the task does not run. `onError` gets a report with the id of the task, and the error of the function is in its `cause`. The function is called again after the same pauses.
+-   **Give it a time limit** when it asks another service. The task does not run anywhere until the function has answered.
+
+**Does your task handle one item in each run?** Then many items can have the same time, and the pauses add up: ten such items take about 15 minutes, and each further one 5 minutes more. So handle all due items in one run, or return `new Date()` while something is still due:
+
+```typescript
+async () => {
+    const next = await reminders.findOne({ sentAt: null }, { sort: { at: 1 } });
+    if (!next) return '1h';
+    return next.at > new Date() ? next.at : new Date();
+}
+```
+
+**To run a task only once**, at a fixed date, return a date far in the future afterwards:
+
+```typescript
+() => (new Date() < launch ? launch : new Date('2100-01-01'))
+```
 
 ## scheduleCronTaskImmediately(taskId) => Promise
 
@@ -115,6 +134,7 @@ await runCronTask('my-task-id');
 The promise is rejected when:
 
 -   The task throws. This error goes only to the promise, not to `onError`.
+-   Your `cronTaskCaller` rejects, for example because of a time limit. The task can still be running then.
 -   The task is not registered in this process.
 -   Another instance is running the task, or another worker of this instance. When a process has died during the task, this lasts until the lock expires, 5 minutes at most.
 -   [`stopCronTasks()`](#stopcrontasks-promise) is called before the task has started.
@@ -205,14 +225,7 @@ An instance locks a task in MongoDB for 5 minutes before it runs it, and renews 
 
 ### Parallel execution within one instance
 
-By default, an instance runs one cron task at a time, so one long task holds up the others. To run more of them at the same time, set `cronTaskConcurrency`:
-
-```typescript
-await init({
-    // ...
-    cronTaskConcurrency: 5, // up to 5 different cron tasks at the same time on this instance
-});
-```
+By default, an instance runs one cron task at a time, so one long task holds up the others. To run several different tasks at the same time, set [`cronTaskConcurrency`](#initialization-options-optional).
 
 One task still does **not** run twice at the same time, on one instance or on several. There are two exceptions, when the task can start again although a run still works:
 
@@ -221,28 +234,15 @@ One task still does **not** run twice at the same time, on one instance or on se
 
 ## Monitoring
 
-Cron tasks have no Prometheus metrics. Use the events that [`onInfo`](./error-handling.md#oninfo) gets. The errors of failed tasks go to [`onError`](./error-handling.md#onerror) too.
+Cron tasks have no Prometheus metrics. Use the events that [`onInfo`](./error-handling.md#oninfo) gets, as in the example there. The errors of failed tasks go to [`onError`](./error-handling.md#onerror) too.
 
 | Code constant | When it fires | Payload |
 | :--- | :--- | :--- |
-| `CODE_CRON_TASK_STARTED` | A task starts. The event also comes once during `init`, without `taskId`. | `{ taskId, code }` |
+| `CODE_CRON_TASK_STARTED` | A task starts. | `{ taskId, code }` |
 | `CODE_CRON_TASK_FINISHED` | A task has finished without an error. | `{ taskId, code, duration }` |
 | `CODE_CRON_TASK_FAILED` | A task has failed. The same error also goes to `onError`, or to the caller of `runCronTask()`. | `{ taskId, code, reason, duration }` |
 | `CODE_CRON_TASK_SCHEDULED` | The next run of a task was planned. | `{ taskId, code, nextRunDate }` |
-| `CODE_CRON_TASK_LOCK_LOST` | The lock of a running task was lost, for example after a long database outage. Another instance may run the task at the same time. The result of this run is not stored. The event comes once for a run. | `{ taskId, code }` |
-
-```typescript
-import { init, CODE_CRON_TASK_FAILED } from 'mongodash';
-
-await init({
-    uri: '...',
-    onInfo: (event) => {
-        if (event.code === CODE_CRON_TASK_FAILED) {
-            metrics.increment('cron.failed', { task: event.taskId });
-        }
-    },
-});
-```
+| `CODE_CRON_TASK_LOCK_LOST` | The lock of a running task was lost, for example after a long database outage. Another instance may run the task at the same time. The result of this run is not stored. | `{ taskId, code }` |
 
 ## Task Management
 

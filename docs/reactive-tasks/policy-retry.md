@@ -23,13 +23,13 @@ With `resetRetriesOnDataChange: false`, a change of the document does not reset 
 
 | Policy | Property | Default | Description |
 | :--- | :--- | :--- | :--- |
-| **`fixed`** | `interval` | **Required** | Delay between retries ([duration string](../cron-tasks.md#valid-values-for-interval-argument) or ms), for example `'10s'`. |
+| **`fixed`** | `interval` | **Required** | Delay between retries: a [duration string](../cron-tasks.md#valid-values-for-interval-argument) such as `'10s'`. |
 | **`linear`** | `interval` | **Required** | Base delay multiplied by `attempt` number. |
 | **`exponential`** | `min` | **Required** | Delay before the first retry (duration string or ms). |
 | **`exponential`** | `max` | **Required** | The longest delay (duration string or ms). |
 | **`exponential`** | `factor` | `2` | Multiplication factor per attempt. |
 | **`series`** | `intervals` | **Required** | Array of fixed delays (e.g., `['1m', '5m', '15m']`). |
-| **`cron`** | `expression` | **Required** | Standard cron string for scheduling retries, for example `'0 * * * *'`. Write it without the `CRON ` prefix that [cron tasks](../cron-tasks.md) need. The time zone is the same as [for cron tasks](../cron-tasks.md#valid-values-for-interval-argument). |
+| **`cron`** | `expression` | **Required** | The times of the retries, for example `'0 * * * *'`. The format and the time zone are the same as [for cron tasks](../cron-tasks.md#valid-values-for-interval-argument), but without the `CRON ` prefix. `H` depends on the name of the task. |
 
 ### Examples
 

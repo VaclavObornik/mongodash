@@ -14,7 +14,7 @@ The options of `reactiveTask()`:
 | `debounce` | `number \| string` | How long to wait after a change (ms or [duration string](../cron-tasks.md#valid-values-for-interval-argument)). Every further change starts the wait again. Default: `1000`. Useful to group rapid updates. |
 | `retryPolicy` | `RetryPolicy` | When to try again after an error. Default: 5 attempts within about 2.5 minutes. See [Retry Policy](./policy-retry.md). |
 | `cleanupPolicy` | `CleanupPolicy` | When to delete the task records of documents that are gone. See [Cleanup Policy](./policy-cleanup.md). |
-| `executionHistoryLimit` | `number` | How many of the last runs to keep in the task record. An integer. Default: `5`. |
+| `executionHistoryLimit` | `number` | How many of the last runs to keep in the task record. `0` keeps none. Default: `5`. |
 | `evolution` | `EvolutionConfig` | What happens with existing tasks after a change of the code. See [Changing a Task](./evolution.md). |
 
 `reactiveTask` throws when an option has a value that cannot work, for example a mistyped operator in the `filter` or an option with an unknown name. See also [the filters that are refused](./guides.md#filters-that-are-refused).

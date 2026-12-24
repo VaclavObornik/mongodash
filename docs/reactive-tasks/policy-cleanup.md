@@ -68,10 +68,7 @@ await init({
 });
 ```
 
-Supported formats:
-- Duration string: `'1h'`, `'24h'`, `'7d'`
-- Milliseconds: `86400000`
-- Cron expression: `'CRON 0 3 * * *'` (e.g., daily at 3 AM). The `CRON ` prefix is required. The time zone is the same as [for cron tasks](../cron-tasks.md#valid-values-for-interval-argument).
+The [formats](../cron-tasks.md#valid-values-for-interval-argument) are the same as for cron tasks. For example, `'CRON 0 3 * * *'` means every day at 3:00.
 
 ### The first cleanup
 
@@ -101,7 +98,7 @@ db.getCollection('orders_tasks').aggregate([
         task: 'my-task',
         $expr: { $lt: [{ $max: ['$updatedAt', { $ifNull: ['$lastFinalizedAt', '$createdAt'] }] }, new Date(Date.now() - keepForMs)] },
         // The record of a running task stays until its lock expires.
-        $or: [{ status: { $nin: ['processing', 'processing_dirty'] } }, { nextRunAt: { $lt: new Date() } }],
+        $or: [{ status: { $nin: ['processing', 'processing_dirty'] } }, { $expr: { $lt: ['$nextRunAt', new Date()] } }],
     } },
     { $lookup: {
         from: 'orders',
@@ -123,6 +120,6 @@ A job can drop the source collection and fill it again, or rename another collec
 For the tasks of such a collection, do one of these:
 
 - Set `deleteWhen: 'never'`, and delete old records yourself.
-- Run the cleanup at another time than the job, for example `reactiveTaskCleanupInterval: 'CRON 0 15 * * *'`. The interval is the same for all tasks.
+- Run the cleanup at another time than the job, for example `reactiveTaskCleanupInterval: 'CRON 0 15 * * *'`. The interval is the same for all tasks. This does not protect you fully: when no instance was running at that time, the cleanup runs right after the next start.
 
 A job that empties the collection with `deleteMany()` deletes the records together with the documents, if the records are older than `keepFor`. Only `deleteWhen: 'never'` helps then.

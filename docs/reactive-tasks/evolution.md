@@ -36,7 +36,7 @@ When an instance becomes the [leader](./core-concepts.md#the-leader-planner), it
 | A narrower filter, for example `amount > 50` becomes `amount > 100` | A document that does not match any more starts no new run. If its task still waits, `getDocument()` ends the run, and the task is skipped. A handler that does not call `getDocument()` [runs to the end](./guides.md#state-based-consistency-vs-event-based). The task records stay, see [Cleanup Policy](./policy-cleanup.md). |
 | A new `watchProjection` | The task runs again for every matching document whose watched values are not the same as the stored ones. These are usually all of them. |
 
-With `reconcileOnTriggerChange: false` there is no scan. The new config then counts for each document from its next change on.
+With `reconcileOnTriggerChange: false` there is no scan. The new config then counts for each document from its next change on. Mongodash still [scans](./reconciliation.md#when-does-it-run) when changes were missed, for example because the last leader did not have the task. The task then also runs for old documents that match and have no task record yet.
 
 ### Rolling deploys
 
