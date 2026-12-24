@@ -72,25 +72,28 @@ export function isDocumentRefused(error: unknown): boolean {
     return REFUSED_DOCUMENT_CODES.includes((error as MongoError).code);
 }
 
-interface CompatibleEJSON {
-    stringify(value: unknown, options?: { relaxed?: boolean }): string;
+interface CompatibleBSON {
+    EJSON: { stringify(value: unknown, options?: { relaxed?: boolean }): string };
+    calculateObjectSize(value: Document): number;
+    serialize(value: Document, options?: { ignoreUndefined?: boolean; serializeFunctions?: boolean }): Uint8Array;
+    deserialize(bytes: Uint8Array, options?: { bsonRegExp?: boolean; promoteValues?: boolean }): Document;
 }
 
-function loadEJSON(): CompatibleEJSON {
-    const driverBson = (mongodb as { BSON?: { EJSON: CompatibleEJSON } }).BSON;
+function loadBSON(): CompatibleBSON {
+    const driverBson = (mongodb as { BSON?: CompatibleBSON }).BSON;
     if (driverBson) {
-        return driverBson.EJSON;
+        return driverBson;
     }
     // The try block marks this require as optional for bundlers, so they do not fail when bson is not resolvable.
     try {
-        return require('bson').EJSON;
+        return require('bson');
     } catch (cause) {
         throw Object.assign(new Error('mongodash needs the "bson" package when used with a mongodb driver older than 4.9.'), { cause });
     }
 }
 
 /**
- * EJSON from the driver's own bson copy: bson rejects values created by another major version.
+ * From the driver's own bson copy: bson rejects values created by another major version.
  * Drivers older than 4.9 do not re-export BSON.
  */
-export const EJSON: CompatibleEJSON = loadEJSON();
+export const { EJSON, calculateObjectSize, serialize, deserialize }: CompatibleBSON = loadBSON();

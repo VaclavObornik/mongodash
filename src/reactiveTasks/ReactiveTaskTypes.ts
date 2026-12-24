@@ -119,6 +119,14 @@ export interface PlannerLeader {
     runId: number | null;
 }
 
+/** Only text: the driver cannot read back every regular expression that it can send, and then no planner could start. */
+export interface StoredTriggerConfig {
+    /** BSON in base64, which keeps the order of the fields and every option of a pattern. */
+    filter: string;
+    /** In a canonical form, without the order of the listed fields. */
+    watchProjection: string;
+}
+
 export interface MetaDocument {
     _id: string;
     /** The only one that may write the state of the planner. */
@@ -143,9 +151,8 @@ export interface MetaDocument {
         [taskName: string]: boolean; // true if reconciled
     };
     reconciliationState?: {
-        [collectionName: string]: {
+        [taskName: string]: {
             lastId: unknown; // The last _id successfully processed
-            taskNames: string[]; // The exact set of tasks being reconciled (snapshot)
             updatedAt: Date; // Timestamp of last checkpoint
         };
     };
@@ -154,10 +161,7 @@ export interface MetaDocument {
     };
     tasks?: {
         [taskName: string]: {
-            triggerConfig: {
-                filter: Document;
-                watchProjection: Document;
-            };
+            triggerConfig?: StoredTriggerConfig | null;
             handlerVersion: number;
         };
     };
@@ -363,6 +367,7 @@ export type ReactiveTaskInternal<T extends Document> = Omit<ReactiveTask<T>, 'co
     initPromise: Promise<void>;
     debounceMs: number;
     retryStrategy: ReactiveTaskRetryStrategy;
+    storedConfig: StoredTriggerConfig;
     triggerSignature: string;
     executionHistoryLimit: number;
     cleanupPolicyParsed: {

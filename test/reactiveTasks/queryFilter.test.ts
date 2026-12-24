@@ -26,6 +26,11 @@ describe('assertQueryFilter', () => {
         [{ $and: [{ place: { $nearSphere: [1, 1] } }] }, "'$nearSphere' cannot be used in the filter of a task. Use $geoWithin instead."],
         [{ $sampleRate: 0.5 }, "'$sampleRate' cannot be used in the filter of a task. It gives another result every time."],
         [{ $or: [{ $expr: { $lt: [{ $rand: {} }, 0.5] } }] }, "'$rand' cannot be used in the filter of a task. It gives another result every time."],
+        [{ $expr: { $eq: ['$$USER_ROLES', []] } }, "'$$USER_ROLES' cannot be used in the filter of a task. It describes the connection, not the document."],
+        [
+            { $expr: { $in: ['admin', '$$USER_ROLES.role'] } },
+            "'$$USER_ROLES' cannot be used in the filter of a task. It describes the connection, not the document.",
+        ],
     ])('refuses %j', (filter, reason) => {
         expect(getError(filter)).toBe(`Task 'orders': Invalid filter. ${reason}`);
     });
@@ -50,7 +55,8 @@ describe('assertQueryFilter', () => {
         [{}],
         [Object.create(null)],
         [{ $expr: { $eq: ['$a', '$b'] } }],
-        [{ $expr: { $eq: ['$a', { $literal: '$rand' }] } }],
+        [{ $expr: { $eq: ['$a', { $literal: { $rand: '$$USER_ROLES' } }] } }],
+        [{ $expr: { $gt: ['$rand', 5] } }],
         [{ price: { $regex: '$', $options: 'i' } }],
         [{ $comment: '$a', $jsonSchema: { properties: { price: { enum: ['$5'] } } } }],
         [{ 'owner.$id': 5 }],
@@ -62,23 +68,32 @@ describe('assertQueryFilter', () => {
 
 describe('toChangeStreamFilter', () => {
     const withDocument = (condition: Document) => ({ $and: [{ fullDocument: { $type: 'object' } }, condition] });
+    const EXPRESSION = { $expr: { $lte: ['$dueAt', '$$NOW'] } };
 
     it.each<[Document, Document]>([
-        [{ status: 'paid', $expr: { $lte: ['$dueAt', '$$NOW'] } }, { 'fullDocument.status': 'paid' }],
-        [{ $and: [{ a: 1 }, { $expr: { $lte: ['$dueAt', '$$CLUSTER_TIME'] } }] }, { $and: [{ 'fullDocument.a': 1 }, {}] }],
-        [{ a: 1, $or: [{ b: 1 }, { $expr: { $lte: ['$dueAt', '$$NOW'] } }] }, { 'fullDocument.a': 1 }],
-    ])('leaves the time conditions of %j to the planning', (filter, expected) => {
+        [{ status: 'paid', ...EXPRESSION }, { 'fullDocument.status': 'paid' }],
+        [{ $and: [{ a: 1 }, EXPRESSION] }, { $and: [{ 'fullDocument.a': 1 }, {}] }],
+        [{ a: 1, $or: [{ b: 1 }, EXPRESSION] }, { 'fullDocument.a': 1 }],
+        [{ a: 1, $nor: [{ $or: [{ b: 1 }, EXPRESSION] }] }, { 'fullDocument.a': 1 }],
+        [EXPRESSION, {}],
+    ])('leaves the expressions of %j to the planning', (filter, expected) => {
         expect(toChangeStreamFilter(filter)).toEqual(withDocument(expected));
     });
 
-    it('does not change the content of $literal and of values', () => {
-        const date = new Date();
-        const literal = { $literal: ['$$ROOT', { $$NOW: '$$NOW' }] };
-        const filter = toChangeStreamFilter({ date, code: /a/i, $expr: { $eq: ['$v', literal] } });
+    it.each<[Document]>([
+        [{ tags: { $elemMatch: { $all: [1, 5] } } }],
+        [{ tags: { $not: { $elemMatch: { $gt: 1 } } } }],
+        [{ items: { $elemMatch: { tags: { $elemMatch: { $gt: 1 } } } } }],
+        [{ items: { $all: [{ $elemMatch: { $gt: 1 } }] } }],
+        [{ $or: [{ b: 1 }, { items: { $elemMatch: { $or: [{ tags: { $elemMatch: { $gt: 1 } } }] } } }] }],
+    ])('leaves the $elemMatch on plain values of %j to the planning', (filter) => {
+        expect(toChangeStreamFilter({ a: 1, ...filter })).toEqual(withDocument({ 'fullDocument.a': 1 }));
+    });
 
-        expect(filter.$and[1]['fullDocument.date']).toBe(date);
-        expect(filter.$and[1]['fullDocument.code']).toEqual(/a/i);
-        expect(filter.$and[1].$expr.$cond[1].$let.in).toEqual({ $eq: ['$v', literal] });
+    it('keeps an $elemMatch on documents, and does not change values', () => {
+        const at = new Date();
+        const filter = { at, code: /a/i, items: { $elemMatch: { $or: [{ sku: 'a' }, { n: { $gt: 1 } }] } } };
+        expect(toChangeStreamFilter(filter)).toEqual(withDocument({ 'fullDocument.at': at, 'fullDocument.code': /a/i, 'fullDocument.items': filter.items }));
     });
 });
 
@@ -164,6 +179,34 @@ describe('Filters that only MongoDB can check', () => {
         await waitForRecord('good', 1);
         expect(errors).toEqual([]);
     }, 30000);
+
+    it.each(['$changeStream', '$lookup', '$unionWith'])(
+        'refuses a filter that MongoDB refuses only in %s',
+        async (stageName) => {
+            const failOnFilter = (pipeline: Document[]) => {
+                const stage = pipeline.find((item) => item[stageName]);
+                const used = stageName === '$changeStream' ? pipeline : stage;
+                if (stage && JSON.stringify(used).includes('new syntax')) {
+                    throw Object.assign(new Error(`${stageName} refuses this`), { code: 2 });
+                }
+            };
+            const { aggregate } = source;
+            sandbox.stub(source, 'aggregate').callsFake(((pipeline: Document[], ...rest: []) => {
+                failOnFilter(pipeline);
+                return aggregate.call(source, pipeline, ...rest);
+            }) as any);
+            const db = Object.getPrototypeOf(mongodash.getMongoClient().db());
+            const { command } = db;
+            sandbox.stub(db, 'command').callsFake(async function (this: unknown, description: Document, ...rest: unknown[]) {
+                failOnFilter(description.pipeline ?? []);
+                return command.call(this, description, ...rest);
+            } as any);
+
+            await register('good', { status: 'paid' });
+            await expect(register('wrong', { status: 'new syntax' })).rejects.toThrow(`Task 'wrong': MongoDB cannot use the filter: ${stageName} refuses this`);
+        },
+        30000,
+    );
 
     it('keeps planning after events without the document when the expression needs a field', async () => {
         await register('tagged', { $expr: { $in: ['a', '$tags'] } });

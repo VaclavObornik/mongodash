@@ -17,7 +17,7 @@ import {
     ReactiveTaskRecord,
     RetryPolicy,
 } from './ReactiveTaskTypes';
-import { createTriggerSignature } from './triggerSignature';
+import { createTriggerSignature, StoredTriggerConfig, toStoredConfig } from './triggerSignature';
 import { findUnknownOptions, OnMistake, toHistoryLimit, validateTaskDefinition } from './validateTaskDefinition';
 const debug = _debug('mongodash:ReactiveTaskRegistry');
 
@@ -114,6 +114,13 @@ export class ReactiveTaskRegistry {
             throw new Error(`Task '${taskDef.task}': ${(e as Error).message}`);
         }
 
+        let storedConfig: StoredTriggerConfig;
+        try {
+            storedConfig = toStoredConfig(taskDef);
+        } catch (e: unknown) {
+            throw new Error(`Task '${taskDef.task}': MongoDB cannot store the filter or the watchProjection: ${(e as Error).message}`);
+        }
+
         // Parse debounce (Fail Fast)
         let debounceMs = 1000;
         if (taskDef.debounce !== undefined) {
@@ -201,6 +208,7 @@ export class ReactiveTaskRegistry {
             debounceMs,
             executionHistoryLimit: toHistoryLimit(taskDef.executionHistoryLimit),
             retryStrategy,
+            storedConfig,
             triggerSignature: createTriggerSignature(taskDef),
             sourceCollection: collectionsMapEntry.sourceCollection,
             tasksCollection: collectionsMapEntry.tasksCollection,

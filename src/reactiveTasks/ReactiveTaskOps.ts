@@ -1,10 +1,11 @@
 import * as _debug from 'debug';
 import { Document } from 'mongodb';
-import { EJSON } from '../mongoCompatibility';
+import { calculateObjectSize } from '../mongoCompatibility';
 import { compileWatchProjection } from './compileWatchProjection';
-import { isEmptyFilter } from './queryFilter';
+import { FILTER_COLLATION, toMatchStages } from './queryFilter';
 import { ReactiveTaskRegistry, TaskMapEntry } from './ReactiveTaskRegistry';
 import { ReactiveTaskInternal } from './ReactiveTaskTypes';
+import { isRefusedByServer } from './serverErrors';
 
 const debug = _debug('mongodash:reactiveTasks:ops');
 
@@ -16,6 +17,12 @@ const MAX_FILTERS_BYTES = 4 * 1024 * 1024;
 const MAX_IDS_BYTES = 8 * 1024 * 1024;
 
 type PlannedTask = ReactiveTaskInternal<Document>;
+
+/** The server refuses to plan this task, usually because an expression of the task fails on a document. */
+export interface TaskFailure {
+    task: string;
+    error: Error;
+}
 
 /** Keys of the unique index that the planning `$merge` legitimately races on. */
 const PLANNING_UNIQUE_KEYS = ['sourceDocId', 'task'];
@@ -84,39 +91,48 @@ export class ReactiveTaskOps {
         return this._forceDebounceMs;
     }
 
+    /**
+     * @returns The tasks that the server refuses to plan. All the other ones are planned.
+     * @throws When the documents could not be planned for another reason.
+     */
     public async executePlanningPipeline(
         collectionName: string,
         sourceDocIds: unknown[],
         allowedTaskNames?: Set<string>,
         shouldStop: () => boolean = () => false,
-    ): Promise<void> {
+    ): Promise<TaskFailure[]> {
         debug(`executePlanningPipeline called for ${collectionName} with ${sourceDocIds.length} ids`);
         const entry = this.registry.getEntry(collectionName);
         if (!entry) {
             debug(`No entry found for collection ${collectionName}`);
-            return;
+            return [];
         }
 
         const tasks = Array.from(entry.tasks.values()).filter(({ task }) => !allowedTaskNames || allowedTaskNames.has(task));
-        const runs = groupByPipeline(tasks).flatMap((groups) =>
-            splitIds(sourceDocIds, MAX_IDS_BYTES / groups.length).map((ids) => ({
-                tasks: groups.flat(),
-                pipeline: this.generatePlanningPipeline(entry, groups, ids),
-            })),
-        );
+        const runs = groupByPipeline(tasks).flatMap((groups) => splitIds(sourceDocIds, MAX_IDS_BYTES / groups.length).map((ids) => ({ groups, ids })));
 
         debug(`Executing ${runs.length} pipelines for ${collectionName} handling ${sourceDocIds.length} docs`);
 
         // A failure does not keep the other tasks from being planned, but the batch must fail as a whole:
         // the caller then replays it from the last resume token.
         const errors: unknown[] = [];
+        const failures = new Map<string, TaskFailure>();
         const executeRemaining = async (): Promise<void> => {
             for (let run = runs.shift(); run; run = runs.shift()) {
+                const { groups, ids } = run;
                 try {
-                    await this.executePipeline(entry, run.pipeline, shouldStop);
-                    this.notifyPlanned(run.tasks);
+                    await this.executePipeline(entry, this.generatePlanningPipeline(entry, groups, ids), shouldStop);
+                    this.notifyPlanned(groups.flat());
                 } catch (error) {
-                    errors.push(error);
+                    const parts = splitGroups(groups);
+                    if (!isRefusedByServer(error)) {
+                        errors.push(error);
+                    } else if (parts.length > 1) {
+                        runs.push(...parts.map((part) => ({ groups: part, ids })));
+                    } else {
+                        const { task } = groups[0][0];
+                        failures.set(task, { task, error: error as Error });
+                    }
                 }
             }
         };
@@ -124,6 +140,7 @@ export class ReactiveTaskOps {
         if (errors.length > 0) {
             throw errors[0];
         }
+        return Array.from(failures.values());
     }
 
     private notifyPlanned(tasks: PlannedTask[]): void {
@@ -147,7 +164,7 @@ export class ReactiveTaskOps {
         const maxAttempts = 3;
         for (let attempt = 1; ; attempt++) {
             try {
-                await sourceCollection.aggregate(pipeline).toArray();
+                await sourceCollection.aggregate(pipeline, { collation: FILTER_COLLATION }).toArray();
                 debug(`Pipeline executed successfully for ${sourceCollection.collectionName}`);
                 return;
             } catch (error) {
@@ -188,7 +205,7 @@ export class ReactiveTaskOps {
 
         const [firstBranch, ...otherBranches] = groups.map((tasks): Document[] => [
             { $match: { _id: { $in: ids } } },
-            ...(isEmptyFilter(tasks[0].filter) ? [] : [{ $match: tasks[0].filter }]),
+            ...toMatchStages(tasks[0].filter),
             {
                 $project: {
                     _id: 0,
@@ -349,31 +366,40 @@ export class ReactiveTaskOps {
     }
 }
 
-/** Tasks with the same filter share one branch. The result has the groups of every pipeline. */
-function groupByPipeline(tasks: PlannedTask[]): PlannedTask[][][] {
+export function groupByFilter(tasks: PlannedTask[]): PlannedTask[][] {
     const groups = new Map<string, PlannedTask[]>();
     for (const task of tasks) {
-        const key = EJSON.stringify(task.filter ?? {}, { relaxed: false });
-        groups.set(key, [...(groups.get(key) ?? []), task]);
+        const { filter } = task.storedConfig;
+        groups.set(filter, [...(groups.get(filter) ?? []), task]);
     }
+    return Array.from(groups.values());
+}
 
+/** Tasks with the same filter share one branch. The result has the groups of every pipeline. */
+function groupByPipeline(tasks: PlannedTask[]): PlannedTask[][][] {
     const pipelines: PlannedTask[][][] = [];
     let filtersBytes = 0;
-    for (const [key, group] of groups) {
+    for (const group of groupByFilter(tasks)) {
         const last = pipelines[pipelines.length - 1];
-        filtersBytes += key.length;
+        const filterBytes = calculateObjectSize({ stages: toMatchStages(group[0].filter) });
+        filtersBytes += filterBytes;
         if (last && last.length < MAX_FILTERS_PER_PIPELINE && filtersBytes <= MAX_FILTERS_BYTES) {
             last.push(group);
         } else {
             pipelines.push([group]);
-            filtersBytes = key.length;
+            filtersBytes = filterBytes;
         }
     }
     return pipelines;
 }
 
+/** One part per filter. The tasks of one filter can still differ in their `watchProjection`. */
+function splitGroups(groups: PlannedTask[][]): PlannedTask[][][] {
+    return groups.length > 1 ? groups.map((group) => [group]) : groups[0].map((task) => [[task]]);
+}
+
 function splitIds(ids: unknown[], maxBytes: number): unknown[][] {
-    if (ids.length <= 1 || EJSON.stringify(ids).length <= maxBytes) return [ids];
+    if (ids.length <= 1 || calculateObjectSize({ ids }) <= maxBytes) return [ids];
     const middle = Math.ceil(ids.length / 2);
     return [...splitIds(ids.slice(0, middle), maxBytes), ...splitIds(ids.slice(middle), maxBytes)];
 }

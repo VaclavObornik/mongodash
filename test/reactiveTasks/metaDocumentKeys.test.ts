@@ -10,6 +10,7 @@ jest.setTimeout(60_000);
 
 const GLOBALS_COLLECTION = '_mongodash_globals';
 const META_DOC_ID = '_mongodash_planner_state';
+const META_DOC_ID_OF_2X = '_mongodash_planner_meta';
 
 type TestTask = Partial<ReactiveTask<Document>> & { task: string; collection?: string };
 
@@ -111,7 +112,6 @@ describe('Reactive tasks - names with special characters in the meta document', 
     const insertDocuments = (count: number, collection = 'documents') =>
         db.collection<{ _id: string }>(collection).insertMany(Array.from({ length: count }, (_, i) => ({ _id: `d${i + 1}` })));
     const readMetaDocument = () => globals.findOne({ _id: META_DOC_ID });
-    const updateMetaDocument = (update: Document) => globals.updateOne({ _id: META_DOC_ID }, update, { upsert: true });
 
     const reprocessAll = (handlerVersion: number) => ({ handlerVersion, onHandlerVersionChange: 'reprocess_all' as const });
 
@@ -164,30 +164,16 @@ describe('Reactive tasks - names with special characters in the meta document', 
                 updatedAt: new Date(),
             });
             const { operationTime } = await db.command({ hello: 1 });
-            await updateMetaDocument({
-                $set: {
-                    [`tasks.${task}.triggerConfig`]: stored,
-                    [`tasks.${task}.handlerVersion`]: handlerVersion,
-                    [`reconciliation.${task}`]: true,
-                    'streamState.startOperationTime': operationTime,
-                },
-            });
+            const $set = {
+                [`tasks.${task}.triggerConfig`]: stored,
+                [`tasks.${task}.handlerVersion`]: handlerVersion,
+                [`reconciliation.${task}`]: true,
+                'streamState.startOperationTime': operationTime,
+            };
+            await globals.updateOne({ _id: META_DOC_ID_OF_2X }, { $set }, { upsert: true });
         }
 
-        it('leaves the stored state of an ordinary name untouched', async () => {
-            await seedFinishedTask('orders-sync', 2);
-            const before = await readMetaDocument();
-
-            const { runs: handled, scans } = await deploy([{ task: 'orders-sync', evolution: reprocessAll(2) }]);
-
-            expect(handled).toEqual([]);
-            expect(scans).toHaveLength(0);
-            const after = await readMetaDocument();
-            expect(after!.tasks['orders-sync']).toEqual(before!.tasks['orders-sync']);
-            expect(after!.reconciliation['orders-sync']).toBe(true);
-        });
-
-        it.each(['orders.sync', '$orders'])('takes over the state of %j without one more reprocessing', async (task) => {
+        it.each(['orders-sync', 'orders.sync', '$orders'])('takes over the state of %j without one more reprocessing', async (task) => {
             await seedFinishedTask(task, 2);
 
             const { runs: handled, scans } = await deploy([{ task, evolution: reprocessAll(2) }]);
@@ -195,9 +181,9 @@ describe('Reactive tasks - names with special characters in the meta document', 
             expect(handled).toEqual([]);
             expect(scans).toHaveLength(0);
             const { tasks, reconciliation } = (await readMetaDocument())!;
-            expect(tasks[toMetaKey(task)]).toEqual({ triggerConfig, handlerVersion: 2 });
+            expect(tasks[toMetaKey(task)]).toEqual({ triggerConfig: { filter: '', watchProjection: '{}' }, handlerVersion: 2 });
             expect(reconciliation[toMetaKey(task)]).toBe(true);
-            expect(tasks.orders?.sync ?? tasks.$orders).toEqual({});
+            expect(tasks.orders?.sync ?? tasks.$orders ?? {}).toEqual({});
         });
 
         it('still reprocesses once when the upgrade also raises the handler version', async () => {
@@ -220,33 +206,6 @@ describe('Reactive tasks - names with special characters in the meta document', 
 
             expect((await deploy(definition)).runs).toEqual(['orders:d1']);
             expect((await deploy(definition)).scans).toHaveLength(0);
-        });
-
-        it('does not repeat an upgrade after an old instance with the old handler version was the leader', async () => {
-            await seedFinishedTask('orders.sync', 1);
-            expect((await deploy([{ task: 'orders.sync', evolution: reprocessAll(2) }])).runs).toEqual(['orders.sync:d1']);
-
-            await updateMetaDocument({
-                $set: { 'tasks.orders.sync.triggerConfig': triggerConfig, 'tasks.orders.sync.handlerVersion': 1, 'reconciliation.orders.sync': true },
-            });
-
-            const { runs: handled, scans } = await deploy([{ task: 'orders.sync', evolution: reprocessAll(2) }]);
-            expect(handled).toEqual([]);
-            expect(scans).toHaveLength(0);
-        });
-
-        it('reconciles after an old instance with an old filter was the leader', async () => {
-            await insertDocuments(1);
-            await deploy([{ task: 'orders.sync' }]);
-
-            await updateMetaDocument({
-                $set: {
-                    'tasks.orders.sync.triggerConfig': { filter: { $eq: ['$status', 'old'] }, watchProjection: {} },
-                    'tasks.orders.sync.handlerVersion': 1,
-                },
-            });
-
-            expect((await deploy([{ task: 'orders.sync' }])).scans).toHaveLength(1);
         });
     });
 

@@ -1,5 +1,6 @@
 import { Collection, Document } from 'mongodb';
 import { getMongoClient } from '../getMongoClient';
+import { getServerReason } from './serverErrors';
 
 /**
  * The `filter` of a task is a query, exactly as in `find()`. An aggregation expression goes inside `$expr`.
@@ -16,8 +17,12 @@ const UNSUPPORTED_OPERATORS: Record<string, string> = {
     $nearSphere: 'Use $geoWithin instead.',
     $sampleRate: 'It gives another result every time.',
     $rand: 'It gives another result every time.',
+    $$USER_ROLES: 'It describes the connection, not the document.',
 };
 const EVENT_DOCUMENT = 'fullDocument';
+
+/** Text is compared byte by byte in every place, because the change stream cannot use the default collation of a collection. */
+export const FILTER_COLLATION = { locale: 'simple' };
 
 export class ServerCheckUnavailableError extends Error {}
 
@@ -30,12 +35,12 @@ function isLiteral(operator: string): boolean {
     return operator === '$literal' || operator === '$const';
 }
 
-/** Tests every key and every text of an expression, except what `$literal` protects. */
-function someInExpression(expression: unknown, test: (part: string) => boolean): boolean {
-    if (typeof expression === 'string') return test(expression);
-    if (Array.isArray(expression)) return expression.some((item) => someInExpression(item, test));
-    if (!isContainer(expression)) return false;
-    return Object.entries(expression).some(([key, value]) => test(key) || (!isLiteral(key) && someInExpression(value, test)));
+/** The operators and the variables of an expression, except in what `$literal` protects. */
+function getOperatorsAndVariables(expression: unknown): string[] {
+    if (typeof expression === 'string') return expression.startsWith('$$') ? [expression.split('.')[0]] : [];
+    if (Array.isArray(expression)) return expression.flatMap(getOperatorsAndVariables);
+    if (!isContainer(expression)) return [];
+    return Object.entries(expression).flatMap(([key, value]) => [key, ...(isLiteral(key) ? [] : getOperatorsAndVariables(value))]);
 }
 
 function assertSupported(operator: string): void {
@@ -75,8 +80,8 @@ function assertQuery(query: unknown): void {
         }
         if (LOGICAL_OPERATORS.includes(key) && Array.isArray(value)) {
             value.forEach(assertQuery);
-        } else if (key === '$expr' && someInExpression(value, (part) => part === '$rand')) {
-            assertSupported('$rand');
+        } else if (key === '$expr') {
+            getOperatorsAndVariables(value).forEach(assertSupported);
         } else if (!key.startsWith('$')) {
             assertOperand(value, key);
         }
@@ -97,34 +102,56 @@ export function isEmptyFilter(filter: Document | undefined): boolean {
     return !filter || Object.keys(filter).length === 0;
 }
 
-/** The parts of the filter that can fail on a document. */
-export function getExpressions(filter: Document | undefined): unknown[] {
-    return Object.entries(filter ?? {}).flatMap(([key, value]) => {
-        if (key === '$expr') return [value];
-        return LOGICAL_OPERATORS.includes(key) ? (value as Document[]).flatMap(getExpressions) : [];
-    });
-}
+type ConditionTest = (key: string, value: unknown) => boolean;
 
-/** In a change stream these variables keep the time when the stream was opened. */
-function dependsOnTime(condition: unknown): boolean {
-    return someInExpression(condition, (part) => part === '$$NOW' || part === '$$CLUSTER_TIME');
-}
+const isExpression: ConditionTest = (key) => key === '$expr';
 
-function withoutTimeConditions(query: Document): Document {
-    return Object.fromEntries(
-        Object.entries(query)
-            .map(([key, value]): [string, unknown] => [key, key === '$and' ? (value as Document[]).map(withoutTimeConditions) : value])
-            .filter(([, value]) => !dependsOnTime(value)),
+function hasCondition(query: Document, test: ConditionTest): boolean {
+    return Object.entries(query).some(([key, value]) =>
+        LOGICAL_OPERATORS.includes(key) ? (value as Document[]).some((part) => hasCondition(part, test)) : test(key, value),
     );
 }
 
-function moveRoot(expression: unknown): unknown {
-    if (typeof expression === 'string') {
-        return /^\$\$ROOT(\.|$)/.test(expression) ? `$$ROOT.${EVENT_DOCUMENT}${expression.slice('$$ROOT'.length)}` : expression;
-    }
-    if (Array.isArray(expression)) return expression.map(moveRoot);
-    if (!isContainer(expression)) return expression;
-    return Object.fromEntries(Object.entries(expression).map(([key, value]) => [key, isLiteral(key) ? value : moveRoot(value)]));
+/** The result selects the same documents or more. */
+function withoutConditions(query: Document, test: ConditionTest): Document {
+    return Object.fromEntries(
+        Object.entries(query)
+            .map(([key, value]): [string, unknown] => [key, key === '$and' ? (value as Document[]).map((part) => withoutConditions(part, test)) : value])
+            .filter(([key, value]) => !hasCondition({ [key]: value }, test)),
+    );
+}
+
+/** What a document must meet before the expressions of the filter are evaluated on it. */
+export function getPrecondition(filter: Document | undefined): Document | null {
+    if (!filter || !hasCondition(filter, isExpression)) return null;
+    const precondition = withoutConditions(filter, isExpression);
+    return isEmptyFilter(precondition) ? null : precondition;
+}
+
+/** MongoDB chooses the order of the conditions in a query, also across neighbouring `$match` stages. This stage keeps them apart. */
+export const BARRIER = { $limit: Number.MAX_SAFE_INTEGER };
+
+/** An expression can fail on a document that the other conditions exclude, so they come first. */
+export function toMatchStages(filter: Document | undefined): Document[] {
+    if (isEmptyFilter(filter)) return [];
+    const precondition = getPrecondition(filter);
+    return [...(precondition ? [{ $match: precondition }, BARRIER] : []), { $match: filter }];
+}
+
+/**
+ * The change stream writes a query out and reads it again. That spoils internal operators and some conditions
+ * on the plain values of an array: `{ $elemMatch: { $all: [1, 2] } }` is refused, `{ $elemMatch: { $nin: [] } }` selects nothing.
+ */
+function isSpoiledInChangeStream(operand: unknown): boolean {
+    if (Array.isArray(operand)) return operand.some(isSpoiledInChangeStream);
+    if (!isContainer(operand)) return false;
+    return Object.entries(operand).some(
+        ([key, value]) => key.startsWith('$_internal') || (key === '$elemMatch' && isAboutValues(value)) || isSpoiledInChangeStream(value),
+    );
+}
+
+function isAboutValues(operand: unknown): boolean {
+    return isContainer(operand) && Object.keys(operand).some((key) => key.startsWith('$') && !LOGICAL_OPERATORS.includes(key));
 }
 
 function moveIntoEvent(query: Document): Document {
@@ -132,18 +159,18 @@ function moveIntoEvent(query: Document): Document {
         Object.entries(query).map(([key, value]) => {
             if (LOGICAL_OPERATORS.includes(key)) return [key, (value as Document[]).map(moveIntoEvent)];
             if (key === '$jsonSchema') return [key, { required: [EVENT_DOCUMENT], properties: { [EVENT_DOCUMENT]: value } }];
-            if (key === '$comment') return [key, value];
-            if (key !== '$expr') return [`${EVENT_DOCUMENT}.${key}`, value];
-            // Many operators fail on a missing field, and $cond evaluates only the branch that applies.
-            const hasDocument = { $eq: [{ $type: `$${EVENT_DOCUMENT}` }, 'object'] };
-            return [key, { $cond: [hasDocument, { $let: { vars: { CURRENT: `$${EVENT_DOCUMENT}` }, in: moveRoot(value) } }, false] }];
+            return key === '$comment' ? [key, value] : [`${EVENT_DOCUMENT}.${key}`, value];
         }),
     );
 }
 
-/** The filter for change events. It can let more events through than the task needs: planning evaluates the filter itself. */
+/**
+ * The filter for change events. It can let more events through than the task needs: planning evaluates the filter itself.
+ * An expression would stop the stream of all tasks when it fails on one document, and it sees the time when the stream was opened as `$$NOW`.
+ */
 export function toChangeStreamFilter(filter: Document | undefined): Document {
-    return { $and: [{ [EVENT_DOCUMENT]: { $type: 'object' } }, moveIntoEvent(withoutTimeConditions(filter ?? {}))] };
+    const query = withoutConditions(filter ?? {}, (key, value) => isExpression(key, value) || isSpoiledInChangeStream(value));
+    return { $and: [{ [EVENT_DOCUMENT]: { $type: 'object' } }, moveIntoEvent(query)] };
 }
 
 /**
@@ -165,7 +192,7 @@ async function findRefusal<T>(parse: (value: T) => Promise<unknown>, value: T, h
         throw new ServerCheckUnavailableError(otherError.message);
     }
     const error = await findError(value);
-    return error && error.message.split(' :: caused by :: ').pop()!;
+    return error && getServerReason(error);
 }
 
 /** Asks MongoDB about the filter in every place where it is used, without reading any document. */
@@ -175,13 +202,16 @@ export async function findFilterRefusal(collection: Collection<Document>, filter
     const nothing = { $match: { _id: { $in: [] } } };
 
     const parseForCollection = async (query: Document): Promise<void> => {
-        const stages: Document[] = [
-            nothing,
-            { $match: query },
-            { $lookup: { from, pipeline: [{ $match: query }], as: 'found' } },
-            { $unionWith: { coll: from, pipeline: [nothing, { $match: query }] } },
-        ];
-        await collection.aggregate(stages).toArray();
+        // Behind a barrier the server only parses the filter: with an index, planning some of them crashes MongoDB 7.
+        const stages: Document[] = [BARRIER, { $match: query }];
+        await collection
+            .aggregate([
+                nothing,
+                ...stages,
+                { $lookup: { from, pipeline: stages, as: 'found' } },
+                { $unionWith: { coll: from, pipeline: [nothing, ...stages] } },
+            ])
+            .toArray();
     };
     const parseForChangeStream = async (query: Document): Promise<void> => {
         const pipeline = [{ $changeStream: {} }, { $match: toChangeStreamFilter(query) }];

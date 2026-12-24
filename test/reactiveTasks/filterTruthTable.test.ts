@@ -116,6 +116,10 @@ const FILTERS: Record<string, Document> = {
     $all: { v: { $all: [4, 6] } },
     '$all with $elemMatch': { v: { $all: [{ $elemMatch: { k: 1 } }, { $elemMatch: { k: 2 } }] } },
     '$elemMatch value': { v: { $elemMatch: { $gt: 4, $lt: 6 } } },
+    '$elemMatch with $all': { v: { $elemMatch: { $all: [1, 5] } } },
+    '$elemMatch with an empty $nin': { v: { $elemMatch: { $nin: [] } } },
+    '$elemMatch with $not of nothing': { v: { $elemMatch: { $not: { $in: [] } } } },
+    '$nor $elemMatch with $all': { $nor: [{ v: { $elemMatch: { $all: ['abc'] } } }] },
     '$elemMatch document': { v: { $elemMatch: { k: { $gt: 1 }, q: 1 } } },
     '$not $gt': { v: { $not: { $gt: 5 } } },
     '$not regex': { v: { $not: /abc/ } },
@@ -140,6 +144,8 @@ const FILTERS: Record<string, Document> = {
     $comment: { $comment: '$v is five', v: 5 },
     '$comment inside $or': { $or: [{ $comment: 'five', v: 5 }, { v: 'abc' }] },
     'query and $expr': { v: { $type: 'number' }, $expr: { $gte: ['$v', 5] } },
+    'query that protects $expr': { $expr: { $in: ['abc', '$v'] }, v: { $type: 'array' } },
+    '$and that protects $expr': { $and: [{ $expr: { $gt: [{ $divide: [10, '$v'] }, 1] } }, { v: { $gt: 0, $not: { $type: 'array' } } }] },
     '$or with $expr': { $or: [{ v: 'abc' }, { $expr: { $eq: [{ $type: '$v' }, 'date'] } }] },
     '$nor with $expr': { $nor: [{ $expr: { $gt: ['$v', 5] } }] },
     '$expr field': { $expr: '$v' },
@@ -242,10 +248,8 @@ describe(`Task filters against find(): ${filters.length} filters, ${VALUE_IDS.le
     const getDifferences = async (phase: string, getSelected: (item: (typeof filters)[number]) => Promise<string[]> | string[]) => {
         const differences: string[] = [];
         await forEachFilter(async (item) => {
-            const matching = await db
-                .collection<{ _id: string }>(item.collection)
-                .find({ $and: [{ _id: { $regex: `^${phase}:` } }, item.filter] })
-                .toArray();
+            // Without a condition on _id: with its index, MongoDB evaluates an expression before the condition that protects it.
+            const matching = await db.collection<{ _id: string }>(item.collection).find(item.filter).toArray();
             const expected = new Set(matching.map(({ _id }) => _id));
             const selected = new Set(await getSelected(item));
             for (const id of VALUE_IDS.map((valueId) => `${phase}:${valueId}`)) {

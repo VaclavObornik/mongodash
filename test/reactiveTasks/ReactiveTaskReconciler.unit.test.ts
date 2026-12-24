@@ -159,11 +159,34 @@ describe('ReactiveTaskReconciler (unit)', () => {
             expect(updateState).not.toHaveBeenCalled();
         });
 
-        it('unsets the reconciliation flag for each task', async () => {
+        it('unsets the reconciliation flag and the checkpoint of each task', async () => {
             const { reconciler, updateState } = buildReconciler({});
             await reconciler.markAsUnreconciled(['a', 'b']);
-            expect(updateState).toHaveBeenCalledWith({ $unset: { 'reconciliation.a': '', 'reconciliation.b': '' } });
+            const $unset = { 'reconciliation.a': '', 'reconciliation.b': '', 'reconciliationState.a': '', 'reconciliationState.b': '' };
+            expect(updateState).toHaveBeenCalledWith({ $unset });
         });
+    });
+
+    it('waits longer than a refused scan took before the next one', async () => {
+        const entry = makeEntry();
+        const { reconciler, onError } = buildReconciler({ entries: [entry] });
+        const now = jest.spyOn(Date, 'now').mockReturnValue(0);
+        entry.sourceCollection.aggregate.mockImplementation(() => {
+            now.mockReturnValue(200);
+            throw Object.assign(new Error('refused'), { code: 2 });
+        });
+        try {
+            expect(reconciler.isScanDue).toBe(false);
+            expect(await reconciler.reconcile(() => false)).toBe(false);
+            expect(onError).toHaveBeenCalledTimes(1);
+
+            now.mockReturnValue(200 + 1999);
+            expect(reconciler.isScanDue).toBe(false);
+            now.mockReturnValue(200 + 2000);
+            expect(reconciler.isScanDue).toBe(true);
+        } finally {
+            now.mockRestore();
+        }
     });
 
     describe('performPeriodicCleanup (uses real withLock)', () => {

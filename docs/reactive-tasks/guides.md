@@ -11,15 +11,51 @@ The `filter` is a query, exactly as in `find()`: what `db.orders.find(filter)` r
 | A value in an array, or in the documents of an array | `{ roles: 'admin' }`, `{ 'items.sku': 'A-1' }` |
 | Two fields compared, or the current time | `{ $expr: { $gt: ['$spent', '$budget'] } }`, `{ $expr: { $lte: ['$dueAt', '$$NOW'] } }` |
 
-There is one restriction on top of `find()`: a text that starts with `$` is refused outside `$expr`, because in versions before 3.0 it was read as a field or a variable. To match such a text, write `{ $expr: { $eq: ['$currency', { $literal: '$usd' }] } }`.
+### Filters that are refused
 
-`$where`, `$text`, `$near`, `$nearSphere`, `$sampleRate` and `$rand` cannot be used, because MongoDB does not support them in every place where the filter is used, or they give another result every time. `reactiveTask()` refuses a wrong filter and says why. When the database is not available at that moment, `startReactiveTasks()` checks the filter instead and reports a wrong one through `onError`.
+`reactiveTask()` checks the filter and says why it refuses it. When the database is not available at that moment, `startReactiveTasks()` checks the filter instead and reports a wrong one through `onError`.
 
-> [!CAUTION]
-> **An expression can fail on some documents.** `{ $expr: { $in: ['admin', '$roles'] } }` is an error for a document without the array `roles`. One change of such a document then stops the change stream, and no task of the database is planned until you change the filter. The query `{ roles: 'admin' }` never fails. If you need an expression, cover the missing field, for example with `$ifNull`.
+These filters work in `find()`, but not in a task:
+
+| Refused | The error says |
+| :--- | :--- |
+| A text that starts with `$`, outside `$expr`, e.g. `{ status: '$expected' }` | `The text '$expected' for 'status' is not a field or a variable in a query.` It also shows how to write both meanings. |
+| `$where` | `'$where' cannot be used in the filter of a task. Use $expr instead.` |
+| `$text` | `'$text' cannot be used in the filter of a task. Use $regex instead.` |
+| `$near`, `$nearSphere` | `'$near' cannot be used in the filter of a task. Use $geoWithin instead.` |
+| `$sampleRate`, and `$rand` inside `$expr` | `'$rand' cannot be used in the filter of a task. It gives another result every time.` |
+| `$$USER_ROLES` inside `$expr` | `'$$USER_ROLES' cannot be used in the filter of a task. It describes the connection, not the document.` |
+| `$alwaysTrue`, `$alwaysFalse` | `'$alwaysTrue' does not start a query.` For a task without a condition, leave the `filter` out. |
+| `$meta` and `$$SEARCH_META` inside `$expr` | `MongoDB cannot use the filter:` and the reason of the server. They need a text search. |
+
+In versions before 3.0, a text that starts with `$` was read as a field or a variable. That is why it is refused now. To match such a text, write `{ $expr: { $eq: ['$currency', { $literal: '$usd' }] } }`.
+
+### Expressions that fail on a document
+
+`{ $expr: { $in: ['admin', '$roles'] } }` is an error for a document without the array `roles`. The query `{ roles: 'admin' }` never fails, so use a query when you can.
+
+When you need an expression, protect it with a condition next to it. The library checks such conditions first, everywhere:
+
+```typescript
+filter: { roles: { $type: 'array' }, $expr: { $in: ['admin', '$roles'] } }
+```
+
+When an expression in the `filter` or in the `watchProjection` still fails:
+
+-   `onError` names the task and the reason, once and then every hour.
+-   Other tasks are not affected.
+-   The task does not get the documents that were changed at the same moment as the failing one. The library scans the collection for this task again and again. The first scan without a failure plans everything that is missing. So repair the document or the filter; nothing is lost.
+
+### Performance
+
+MongoDB sends the library only the changes that can match the query. It cannot do that for `$expr`, and for an `$elemMatch` on plain values such as `{ scores: { $elemMatch: { $gte: 80 } } }`. The library evaluates these a moment later, when it plans the task. A filter with nothing else makes the library look at every change in the collection. In a busy collection, add a condition that leaves out most of the documents:
+
+```typescript
+filter: { status: 'open', $expr: { $gt: ['$spent', '$budget'] } }
+```
 
 > [!NOTE]
-> The change stream and the cleanup do not use the default [collation](https://www.mongodb.com/docs/manual/reference/collation/) of a collection. They compare text byte by byte.
+> The filter compares text byte by byte, also in a collection with a default [collation](https://www.mongodb.com/docs/manual/reference/collation/). There, `find()` without options can return other documents. In such a collection MongoDB cannot use the index for an `_id` that is a text, so planning is slow when the collection is large.
 
 ## Understanding Logic: Filter vs WatchProjection
 

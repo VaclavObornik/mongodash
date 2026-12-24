@@ -268,18 +268,48 @@ Two task subsystems, both share `ConcurrentRunner` as the worker pool:
     the metrics have their own option, and the change stream may read from a
     secondary, because it delivers only changes that the primary has.
 
-20. **`$$NOW` and `$$CLUSTER_TIME` stand still in a change stream**: they keep
-    the time when the stream was opened. So `toChangeStreamFilter` leaves out
-    every condition that uses them, and planning evaluates the whole filter.
+20. **No condition that can fail or be misread goes into the change stream.**
+    All tasks share one stream, so `toChangeStreamFilter` leaves out:
+    - every `$expr`. It can fail on a document, and the event keeps the
+      document as it was, so a repair would not help. `$$NOW` also stands
+      still there: it is the time when the stream was opened.
+    - every `$elemMatch` on plain values. The stream writes the query out and
+      parses it again; that refuses `$all` there, and on servers 8 and 9
+      `{ $elemMatch: { $nin: [] } }` silently selects nothing.
+    A plain query never fails on a document. Planning evaluates the whole
+    filter, so the stream may let more through, never less.
 
 21. **Planning uses several pipelines per batch**, each with its own `$merge`
-    (`ReactiveTaskOps`). `executePlanningPipeline` runs all of them and rejects
-    when any fails, so the flush fails as a whole and invariant 5 replays it.
-    A replay is safe: a record whose watched values did not change stays as it is.
+    (`ReactiveTaskOps`). What `executePlanningPipeline` does with a failure
+    depends on `isRefusedByServer`:
+    - A temporary error rejects. The flush fails as a whole and invariant 5
+      replays it. A replay is safe: a record whose watched values did not
+      change stays as it is.
+    - A refusal (usually an expression that fails on a document) is split per
+      filter and then per task, until only the failing tasks remain. They are
+      returned, and all the others are planned. The token then moves on, but
+      only after `requireScan` has removed their reconciliation marks: from
+      that moment the scan owes them the documents, also after a crash. So the
+      token never passes a document that is neither planned nor owed.
+    - A scan that runs at that moment may have passed the document already, so
+      it must not store its progress for such a task (`tasksToScanAgain`).
+
+    **Never join the filters of two tasks (or an old and a new filter) in one
+    query.** MongoDB 7.0.28 crashes on `$or` of a `$jsonSchema` filter and its
+    `$nor`. The scan runs once per filter, planning has a branch per filter,
+    the probe has a barrier. Only the change stream has to join them, and
+    there it is safe (1051 joins tested).
+
+    **The conditions next to an `$expr` come first only in a stage of their
+    own** (`toMatchStages`): with an index on `_id`, the server evaluates the
+    expression before them, although plain `find()` does not. Neighbouring
+    `$match` stages are merged, so a `$limit` stands between them.
 
 22. **2.x and 3.x do not share the planner state.** 3.x keeps it in
     `_mongodash_planner_state`; `adoptStateOf2x` copies the 2.x state
-    (`_mongodash_planner_meta`) once and only reads it. Both versions select
+    (`_mongodash_planner_meta`) once and only reads it. It leaves out the
+    checkpoint of an interrupted scan: 2.x stores one per collection, 3.x one
+    per task (`reconciliationState.<task>`). Both versions select
     other documents with the same filter, so with a shared resume token each
     would skip what only the other one leaves out. Only the leader lock is
     shared: it stays in `_mongodash_planner_meta`.
@@ -536,9 +566,10 @@ Flaky CI jobs: `gh run rerun <run-id> --failed` is the friend.
 - **Task filter**: `src/reactiveTasks/queryFilter.ts`. The filter is a find()
   query that MongoDB evaluates in every place: change stream `$match`,
   planning, `getDocument`, cleanup, reconciliation. Nothing may interpret or
-  translate it. Only the change stream needs another form of it
-  (`toChangeStreamFilter`), and that form may let more events through, never
-  fewer. `test/reactiveTasks/filterTruthTable.test.ts` compares every path
+  translate it. All of them use the simple collation (`FILTER_COLLATION`),
+  because the stream has no other. Only the change stream needs another form
+  of it (`toChangeStreamFilter`), and that form may let more events through,
+  never fewer. `test/reactiveTasks/filterTruthTable.test.ts` compares every path
   with a real `find()`; `FULL_FILTER_TABLE=1` runs the full table.
 - **Task option checks**: `validateTaskDefinition.ts`. A new task option does
   not compile until it is listed there. A 2.x release refuses only what stops

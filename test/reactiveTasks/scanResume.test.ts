@@ -34,7 +34,7 @@ describe('Reactive Tasks - a scan that is interrupted after every batch', () => 
         const updateOne = globals.updateOne.bind(globals);
         sandbox.stub(globals, 'updateOne').callsFake((async (...args: any[]) => {
             const result = await (updateOne as any)(...args);
-            const checkpoint = args[1].$set?.[`reconciliationState.${SOURCE}.lastId`];
+            const checkpoint = args[1].$set?.[`reconciliationState.${TASK}.lastId`];
             if (checkpoint !== undefined) {
                 checkpoints.push(checkpoint);
                 const run = scheduler.taskPlannerInstance.currentRun;
