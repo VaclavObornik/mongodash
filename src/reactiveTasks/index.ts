@@ -38,6 +38,7 @@ export {
     AnyIdDocumentFilter,
     CleanupDeleteWhen,
     CleanupPolicy,
+    CODE_MANUAL_TRIGGER,
     CODE_REACTIVE_TASK_CLEANUP,
     CODE_REACTIVE_TASK_DEFER_IGNORED,
     CODE_REACTIVE_TASK_FAILED,

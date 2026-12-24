@@ -1,5 +1,5 @@
 /**
- * Type-checks `type-tests/` against the packed library, the way an app sees it.
+ * Type-checks `type-tests/` against the packed library and loads the library in Node.js, the way an app sees it.
  * Usage: node scripts/check-consumer-types.js [text to select combinations, e.g. "mongodb@6"]
  */
 const { execFile } = require('child_process');
@@ -21,6 +21,7 @@ const RESOLUTIONS = {
     node16: { module: 'node16', moduleResolution: 'node16' },
     bundler: { module: 'esnext', moduleResolution: 'bundler' },
 };
+const IMPORT_SCRIPTS = ['imports.cjs', 'imports.mjs'];
 
 const ROOT = path.join(__dirname, '..');
 const FIXTURES = path.join(ROOT, 'type-tests');
@@ -36,24 +37,28 @@ async function checkCombination(workDir, tarball, { driver, client }) {
     await run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--no-package-lock', '--loglevel=error', ...packages], { cwd: appDir });
 
     const files = ['consumer.ts', 'expectType.ts', ...(client.fixture ? [client.fixture] : [])];
-    files.forEach((file) => fs.copyFileSync(path.join(FIXTURES, file), path.join(appDir, file)));
+    [...files, ...IMPORT_SCRIPTS].forEach((file) => fs.copyFileSync(path.join(FIXTURES, file), path.join(appDir, file)));
 
     const row = { driver, 'prometheus client': client.name };
-    await Promise.all(
-        Object.entries(RESOLUTIONS).map(async ([resolution, options]) => {
+    const check = async (name, args) => {
+        try {
+            await run(process.execPath, args, { cwd: appDir });
+            row[name] = 'ok';
+        } catch (error) {
+            row[name] = 'FAILED';
+            process.exitCode = 1;
+            console.error(`\n${driver}, ${client.name}, ${name}:\n${error.stdout || error.message}`);
+        }
+    };
+    await Promise.all([
+        ...IMPORT_SCRIPTS.map((script) => check(script, [script])),
+        ...Object.entries(RESOLUTIONS).map(([resolution, options]) => {
             const config = `tsconfig.${resolution}.json`;
             const compilerOptions = { ...options, target: 'es2022', lib: ['es2022'], types: ['node'], strict: true, skipLibCheck: false, noEmit: true };
             fs.writeFileSync(path.join(appDir, config), JSON.stringify({ compilerOptions, files }));
-            try {
-                await run(process.execPath, [TSC, '-p', config], { cwd: appDir });
-                row[resolution] = 'ok';
-            } catch (error) {
-                row[resolution] = 'FAILED';
-                process.exitCode = 1;
-                console.error(`\n${driver}, ${client.name}, ${resolution}:\n${error.stdout || error.message}`);
-            }
+            return check(resolution, [TSC, '-p', config]);
         }),
-    );
+    ]);
     return row;
 }
 
@@ -77,7 +82,7 @@ async function main() {
             }
         };
         await Promise.all(Array.from({ length: os.availableParallelism() }, worker));
-        console.table(rows, ['driver', 'prometheus client', ...Object.keys(RESOLUTIONS)]);
+        console.table(rows, ['driver', 'prometheus client', ...Object.keys(RESOLUTIONS), ...IMPORT_SCRIPTS]);
     } finally {
         fs.rmSync(workDir, { recursive: true, force: true });
     }

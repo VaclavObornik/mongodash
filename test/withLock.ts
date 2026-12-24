@@ -127,6 +127,7 @@ describe('withLock', () => {
             assert(realWait >= time - startingDelay - slowestAttempt - tolerance, `The wait time was not long enough (${realWait}).`);
 
             assert.strictEqual(caughtError instanceof LockAlreadyAcquiredError, true);
+            assert.strictEqual((caughtError as Error).name, 'LockAlreadyAcquiredError');
             assert.strictEqual(isLockAlreadyAcquiredError(caughtError), true);
             assert.strictEqual(isLockAlreadyAcquiredError(caughtError, key), true);
             assert.strictEqual(isLockAlreadyAcquiredError(caughtError, 'anotherKey'), false);

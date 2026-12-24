@@ -61,6 +61,7 @@ export function reset(): void {
 export class LockAlreadyAcquiredError extends Error {
     constructor(public readonly key: LockKey) {
         super(lockAcquiredMessage);
+        this.name = 'LockAlreadyAcquiredError';
     }
 }
 

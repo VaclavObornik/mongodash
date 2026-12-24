@@ -45,6 +45,7 @@ export {
     AnyIdDocumentFilter,
     CleanupDeleteWhen,
     CleanupPolicy,
+    CODE_MANUAL_TRIGGER,
     CODE_REACTIVE_TASK_CLEANUP,
     CODE_REACTIVE_TASK_DEFER_IGNORED,
     CODE_REACTIVE_TASK_FAILED,
@@ -204,3 +205,10 @@ async function initInternal(options: InitOptions): Promise<void> {
         reactiveTaskCaller: options.reactiveTaskCaller ?? taskCaller,
     });
 }
+
+/** The whole module, for `import mongodash from 'mongodash'`. Named imports are the recommended style. */
+const mongodash: typeof import('.') = module.exports;
+export default mongodash;
+
+// Changes nothing at runtime. Static tools need the assignment to see that `module.exports` is the default export, too.
+module.exports = Object.assign(mongodash);
