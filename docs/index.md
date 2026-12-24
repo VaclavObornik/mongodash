@@ -18,18 +18,18 @@ hero:
 
 features:
   - title: Reactive Tasks
-    details: Instant background jobs triggered by MongoDB Change Streams.
+    details: Background jobs that start when your data in MongoDB changes.
     link: /reactive-tasks
   - title: Cron Tasks
     details: Reliable distributed cron tasks stored in MongoDB.
     link: /cron-tasks
-  - title: Concurrency Control
-    details: Distributed locks to manage critical sections across instances.
+  - title: Locks
+    details: Only one instance at a time runs a part of your code.
     link: /with-lock
   - title: Transactions
     details: Simplified transaction management with automatic session handling.
     link: /with-transaction
   - title: Testing Utilities
-    details: Helpers for robust E2E testing of asynchronous and reactive flows.
+    details: Helpers that let your tests wait for background tasks.
     link: /testing
 ---

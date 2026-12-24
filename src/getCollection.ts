@@ -34,6 +34,7 @@ export const NEWEST_VERSION = { readPreference: 'primary', readConcern: { level:
 /** Whatever the client is set to. Its options can turn numbers into objects, and then no count or error code equals a number. */
 export const OWN_COLLECTION_OPTIONS = { ...NEWEST_VERSION, promoteValues: true, promoteLongs: true, useBigInt64: false };
 
+/** Returns a collection of the default database of the connection. */
 export function getCollection<T extends Document>(name: string): Collection<T> {
     return openCollection(name);
 }

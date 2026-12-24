@@ -1,62 +1,51 @@
-# Reconciliation & Reliability
+# Reconciliation
 
-The system includes a self-healing mechanism called **Reconciliation**.
-
-## What is it?
-
-It is a "full scan" process that ensures the state of your tasks matches the actual data in your collections. It iterates through your source collections (efficiently, fetching only `_id`) and ensures every document has the correct corresponding tasks planned.
+Usually the leader learns from the change stream which documents have changed. A reconciliation is the second way: the leader **scans the collection** and plans the tasks for all documents that need a run. So a task also runs for documents that existed before it, and changes that the leader could not see are not lost.
 
 ## When does it run?
 
-1.  **On Startup (Partial)**: When `startReactiveTasks()` is called, the leader performs a reconciliation only for tasks that have **never been reconciled before**. This ensures that newly added tasks catch up with existing data.
-2.  **On History Loss**: If the MongoDB Change Stream buffer (Oplog) no longer contains the last processed change (error codes 280 and 286), the system reports it through `onError` and runs a full reconciliation, so consistency is restored. This also happens when a database is copied to another cluster together with its `_mongodash_globals` collection, or when the server refuses the stored position for another reason. An ordinary deploy, which adds or removes a task or changes a filter, does not cause it.
-3.  **On an Unknown Position**: The leader stores where it reads the Change Stream. If a finished reconciliation exists but no position (for example, an older version crashed right after its first start), the system runs a full reconciliation.
-4.  **After a Failed Expression**: When an expression of a task [fails on a document](./guides.md#expressions-that-fail-on-a-document), only that document is left out. When it fails on many documents at once, a scan for this one task plans the other ones.
-5.  **On Trigger Evolution**: The system detects a change of your `filter` or `watchProjection`. A new `watchProjection` triggers a reconciliation scan. A new `filter` triggers it only when the collection has a document that the previous filter did not select, when one of the two filters uses the current time, when an expression has [failed on a document](./guides.md#expressions-that-fail-on-a-document) before, or when the database needs longer than 2 seconds to find that out (10 seconds for all tasks together). This is controlled by the **[Evolution Strategy](./evolution.md)** (default: `true`).
-6.  **After a Leader Without the Task**: A leader cannot plan tasks that its version of the code does not have, for example when an old instance leads again during a rolling deploy. The next leader that has the task scans the documents again. This is controlled by the same option.
+A normal restart does not scan anything. The leader scans a collection when:
 
-## Resilience
+1.  **A task is new.** It runs for all documents that already exist and match its `filter`.
+2.  **The `filter`, the `watchProjection` or the `collection` of a task has changed.** A new `watchProjection` or `collection` always starts a scan. A new `filter` starts one when the collection has a document that only the new filter selects. When Mongodash cannot find that out, it scans too: for example when the question takes longer than 2 seconds, when a filter uses `$$NOW`, or when an expression has [failed on a document](./guides.md#expressions-that-fail-on-a-document) before.
+3.  **The last leader did not have the task**, for example because an old instance has led again during a rolling deploy.
+4.  **Another collection takes the place of the watched one**, with `$out` or with a rename.
+5.  **The history is lost.** The leader stores its position in the change stream. When the oplog of MongoDB does not reach back to this position, for example because no instance was running for a long time, `onError` reports it, and all tasks are scanned. This also happens when there is no position, or when it comes from [another cluster](#a-copy-of-the-database).
+6.  **An expression fails on many documents at once.** See [Expressions that fail on a document](./guides.md#expressions-that-fail-on-a-document).
 
-Reconciliation is **persistent and resilient**.
--   **One Scan per Filter**: Tasks with the same `filter` share a scan. Tasks with different filters on one collection are scanned one after another, and a failure of one does not stop the others.
--   **Checkpoints**: The system saves the progress of every task (`lastId`) periodically to the database (`_mongodash_planner_state`).
--   **Retried**: If a scan fails, the error is reported through `onError`, and the leader tries again every few seconds until the scan is complete. A task whose expression [fails on many documents](./guides.md#expressions-that-fail-on-a-document) is scanned last. After such a scan the leader waits ten times as long as the scan took, but at most 10 minutes. The scans of other tasks do not wait.
--   **Resumable**: If the process is interrupted (e.g., deployment, crash), it effectively **resumes** from the last checkpoint upon restart, preventing re-processing of already reconciled documents.
--   **Invalidation**: If the `filter` or the `watchProjection` of a task changes, its checkpoint is dropped, and its scan starts from the beginning.
+With [`reconcileOnTriggerChange: false`](./evolution.md#a-new-filter-or-watchprojection), points 2 and 3 do not start a scan.
 
-## Expectations
+## What the scan does
 
--   **No Lost Documents**: If the oplog no longer contains some changes, the scan finds the documents that need a run. States between the lost changes are skipped.
--   **Performance**: The scan reads the documents that match the `filter`, in batches, and only their `_id`. An index on the filtered fields makes it much faster. Without such an index, or when a task has no filter, it is a **full collection scan**, which means a higher database load during startup or recovery on huge collections.
--   **Batch Processing**: Both reconciliation and periodic cleanup process documents in batches to avoid overwhelming the database and the application memory.
--   **Nothing Is Deleted**: The scan only plans tasks. Old task records are deleted by the [regular cleanup](./policy-cleanup.md#when-the-cleanup-runs).
+-   It plans a task only when the watched values of the document are not the same as at the last run. So a document that has not changed does not run again.
+-   When a document has changed several times, the task runs once, for the last state.
+-   It reads the documents that match the `filter` in batches, and loads only their `_id` into your app.
+-   Tasks with the same `filter` share one scan. Other scans of the collection come one after another.
+-   It deletes nothing. The [regular cleanup](./policy-cleanup.md#when-the-cleanup-runs) deletes old task records.
 
-> [!CAUTION]
-> **Limitations of `$$NOW` in filters**  
-> MongoDB Change Streams only trigger when a document is physically updated. If your `filter` depends on time passing (e.g., `{ $expr: { $lte: ['$dueAt', '$$NOW'] } }`), the task **will not** trigger automatically just because time passed. It will only be picked up during:
-> 1.  A physical update to the source document.
-> 2.  The next reconciliation of the task, which a normal restart does **not** start.
->
-> `retryReactiveTasks()` does not help here. It runs only tasks that already have a record, and a document that never matched has none. For actions that depend on time, use a [cron task](../cron-tasks.md).
+## When a scan is interrupted
 
-## Configuration Matters
+The leader saves its progress after every batch of matching documents. After a restart or a crash, the scan goes on from there.
 
-Reconciliation respects your `filter` and `watchProjection`.
--   If a document doesn't match the `filter`, no task is planned.
--   If the `watchProjection` hasn't changed since the last run (comparing `lastObservedValues`), the task is **not** re-triggered.
--   **Recommendation**: Carefully configure `filter` and `watchProjection` to minimize unnecessary processing during reconciliation.
+When a scan fails, `onError` reports it, and the leader tries again every few seconds until the scan is complete. The scans of other tasks do not wait for it.
 
-## Operational notes for very large collections
+## Large collections
 
-The leader runs the reconciliation. Two things are good to know for collections
-with many millions of documents:
+-   **Add an index for the `filter`, with `_id` at the end**, for example `{ status: 1, _id: 1 }` for the filter `{ status: 'paid' }`. The scan reads the documents in the order of `_id`, and with this index it reads only the matching ones. Without `_id` in the index, or for a range such as `{ amount: { $gt: 100 } }`, it does that only when few documents match. Otherwise it reads the whole collection, and this is a load for the database.
+-   **The start takes longer.** `startReactiveTasks()` of the leader resolves when the scan has finished, and this instance runs no tasks until then. The other instances run them meanwhile. They do not start a second scan, however long the first one takes.
+-   **A rare match without an index can take very long.** When the filter matches only a few documents, there is no progress to save until the first match, so an interrupted scan starts from the beginning. After 5 minutes without a reply, the leader gives up and tries again, with twice the time. An index avoids this.
 
--   **Duration.** The leader keeps renewing its lock during the scan, so other
-    instances do not start their own scan, however long it takes.
-    `startReactiveTasks()` on the leader resolves when the scan has finished.
-    Until then, that instance does not run any tasks.
--   **Cursor lifetime.** A single reconciliation batch that takes longer than the
-    server's cursor idle timeout (default ~10 min) can end the scan cursor early;
-    the system then goes on from the last checkpoint after a few seconds.
-    Keep per-batch work well under that window (the default batch size is tuned
-    for this).
+## A copy of the database
+
+A copy in another cluster, for example made with `mongodump` and `mongorestore`, also has the stored position of the original. In most cases Mongodash notices this, reports it through `onError` and scans everything. To be sure, remove the position before the first start of your app on the copy. If you have set `globalsCollection`, use its name here:
+
+```javascript
+db.getCollection('_mongodash_globals').updateOne(
+    { _id: '_mongodash_planner_state' },
+    { $unset: { streamState: '' } },
+);
+```
+
+Then all documents are scanned. The task records are copied too, so documents that have not changed do not run again. But tasks that were waiting in the original run in the copy too, so a test copy can send real e-mails. Before you start it, give the app test accounts for all other services.
+
+The start of the tasks can take about 30 seconds longer, because the lock of the original leader was copied and must expire first.

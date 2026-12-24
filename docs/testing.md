@@ -1,8 +1,6 @@
 # Testing
 
-Mongodash's asynchronous subsystems (reactive tasks, cron, change streams)
-need more than a fixed `setTimeout` in tests. This page lists the testing
-utilities the library provides, grouped by scope.
+Reactive tasks and cron tasks work in the background, so a test must wait for them. A fixed `setTimeout` makes tests slow, and on a busy machine it can still be too short. The helpers on this page wait for a condition.
 
 ::: tip Jest and MongoDB driver 7.6+
 Driver 7.6.0 and newer load a Node.js module with a dynamic `import()`. Jest
@@ -18,14 +16,7 @@ node --experimental-vm-modules node_modules/jest/bin/jest.js
 
 ### `waitUntil`
 
-A general-purpose polling helper that resolves once a condition function
-returns `true`. Useful when the built-in waits are too broad (e.g. waiting
-for an HTTP side effect or an external queue) or as a building block for
-your own utilities.
-
-It includes a **time-jump detector**: if a breakpoint or a suspended laptop
-pauses the event loop for more than a second, the deadline is extended by
-the observed pause so the wait does not falsely time out.
+Calls a function again and again until it returns `true`. An error of the function means "not yet". A pause of more than a second, for example at a breakpoint, does not count as waiting.
 
 ```typescript
 import { waitUntil } from 'mongodash/testing';
@@ -36,32 +27,23 @@ await waitUntil(
 );
 ```
 
-| Option | Default | Description |
+| Option (ms) | Default | Description |
 | :--- | :--- | :--- |
-| `timeoutMs` | `10000` | Maximum time before throwing. |
-| `pollIntervalMs` | `50` | How often the condition is evaluated. |
-| `stabilityDurationMs` | `0` | How long the condition must _remain_ true before resolving. Prevents flakiness when a state briefly flips true then false. |
+| `timeoutMs` | `10000` | How long to wait before it throws. When the last check threw an error, the timeout error contains it. |
+| `pollIntervalMs` | `50` | The pause between two checks. |
+| `stabilityDurationMs` | `0` | How long the condition must _stay_ true. |
 
 ## Reactive tasks
 
-See [**Testing Reactive Tasks**](./reactive-tasks/testing.md) for:
+See [**Testing Reactive Tasks**](./reactive-tasks/testing.md). It shows how to test a handler alone and the whole flow, with these helpers:
 
--   `waitUntilReactiveTasksIdle` — wait for the reactive-task subsystem to
-    fully settle (planner empty, workers idle, DB drained).
--   `assertNoReactiveTaskErrors` — fail the test when a handler threw. The
-    library handles these errors, so the test does not see them on its own.
--   `configureForTesting` — replace production debounce / polling intervals
-    with testing-friendly values.
--   `WhitelistRule` — scope the above helpers to specific
-    collections / documents / tasks for parallel tests.
+-   `waitUntilReactiveTasksIdle` waits until all tasks are done.
+-   `assertNoReactiveTaskErrors` throws when a handler has failed. Mongodash catches these errors, so your test does not see them on its own.
+-   `configureForTesting` makes the waiting times short.
 
 ## Cron tasks
 
-Cron tasks expose a few helpers from the main entry point that are primarily
-useful in tests. They live on the main `mongodash` module alongside the
-cron API rather than under `mongodash/testing`:
-
-### Run a task synchronously
+### Run a task and wait for it
 
 ```typescript
 import { runCronTask } from 'mongodash';
@@ -73,27 +55,14 @@ it('processes pending invoices', async () => {
 });
 ```
 
-`runCronTask(taskId)` enqueues the task and awaits its completion. It throws
-if called from inside another running cron task (use
-`scheduleCronTaskImmediately` there instead).
+[`runCronTask`](./cron-tasks.md#runcrontask-taskid-promise) resolves when the task is done, and rejects when it fails. Do not call it inside another cron task.
 
-### Disable the scheduler
+### Do not run tasks in the background
 
-Running background cron jobs in unit tests causes non-determinism. Two
-options:
+A cron task that starts on its own in the middle of a test can change its data. Switch the automatic runs off. `runCronTask` still works:
 
 ```typescript
-// Option A: never auto-start.
 await init({ uri, runCronTasks: false });
-
-// Option B: stop after init.
-import { stopCronTasks, startCronTasks } from 'mongodash';
-stopCronTasks();
-// ...
-startCronTasks(); // if a test needs it back
 ```
 
-Called before the first `cronTask()` registration, `stopCronTasks()` also
-prevents tasks from starting until you call `startCronTasks()`.
-
-See [**Cron Tasks**](./cron-tasks.md) for the full cron reference.
+If you cannot change the options, call `stopCronTasks()` after `init()` and before you register the first task. A call before `init()` has no effect. [`startCronTasks()`](./cron-tasks.md#startcrontasks-void) starts the tasks again.

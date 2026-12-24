@@ -1,186 +1,133 @@
 # Testing Reactive Tasks
 
-Testing asynchronous, event-driven workflows is notoriously hard: the "done"
-state is not a return value from the code you called but a quiescent state of
-a background system. Mongodash ships with helpers that address this directly.
+You can test the handler alone, or the whole way from the change of a document to the result of the task.
 
-> [!TIP]
-> For the generic polling helper (not tied to reactive tasks), see
-> [**`waitUntil`**](../testing.md).
+## Test the handler alone
+
+A handler is a normal function. Export it, and call it with the parts of the context that it uses. You need no database:
+
+```typescript
+import type { ReactiveTaskContext } from 'mongodash';
+import { syncUser } from '../src/tasks/syncUser';
+
+it('sends the user to the CRM', async () => {
+    const user = { _id: 'user-1', name: 'Joe', email: 'joe@example.com' };
+
+    await syncUser({ docId: user._id, getDocument: async () => user } as ReactiveTaskContext<typeof user>);
+
+    expect(crm.saveContact).toHaveBeenCalledWith('user-1', { name: 'Joe', email: 'joe@example.com' });
+});
+```
+
+This does not test the `filter`, the `watchProjection` and the retries.
+
+## Test the whole flow
+
+This needs a MongoDB replica set. One member is enough.
+
+```typescript
+import { getMongoClient, init, startReactiveTasks, stopReactiveTasks } from 'mongodash';
+import { configureForTesting } from 'mongodash/testing';
+import { registerTasks } from '../src/tasks'; // your code that calls reactiveTask()
+
+beforeAll(async () => {
+    // Jest runs test files in parallel, so give every file its own database
+    await init({ uri: 'mongodb://localhost:27017/my-app-test-users' });
+    configureForTesting(); // short waiting times
+    await registerTasks();
+    await startReactiveTasks();
+});
+
+afterAll(async () => {
+    await stopReactiveTasks();
+    await getMongoClient().close(); // an open connection keeps Jest running
+});
+```
+
+A test changes a document, waits until the tasks are done, and looks at the result:
+
+```typescript
+import { assertNoReactiveTaskErrors, waitUntilReactiveTasksIdle } from 'mongodash/testing';
+
+it('sends a new user to the CRM', async () => {
+    const startTime = new Date();
+
+    await users.insertOne({ name: 'Joe', email: 'joe@example.com', status: 'active' });
+    await waitUntilReactiveTasksIdle();
+
+    await assertNoReactiveTaskErrors({ since: startTime });
+    expect(crm.saveContact).toHaveBeenCalledTimes(1);
+});
+```
+
+If your app also has cron tasks, see [Testing: Cron tasks](../testing.md#cron-tasks). With the MongoDB driver 7.6 or newer, Jest needs an [option of Node.js](../testing.md).
+
+> [!WARNING]
+> Do not set `Date` to the past and do not freeze it while reactive tasks run. MongoDB plans the tasks with its own clock, so for your app they are not due and never run. `waitUntilReactiveTasksIdle` then ends with a timeout.
 
 ## `waitUntilReactiveTasksIdle`
 
-Blocks until the reactive-task subsystem is completely quiesced. This is
-essential for end-to-end tests where you want to assert the final state after
-a chain of cascading tasks has settled.
+Waits until all reactive tasks are done, also the ones that were started by other tasks. It goes on when all of this is true for `stabilityDurationMs`:
 
-### What it waits for
-
-It resolves only when **all** of the following validation checks pass
-simultaneously (and remain true for `stabilityDurationMs`):
-
-1.  **Planner empty** — the internal `ReactiveTaskPlanner` has no buffered
-    change-stream events waiting to be flushed.
-2.  **Workers idle** — no `ReactiveTaskWorker` is currently processing a task
-    (active count is 0).
-3.  **Database settled** — no tasks in any registered task collection are in
-    `pending`, `processing`, or `processing_dirty` state.
-    -   **Exception**: pending tasks scheduled for the _distant future_
-        (beyond the current `timeoutMs + stabilityDurationMs + 100ms`) are
-        ignored, so long retries (e.g. "retry in 1 hour") do not block your
-        test forever.
-
-### Usage
-
-```typescript
-import { waitUntilReactiveTasksIdle } from 'mongodash/testing';
-
-it('should process user registration workflow', async () => {
-    // 1. Trigger the workflow
-    await users.insertOne({ email: 'test@example.com', status: 'new' });
-
-    // 2. Wait for the reactive task to process the insert AND any cascading
-    //    tasks it may have triggered (welcome email, provisioning, etc.)
-    await waitUntilReactiveTasksIdle();
-
-    // 3. Assert the final state
-    const emailTask = await emailTasks.findOne({ email: 'test@example.com' });
-    expect(emailTask?.status).toBe('sent');
-});
-```
-
-### Configuration
-
-Defaults are tuned for general use; override as needed:
+1.  The leader has no changes that it has not planned yet.
+2.  No worker of this process runs a task.
+3.  No task record is `processing`, or `pending` and due soon. A task that is due only after `timeoutMs`, for example a retry in one hour, does not hold up the test. But a task that has failed is due again after 10 seconds by default, so the wait then ends with a timeout. In a test that expects an error, give the task a policy with short pauses, for example `retryPolicy: { type: 'fixed', interval: '100ms', maxAttempts: 2 }`.
 
 ```typescript
 await waitUntilReactiveTasksIdle({
-    timeoutMs: 30000,
-    stabilityDurationMs: 200, // 200ms of "silence" to catch in-flight cascading tasks
+    timeoutMs: 30000,         // default: 10000
+    stabilityDurationMs: 500, // default: 200
 });
 ```
 
-### Isolation with `whitelist`
+When the time is over, it throws an error that says what it was waiting for, for example `Unfinished tasks in 'orders_tasks': 2.`
 
-When running tests in parallel against a shared database, use `whitelist` to
-wait only for tasks that belong to this test. In whitelist mode the **active
-workers** check is skipped so another test's worker pool does not block you;
-the planner buffer check is still applied (otherwise we could return idle
-before a change event we care about has even been turned into a task row).
+If a test sometimes goes on too early, before the change has reached the leader, use a longer `stabilityDurationMs`.
+
+### Wait only for the tasks of one test
+
+When tests run in parallel on one database, use `whitelist` to wait only for some documents or tasks. Running workers are then not checked, so the tasks of other tests do not hold up this one. But the leader must still have planned all changes.
 
 ```typescript
 await waitUntilReactiveTasksIdle({
     whitelist: [
-        { collection: 'users', filter: { _id: userId } }, // specific user
-        { collection: 'orders', task: 'processOrder' },   // specific task on collection
+        { collection: 'users', filter: { _id: userId } }, // the tasks of one document
+        { collection: 'orders', task: 'process-order' },  // one task
     ],
 });
 ```
 
-> [!NOTE]
-> The idle check queries task records by `sourceDocId`. If your trigger is
-> very fast (e.g. a write immediately followed by `waitUntilReactiveTasksIdle`)
-> and the default `stabilityDurationMs` is low, you may need to raise
-> `stabilityDurationMs` to ensure the planner has had a chance to flush the
-> event into a task record. Alternatively, poll with `waitUntil` for the
-> task record to exist first, then call `waitUntilReactiveTasksIdle`.
+Each rule is a `WhitelistRule`:
+
+-   Without `filter` and `task`, it means every task of the collection.
+-   A `filter` that finds no document selects no task.
+-   With several rules for one collection, a task must fit only one of them.
 
 ## `assertNoReactiveTaskErrors`
 
-Catches "silent failures" — handlers that threw. The library handles these
-errors, so without this check the test does not see them.
-
-### Features
-
--   **Time filtering** — only checks for errors that occurred after a given
-    `since` timestamp (typically test start).
--   **Scope** — check globally or limit to specific source documents / task
-    names via `whitelist`.
--   **Exclusions** — allow known errors (string or regex) without failing the
-    test.
-
-### Usage
-
-```typescript
-import { assertNoReactiveTaskErrors } from 'mongodash/testing';
-
-it('should process successfully', async () => {
-    const startTime = new Date();
-
-    // ... run test steps ...
-    await waitUntilReactiveTasksIdle();
-
-    await assertNoReactiveTaskErrors({ since: startTime });
-});
-```
-
-### Options
+Throws when a handler has failed since a given time. Mongodash catches the errors of handlers, so without this check your test does not see them.
 
 ```typescript
 await assertNoReactiveTaskErrors({
     since: startTime, // required
-    whitelist: [{
-        collection: 'users',
-        filter: { _id: userId },
-    }],
+    whitelist: [{ collection: 'users', filter: { _id: userId } }], // the same rules as above
     excludeErrors: [
-        'Expected Failure',
-        /Authorization Error/,
+        'Expected Failure',   // the whole message
+        /authorization/i,     // a part of the message
     ],
 });
 ```
 
+It knows only the last runs of each task record, 5 by default (`executionHistoryLimit`). It does not see a handler that throws after `markCompleted()`, because this task is completed.
+
 ## `configureForTesting`
 
-Production defaults (`debounce: 1000ms`, `minPollMs: 200ms`, etc.) are tuned
-for real workloads but make tests unnecessarily slow. `configureForTesting`
-overrides these globally with minimal values (typically `10ms`).
-
-Call it **once** in your test setup (`jest.setup.js`, `beforeAll`, etc.). It
-works whether called before or after task registration.
-
-```typescript
-import { configureForTesting } from 'mongodash/testing';
-
-beforeAll(() => {
-    configureForTesting();
-});
-```
-
-### Options
+By default, a task waits 1 second after a change. `configureForTesting` sets this wait and the shortest pauses of the workers and the leader to 10 ms, for all tasks. Call it once, before or after you register the tasks.
 
 ```typescript
 configureForTesting({
-    debounce: 0,        // 0ms debounce (immediate planning)
-    minPollMs: 50,      // polling interval
-    minBatchIntervalMs: 50,
+    debounce: 0,            // the wait after a change (ms)
+    minPollMs: 50,          // the shortest pause between two looks of a worker for tasks (ms)
+    minBatchIntervalMs: 50, // the shortest time that the leader collects changes (ms)
 });
 ```
-
-## Whitelist rules
-
-`waitUntilReactiveTasksIdle` and `assertNoReactiveTaskErrors` share a
-`whitelist` option of type `WhitelistRule[]`. The type is exported so test
-suites can share scope definitions:
-
-```typescript
-import type { WhitelistRule } from 'mongodash/testing';
-
-const scopeToUser = (userId: string): WhitelistRule[] => [
-    { collection: 'users', filter: { _id: userId } },
-    { collection: 'notifications', filter: { userId } },
-];
-
-await waitUntilReactiveTasksIdle({ whitelist: scopeToUser(id) });
-await assertNoReactiveTaskErrors({ since, whitelist: scopeToUser(id) });
-```
-
-Rule semantics:
-
--   **No `filter` and no `task`** — matches every document and every task in
-    that collection ("match-all").
--   **`filter` that matches zero documents** — the rule is treated as
-    "skip this collection", useful when the rule is built from a variable
-    that may be empty.
--   **Multiple rules for the same collection** — OR-merged into a single
-    filter. A `match-all` rule wins over others.

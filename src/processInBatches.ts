@@ -8,7 +8,7 @@ export interface ProcessInBatchesOptions {
      * It closes a cursor that nobody reads for 30 minutes, so the work on one reply must be shorter.
      */
     batchSize?: number;
-    /** Called before each document. */
+    /** Asked before every document. After `true`, only the operations that are collected already are executed. */
     shouldStop?: () => boolean | Promise<boolean>;
     collation?: CollationOptions;
 }
@@ -23,6 +23,7 @@ const MIN_DOCUMENTS_IN_REPLY = 100;
 /** Newer drivers set no limit, and a reply of 16 MB can carry half a million small documents. */
 const MAX_DOCUMENTS_IN_REPLY = 1000;
 
+/** Calls `transform` for every document that matches, and `executeBatch` with every `batchSize` of its results. */
 export async function processInBatches<TDoc extends Document, TOp>(
     collection: Collection<TDoc>,
     queryOrPipeline: Filter<TDoc> | Document[],

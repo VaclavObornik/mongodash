@@ -20,8 +20,11 @@ interface LockDocument {
 }
 
 export type WithLockOptions = {
+    /** How long to wait for the lock (ms). With `0`, there is one attempt. Default: 3000. */
     maxWaitForLock?: number;
+    /** The first pause between two attempts (ms). The next ones are longer. Default: 50. */
     startingDelay?: number;
+    /** How long the lock lasts after its process has died (ms). It is renewed, so the callback can take longer. Default: 15000. */
     expireIn?: number;
 };
 
@@ -61,6 +64,7 @@ export class LockAlreadyAcquiredError extends Error {
     }
 }
 
+/** With a `key`, `true` only for the lock with this key. */
 export function isLockAlreadyAcquiredError(err: unknown, key?: LockKey): boolean {
     const rightError = err instanceof LockAlreadyAcquiredError;
     if (!rightError) {
@@ -90,6 +94,10 @@ function checkWaitingTime(name: string, value: unknown): void {
     }
 }
 
+/**
+ * Runs the callback while no other call with the same key runs, on all instances. Throws `LockAlreadyAcquiredError` when it does not
+ * get the lock in time.
+ */
 export async function withLock<T>(key: LockKey, callback: LockCallback<T>, options?: WithLockOptions): Promise<T> {
     const _options = options ?? {};
     const maxWaitForLock = _options.maxWaitForLock ?? 3 * 1000;

@@ -12,6 +12,7 @@ type RegisteredHook = { hook: PostCommitHook; transaction: unknown };
 
 const postCommitHooks = new WeakMap<ClientSession, RegisteredHook[]>();
 
+/** Runs the hook after the commit. Works only in the callback of `withTransaction()` of mongodash. An error of the hook goes to `onError`. */
 export function registerPostCommitHook(session: ClientSession, hook: PostCommitHook): void {
     if (!session.inTransaction()) {
         throw new Error('It is not possible to register a post commit hook without active transaction.');
@@ -28,6 +29,10 @@ export function registerPostCommitHook(session: ClientSession, hook: PostCommitH
     hooks.push({ hook, transaction });
 }
 
+/**
+ * Runs the callback in a transaction and returns its result. The driver can call it more than once, so put e-mails and calls of other
+ * services into `registerPostCommitHook()`.
+ */
 export async function withTransaction<T>(callback: (session: ClientSession) => Promise<T>): Promise<T> {
     // MongoDB allows no other read preference in a transaction, so the one of the client must not get into it.
     const clientSession = getMongoClient().startSession({ defaultTransactionOptions: { readPreference: 'primary' } });

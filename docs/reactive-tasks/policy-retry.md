@@ -2,7 +2,9 @@
 
 You can configure the retry behavior using the `retryPolicy` option.
 
-Without this option, a task has 5 attempts. The pauses between them are 10, 20, 40 and 80 seconds.
+Without this option, a task has 5 attempts. The pauses between them are 10, 20, 40 and 80 seconds. Each pause can be [up to about 10 seconds longer](./core-concepts.md#when-a-task-starts).
+
+So a task gives up **about 2.5 minutes after its first error**, plus the time of the runs. Then it is `failed` and waits for a change of its document or for [a retry by hand](#retrying-a-failed-task-by-hand). If the service that your handler calls can be down for longer, set a policy with a longer time, such as the first example below.
 
 ## General Options
 
@@ -21,13 +23,13 @@ With `resetRetriesOnDataChange: false`, a change of the document does not reset 
 
 | Policy | Property | Default | Description |
 | :--- | :--- | :--- | :--- |
-| **`fixed`** | `interval` | **Required** | Delay between retries (e.g., `'10s'`). |
+| **`fixed`** | `interval` | **Required** | Delay between retries ([duration string](../cron-tasks.md#valid-values-for-interval-argument) or ms), for example `'10s'`. |
 | **`linear`** | `interval` | **Required** | Base delay multiplied by `attempt` number. |
 | **`exponential`** | `min` | **Required** | Delay before the first retry (duration string or ms). |
-| **`exponential`** | `max` | **Required** | The longest delay (duration string or ms). In JavaScript you can leave it out, and the delay then grows without a limit. |
+| **`exponential`** | `max` | **Required** | The longest delay (duration string or ms). |
 | **`exponential`** | `factor` | `2` | Multiplication factor per attempt. |
 | **`series`** | `intervals` | **Required** | Array of fixed delays (e.g., `['1m', '5m', '15m']`). |
-| **`cron`** | `expression` | **Required** | Standard cron string for scheduling retries, for example `'0 * * * *'`. Write it without the `CRON ` prefix that [cron tasks](../cron-tasks.md) need. In JavaScript you can leave it out, and the task then tries again every minute. |
+| **`cron`** | `expression` | **Required** | Standard cron string for scheduling retries, for example `'0 * * * *'`. Write it without the `CRON ` prefix that [cron tasks](../cron-tasks.md) need. The time zone is the same as [for cron tasks](../cron-tasks.md#valid-values-for-interval-argument). |
 
 ### Examples
 
@@ -65,11 +67,11 @@ retryPolicy: {
 
 ## Retrying a failed task by hand
 
-A manual retry of a `failed` task gives it **exactly one attempt**. This is true for [`retryReactiveTasks`](./management.md#retrying-tasks), for the dashboard and for the [evolution policies](./evolution.md) `reprocess_failed` and `reprocess_all`.
+A retry by hand starts a new count, like a change of a watched field. The task has **all its attempts again**, and `maxDuration` counts from its next error. The last error and the history stay in the record.
 
-They do not reset the attempt count. When the attempt fails, the limit is already used up, so the task is `failed` again at once.
+This is true for [`retryReactiveTasks`](./management.md#retrying-tasks), for the [dashboard](../dashboard.md#what-a-retry-does) and for the [evolution policies](./evolution.md) `reprocess_failed` and `reprocess_all`.
 
-A change of a watched field starts a new count, so the task has all its attempts again.
+Fix the cause before you retry many tasks. A task that still fails makes all its attempts again before it is `failed`.
 
 ## Runs that never finish
 
@@ -81,7 +83,9 @@ A run can end without a result: the process crashes, is killed, or loses the dat
 
 A crash costs an attempt of **every** task that ran in the process at that moment, not only of the one that caused it. So a document that kills its process again and again can use up the attempts of the tasks that run beside it.
 
-The attempt is counted when a worker takes the task, a moment before the handler starts. When the process or the connection is lost in between, the attempt is used up too, although the handler did not run. With `maxAttempts: 1`, such a task is `failed` without a single run, and a task whose process is killed during the run is not run again. Use at least 2, and call `stopReactiveTasks()` before the process exits, so that running tasks can finish.
+The attempt is counted when a worker takes the task, a moment before the handler starts. When the process dies in between, the attempt is used up, although the handler did not run. When only the connection is lost, or the database does not confirm in time, the worker gives the task back and no attempt is used up.
+
+So do not use `maxAttempts: 1`: when the process dies, the task is `failed`, perhaps without a single run. Use at least 2. Also call `stopReactiveTasks()` before the process exits, so that running tasks can finish.
 
 Lost runs have no limit in these cases:
 
@@ -91,5 +95,7 @@ Lost runs have no limit in these cases:
 To run abandoned tasks again:
 
 ```typescript
+import { retryReactiveTasks } from 'mongodash';
+
 await retryReactiveTasks({ status: 'failed', errorMessage: 'Abandoned:' });
 ```

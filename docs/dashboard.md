@@ -1,54 +1,57 @@
 # Mongodash Dashboard
 
-The Mongodash Dashboard is a built-in administration interface for monitoring and managing your Reactive and Cron tasks. It is framework-agnostic and can be easily integrated into your existing Node.js application (Express, Koa, Fastify, or plain `http`).
+The dashboard is a web page that shows your reactive and cron tasks. It is a part of the package, and it works with Express, Koa, Fastify and the plain `http` server of Node.js. With it you can:
 
-## Purpose
+- see which tasks wait, run, are completed or have failed
+- read the error messages and the last runs of a task
+- retry reactive tasks, one by one or many at once
+- run a cron task at once
 
-The dashboard provides a visual overview of your task system's health and operational state. It allows you to:
-- **Monitor** the status of all reactive and cron tasks (pending, processing, completed, failed).
-- **Debug** issues by viewing error messages and stack traces directly in the UI.
-- **Retry** failed reactive tasks manually or in bulk based on filters.
-- **Trigger** cron tasks immediately for testing or ad-hoc execution.
-- **Analyze** performance by viewing execution history.
+You see only the tasks that are registered **in the process that answers the request**. If you put the dashboard into a separate admin app, register the same tasks there. To run none of them there, do not call `startReactiveTasks()`, and set [`runCronTasks: false`](./cron-tasks.md#initialization-options-optional) in `init`. You can still retry and trigger tasks from there: the other processes run them.
 
-## Look and Feel
-![Dashboard Screenshot](./assets/dashboard.png)
+## What the Page Shows
 
-The dashboard features a clean, responsive UI with two main sections:
+![The list of reactive tasks in the dashboard](./assets/dashboard.png)
 
-### 1. Sidebar Navigation
-- **Task Collections**: Quickly navigate between reactive tasks grouped by their source collection.
-- **Live Stats**: See real-time counts of pending, processing, and failed tasks for each collection.
-    - **Error Counts**: An orange badge indicates the total number of errors encountered by tasks in that group.
-- **Cron Tasks**: View next run times for scheduled jobs directly in the sidebar.
+### Sidebar
+
+- **Reactive tasks**, grouped by their source collection. The numbers count the records of each task that are pending, processing, completed and failed. The orange number counts the records that have a last error now. They can still wait for the next attempt. A tooltip names every number.
+- **Cron tasks**, with the time of their next run.
+
+The numbers are from the last load. The page loads them again when you change the filter, the page or the view, a few times after an action, with the button **Refresh**, and with **Auto Refresh**, which is off by default.
 
 In a window narrower than 768 px the sidebar is hidden. The button **Show the tasks** opens it.
 
-### 2. Reactive Tasks View
-Displays a paginated list of all reactive tasks.
-- **Filters**: Filter tasks by Name, Status (e.g., `failed`, `pending`), Error Message, and **Source Document ID**. The status `processing` includes the tasks that will run again after the current run.
-    - **URL Sync**: All filters are automatically synchronized with the URL query parameters, making it easy to share specific views (e.g., "Show me all failed email tasks"). The page number is in the URL too, so a reload or a shared link opens the same page.
-    - **Error Message** is a plain text search. It ignores case and does not accept regular expressions.
-- **Source Doc ID Filter**: A smart search that accepts exact strings, ObjectIDs, or numbers to find tasks related to a specific source document.
-- **Task Details**: Click a row, or press Enter on its Source Doc ID, to see the whole task: its times, the full last error and the execution history with the newest run first. The open task is in the URL, so you can share a link to it. Press Esc to close the details.
-- **Bulk Actions**:
-    - **Retry Matching**: Retries exactly the tasks that the current filters show, on all pages. The confirmation lists the filters and the number of matching tasks.
-    - **Retry All**: This button replaces **Retry Matching** when no filter is selected. After you confirm, every reactive task runs again, including the completed ones.
+### Reactive Tasks
 
-### 3. Cron Tasks View
-Displays a list of all registered cron tasks.
-- **Search**: Filter tasks by ID. This is a plain text search. It ignores case and does not accept regular expressions.
-- **Status**: Shows the next scheduled run time (relative time) and the last execution status.
-- **Task Details**: Click a row, or press Enter on its ID, to see the last run with the full error.
-- **Actions**:
-    - **Trigger Now**: A button to immediately execute a cron task, regardless of its schedule.
+- **Filters**: Click a task or a collection in the sidebar, or use the filters in the head of the table. The status `processing` includes the tasks that will run again after the current run.
+- **Search by id** (Source Doc ID): It finds the tasks of one source document. Write the id as the table shows it: a text, an ObjectId, a UUID, a date or a number. Other ids, such as objects, are not found this way.
+- **Search in the errors**: This is a plain text search. It ignores upper and lower case.
+- **Details**: Click a row, or press Enter on its Source Doc ID. You see the whole task with its last error and its last runs, the newest first. Press Esc to close the details.
+- **Retry now**: Runs this one task again. The button is also in the details.
+- **Retry Matching**: Runs all tasks again that the filters show, on all pages. Before it starts, you see the filters and the number of tasks.
+- **Retry All**: Replaces **Retry Matching** when no filter is set. It runs every reactive task again, including the completed ones.
+
+The filters, the page and the open task are in the URL, so you can share a link to them.
+
+### Cron Tasks
+
+- **Search by id**: This is a plain text search. It ignores upper and lower case.
+- **Details**: Click a row, or press Enter on its ID. You see the last five runs, the newest first, each with its duration and full error. A run with "no result" has started, but its process ended or lost its lock before it stored the result.
+- **Run Now**: Runs the task at once, whatever its schedule says. The button is also in the details.
+
+### What a Retry Does
+
+The task gets the status `pending` and is due at once. The instance that answers the dashboard starts it right away, other instances within [about 10 seconds](./reactive-tasks/core-concepts.md#when-a-task-starts). A task that runs at the moment runs once more after this run.
+
+The task has [all its attempts again](./reactive-tasks/policy-retry.md#retrying-a-failed-task-by-hand). The last error and the last runs stay visible.
 
 ## Integration
 
 > [!WARNING]
 > **`serveDashboard` has no login of its own.** Anyone who can open its URL can read your task data and error messages, retry every reactive task and run every cron task. Always put it behind the login check of your application, as in the examples below.
 
-You can mount the dashboard on any route in your application. The `serveDashboard` function handles both API requests and static asset serving. It returns `true` when it has answered the request.
+You can mount the dashboard on any route in your application. `serveDashboard` answers the requests for the page and for its API. It returns `true` when it has answered the request. If your application has already answered it, for example in a timeout middleware, `serveDashboard` leaves the answer alone and also returns `true`.
 
 In the examples, `./auth` is your own code. The page sends no token, so your check must work with something that the browser sends itself: a session cookie, HTTP Basic auth or a client certificate. A proxy in front of your application can do the check too. With TypeScript older than 6, the default imports need `esModuleInterop`.
 
@@ -61,7 +64,7 @@ import { requireAdmin } from './auth';
 const app = express();
 
 app.use('/dashboard', requireAdmin, async (req, res, next) => {
-    // Check if mongodash handled the request
+    // Check if Mongodash handled the request
     const handled = await serveDashboard(req, res);
     if (!handled) {
         next();
@@ -101,6 +104,31 @@ app.use(async (ctx, next) => {
 app.listen(3000);
 ```
 
+### Fastify
+```typescript
+import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
+import { serveDashboard } from 'mongodash';
+import { requireAdmin } from './auth';
+
+const app = Fastify();
+
+async function dashboard(request: FastifyRequest, reply: FastifyReply) {
+    // Fastify has already read the body, so pass it on
+    Object.assign(request.raw, { body: request.body });
+
+    const handled = await serveDashboard(request.raw, reply.raw);
+    // Without hijack(), Fastify sends its own empty response instead
+    return handled ? reply.hijack() : reply.callNotFound();
+}
+
+app.all('/dashboard', { preHandler: requireAdmin }, dashboard);
+app.all('/dashboard/*', { preHandler: requireAdmin }, dashboard);
+
+await app.listen({ port: 3000 });
+```
+
+Headers that you or a plugin set on `reply`, for example for CORS, do not reach the dashboard. Set them on `reply.raw`.
+
 ### Native HTTP
 ```typescript
 import * as http from 'http';
@@ -129,7 +157,7 @@ server.listen(3000);
 
 ### Body Parsers
 
-A body parser can run before the dashboard, but it is not needed. The dashboard uses the parsed body from `req.body`, where `express.json()` puts it. If your framework keeps the body somewhere else, copy it to `req.body` of the native request, as in the Koa example. If the body was read and `req.body` is missing, the dashboard answers `500`, and your [`onError`](./error-handling.md#onerror) handler gets an error that says so.
+A body parser can run before the dashboard, but it is not needed. The dashboard uses the parsed body from `req.body`, where `express.json()` puts it. If your framework keeps the body somewhere else, copy it to `req.body` of the native request, as in the examples for Koa and Fastify. If the body was read and `req.body` is missing, the dashboard answers `500`, and your [`onError`](./error-handling.md#onerror) handler gets an error that says so.
 
 ### API Without the UI
 
@@ -152,17 +180,18 @@ The package also exports the class `OperationalTaskController`, which does the w
 
 The package contains an [OpenAPI 3.1](https://spec.openapis.org/oas/v3.1.0) document of the HTTP API: `node_modules/mongodash/dist/openapi.json`. It describes every request, every field, every answer and every error. Use it to generate a client, to show the API in a tool such as Swagger UI, or to tell an AI agent how to call the API.
 
-The build generates it from the same definition that checks the requests, so it always fits the installed version. It is a part of the public API of mongodash. The list of tasks returns only the documented fields. A stored task record also has internal fields, which can change at any time.
+The build generates it from the same definition that checks the requests, so it always fits the installed version. It is a part of the public API of Mongodash. The list of tasks returns only the documented fields. A stored task record also has internal fields, which can change at any time.
 
 The paths in the document start after your mount path. Set the server variable `mountPath` to it, for example `/dashboard`. To read the file in your code:
 
 ```typescript
-import * as fs from 'fs';
-import * as path from 'path';
+import { readFileSync } from 'node:fs';
 
-const file = path.join(path.dirname(require.resolve('mongodash')), '../openapi.json');
-const openApiDocument = JSON.parse(fs.readFileSync(file, 'utf8'));
+const file = new URL('../openapi.json', import.meta.resolve('mongodash'));
+const openApiDocument = JSON.parse(readFileSync(file, 'utf8'));
 ```
+
+In CommonJS, the file is `path.join(path.dirname(require.resolve('mongodash')), '../openapi.json')`.
 
 ### Bundled Applications
 
@@ -196,7 +225,7 @@ Set it only for the dashboard path. With helmet in Express, add this line before
 app.use('/dashboard', helmet({ contentSecurityPolicy: { directives: { scriptSrc: ["'self'", "'unsafe-inline'"] } } }));
 ```
 
-If you cannot use `'unsafe-inline'`, allow the script by its hash (`'sha256-...'`). The browser console shows the hash when it blocks the script. The hash changes with new versions of mongodash.
+If you cannot use `'unsafe-inline'`, allow the script by its hash (`'sha256-...'`). The browser console shows the hash when it blocks the script. The hash changes with new versions of Mongodash.
 
 ### Embedding in Another Page
 
@@ -215,8 +244,10 @@ app.use('/dashboard', requireAdmin, async (req, res, next) => {
 
 ```html
 <!-- https://admin.example.com -->
-<iframe src="https://api.example.com/dashboard"></iframe>
+<iframe src="https://api.example.com/dashboard" allow="clipboard-write"></iframe>
 ```
+
+Without `allow="clipboard-write"`, a browser such as Chrome blocks the button that copies an id.
 
 | `frameAncestors` | Pages that can embed the dashboard |
 | --- | --- |
@@ -301,7 +332,7 @@ The dashboard retries reactive tasks with `POST <mount path>/api/reactive/retry`
 | `status` | with this status. Use a list or `"failed,pending"` for more than one |
 | `errorMessage` | whose last error contains this text, in any letter case |
 | `hasError` | with a last error (`true`) or without one (`false`) |
-| `sourceDocId` | of this source document |
+| `sourceDocId` | of this source document. Write the id as the list shows it |
 | `_id` | with this task record id, or one of a list of ids |
 
 A task must match all the fields you send. The list also accepts `limit` (50 by default, at most 500) and `skip`.
@@ -318,21 +349,6 @@ A field that the request does not know, such as a misspelled one, is also a `400
 
 The check for an empty filter is only in the HTTP API. In your code, [`retryReactiveTasks({})`](./reactive-tasks/management.md#retrying-tasks) retries everything.
 
-## Manual Triggering & Retries
+## Read Preference
 
-While the system is autonomous, manual intervention might sometimes be handy.
-
-- **Reactive Tasks**: If tasks fail (e.g., due to a bug or temporary external outage), you can use the **Retry Matching** feature in the dashboard.
-    1. Filter for the failed tasks (e.g., Status: `failed`, Error: `Timeout`).
-    2. Click "**Retry Matching**".
-    3. Check the filters and the number of tasks, then confirm with "**Retry now**".
-    - This will reschedule the tasks to `now` and reset their status to `pending`, allowing workers to pick them up immediately.
-    - **History Preserved**: Unlike a full reset, this action **preserves** the task's error history (attempt count, first error timestamp) for auditing purposes. The attempts count will only be reset if the task subsequently succeeds or if the source document changes (depending on `resetRetriesOnDataChange` policy).
-
-- **Cron Tasks**: You can force a cron task to run immediately via the **Trigger** button. This is helpful for testing cron logic without waiting for the schedule.
-
-## Architecture Notes
-
-### Read Preference
-- **Reactive tasks**: The lists and the statistics (counts, sidebar badges) are always read from the primary.
-- **Cron tasks**: The list uses the read preference of your MongoDB connection (usually `primary`).
+All lists and numbers are read from the primary of the replica set.

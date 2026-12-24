@@ -60,7 +60,7 @@ export interface CleanupPolicy {
      */
     deleteWhen?: CleanupDeleteWhen;
     /**
-     * How long to keep task records after the deletion condition is met.
+     * How long to keep a record after its last change, run or retry by hand. It does not count from the deletion of the document.
      * Accepts duration strings ('24h', '7d') or milliseconds.
      * Default: '24h'
      */
@@ -100,11 +100,16 @@ export interface ReactiveTaskRecord<T = Document> {
     firstErrorAt?: Date | null; // When the first failure of the current series happened
     lastError?: string | null; // Last error that occurred
     lastFinalizedAt?: Date | null; // When the task was last finalized (completed or failed)
-    lastObservedValues?: Record<string, unknown> | null; // The watched values that the task was planned with; null after a run that found no matching document
-    planning?: Timestamp; // The cluster time at which the planning began that the values come from. An older one must not replace them
-    triggerSignature?: string; // Identifies the filter and watchProjection the task was planned with
-    skippedValues?: Record<string, unknown> | null; // The values of a task that was finished without a run, while it can still be taken back
-    yieldedSince?: Date; // Since when instances with another filter or watchProjection have been leaving the task to others
+    /** Internal: the watched values that the task was planned with; null after a run that found no matching document. */
+    lastObservedValues?: Record<string, unknown> | null;
+    /** Internal: the cluster time at which the planning began that the values come from. An older one must not replace them. */
+    planning?: Timestamp;
+    /** Internal: identifies the filter and watchProjection the task was planned with. */
+    triggerSignature?: string;
+    /** Internal: the values of a task that was finished without a run, while it can still be taken back. */
+    skippedValues?: Record<string, unknown> | null;
+    /** Internal: since when instances with another filter or watchProjection have been leaving the task to others. */
+    yieldedSince?: Date;
     lastSuccess?: {
         at: Date;
         durationMs: number;
@@ -214,8 +219,8 @@ export interface RegistryDocument {
 }
 
 /**
- * Error thrown when `getDocument` fails because the document no longer matches the filter
- * or has been deleted. The worker will catch this and mark the task as skipped (success).
+ * `getDocument()` throws it when the document is gone, does not match the `filter` any more, or a watched field has changed.
+ * Let it leave the handler: the task then ends as skipped, which is not a failure.
  */
 export class TaskConditionFailedError extends Error {
     constructor(message = 'Document no longer matches filter or not found') {
@@ -241,8 +246,7 @@ export interface ReactiveTaskContext<T = Document> {
 
     // --- Retrieval ---
     /**
-     * Atomically fetches the source document.
-     * Applies the task's `filter` logic to ensure the document still matches.
+     * Reads the document from the primary and checks it again.
      *
      * @example
      * ```ts
@@ -250,7 +254,8 @@ export interface ReactiveTaskContext<T = Document> {
      * ```
      *
      * @param options MongoDB FindOptions (allows passing `session` for transactions, projection, etc.). `sort`, `skip` and `limit` are ignored.
-     * @throws TaskConditionFailedError if document is not found or mismatch.
+     * @throws TaskConditionFailedError when the document is gone, does not match the `filter`, or a watched field has changed. Let this
+     * error leave the handler: the task then ends as skipped.
      */
     getDocument(options?: FindOptions): Promise<T>;
 
@@ -347,7 +352,9 @@ export interface EvolutionConfig {
 }
 
 export interface ReactiveTask<T extends Document> {
+    /** Must be in the default database of the connection. */
     collection: string | Collection<T>;
+    /** The name of the task, a different one for every task. With a new name, the task runs for all documents again. */
     task: string;
     /**
      * The task runs when one of these values changes: fields as `{ status: 1, 'address.city': 1 }`, or expressions.
@@ -359,10 +366,11 @@ export interface ReactiveTask<T extends Document> {
      * e.g. `{ $expr: { $gt: ['$spent', '$budget'] } }`.
      */
     filter?: DocumentFilter<T>;
+    /** Can run more than once for one change, for example after an error or a crash, so a repeated run must do no harm. */
     handler: ReactiveTaskHandler<T>;
-    /** Time (ms) or interval description (e.g. "500ms", "1s") to postpone execution on change (Debouncing). Default: 1000ms */
+    /** How long to wait after a change (ms or a text such as `'5s'`). Every further change starts the wait again. Default: 1000. */
     debounce?: number | string;
-    /** Retry Policy configuration */
+    /** When to try again after an error. Default: 5 attempts with pauses of 10, 20, 40 and 80 seconds. Then the task is `failed`. */
     retryPolicy?: RetryPolicy;
     /**
      * Number of execution history entries to keep.
@@ -407,11 +415,11 @@ export interface ReactiveTaskSchedulerOptions {
      * Every running process needs a different value: a new process takes the lead away from a running one with the same value.
      */
     instanceId?: string;
-    /** Number of concurrent workers polling the DB. */
+    /** How many reactive tasks this instance runs at the same time. With `0` it runs none, but it can still plan them. Default: 5. */
     reactiveTaskConcurrency: number;
-    /** Optional caller to wrap task execution (e.g. for context propagation). */
+    /** Wraps every run of a reactive task. */
     reactiveTaskCaller?: ReactiveTaskCaller;
-    /** Optional filter to restrict which tasks this worker processes. */
+    /** Returns `false` for a task that must not run on this instance. The leader plans it anyway. */
     reactiveTaskFilter?: ReactiveTaskFilter;
     /**
      * Monitoring configuration options.
@@ -451,8 +459,7 @@ export interface ReactiveTaskSchedulerOptions {
      */
     reactiveTaskCleanupInterval?: number | string;
     /**
-     * Timeout for the visibility lock on tasks (ms).
-     * Tasks that take longer than this will be picked up by other workers (if lock renewal fails).
+     * How long a task stays locked after its process has died (ms). A running handler renews the lock, so it can take longer.
      * Default: 60000 (1m)
      */
     visibilityTimeoutMs?: number;
@@ -576,7 +583,7 @@ export interface ReactiveTaskQuery<T = unknown> {
      */
     sourceDocFilter?: DocumentFilter<T>;
 
-    /** Search in lastError message (regex or text search) */
+    /** Selects tasks by their last error. A text is a regular expression that ignores upper and lower case. */
     errorMessage?: string | RegExp;
 
     /** Filter to tasks that have a lastError (true) or don't (false) */
