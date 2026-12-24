@@ -82,10 +82,12 @@ describe('RepeatedFailures', () => {
 
     beforeEach(() => {
         clock = useFakeTimers();
+        jest.spyOn(process, 'uptime').mockImplementation(() => Date.now() / 1000);
     });
 
     afterEach(() => {
         clock.restore();
+        jest.restoreAllMocks();
     });
 
     it('lets each cause through once, and again every hour', () => {

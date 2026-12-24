@@ -21,9 +21,13 @@ describe('cronTasks - the interval function gives no usable time after a run', (
     let asked: number;
     let getInterval: () => unknown;
     let tz: string | undefined;
+    let passedMs: number;
 
     beforeEach(() => {
         tz = undefined;
+        passedMs = 0;
+        const uptime = process.uptime.bind(process);
+        sandbox.stub(process, 'uptime').callsFake(() => uptime() + passedMs / 1000);
         [instances, errors, scheduled, runs, asked] = [[], [], [], 0, 0];
         clock = shiftClientClock(sandbox, 0);
         getInterval = () => new Date();
@@ -67,6 +71,7 @@ describe('cronTasks - the interval function gives no usable time after a run', (
     const passTime = async (mongodash: Instance['mongodash'], ms: number) => {
         const askedBefore = asked;
         clock.setSystemTime(Date.now() + ms);
+        passedMs += ms;
         mongodash.startCronTasks();
         await waitUntil(async () => asked > askedBefore && (await readTask()).lockedTill === null, { intervalMs: 10, message: 'the function was asked again' });
     };
@@ -76,8 +81,10 @@ describe('cronTasks - the interval function gives no usable time after a run', (
         expect(scheduled).toEqual([time]);
     };
     const expectSoon = (time: Date, ms: number) => {
-        expect(time.getTime() - Date.now()).toBeGreaterThan(ms - SECOND);
-        expect(time.getTime() - Date.now()).toBeLessThanOrEqual(ms + SECOND);
+        // A pause doubles the delays before it, so a fixed tolerance would not be enough.
+        const pause = time.getTime() - Date.now();
+        expect(pause).toBeGreaterThan(ms / 1.5);
+        expect(pause).toBeLessThan(ms * 1.5);
     };
 
     it.each<[string, () => unknown, RegExp]>([

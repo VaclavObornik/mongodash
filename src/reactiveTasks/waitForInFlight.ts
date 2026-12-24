@@ -1,17 +1,19 @@
+import { getRealTime } from '../getRealTime';
+
 /** For everything that a stop waits for, except the running handlers. */
 export const STOP_WAIT_MS = 2000;
 
 /** The time that all steps of one stop may wait for the database together. */
 export class StopLimit {
-    private endsAt = Date.now() + STOP_WAIT_MS;
+    private endsAt = getRealTime() + STOP_WAIT_MS;
 
-    /** The steps that follow a long task get the whole time again. */
+    /** The steps that follow a long task get the whole time again. The time is one of `getRealTime()`. */
     public extendFrom(time: number): void {
         this.endsAt = Math.max(this.endsAt, time + STOP_WAIT_MS);
     }
 
     public get remainingMs(): number {
-        return Math.max(0, this.endsAt - Date.now());
+        return Math.max(0, this.endsAt - getRealTime());
     }
 }
 

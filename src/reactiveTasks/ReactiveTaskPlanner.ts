@@ -16,6 +16,7 @@ import {
 } from 'mongodb';
 import { inspect } from 'util';
 import { getMongoClient } from '../getMongoClient';
+import { getRealTime } from '../getRealTime';
 import { GlobalsCollection } from '../globalsCollection';
 import { ANY_TEXT, EJSON, EXACT_IDS, getTimestampSeconds } from '../mongoCompatibility';
 import { omitUndefined } from '../omitUndefined';
@@ -191,10 +192,6 @@ export class ReactiveTaskPlanner {
     public updateOptions(options: Partial<typeof this.internalOptions>): void {
         this.internalOptions = { ...this.internalOptions, ...omitUndefined(options) };
         // The reconciler keeps the options from the constructor.
-    }
-
-    public setForceDebounce(debounceMs: number | undefined): void {
-        this.ops.setForceDebounce(debounceMs);
     }
 
     /**
@@ -680,19 +677,17 @@ export class ReactiveTaskPlanner {
         this.streamProgress.lastToken = change._id;
         this.streamProgress.lastTime = change.clusterTime;
 
-        const now = Date.now();
-
         if (this.taskBatch.size >= this.internalOptions.batchSize) {
             this.flushTaskBatch();
             return;
         }
 
         // Waits for a pause of minBatchIntervalMs between the events, but only for about batchIntervalMs.
-        if (!this.batchFirstEventTime) {
-            this.batchFirstEventTime = now;
+        if (this.batchFirstEventTime === null) {
+            this.batchFirstEventTime = getRealTime();
             this.batchFlushTimer = setTimeout(() => this.flushTaskBatch(), this.internalOptions.minBatchIntervalMs);
         } else {
-            const elapsedSinceFirst = now - this.batchFirstEventTime;
+            const elapsedSinceFirst = getRealTime() - this.batchFirstEventTime;
 
             if (elapsedSinceFirst >= this.internalOptions.batchIntervalMs) {
                 this.flushTaskBatch();
@@ -1054,7 +1049,7 @@ export class ReactiveTaskPlanner {
 
         const allTasks = this.registry.getAllTasks();
         this.probeAnswers.clear();
-        this.probesEndAt = Date.now() + MAX_ALL_PROBES_MS;
+        this.probesEndAt = getRealTime() + MAX_ALL_PROBES_MS;
 
         for (const taskDef of allTasks) {
             if (this.isStopped(run)) return;
@@ -1173,7 +1168,7 @@ export class ReactiveTaskPlanner {
             return (await sourceCollection.aggregate(pipeline, { collation: FILTER_COLLATION, maxTimeMS }).toArray()).length > 0;
         };
         // The time can be over, and the previous filter can fail on some documents. The scan does not need it.
-        const answer = this.probeAnswers.get(key) ?? (await ask(Math.min(MAX_PROBE_MS, this.probesEndAt - Date.now())).catch(() => true));
+        const answer = this.probeAnswers.get(key) ?? (await ask(Math.min(MAX_PROBE_MS, Math.round(this.probesEndAt - getRealTime()))).catch(() => true));
         this.probeAnswers.set(key, answer);
         return answer;
     }

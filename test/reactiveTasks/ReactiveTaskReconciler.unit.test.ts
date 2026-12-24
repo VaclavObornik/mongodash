@@ -217,12 +217,13 @@ describe('ReactiveTaskReconciler (unit)', () => {
             const documents = [{ _id: 1 }];
             return { hasNext: async () => documents.length > 0, next: async () => documents.shift(), close: async () => {} };
         };
-        let now: jest.SpyInstance<number>;
+        let realTime: number;
 
         beforeEach(() => {
-            now = jest.spyOn(Date, 'now').mockReturnValue(0);
+            realTime = 0;
+            jest.spyOn(process, 'uptime').mockImplementation(() => realTime / 1000);
         });
-        afterEach(() => now.mockRestore());
+        afterEach(() => jest.restoreAllMocks());
 
         function build(durationMs: number) {
             const entries = [makeEntry(createCursor, ['t1', 't2'])];
@@ -236,7 +237,7 @@ describe('ReactiveTaskReconciler (unit)', () => {
             built.ops.executePlanningPipeline.mockImplementation(async (_: string, __: unknown[], { allowedTaskNames, isPatient }: any) => {
                 const [task] = allowedTaskNames;
                 scans.push(`${task}${isPatient ? ' patiently' : ''}`);
-                if (isPatient) now.mockReturnValue(Date.now() + durationMs);
+                if (isPatient) realTime += durationMs;
                 return { refusedDocuments: [], unfinishedTasks: task === 't1' && !isPatient ? [FAILURE] : [], unreadableIds: [] };
             });
             return { ...built, scans, reconcile: () => built.reconciler.reconcile(() => false), reconciled };
@@ -263,7 +264,7 @@ describe('ReactiveTaskReconciler (unit)', () => {
             const { reconciler, reconcile, scans, reconciled } = build(durationMs);
             await reconcile();
             await reconcile();
-            const scannedAt = Date.now();
+            const scannedAt = realTime;
 
             await reconciler.requireScan([FAILURE]);
             await reconciler.markAsUnreconciled(['t2']);
@@ -273,9 +274,9 @@ describe('ReactiveTaskReconciler (unit)', () => {
             expect(scans).toEqual(['t2']);
             expect(reconciled).toEqual({ t2: true });
 
-            now.mockReturnValue(scannedAt + restMs - 1);
+            realTime = scannedAt + restMs - 1;
             expect(reconciler.isScanDue).toBe(false);
-            now.mockReturnValue(scannedAt + restMs);
+            realTime = scannedAt + restMs;
             expect(reconciler.isScanDue).toBe(true);
             expect(await reconcile()).toBe(true);
             expect(scans).toEqual(['t2', 't1 patiently']);
@@ -288,13 +289,13 @@ describe('ReactiveTaskReconciler (unit)', () => {
             await reconciler.noteRefusedDocuments([{ ...FAILURE, docId: 5 }]);
             expect(onError.mock.calls.map(([error]) => error.message)).toEqual([expect.stringMatching(/^MongoDB refuses many documents .* 't1' \(refused\)/)]);
 
-            now.mockReturnValue(3600 * SECOND);
+            realTime = 3600 * SECOND;
             await reconciler.noteRefusedDocuments([{ ...FAILURE, docId: { a: 5 } }]);
             expect(onError.mock.calls[1][0].message).toMatch(/^MongoDB refuses some documents .* 't1' \(document { a: 5 }: refused\)/);
 
             ops.executePlanningPipeline.mockResolvedValue({ refusedDocuments: [], unfinishedTasks: [], unreadableIds: [] });
             await reconciler.markAsUnreconciled(['t1']);
-            now.mockReturnValue(3700 * SECOND);
+            realTime = 3700 * SECOND;
             await reconcile();
             await reconciler.noteRefusedDocuments([{ ...FAILURE, docId: 5 }]);
             expect(onError).toHaveBeenCalledTimes(3);

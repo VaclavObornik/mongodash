@@ -1,5 +1,6 @@
 import { Collection, MongoClient } from 'mongodb';
 import { createSandbox } from 'sinon';
+import { getRealTime } from '../../src/getRealTime';
 import { getNewInstance, wait, waitUntil } from '../testHelpers';
 import { FaultyProxy } from '../testHelpersProxy';
 import { interceptWrites } from '../testHelpersReactive';
@@ -84,6 +85,15 @@ describe('Reactive Tasks - a stop while the server does not answer', () => {
         expect(scheduler.concurrentRunner.activeWorkers).toBeLessThanOrEqual(CONCURRENCY);
     });
 
+    it('ends in a limited time also when the clock was set back after the last task', async () => {
+        const { now } = Date;
+        sandbox.stub(Date, 'now').callsFake(() => now() - 60 * 60 * 1000);
+        proxy.pause();
+        await waitUntil(() => scheduler.concurrentRunner.activeWorkers === CONCURRENCY, { message: 'every worker is polling' });
+
+        expect(await measureStop()).toBeLessThan(STOP_LIMIT_MS);
+    });
+
     it('stays quiet when the client is closed after that', async () => {
         proxy.pause();
         await measureStop();
@@ -112,12 +122,13 @@ describe('Reactive Tasks - a stop while the server does not answer', () => {
         const stopping = instance.mongodash.stopReactiveTasks().then(() => events.push('stopped'));
         await waitUntil(() => waitForTasks.called, { timeoutMs: 15000, message: 'the limit for the database has passed' });
         events.push('handler ends');
-        const handlerEndsAt = Date.now();
+        const handlerEndsAt = getRealTime();
         finishHandler();
         await stopping;
 
         expect(events).toEqual(['handler ends', 'stopped']);
         expect(extendFrom.lastCall.args[0]).toBeGreaterThanOrEqual(handlerEndsAt);
+        expect(extendFrom.lastCall.args[0]).toBeLessThanOrEqual(getRealTime());
         expect(handled).toContain('slow');
         expect((await tasks.findOne({ sourceDocId: 'slow' })).status).toBe('completed');
     });

@@ -115,16 +115,6 @@ export class ReactiveTaskOps {
         this.olderPlanningsUntil = undefined;
     }
 
-    private _forceDebounceMs?: number;
-
-    public setForceDebounce(debounceMs: number | undefined) {
-        this._forceDebounceMs = debounceMs;
-    }
-
-    public get forceDebounceMs(): number | undefined {
-        return this._forceDebounceMs;
-    }
-
     /**
      * Plans all the tasks, except for the documents that the server refuses.
      *
@@ -208,12 +198,8 @@ export class ReactiveTaskOps {
 
     private notifyPlanned(tasks: PlannedTask[]): void {
         for (const task of tasks) {
-            this.onTaskPlanned(task.tasksCollection.collectionName, this.getDebounceMs(task));
+            this.onTaskPlanned(task.tasksCollection.collectionName, task.debounceMs);
         }
-    }
-
-    private getDebounceMs(task: PlannedTask): number {
-        return this.forceDebounceMs ?? task.debounceMs;
     }
 
     private async executePipeline(
@@ -286,7 +272,7 @@ export class ReactiveTaskOps {
                     tasks: tasks.map((task) => ({
                         task: { $literal: task.task },
                         watchedValues: compileWatchProjection(task.watchProjection),
-                        debounceMs: this.getDebounceMs(task),
+                        debounceMs: task.debounceMs,
                         resetRetriesOnDataChange: task.retryStrategy.policy.resetRetriesOnDataChange,
                         triggerSignature: task.triggerSignature,
                     })),

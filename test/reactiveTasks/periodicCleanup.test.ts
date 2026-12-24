@@ -370,12 +370,13 @@ describe('Reactive tasks - periodic cleanup', () => {
 
         /** Every step takes longer than a round may last. */
         function makeStepsSlow() {
-            const clock = sinon.useFakeTimers({ now: Date.now(), toFake: ['Date'] });
+            let uptimeS = 0;
+            sinon.stub(process, 'uptime').callsFake(() => uptimeS);
             const { repository } = mongodash._scheduler.getRegistry().getEntry(SOURCE);
             const step = repository.cleanUpNextRecords.bind(repository);
             return sinon.stub(repository, 'cleanUpNextRecords').callsFake(async (...args) => {
                 const result = await step(...args);
-                clock.tick(5000);
+                uptimeS += 5;
                 return result;
             });
         }
@@ -488,7 +489,7 @@ describe('Reactive tasks - periodic cleanup', () => {
     it('reports a failure and tries again after five minutes', async () => {
         await register('task');
         await records.insertOne(createRecord('task', 'deleted'));
-        const clock = sinon.useFakeTimers({ now: Date.now(), toFake: ['Date'] });
+        const uptime = sinon.stub(process, 'uptime').returns(0);
         const find = sinon.stub(records, 'find').throws(new Error('no primary'));
         const reconciler = createReconciler();
 
@@ -497,7 +498,7 @@ describe('Reactive tasks - periodic cleanup', () => {
         expect(errors.map((error) => error.message)).toEqual(['no primary']);
 
         find.restore();
-        clock.tick(5 * 60 * 1000);
+        uptime.returns(5 * 60);
         await cleanUp(reconciler);
         expect(await records.countDocuments()).toBe(0);
         expect(errors).toHaveLength(1);
