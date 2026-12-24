@@ -11,7 +11,8 @@ import type {
 } from '@shared/types';
 
 const getApiBase = () => {
-    let base = window.location.pathname;
+    // A crafted link can start its path with two slashes, and `//name/api` is the address of another host
+    let base = window.location.pathname.replace(/^\/+/, '/');
     if (!base.endsWith('/')) {
         base += '/';
     }
@@ -21,6 +22,7 @@ const getApiBase = () => {
 const API_BASE = getApiBase();
 
 const MAX_ERROR_LENGTH = 300;
+const READ_LIMIT_MS = 120_000;
 
 function parseError(body: string): unknown {
     try {
@@ -40,7 +42,7 @@ function describeError({ status, statusText }: Response, body: string): string {
     return `API Error ${status}${reason && `: ${reason}`}`;
 }
 
-async function fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> {
+async function fetchJson<T>(url: string, options: RequestInit): Promise<T> {
     const res = await fetch(API_BASE + url, {
         ...options,
         headers: {
@@ -53,7 +55,17 @@ async function fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> 
         throw new Error(describeError(res, await res.text()));
     }
 
-    return res.json();
+    return res.json().catch((error) => {
+        throw error.name === 'SyntaxError' ? new Error('The server did not answer with JSON. Your login may have expired: reload the page.') : error;
+    });
+}
+
+/** Only for reading. An abort does not undo an action, and the user would click again. */
+function readJson<T>(url: string): Promise<T> {
+    const signal = AbortSignal.timeout(READ_LIMIT_MS);
+    return fetchJson<T>(url, { signal }).catch((error) => {
+        throw signal.aborted ? new Error('The server did not answer in 2 minutes.') : error;
+    });
 }
 
 export const api = {
@@ -65,7 +77,7 @@ export const api = {
                     query.append(key, String(value));
                 }
             });
-            return fetchJson<GetReactiveTasksResponse>(`/reactive/list?${query.toString()}`);
+            return readJson<GetReactiveTasksResponse>(`/reactive/list?${query.toString()}`);
         },
         retry: (data: RetryReactiveTasksRequest) => {
             return fetchJson<RetryReactiveTasksResponse>('/reactive/retry', {
@@ -82,7 +94,7 @@ export const api = {
                     query.append(key, String(value));
                 }
             });
-            return fetchJson<GetCronTasksResponse>(`/cron/list?${query.toString()}`);
+            return readJson<GetCronTasksResponse>(`/cron/list?${query.toString()}`);
         },
         trigger: (data: TriggerCronTaskRequest) => {
             return fetchJson<TriggerCronTaskResponse>('/cron/trigger', {
@@ -92,6 +104,6 @@ export const api = {
         }
     },
     info: () => {
-        return fetchJson<GetInfoResponse>('/info');
+        return readJson<GetInfoResponse>('/info');
     }
 };

@@ -1,6 +1,6 @@
 import { computed, ref, watch, type Ref } from 'vue';
 import { useRoute, useRouter, type LocationQuery } from 'vue-router';
-import { refreshState } from './store';
+import { fetchInfo, refreshState } from './store';
 import { useLoader } from './useLoader';
 
 const PAGE_SIZE = 20;
@@ -107,13 +107,16 @@ export function useList<Response extends { items: unknown[]; total: number }>(op
             applied.value = { filters: withoutBlanks(options.writeFilters()), page: page.value };
             selected.value = queryText(query.detail);
             updateUrl();
-            if (JSON.stringify(applied.value) !== requested) load();
+            if (JSON.stringify(applied.value) !== requested) {
+                load();
+                fetchInfo();
+            }
         },
         { immediate: true },
     );
 
-    watch(refreshState.trigger, () => load('refresh'));
-    watch(refreshState.backgroundTrigger, () => load('background'));
+    watch(refreshState.trigger, () => ownsUrl() && load('refresh'));
+    watch(refreshState.backgroundTrigger, () => ownsUrl() && load('background'));
 
     const paginationInfo = computed(() => {
         if (total.value === 0) return 'Showing 0-0 of 0';
