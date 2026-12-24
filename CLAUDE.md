@@ -468,9 +468,9 @@ One place for each thing. Use these instead of new code:
     `runSince` to its start, so the order stays due until its end is stored.
     While `intervalRetry.at` equals `runSince`, only the interval function is
     due, not the task. `pastDate` says that the last date of the function was a
-    past one, and since when. The same date again runs the task after a growing
-    pause (5 s to 5 min), also after a success: a queue of items with equal
-    times must not stand still.
+    past one, and since when. The same date again runs the task after 5 s, also
+    after a success: a queue of items with equal times must not stand still.
+    Only after failed runs does the pause grow (up to 5 min).
     Next to a change of the clocks, `cron-parser` can throw or give an earlier
     time. Never ask it only with the stored times (`getNextCronTime`): they stay
     the same, so the task would stand still for ever.

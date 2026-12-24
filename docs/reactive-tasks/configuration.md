@@ -50,7 +50,7 @@ import { init } from 'mongodash';
 await init({
     uri: '...',
     
-    // The name of this process, for the election of the leader and for the metrics.
+    // The name of this process, for the election of the leader.
     // It must be DIFFERENT in every running process, see below. Default: a random id
     instanceId: `worker-${process.env.HOSTNAME}-${process.pid}`,
     
@@ -94,7 +94,7 @@ await init({
 ```
 
 > [!CAUTION]
-> **`instanceId` must be unique for every running process.** When two processes have the same `instanceId`, the one that starts later takes the lead away from the other one, and their metrics overwrite each other. Do not use a constant or only the name of the app. If you do not need readable names, leave the option out.
+> **`instanceId` must be unique for every running process.** When two processes have the same `instanceId`, the one that starts later takes the lead away from the other one. Do not use a constant or only the name of the app. If you do not need readable names, leave the option out.
 
 -   An example of a caller is in [Task caller](../initialization.md#task-caller).
 -   More about `globalsCollection` and `reactiveTaskFilter` is in [Several apps or process types on one database](./core-concepts.md#several-apps-or-process-types-on-one-database).

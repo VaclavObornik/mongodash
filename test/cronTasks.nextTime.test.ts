@@ -279,17 +279,17 @@ describe('cronTasks - the interval function gives no usable time after a run', (
         it.each<[string, number]>([
             ['a fixed date', 300],
             ['a date that was over at the registration', -HOUR],
-        ])('runs the task again after longer and longer pauses for %s, and reports it every hour', async (_name, ms) => {
+        ])('runs the task again every 5 seconds for %s, and reports it every hour', async (_name, ms) => {
             const mongodash = await startWithDate(undefined, new Date(Date.now() + ms));
 
-            await expectGrowingPauses(mongodash);
-            expect(runs).toBe(4);
-            expect(getMessages()).toEqual([expect.stringMatching(/'task' gave the same past date again/)]);
+            for (const passed of [5 * SECOND, 5 * SECOND, HOUR]) {
+                await passTime(mongodash, passed);
+                expectSoon((await readTask()).runSince, 5 * SECOND);
+            }
 
-            await passTime(mongodash, HOUR);
-            expectSoon((await readTask()).runSince, 5 * MINUTE);
-            expect(runs).toBe(5);
-            expect(errors).toHaveLength(2);
+            expect(runs).toBe(4);
+            const report = expect.stringMatching(/'task' gave the same past date again/);
+            expect(getMessages()).toEqual([report, report]);
         });
 
         it('runs the task for every item of a queue in which several items have the same time', async () => {
