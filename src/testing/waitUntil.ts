@@ -1,5 +1,10 @@
 import * as _debug from 'debug';
+import { inspect } from 'util';
+import { getErrorText } from '../reactiveTasks/getErrorText';
 const debug = _debug('mongodash:testing');
+
+/** A sleep that is longer by this much was a breakpoint or a suspended machine. */
+const PAUSE_MS = 1000;
 
 export interface WaitUntilOptions {
     /**
@@ -22,67 +27,67 @@ export interface WaitUntilOptions {
 /**
  * Waits until the provided condition function returns true.
  *
- * Includes "Time Jump Detection" to handle debugging sessions:
- * If a significant time gap is detected between checks (likely due to a breakpoint),
- * the timeout deadline is extended by that gap to prevent false timeouts.
+ * An error of the condition means "not yet". When the last check before the timeout failed, the timeout error
+ * contains the message of that error and has it as its `cause`.
+ *
+ * A pause of the process between two checks (a breakpoint, a suspended machine) does not count as waiting.
  */
 export async function waitUntil(condition: () => boolean | Promise<boolean>, options: WaitUntilOptions = {}): Promise<void> {
     const { timeoutMs = 10000, pollIntervalMs = 50, stabilityDurationMs = 0 } = options;
+    requireNumbers({ timeoutMs, pollIntervalMs, stabilityDurationMs });
 
-    const start = Date.now();
-    let deadline = start + timeoutMs;
-    let stableSince: number | null = null;
+    let waitedMs = 0;
+    let stableSinceMs: number | null = null;
 
     debug(`Started. Timeout: ${timeoutMs}ms, Poll: ${pollIntervalMs}ms, Stability: ${stabilityDurationMs}ms`);
 
     while (true) {
-        const now = Date.now();
-
-        if (now > deadline) {
-            debug(`Timeout! Elapsed: ${now - start}ms`);
-            throw new Error(`waitUntil timeout after ${timeoutMs}ms (adjusted for pauses)`);
-        }
-
-        let result: boolean;
+        const checkStart = Date.now();
+        let isMet = false;
+        let failure: { error: unknown } | null = null;
         try {
-            result = await condition();
-        } catch (err) {
-            debug(`Condition threw error:`, err);
-            result = false;
+            isMet = await condition();
+        } catch (error) {
+            debug(`Condition threw error:`, error);
+            failure = { error };
         }
 
-        if (result) {
-            if (stabilityDurationMs === 0) {
-                debug(`Condition met immediately.`);
-                return;
-            }
-            if (stableSince === null) {
-                stableSince = now;
-            } else if (now - stableSince >= stabilityDurationMs) {
-                debug(`Condition stable for ${now - stableSince}ms. Done.`);
-                return;
-            }
+        if (isMet) {
+            stableSinceMs ??= waitedMs;
+            if (waitedMs - stableSinceMs >= stabilityDurationMs) return;
         } else {
-            if (stableSince !== null) {
-                debug(`Condition failed, resetting stability timer.`);
-            }
-            stableSince = null;
+            stableSinceMs = null;
         }
 
-        // --- Time Jump Detection (Debug Support) ---
-        // Only measure time jump DURING the sleep, to avoid counting slow condition checks as "debugger pauses".
-        const sleepStart = Date.now();
-        await new Promise((r) => setTimeout(r, pollIntervalMs));
-        const sleepEnd = Date.now();
-        const actualSleep = sleepEnd - sleepStart;
+        // Only after the check: a machine that stood still must not skip the last one.
+        if (waitedMs >= timeoutMs) throw createTimeoutError(timeoutMs, failure);
 
-        // If actual sleep is significantly larger than requested (e.g. > 1s extra),
-        // we assume the process was paused (e.g. at a breakpoint) or system was suspended.
-        if (actualSleep > pollIntervalMs + 1000) {
-            const jump = actualSleep - pollIntervalMs;
-            debug(`Time jump detected: ${jump}ms. Extending deadline.`);
-            deadline += jump;
-        }
-        // -------------------------------------------
+        waitedMs += Math.max(0, Date.now() - checkStart);
+        waitedMs += await sleep(pollIntervalMs);
     }
+}
+
+function requireNumbers(options: Record<string, unknown>): void {
+    for (const [name, value] of Object.entries(options)) {
+        if (typeof value !== 'number' || Number.isNaN(value)) {
+            throw new Error(`'${name}' must be a number of milliseconds, but it is ${inspect(value)}.`);
+        }
+    }
+}
+
+function createTimeoutError(timeoutMs: number, failure: { error: unknown } | null): Error {
+    const message = `waitUntil timeout after ${timeoutMs}ms (adjusted for pauses)`;
+    if (!failure) return new Error(message);
+    return Object.assign(new Error(`${message}. The last check failed: ${getErrorText(failure.error)}`), { cause: failure.error });
+}
+
+/** Returns how long it slept, without a pause of the process. */
+async function sleep(ms: number): Promise<number> {
+    const start = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    const sleptMs = Date.now() - start;
+
+    if (sleptMs > ms + PAUSE_MS) return ms;
+    // A test can freeze Date or set it back, but the timer has waited.
+    return Math.max(sleptMs, ms, 1);
 }

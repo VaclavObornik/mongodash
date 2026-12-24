@@ -60,6 +60,16 @@ export function isDocumentRefused(error: unknown): boolean {
     return REFUSED_DOCUMENT_CODES.includes((error as MongoError).code);
 }
 
+const REPLY_LIMIT_MS = 30 * 1000;
+
+/**
+ * Options of one operation, missing in the types of the driver. Without them, it waits for ever on a connection that was cut without a word.
+ * After the limit, the driver closes the connection and repeats the operation once. The server does not carry out a repeated write twice.
+ */
+export function replyWithin(limitMs = REPLY_LIMIT_MS): object {
+    return { socketTimeoutMS: Math.min(Math.max(limitMs, 1000), REPLY_LIMIT_MS) };
+}
+
 /** For every id that is sent back to the server. A client with `promoteBuffers` reads a UUID as plain bytes, which is another id. */
 export const EXACT_IDS = { promoteBuffers: false };
 

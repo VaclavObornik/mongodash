@@ -40,6 +40,7 @@ import mongodash, {
     runCronTask,
     scheduleCronTaskImmediately,
     serveDashboard,
+    ServeDashboardOptions,
     startCronTasks,
     startReactiveTasks,
     stopCronTasks,
@@ -50,6 +51,7 @@ import mongodash, {
 } from 'mongodash';
 import {
     assertNoReactiveTaskErrors,
+    AssertNoReactiveTaskErrorsOptions,
     configureForTesting,
     resolveWhitelistFilter,
     waitUntil,
@@ -215,6 +217,10 @@ export async function testingTools(): Promise<void> {
     await assertNoReactiveTaskErrors({ since: new Date(), whitelist });
     await resolveWhitelistFilter(whitelist, getCollection('users'));
 }
+
+// Without return types on purpose: the declarations of an app then have to name every type in these options.
+export const withDashboardDefaults = (options: ServeDashboardOptions) => ({ ...options });
+export const withAssertDefaults = (options: AssertNoReactiveTaskErrorsOptions) => ({ excludeErrors: [/expected/], ...options });
 
 export const server = createServer(async (req, res) => {
     if (req.url === '/metrics') {
