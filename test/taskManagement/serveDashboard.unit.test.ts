@@ -1,6 +1,5 @@
-import { IncomingMessage, ServerResponse } from 'http';
 import { noop } from 'lodash';
-import { getNewInstance } from '../testHelpers';
+import { getNewInstance, Instance } from '../testHelpers';
 
 // Mock fs only
 jest.mock('fs', () => {
@@ -13,432 +12,177 @@ jest.mock('fs', () => {
     return { existsSync, statSync, promises: { stat, readFile: stat }, createReadStream: jest.fn() };
 });
 
-describe('serveDashboard Integration Tests', () => {
-    let instance: ReturnType<typeof getNewInstance>;
-    let serveDashboard: any;
-    let API: typeof instance.mongodash;
-    let req: Partial<IncomingMessage>;
-    let res: Partial<ServerResponse>;
-    let endSpy: jest.Mock;
-    let writeSpy: jest.Mock;
-    let setHeaderSpy: jest.Mock;
+describe('serveDashboard with a fake request, response and file system', () => {
+    const DASHBOARD_PATH = '/mock/dist';
 
-    let fsMock: any;
+    let instance: Instance;
+    let files: { existsSync: jest.Mock; statSync: jest.Mock; createReadStream: jest.Mock };
+    let requestEvents: Record<string, (argument?: unknown) => void>;
+    let request: any;
+    let response: any;
 
     beforeEach(async () => {
-        jest.resetModules();
         instance = getNewInstance();
+        files = require('fs');
+        await instance.initInstance({ runCronTasks: false });
 
-        serveDashboard = require('../../src/task-management/serveDashboard').serveDashboard;
-
-        fsMock = require('fs'); // Get the fresh fs mock after resetModules
-
-        await instance.initInstance();
-        API = instance.mongodash;
-
-        // Initialize real controller (needed for setup?) - actually we pass scheduler
-        const scheduler = (API as any)._scheduler;
-        if (!scheduler) throw new Error('Scheduler not initialized');
-        if (!serveDashboard) throw new Error('serveDashboard not loaded');
-
-        // Setup Req/Res mocks
-        req = {
-            url: '/',
-            method: 'GET',
-            headers: { 'content-type': 'application/json' },
-            on: jest.fn(),
-        };
-
-        endSpy = jest.fn();
-        writeSpy = jest.fn();
-        setHeaderSpy = jest.fn();
-
-        res = {
-            end: endSpy,
-            write: writeSpy,
-            setHeader: setHeaderSpy,
+        requestEvents = {};
+        const on = jest.fn((event, listener) => (requestEvents[event] = listener));
+        request = { headers: { 'content-type': 'application/json' }, on, destroy: jest.fn() };
+        response = {
+            statusCode: 404, // as Koa sets it before the dashboard is called
+            setHeader: jest.fn(),
             hasHeader: () => false,
             getHeader: () => undefined,
             once: jest.fn(),
-            statusCode: 404,
+            end: jest.fn(),
+            destroy: jest.fn(),
         };
-
-        // Reset fs mocks
-        jest.clearAllMocks();
-        if (fsMock) (fsMock.existsSync as jest.Mock).mockReturnValue(false);
     });
 
-    afterEach(async () => {
-        await instance.cleanUpInstance();
-    });
+    afterEach(() => instance.cleanUpInstance());
 
-    const emitBody = (body: any) => {
-        const on = req.on as jest.Mock;
-        const dataHandler = on.mock.calls.find((call) => call[0] === 'data')?.[1];
-        const endHandler = on.mock.calls.find((call) => call[0] === 'end')?.[1];
-
-        if (dataHandler) dataHandler(JSON.stringify(body));
-        if (endHandler) endHandler();
+    const serve = (method: string, url: string, options?: object) =>
+        instance.mongodash.serveDashboard(Object.assign(request, { method, url }), response, options);
+    const getAnswer = () => JSON.parse(response.end.mock.calls[0][0]);
+    const sendBody = (body: string) => {
+        requestEvents.data(body);
+        requestEvents.end();
+    };
+    /** The dashboard has only this file. */
+    const provideFile = (name: string) => {
+        const stream = { pipe: jest.fn(), on: jest.fn() };
+        files.existsSync.mockImplementation((file) => file === `${DASHBOARD_PATH}/${name}`);
+        files.statSync.mockReturnValue({ isFile: () => true });
+        files.createReadStream.mockReturnValue(stream);
+        return { stream, fail: (error: Error) => stream.on.mock.calls.find(([event]) => event === 'error')[1](error) };
     };
 
-    describe('API Routing (Real Integration)', () => {
-        // const scheduler = (API as any)._scheduler; // Accessing here is too early!
+    describe('API', () => {
+        it.each(['/api/reactive/list?status=failed', '/api/utils/taskDashboard/api/reactive/list?status=failed', '/api/cron/list'])(
+            'answers GET %s with a list',
+            async (url) => {
+                expect(await serve('GET', url)).toBe(true);
+                expect(response.statusCode).toBe(200);
+                expect(response.setHeader).toHaveBeenCalledWith('Content-Type', 'application/json');
+                expect(getAnswer().items).toEqual([]);
+            },
+        );
 
-        it('should handle /api/reactive/list', async () => {
-            const scheduler = (API as any)._scheduler;
-            req.url = '/api/reactive/list?status=failed';
-            await serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });
-
-            expect(setHeaderSpy).toHaveBeenCalledWith('Content-Type', 'application/json');
-            expect(res.statusCode).toBe(200);
-            const response = JSON.parse(endSpy.mock.calls[0][0]);
-            expect(response.items).toBeDefined();
-            expect(Array.isArray(response.items)).toBe(true);
+        it.each(['/api/info', '/api/utils/taskDashboard/api/info'])('answers GET %s with the state of the application', async (url) => {
+            expect(await serve('GET', url)).toBe(true);
+            expect(getAnswer()).toEqual({ databaseName: expect.any(String), reactiveTasks: [], cronTasks: [] });
         });
 
-        it('should handle /api/reactive/retry (POST)', async () => {
-            req.url = '/api/reactive/retry';
-            req.method = 'POST';
-
-            const scheduler = (API as any)._scheduler;
-            const p = serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });
-            emitBody({ task: 'some-task' });
-            await p;
-
-            expect(setHeaderSpy).toHaveBeenCalledWith('Content-Type', 'application/json');
-            const response = JSON.parse(endSpy.mock.calls[0][0]);
-            if (response.error) {
-                expect(response.error).toContain('not found');
-            } else {
-                expect(response.modifiedCount).toBeDefined();
-            }
+        it('shows the tasks of the scheduler that it gets as an option', async () => {
+            const scheduler = {
+                getTaskManager: () => ({ getAllTaskStats: async () => ({}) }),
+                getRegistry: () => ({ getAllTasks: () => [{ task: 'other', sourceCollection: { collectionName: 'others' } }] }),
+            };
+            await serve('GET', '/api/info', { scheduler });
+            expect(getAnswer().reactiveTasks).toMatchObject([{ name: 'other', collection: 'others' }]);
         });
 
-        it('should handle /api/cron/list', async () => {
-            const scheduler = (API as any)._scheduler;
-            req.url = '/api/cron/list';
-            await serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });
-
-            expect(setHeaderSpy).toHaveBeenCalledWith('Content-Type', 'application/json');
-            const response = JSON.parse(endSpy.mock.calls[0][0]);
-            expect(response.items).toBeDefined();
+        it.each([
+            ['/api/reactive/retry', { task: 'unknown' }, 400, "Task 'unknown' not found in registry."],
+            ['/api/cron/trigger', { taskId: 'unknown' }, 404, 'No task with id "unknown" is registered.'],
+        ])('says why POST %s was refused', async (url, body, statusCode, error) => {
+            const handled = serve('POST', url);
+            sendBody(JSON.stringify(body));
+            expect(await handled).toBe(true);
+            expect(response.statusCode).toBe(statusCode);
+            expect(getAnswer()).toEqual({ error });
         });
 
-        it('should handle /api/cron/trigger (POST)', async () => {
-            req.url = '/api/cron/trigger';
-            req.method = 'POST';
-
-            const scheduler = (API as any)._scheduler;
-            const p = serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });
-            emitBody({ taskId: 'cron-task-1' });
-            await p;
-
-            expect(setHeaderSpy).toHaveBeenCalledWith('Content-Type', 'application/json');
-            const response = JSON.parse(endSpy.mock.calls[0][0]);
-            expect(response.error).toBeDefined();
+        it('triggers a registered cron task', async () => {
+            await instance.mongodash.cronTask('nightly', '1h', noop);
+            const handled = serve('POST', '/api/cron/trigger');
+            sendBody('{"taskId":"nightly"}');
+            expect(await handled).toBe(true);
+            expect(response.statusCode).toBe(200);
+            expect(getAnswer()).toEqual({ success: true });
         });
 
-        it('should handle /api/cron/trigger (POST) success for a registered task', async () => {
-            await API.cronTask('dashboard-trigger-unit-task', '1m', async () => undefined);
-
-            req.url = '/api/cron/trigger';
-            req.method = 'POST';
-
-            const scheduler = (API as any)._scheduler;
-            const p = serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });
-            emitBody({ taskId: 'dashboard-trigger-unit-task' });
-            const handled = await p;
-
-            expect(handled).toBe(true);
-            expect(res.statusCode).toBe(200);
-            const response = JSON.parse(endSpy.mock.calls[0][0]);
-            expect(response).toEqual({ success: true });
-        });
-
-        it('should handle /api/info', async () => {
-            const scheduler = (API as any)._scheduler;
-            req.url = '/api/info';
-            await serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });
-
-            expect(setHeaderSpy).toHaveBeenCalledWith('Content-Type', 'application/json');
-            const response = JSON.parse(endSpy.mock.calls[0][0]);
-            expect(response.databaseName).toBeDefined();
-            expect(response.reactiveTasks).toBeDefined();
-            expect(response.cronTasks).toBeDefined();
-        });
-
-        it('should handle unknown API route', async () => {
-            instance.setOnError(noop); // no dashboard files
-            const scheduler = (API as any)._scheduler;
-            req.url = '/api/unknown';
-            const handled = await serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });
-            expect(handled).toBe(false);
-        });
-
-        it('should handle nested API route (e.g. mounted under /api/utils)', async () => {
-            const scheduler = (API as any)._scheduler;
-            // Simulating mount at /api/utils/taskDashboard
-            req.url = '/api/utils/taskDashboard/api/reactive/list?status=failed';
-            await serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });
-
-            expect(setHeaderSpy).toHaveBeenCalledWith('Content-Type', 'application/json');
-            const response = JSON.parse(endSpy.mock.calls[0][0]);
-            expect(response.items).toBeDefined();
-            expect(Array.isArray(response.items)).toBe(true);
-        });
-
-        it('should handle API call when path itself contains /api/ (double nested)', async () => {
-            const scheduler = (API as any)._scheduler;
-            // Like: /api/utils/taskDashboard/api/info
-            req.url = '/api/utils/taskDashboard/api/info';
-            const handled = await serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });
-
-            expect(handled).toBe(true);
-            expect(setHeaderSpy).toHaveBeenCalledWith('Content-Type', 'application/json');
-            // verify it matches info response structure
-            const response = JSON.parse(endSpy.mock.calls[0][0]);
-            expect(response.databaseName).toBeDefined();
+        it('leaves an unknown API route to the application', async () => {
+            instance.setOnError(noop); // the dashboard has no files
+            expect(await serve('GET', '/api/unknown')).toBe(false);
         });
     });
 
-    describe('Static File Serving', () => {
-        const dashboardPath = '/mock/dist';
-        // const scheduler = (API as any)._scheduler; // Premature
-
-        it('should serve exact file match', async () => {
-            const scheduler = (API as any)._scheduler;
-            (fsMock.existsSync as jest.Mock).mockImplementation((p) => p === '/mock/dist' || p === '/mock/dist/style.css');
-            (fsMock.statSync as jest.Mock).mockReturnValue({ isFile: () => true });
-            (fsMock.createReadStream as jest.Mock).mockReturnValue({ pipe: jest.fn(), on: jest.fn() });
-
-            req.url = '/style.css';
-            const handled = await serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler, dashboardPath });
-            expect(handled).toBe(true);
-            expect(fsMock.createReadStream).toHaveBeenCalledWith('/mock/dist/style.css');
-            expect(res.statusCode).toBe(200);
+    describe('files', () => {
+        it.each([
+            ['/style.css', 'style.css'],
+            ['/api/utils/dashboard/style.css', 'style.css'],
+            ['/some/route', 'index.html'],
+            ['/api/utils/dashboard/view/123', 'index.html'],
+        ])('answers GET %s with the file %s', async (url, name) => {
+            const { stream } = provideFile(name);
+            expect(await serve('GET', url, { dashboardPath: DASHBOARD_PATH })).toBe(true);
+            expect(response.statusCode).toBe(200);
+            expect(files.createReadStream.mock.calls).toEqual([[`${DASHBOARD_PATH}/${name}`]]);
+            expect(stream.pipe).toHaveBeenCalledWith(response);
         });
 
-        it('should serve index.html via SPA fallback', async () => {
-            const scheduler = (API as any)._scheduler;
-            (fsMock.existsSync as jest.Mock).mockImplementation((p) => p === '/mock/dist' || p === '/mock/dist/index.html');
-            (fsMock.statSync as jest.Mock).mockReturnValue({ isFile: () => true });
-            (fsMock.createReadStream as jest.Mock).mockReturnValue({ pipe: jest.fn(), on: jest.fn() });
-
-            req.url = '/some/route';
-            const handled = await serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler, dashboardPath });
-            expect(handled).toBe(true);
-            expect(fsMock.createReadStream).toHaveBeenCalledWith('/mock/dist/index.html');
+        it('outside of the dashboard are never opened', async () => {
+            provideFile('index.html');
+            files.existsSync.mockReturnValue(true);
+            await serve('GET', '/dashboard/../../../../etc/passwd', { dashboardPath: DASHBOARD_PATH });
+            const opened = files.createReadStream.mock.calls.map(([file]) => file);
+            expect(opened.filter((file) => !file.startsWith(`${DASHBOARD_PATH}/`) || file.includes('..'))).toEqual([]);
         });
 
-        it('should serve exact file with nested path containing "api"', async () => {
-            const scheduler = (API as any)._scheduler;
-            (fsMock.existsSync as jest.Mock).mockImplementation((p) => p === '/mock/dist' || p === '/mock/dist/style.css');
-            (fsMock.statSync as jest.Mock).mockReturnValue({ isFile: () => true });
-            (fsMock.createReadStream as jest.Mock).mockReturnValue({ pipe: jest.fn(), on: jest.fn() });
-
-            // Mounted at /api/utils/dashboard
-            req.url = '/api/utils/dashboard/style.css';
-            const handled = await serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler, dashboardPath });
-            expect(handled).toBe(true);
-            expect(fsMock.createReadStream).toHaveBeenCalledWith('/mock/dist/style.css');
+        it('that cannot be opened are answered with 500', async () => {
+            const file = provideFile('style.css');
+            await serve('GET', '/style.css', { dashboardPath: DASHBOARD_PATH });
+            file.fail(new Error('EMFILE'));
+            expect(response.statusCode).toBe(500);
+            expect(response.end).toHaveBeenCalled();
         });
 
-        it('should serve index.html via SPA fallback with nested path containing "api"', async () => {
-            const scheduler = (API as any)._scheduler;
-            (fsMock.existsSync as jest.Mock).mockImplementation((p) => p === '/mock/dist' || p === '/mock/dist/index.html');
-            (fsMock.statSync as jest.Mock).mockReturnValue({ isFile: () => true });
-            (fsMock.createReadStream as jest.Mock).mockReturnValue({ pipe: jest.fn(), on: jest.fn() });
-
-            // Mounted at /api/utils/dashboard
-            req.url = '/api/utils/dashboard/view/123';
-            const handled = await serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler, dashboardPath });
-            expect(handled).toBe(true);
-            expect(fsMock.createReadStream).toHaveBeenCalledWith('/mock/dist/index.html');
-        });
-
-        it('rejects a path-traversal attempt without reading the escaped file', async () => {
-            const scheduler = (API as any)._scheduler;
-            // Pretend the traversal target exists as a file; the traversal guard
-            // must still refuse to serve it.
-            (fsMock.existsSync as jest.Mock).mockReturnValue(true);
-            (fsMock.statSync as jest.Mock).mockReturnValue({ isFile: () => true });
-            (fsMock.createReadStream as jest.Mock).mockReturnValue({ pipe: jest.fn(), on: jest.fn() });
-
-            req.url = '/dashboard/../../../../etc/passwd';
-            await serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler, dashboardPath });
-
-            // The escaped file must never be streamed. (A traversal path may still
-            // fall through to the safe in-root SPA index.html, which is fine.)
-            const streamed = (fsMock.createReadStream as jest.Mock).mock.calls.map((c) => c[0] as string);
-            expect(streamed.some((p) => p.includes('etc/passwd') || p.includes('..'))).toBe(false);
-            streamed.forEach((p) => expect(p.startsWith('/mock/dist')).toBe(true));
-        });
-
-        it('returns 500 (not a crash) when the file read stream errors', async () => {
-            const scheduler = (API as any)._scheduler;
-            (fsMock.existsSync as jest.Mock).mockImplementation((p) => p === '/mock/dist' || p === '/mock/dist/style.css');
-            (fsMock.statSync as jest.Mock).mockReturnValue({ isFile: () => true });
-            let errorHandler: ((e: Error) => void) | undefined;
-            (fsMock.createReadStream as jest.Mock).mockReturnValue({
-                pipe: jest.fn(),
-                on: jest.fn((ev: string, cb: (e: Error) => void) => {
-                    if (ev === 'error') errorHandler = cb;
-                }),
-            });
-
-            req.url = '/style.css';
-            (res as any).headersSent = false;
-            await serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler, dashboardPath });
-            expect(errorHandler).toBeDefined();
-            errorHandler!(new Error('EMFILE'));
-            expect(res.statusCode).toBe(500);
-            expect(endSpy).toHaveBeenCalled();
-        });
-
-        it('destroys the response when the read stream errors after headers were sent', async () => {
-            const scheduler = (API as any)._scheduler;
-            (fsMock.existsSync as jest.Mock).mockImplementation((p) => p === '/mock/dist' || p === '/mock/dist/style.css');
-            (fsMock.statSync as jest.Mock).mockReturnValue({ isFile: () => true });
-            let errorHandler: ((e: Error) => void) | undefined;
-            (fsMock.createReadStream as jest.Mock).mockReturnValue({
-                pipe: jest.fn(),
-                on: jest.fn((ev: string, cb: (e: Error) => void) => {
-                    if (ev === 'error') errorHandler = cb;
-                }),
-            });
-            const destroySpy = jest.fn();
-            (res as any).destroy = destroySpy;
-
-            req.url = '/style.css';
-            await serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler, dashboardPath });
-            // Part of the body is already on the wire: a clean end() would present
-            // a truncated file as complete, so the transfer must be aborted.
-            (res as any).headersSent = true;
-            endSpy.mockClear();
-            errorHandler!(new Error('file removed mid-stream'));
-
-            expect(destroySpy).toHaveBeenCalled();
-            expect(endSpy).not.toHaveBeenCalled();
+        it('that fail in the middle break the connection, because a clean end would look like the whole file', async () => {
+            const file = provideFile('style.css');
+            await serve('GET', '/style.css', { dashboardPath: DASHBOARD_PATH });
+            response.headersSent = true;
+            file.fail(new Error('file removed mid-stream'));
+            expect(response.destroy).toHaveBeenCalled();
+            expect(response.end).not.toHaveBeenCalled();
         });
     });
 
-    describe('Request body parsing', () => {
-        it('responds with an error for an invalid JSON body', async () => {
-            const scheduler = (API as any)._scheduler;
-            req.method = 'POST';
-            req.url = '/api/cron/trigger';
-            const on = req.on as jest.Mock;
-
-            const promise = serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });
-            const dataHandler = on.mock.calls.find((c) => c[0] === 'data')?.[1];
-            const endHandler = on.mock.calls.find((c) => c[0] === 'end')?.[1];
-            dataHandler('this-is-not-json{');
-            endHandler();
-            const handled = await promise;
-
-            expect(handled).toBe(true);
-            expect(res.statusCode).toBe(400);
-            const response = JSON.parse(endSpy.mock.calls[0][0]);
-            expect(response.error).toBe('Invalid JSON body');
+    describe('the body of a request', () => {
+        it.each<[string, () => void, number, string]>([
+            ['that is not JSON', () => sendBody('this-is-not-json{'), 400, 'Invalid JSON body'],
+            ['that is empty', () => requestEvents.end(), 400, 'taskId is required'],
+            ['that ends too early', () => requestEvents.close(), 400, 'Request aborted before the body was received'],
+            ['that is larger than 1 MB', () => requestEvents.data(Buffer.alloc(1_000_001)), 413, 'Request body too large'],
+        ])('%s is refused', async (_name, send, statusCode, error) => {
+            const handled = serve('POST', '/api/cron/trigger');
+            send();
+            expect(await handled).toBe(true);
+            expect(response.statusCode).toBe(statusCode);
+            expect(getAnswer()).toEqual({ error });
+            expect(request.destroy).not.toHaveBeenCalled();
         });
 
-        it('treats an empty body as an empty object', async () => {
-            const scheduler = (API as any)._scheduler;
-            req.method = 'POST';
-            req.url = '/api/cron/trigger';
-            const on = req.on as jest.Mock;
-
-            const promise = serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });
-            const endHandler = on.mock.calls.find((c) => c[0] === 'end')?.[1];
-            endHandler();
-            const handled = await promise;
-
-            // Empty body parses to {} and the controller then rejects the
-            // missing taskId - proving the {} branch (not a JSON error) ran.
-            expect(handled).toBe(true);
-            const response = JSON.parse(endSpy.mock.calls[0][0]);
-            expect(response.error).toBe('taskId is required');
+        it('is not read when a parser has already put it in req.body', async () => {
+            request.body = { taskId: '' };
+            expect(await serve('POST', '/api/cron/trigger')).toBe(true);
+            expect(request.on).not.toHaveBeenCalled();
+            expect(getAnswer()).toEqual({ error: 'taskId is required' });
         });
 
-        it('reuses a body already parsed by middleware (req.body)', async () => {
-            const scheduler = (API as any)._scheduler;
-            req.method = 'POST';
-            req.url = '/api/cron/trigger';
-            (req as any).body = { taskId: '' };
-
-            const handled = await serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });
-
-            expect(handled).toBe(true);
-            // Stream listeners must not be needed when the body is pre-parsed.
-            expect(req.on as jest.Mock).not.toHaveBeenCalled();
-            const response = JSON.parse(endSpy.mock.calls[0][0]);
-            expect(response.error).toBe('taskId is required');
-        });
-
-        it('propagates a request stream error and ignores later events', async () => {
-            const scheduler = (API as any)._scheduler;
-            req.method = 'POST';
-            req.url = '/api/reactive/retry';
-            const on = req.on as jest.Mock;
-
-            const promise = serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });
-            const errorHandler = on.mock.calls.find((c) => c[0] === 'error')?.[1];
-            const endHandler = on.mock.calls.find((c) => c[0] === 'end')?.[1];
-            expect(errorHandler).toBeDefined();
-            const failure = new Error('socket read failure');
+        it('that cannot be read is reported once and answered with 500', async () => {
             const onError = jest.fn();
             instance.setOnError(onError);
-            errorHandler(failure);
-            // Later events on the already-settled request must be no-ops.
-            errorHandler(new Error('second failure'));
-            endHandler();
-            const handled = await promise;
-
-            expect(handled).toBe(true);
-            expect(res.statusCode).toBe(500);
-            expect(endSpy).toHaveBeenCalledTimes(1);
-            const response = JSON.parse(endSpy.mock.calls[0][0]);
-            expect(response.error).toBe('Internal server error');
+            const failure = new Error('socket read failure');
+            const handled = serve('POST', '/api/reactive/retry');
+            requestEvents.error(failure);
+            requestEvents.error(new Error('second failure'));
+            requestEvents.end();
+            expect(await handled).toBe(true);
+            expect(response.statusCode).toBe(500);
+            expect(response.end.mock.calls).toEqual([['{"error":"Internal server error"}']]);
             expect(onError.mock.calls).toEqual([[failure]]);
-        });
-    });
-
-    describe('Request body limit', () => {
-        it('rejects an oversized POST body with 413 without tearing the socket', async () => {
-            const scheduler = (API as any)._scheduler;
-            req.method = 'POST';
-            req.url = '/api/reactive/retry';
-            (req as any).destroy = jest.fn();
-            const on = req.on as jest.Mock;
-
-            const promise = serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });
-            const dataHandler = on.mock.calls.find((c) => c[0] === 'data')?.[1];
-            expect(dataHandler).toBeDefined();
-            // One chunk beyond the 1 MB cap.
-            dataHandler(Buffer.alloc(1_000_001));
-            const handled = await promise;
-
-            expect(handled).toBe(true);
-            expect(res.statusCode).toBe(413);
-            expect((req as any).destroy).not.toHaveBeenCalled();
-        });
-
-        it('settles instead of hanging when the client aborts before the body ends', async () => {
-            const scheduler = (API as any)._scheduler;
-            req.method = 'POST';
-            req.url = '/api/reactive/retry';
-            const on = req.on as jest.Mock;
-
-            const promise = serveDashboard(req as IncomingMessage, res as ServerResponse, { scheduler });
-            const closeHandler = on.mock.calls.find((c) => c[0] === 'close')?.[1];
-            expect(closeHandler).toBeDefined();
-            // The client disconnects: no 'end', no 'error', just 'close'. The
-            // handler must settle via the error path, not stay pending forever.
-            closeHandler();
-
-            const handled = await Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve('hung'), 2000))]);
-            expect(handled).toBe(true);
-            expect(res.statusCode).toBe(400);
         });
     });
 });

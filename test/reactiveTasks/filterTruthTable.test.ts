@@ -1,6 +1,7 @@
 import { chunk, fromPairs, mapValues } from 'lodash';
 import { Binary, BSONSymbol, Code, Db, Decimal128, Document, Double, Int32, Long, MaxKey, MinKey, ObjectId, Timestamp } from 'mongodb';
 import { ReactiveTaskHandler } from '../../src';
+import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
 import { getNewInstance, waitUntil } from '../testHelpers';
 
 /**
@@ -8,6 +9,9 @@ import { getNewInstance, waitUntil } from '../testHelpers';
  * FULL_FILTER_TABLE=1 adds every combination of operator and operand type.
  */
 const isFullTable = Boolean(process.env.FULL_FILTER_TABLE);
+const TEST_TIMEOUT_MS = isFullTable ? 600000 : 120000;
+/** Shorter than the limit of the test, so that the message of the wait is shown. */
+const WAIT_TIMEOUT_MS = TEST_TIMEOUT_MS / 2;
 
 const DATE = new Date('2024-01-01');
 const OID = new ObjectId('65f000000000000000000001');
@@ -200,7 +204,7 @@ const filters = Object.entries(isFullTable ? { ...FILTERS, ...createFullTable() 
 }));
 
 describe(`Task filters against find(): ${filters.length} filters, ${VALUE_IDS.length} values`, () => {
-    jest.setTimeout(isFullTable ? 600000 : 120000);
+    jest.setTimeout(TEST_TIMEOUT_MS);
 
     const PHASES = ['scan', 'insert', 'update', 'replace'];
     const OLD = new Date('2020-01-01');
@@ -274,7 +278,7 @@ describe(`Task filters against find(): ${filters.length} filters, ${VALUE_IDS.le
     const waitForPlanning = async () => {
         for (const _id of ['first', 'second']) {
             await db.collection<{ _id: string }>('sentinels').insertOne({ _id });
-            await waitUntil(() => db.collection('sentinels_tasks').findOne({ sourceDocId: _id }), { timeoutMs: 300000, message: `${_id} sentinel` });
+            await waitUntil(() => db.collection('sentinels_tasks').findOne({ sourceDocId: _id }), { timeoutMs: WAIT_TIMEOUT_MS, message: `${_id} sentinel` });
         }
     };
 
@@ -290,13 +294,12 @@ describe(`Task filters against find(): ${filters.length} filters, ${VALUE_IDS.le
                     ...VALUE_IDS.flatMap((id) => ['update', 'replace'].map((phase) => ({ _id: `${phase}:${id}`, seed: 1 }))),
                 ]),
         );
+        await instance.mongodash.startReactiveTasks();
+        await waitUntil(() => infos.includes('Reconciliation complete.'), { timeoutMs: WAIT_TIMEOUT_MS, message: 'the startup scan is complete' });
     });
     afterAll(() => instance.cleanUpInstance());
 
     it('plans the documents that the startup scan finds', async () => {
-        await instance.mongodash.startReactiveTasks();
-        await waitUntil(() => infos.includes('Reconciliation complete.'), { timeoutMs: 300000 });
-
         expect(await getDifferences('scan', getRecords)).toEqual([]);
         expect(errors).toEqual([]);
     });
@@ -334,7 +337,7 @@ describe(`Task filters against find(): ${filters.length} filters, ${VALUE_IDS.le
         const isDone = async () =>
             calls >= filters.length * VALUE_IDS.length &&
             (await instance.mongodash.countReactiveTasks({ status: ['pending', 'processing', 'processing_dirty'] })) === 0;
-        await waitUntil(isDone, { timeoutMs: 300000, intervalMs: 200, message: 'every record processed' });
+        await waitUntil(isDone, { timeoutMs: WAIT_TIMEOUT_MS, intervalMs: 200, message: 'every record processed' });
 
         expect(await getDifferences('scan', ({ name }) => selected[name])).toEqual([]);
         expect(errors).toEqual([]);
@@ -344,9 +347,12 @@ describe(`Task filters against find(): ${filters.length} filters, ${VALUE_IDS.le
         await start(0, () => async () => {});
         await writeRecords({ status: 'completed', createdAt: OLD, updatedAt: OLD, lastFinalizedAt: OLD, nextRunAt: null, dueAt: OLD });
         const metaDocs = db.collection<{ _id: string } & Document>('_mongodash_globals');
-        await metaDocs.updateOne({ _id: '_mongodash_planner_state' }, { $set: { lastCleanupAt: OLD } });
+        await metaDocs.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $set: { lastCleanupAt: OLD } }, { upsert: true });
         await instance.mongodash.startReactiveTasks();
-        await waitUntil(() => metaDocs.findOne({ _id: '_mongodash_planner_state', lastCleanupAt: { $gt: OLD } }), { timeoutMs: 300000 });
+        await waitUntil(() => metaDocs.findOne({ _id: PLANNER_STATE_DOC_ID, lastCleanupAt: { $gt: OLD } }), {
+            timeoutMs: WAIT_TIMEOUT_MS,
+            message: 'the cleanup is complete',
+        });
 
         expect(await getDifferences('scan', getRecords)).toEqual([]);
         expect(errors).toEqual([]);

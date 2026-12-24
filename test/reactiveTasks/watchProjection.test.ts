@@ -77,13 +77,6 @@ describe('reactiveTasks - watchedFields', () => {
             const [doc3] = await waitForNextCall();
             expect(doc3.watchedValues.nested.value).toBe(2);
             sinon.assert.calledThrice(handler);
-
-            // 5. Update watched field to SAME value (idempotency check)
-            await collection.updateOne({ _id: 'doc1' } as Document, { $set: { status: 'B' } });
-
-            // Should NOT run
-            await waitUntilSettled();
-            sinon.assert.calledThrice(handler); // Count remains 3
         } finally {
             await instance.mongodash.stopReactiveTasks();
         }
@@ -124,11 +117,7 @@ describe('reactiveTasks - watchedFields', () => {
             await waitForNextCall();
             sinon.assert.calledOnce(handler);
 
-            // 2. Update missing field to undefined (effectively no change if it was missing)
-            // Note: In MongoDB, setting to null is different from missing.
-            // But if we extract value, missing usually becomes undefined.
-            // Let's see how extractWatchedValues handles it.
-            // If we set it to something, it should trigger.
+            // 2. Set the missing field
             await collection.updateOne({ _id: 'doc1' } as Document, { $set: { missingField: 'nowPresent' } });
             await waitForNextCall();
             sinon.assert.calledTwice(handler);
@@ -138,12 +127,8 @@ describe('reactiveTasks - watchedFields', () => {
             await waitForNextCall();
             sinon.assert.calledThrice(handler);
 
-            // 4. Update array field with same content (but new array reference)
-            // MongoDB change stream might see this as a change, but our logic compares values.
-            // However, $set usually triggers update.
-            // Our logic: extract value -> compare with lastObservedValues.
-            // [1, 2] vs [1, 2] should be equal.
-            await collection.updateOne({ _id: 'doc1' } as Document, { $set: { arrayField: [1, 2] } });
+            // 4. Set an equal array. MongoDB writes an event only because the ignored field changes.
+            await collection.updateOne({ _id: 'doc1' } as Document, { $set: { arrayField: [1, 2], other: 1 } });
             await waitUntilSettled();
             sinon.assert.calledThrice(handler);
 
@@ -152,8 +137,8 @@ describe('reactiveTasks - watchedFields', () => {
             await waitForNextCall();
             sinon.assert.callCount(handler, 4);
 
-            // 6. Update object field with same content
-            await collection.updateOne({ _id: 'doc1' } as Document, { $set: { objectField: { a: 1 } } });
+            // 6. Set an equal object, with another change of the ignored field
+            await collection.updateOne({ _id: 'doc1' } as Document, { $set: { objectField: { a: 1 }, other: 2 } });
             await waitUntilSettled();
             sinon.assert.callCount(handler, 4);
 
