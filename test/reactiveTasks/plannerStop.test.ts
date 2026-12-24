@@ -1,5 +1,8 @@
 import { Collection } from 'mongodb';
 import { createSandbox } from 'sinon';
+import { toMetaKey } from '../../src/reactiveTasks/metaDocumentKeys';
+import { PLANNER_STATE_DOC_ID } from '../../src/reactiveTasks/ReactiveTaskTypes';
+import { toStoredConfig } from '../../src/reactiveTasks/triggerSignature';
 import { getNewInstance } from '../testHelpers';
 
 jest.setTimeout(30_000);
@@ -58,6 +61,9 @@ describe('Reactive Tasks - a stop during the start of the planner', () => {
             });
             await instance.mongodash.getCollection<any>(collection).insertOne({ _id: 'existing' });
         }
+        const previousConfig = toStoredConfig({ filter: { active: true } });
+        const previousTasks = SOURCES.map((collection) => [toMetaKey(`${collection}.task`), { triggerConfig: previousConfig, handlerVersion: 1 }]);
+        await globals.insertOne({ _id: PLANNER_STATE_DOC_ID, tasks: Object.fromEntries(previousTasks) });
         instance.mongodash.getMongoClient().on('commandStarted', ({ commandName, command }) => {
             if (recording) commands.push(`${commandName} ${JSON.stringify(command).slice(0, 200)}`);
         });
@@ -68,6 +74,11 @@ describe('Reactive Tasks - a stop during the start of the planner', () => {
         sandbox.restore();
     });
 
+    /** The planner itself waits for nothing any more after a stop. */
+    async function waitForAbandonedWork(): Promise<void> {
+        const planner = scheduler.taskPlannerInstance;
+        while (planner?.backgroundWork) await planner.backgroundWork;
+    }
     const isMetaUpdate = (part: string) => (_filter: unknown, update: unknown) => JSON.stringify(update).includes(part);
     const repositories = () =>
         scheduler
@@ -78,6 +89,10 @@ describe('Reactive Tasks - a stop during the start of the planner', () => {
     const steps: Record<string, () => { target: any; method: string; matches?: (...args: any[]) => boolean }> = {
         'the legacy migration of a collection': () => ({ target: repositories()[0], method: 'migrateLegacyScheduledFields' }),
         'the mark of a migrated collection': () => ({ target: globals, method: 'updateOne', matches: isMetaUpdate('legacyMigratedCollections') }),
+        'the question whether a new filter needs a scan': () => ({
+            target: require('../../src/reactiveTasks/ReactiveTaskPlanner').ReactiveTaskPlanner.prototype,
+            method: 'selectsUnplannedDocuments',
+        }),
         'the reset for a new handler version': () => ({ target: repositories()[0], method: 'resetTasksForUpgrade' }),
         'the last reset for a new handler version': () => ({ target: repositories()[1], method: 'resetTasksForUpgrade' }),
         'the reset of the reconciliation marks': () => ({ target: globals, method: 'updateOne', matches: isMetaUpdate('"reconciliation.') }),
@@ -100,7 +115,7 @@ describe('Reactive Tasks - a stop during the start of the planner', () => {
         recording = true;
         step.release();
         await starting;
-        await scheduler.taskPlannerInstance.waitForBackgroundWork();
+        await waitForAbandonedWork();
 
         expect(commands).toEqual([]);
         expect(errors).toEqual([]);
@@ -117,7 +132,7 @@ describe('Reactive Tasks - a stop during the start of the planner', () => {
         await instance.mongodash.stopReactiveTasks();
         step.release();
         await starting;
-        await scheduler.taskPlannerInstance.waitForBackgroundWork();
+        await waitForAbandonedWork();
 
         expect((await globals.findOne({ lastReconciledAt: { $exists: true } })).lastCleanupAt).toBeUndefined();
         expect(errors).toEqual([]);
@@ -145,7 +160,7 @@ describe('Reactive Tasks - a stop during the start of the planner', () => {
             step.release();
 
             await expect(starting).resolves.toBeUndefined();
-            await scheduler.taskPlannerInstance?.waitForBackgroundWork();
+            await waitForAbandonedWork();
             expect(errors).toEqual([]);
         });
     });

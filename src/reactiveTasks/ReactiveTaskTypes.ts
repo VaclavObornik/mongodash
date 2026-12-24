@@ -166,6 +166,7 @@ export interface MetaDocument {
     tasks?: {
         [taskName: string]: {
             triggerConfig?: StoredTriggerConfig | null;
+            hasSkippedScan?: boolean; // The config changed with `reconcileOnTriggerChange: false`, so not every document that it selects is planned
             hasRefusedDocuments?: boolean; // The server could not evaluate the task on some documents since the config was stored
             handlerVersion?: number;
         };

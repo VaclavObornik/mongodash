@@ -54,12 +54,18 @@ In 3.0 the `filter` of a reactive task is a query, exactly as in `find()`. See [
 filter: { $gt: ['$spent', '$budget'] }
 filter: { dueAt: { $lte: '$$NOW' } }
 filter: { status: '$expectedStatus' }
+filter: { $not: { status: 'paid' } }
+filter: { status: { $eq: { $literal: 'paid' } } }
 
 // 3.0
 filter: { $expr: { $gt: ['$spent', '$budget'] } }
 filter: { $expr: { $lte: ['$dueAt', '$$NOW'] } }
 filter: { $expr: { $eq: ['$status', '$expectedStatus'] } }
+filter: { $nor: [{ status: 'paid' }] }
+filter: { status: 'paid' }
 ```
+
+The last two are not expressions as a whole. `$not` around conditions becomes `$nor` with a list. An expression in the place of a value, such as `$literal` or `$toDate`, becomes the value itself.
 
 ### Some queries select other documents
 
@@ -71,7 +77,7 @@ filter: { $expr: { $eq: ['$status', '$expectedStatus'] } }
 -   **`$type`** accepts numbers, lists and `'number'`.
 -   **Collections with a default [collation](https://www.mongodb.com/docs/manual/reference/collation/)**: 2.x plans nothing for them. In 3.0 their tasks start to work, so the handler runs for every document that already matches. To avoid that, take such a task out before the upgrade.
 
-**How to check:** 2.12 does not report the differences in this list. Through `onError` it reports only the filters that it does not read as they are written, for example `$in` with a regular expression, and says what to write instead ([the whole list](https://github.com/VaclavObornik/mongodash/blob/v2.12.0/docs/reactive-tasks/configuration.md#filters-that-are-not-read-as-written)). To see what changes for your data, compare the filter with the expression that 2.x stores. Run this in `mongosh`:
+**How to check:** 2.12 does not report the differences in this list. Through `onError` it reports only the filters that it does not read as they are written, for example `$in` with a regular expression, and says what to write instead ([the whole list](https://github.com/VaclavObornik/mongodash/blob/v2.12.0/docs/reactive-tasks/configuration.md#filters-that-are-not-read-as-written)). Some forms in that list are only for 2.12: `$not`, `$ne`, `$eq` and `$isNumber` at the start of the filter, and `{ $eq: { $literal: ... } }`. 3.0 refuses them and says how to write them. To see what changes for your data, compare the filter with the expression that 2.x stores. Run this in `mongosh`:
 
 ```javascript
 const state = db.getCollection('_mongodash_globals').findOne({ _id: '_mongodash_planner_meta' });
@@ -127,6 +133,7 @@ const order = await getDocument({ projection: { items: 1 } });
 | `task` that is not a string | It is used as it is. |
 | `collection` without a name | The task never runs. |
 | `collection` from another database | The task runs for the collection of the same name in the default database. |
+| `collection` that is a view or a time-series collection | The task runs once for the documents that exist, but never for a change, because MongoDB does not report changes there. |
 | `handler` that is not a function | Every run fails. |
 | `executionHistoryLimit` that is not an integer | The integer part is used, or the default when it is not a number. |
 | `cleanupPolicy` that is not an object, unknown `cleanupPolicy.deleteWhen` | The default is used. |

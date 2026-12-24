@@ -20,6 +20,8 @@ These filters work in `find()`, but not in a task:
 | Refused | The error says |
 | :--- | :--- |
 | A text that starts with `$`, outside `$expr`, e.g. `{ status: '$expected' }` | `The text '$expected' for 'status' is not a field or a variable in a query.` It also shows how to write both meanings. |
+| An expression in the place of a value, e.g. `{ status: { $eq: { $literal: 'paid' } } }`. `find()` accepts it and finds nothing. | `'status' is compared with the expression '$literal', but a query knows only plain values here.` Write the value itself, or put the whole comparison into `$expr`. |
+| `$not` around conditions, e.g. `{ $not: { status: 'paid' } }` | `'$not' does not start a query. To negate conditions, use { $nor: [{ ... }] }.` |
 | `$where` | `'$where' cannot be used in the filter of a task. Use $expr instead.` |
 | `$text` | `'$text' cannot be used in the filter of a task. Use $regex instead.` |
 | `$near`, `$nearSphere` | `'$near' cannot be used in the filter of a task. Use $geoWithin instead.` |
@@ -27,6 +29,8 @@ These filters work in `find()`, but not in a task:
 | `$$USER_ROLES` inside `$expr` | `'$$USER_ROLES' cannot be used in the filter of a task. It describes the connection, not the document.` |
 | `$alwaysTrue`, `$alwaysFalse` | `'$alwaysTrue' does not start a query.` For a task without a condition, leave the `filter` out. |
 | `$meta` and `$$SEARCH_META` inside `$expr` | `MongoDB cannot run the filter:` and the reason of the server. They need a text search. |
+
+All the filters of your tasks together must fit in 16 MB, because MongoDB gets them in one request. Only filters with very long lists come close to that. With more than that, no reactive task works, and `onError` reports it.
 
 In versions before 3.0, a text that starts with `$` was read as a field or a variable. That is why it is refused now. To match such a text, write `{ $expr: { $eq: ['$currency', { $literal: '$usd' }] } }`.
 
@@ -181,7 +185,7 @@ The library performs a **runtime check** when you call `await context.getDocumen
 The `getDocument(options)` method accepts standard MongoDB `FindOptions`, allowing you to optimize performance or ensure consistency. `sort`, `skip` and `limit` are ignored, because there is only one document.
 
 **1. Projections (Partial Fetch)**
-If your source document is large but you only need a few fields, use `projection`.
+If your source document is large but you only need a few fields, use `projection`. For one item of an array, use `$elemMatch`, not a path such as `'items.$'`.
 
 ```typescript
 const user = await context.getDocument({ 

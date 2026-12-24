@@ -16,6 +16,20 @@ describe('assertQueryFilter', () => {
     it.each<[unknown, string]>([
         [{ $eq: ['$status', 'paid'] }, "'$eq' does not start a query. An aggregation expression belongs inside $expr: { $expr: { $eq: ... } }."],
         [{ $not: ['$paid'] }, "'$not' does not start a query. An aggregation expression belongs inside $expr: { $expr: { $not: ... } }."],
+        [{ $not: { $eq: ['$n', 5] } }, "'$not' does not start a query. An aggregation expression belongs inside $expr: { $expr: { $not: ... } }."],
+        [{ $not: { status: 'paid' } }, "'$not' does not start a query. To negate conditions, use { $nor: [{ ... }] }."],
+        [{ $and: [{ $not: [{ status: 'paid' }] }] }, "'$not' does not start a query. To negate conditions, use { $nor: [{ ... }] }."],
+        [{ $not: { $or: [{ status: 'paid' }, { amount: 7 }] } }, "'$not' does not start a query. To negate conditions, use { $nor: [{ ... }] }."],
+        [{ $not: { active: true, $nor: [{ $and: [{ n: { $gt: 5 } }] }] } }, "'$not' does not start a query. To negate conditions, use { $nor: [{ ... }] }."],
+        [{ $not: { $expr: { $gt: ['$n', 5] } } }, "'$not' does not start a query. To negate conditions, use { $nor: [{ ... }] }."],
+        [{ $not: { $or: ['$paid', '$free'] } }, "'$not' does not start a query. An aggregation expression belongs inside $expr: { $expr: { $not: ... } }."],
+        [
+            { $not: [{ $and: [{ $eq: ['$n', 5] }] }] },
+            "'$not' does not start a query. An aggregation expression belongs inside $expr: { $expr: { $not: ... } }.",
+        ],
+        [{ $and: { status: 'paid' } }, "'$and' needs a list of queries, not { status: 'paid' }."],
+        [{ status: 'paid', $or: undefined }, "'$or' needs a list of queries, not undefined."],
+        [{ $and: [{ $nor: null }] }, "'$nor' needs a list of queries, not null."],
         [{ status: 'paid', $gt: ['$n', 5] }, "'$gt' does not start a query. An aggregation expression belongs inside $expr: { $expr: { $gt: ... } }."],
         [{ $and: [{ n: 1 }, { $gt: ['$n', 5] }] }, "'$gt' does not start a query. An aggregation expression belongs inside $expr: { $expr: { $gt: ... } }."],
         [{ $or: ['$paid', '$free'] }, '"$paid" is not a query. An aggregation expression belongs inside $expr.'],
@@ -50,8 +64,27 @@ describe('assertQueryFilter', () => {
         );
     });
 
+    it.each<[string, string, Document]>([
+        ['$literal', 'status', { status: { $eq: { $literal: 'paid' } } }],
+        ['$literal', 'currency', { currency: { $eq: { $literal: '$usd' } } }],
+        ['$toDate', 'at', { at: { $exists: true, $gt: { $toDate: '2001-01-01' } } }],
+        ['$abs', 'n', { $or: [{ n: { $not: { $lte: { $abs: -3 } } } }] }],
+        ['$literal', 'items', { items: { $elemMatch: { status: { $in: ['new', { $literal: 'paid' }] } } } }],
+        ['$date', 'at', { at: { $nin: [{ $date: '2001-01-01' }] } }],
+    ])('refuses the expression %j in the place of a value of %j', (operator, field, filter) => {
+        expect(getError(filter)).toBe(
+            `Task 'orders': Invalid filter. '${field}' is compared with the expression '${operator}', but a query knows only plain values here. ` +
+                `Write the value itself, or put the whole comparison into $expr, such as { $expr: { $eq: ['$${field}', { ${operator}: ... }] } }.`,
+        );
+    });
+
     it.each<[unknown]>([
         [undefined],
+        [{ owner: { $eq: { $ref: 'users', $id: 5, $db: 'app' } } }],
+        [{ owner: { $in: [{ $ref: 'users', $id: 5 }] } }],
+        [{ size: { $gte: { w: 1, h: 2 } } }],
+        [{ tags: { $all: [{ $elemMatch: { name: 'a' } }] } }],
+        [{ place: { $geoWithin: { $centerSphere: [[1, 1], 1] } } }],
         [{}],
         [Object.create(null)],
         [{ $expr: { $eq: ['$a', '$b'] } }],
@@ -140,7 +173,8 @@ describe('Filters that only MongoDB can check', () => {
         [{ n: { $foo: 1 } }, /unknown operator: \$foo/],
         [{ n: { $in: 5 } }, /\$in needs an array/],
         [{ n: { $expr: { $gt: ['$n', 1] } } }, /\$expr/],
-        [{ $and: 5 }, /array/],
+        [{ '': 1 }, /./],
+        [{ 'n.$x': 1 }, /'\$/],
         [{ $expr: { $foo: 1 } }, /Unrecognized expression '\$foo'/],
         [{ $expr: { $gt: ['$$x', 1] } }, /undefined variable: x/],
         [{ $expr: { $gt: [{ $meta: 'textScore' }, 1] } }, /text score/],
@@ -180,6 +214,40 @@ describe('Filters that only MongoDB can check', () => {
         await waitForRecord('good', 1);
         expect(errors).toEqual([expect.stringMatching(/^Task 'wrong': MongoDB cannot run the filter: unknown operator: \$foo/)]);
     }, 30000);
+
+    describe('the type of the collection', () => {
+        const registerOn = (collection: string) => mongodash.reactiveTask({ task: collection, collection, handler: async () => {} });
+        const stubListCollections = (error: Error) =>
+            sandbox.stub(require('mongodb').Db.prototype, 'listCollections').returns({ toArray: () => Promise.reject(error) } as any);
+
+        it.each<[string, Document, string]>([
+            ['a view', { viewOn: 'items', pipeline: [] }, 'a view'],
+            ['a time-series collection', { timeseries: { timeField: 'at' } }, "a collection of the type 'timeseries'"],
+        ])('refuses %s, because MongoDB does not report its changes', async (_, options, kind) => {
+            await mongodash.getMongoClient().db().createCollection('special', options);
+
+            await expect(registerOn('special')).rejects.toThrow(`Task 'special': 'special' is ${kind}. MongoDB does not report changes of it`);
+        });
+
+        it('accepts a collection that does not exist yet, and one whose type the user must not read', async () => {
+            await registerOn('missing');
+            stubListCollections(Object.assign(new Error('not authorized'), { code: 13 }));
+            await registerOn('unknown');
+            await mongodash.startReactiveTasks();
+            expect((mongodash._scheduler as any).registry.hasSkippedChecks).toBe(false);
+        });
+
+        it('checks the type at the start when the database could not be asked at registration', async () => {
+            await mongodash.getMongoClient().db().createCollection('special', { viewOn: 'items', pipeline: [] });
+            const listCollections = stubListCollections(new Error('timed out'));
+            await registerOn('special');
+            expect(errors).toEqual([]);
+            listCollections.restore();
+
+            await mongodash.startReactiveTasks();
+            expect(errors).toEqual([expect.stringMatching(/^Task 'special': 'special' is a view\./)]);
+        });
+    });
 
     it('refuses a watchProjection that MongoDB cannot run', async () => {
         const registration = mongodash.reactiveTask({
