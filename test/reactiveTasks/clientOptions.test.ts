@@ -105,6 +105,30 @@ describe('Reactive tasks - options of the client that change how values are read
         });
     });
 
+    it.each<[boolean, string[]]>([
+        [true, ['any: 1', 'any: 2', 'no tag: 2']],
+        [false, ['any: 2', 'no tag: 2']],
+    ])('plans tasks by filters with undefined like find() when ignoreUndefined is %s', async (ignoreUndefined, expected) => {
+        await instance.initInstance({ runCronTasks: false, onInfo: () => {}, clientOptions: { ignoreUndefined } });
+        const { mongodash } = instance;
+        const handled: string[] = [];
+        for (const [task, tag] of Object.entries({ 'no tag': null, any: undefined })) {
+            await mongodash.reactiveTask({
+                task,
+                collection: 'items',
+                debounce: 0,
+                filter: { tag },
+                handler: async ({ docId }) => void handled.push(`${task}: ${docId}`),
+            });
+        }
+        await source.insertMany([{ _id: 1, tag: 'x' }, { _id: 2 }]);
+        await mongodash.startReactiveTasks();
+
+        await waitUntil(async () => handled.length >= expected.length, { timeoutMs: 20_000, message: 'the documents were handled' });
+        await waitUntil(async () => (await tasks.countDocuments({ status: 'completed' })) === expected.length, { message: 'the runs have ended' });
+        expect(handled.sort()).toEqual(expected);
+    });
+
     it('retries a task by a condition on the document with promoteBuffers', async () => {
         const mongodash = await init({ promoteBuffers: true });
         await mongodash.startReactiveTasks();

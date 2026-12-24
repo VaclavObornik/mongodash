@@ -30,8 +30,9 @@ function convertTaskState(state: Document): Document {
  * Continues from the state of 2.x at the first start of 3.x. The state of 2.x is only read, so that
  * an instance of 2.x can continue from it, during a rolling deploy or after a rollback.
  */
-export async function adoptStateOf2x(globalsCollection: GlobalsCollection): Promise<void> {
-    if (await readMetaDocument(globalsCollection, PLANNER_STATE_DOC_ID, { projection: { _id: 1 } })) return;
+export async function adoptStateOf2x(globalsCollection: GlobalsCollection, shouldStop: () => boolean): Promise<void> {
+    const ownState = await readMetaDocument(globalsCollection, PLANNER_STATE_DOC_ID, { projection: { _id: 1 } });
+    if (shouldStop() || ownState) return;
 
     // An interrupted scan of 2.x starts again, because 2.x stores its place per collection and 3.x per task.
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -45,7 +46,7 @@ export async function adoptStateOf2x(globalsCollection: GlobalsCollection): Prom
             Object.entries(tasks).map(([name, taskState]) => [name, isContainer(taskState) ? convertTaskState(taskState) : taskState]),
         );
     }
-    if (Object.keys(state).length === 0) return;
+    if (shouldStop() || Object.keys(state).length === 0) return;
 
     await globalsCollection.updateOne({ _id: PLANNER_STATE_DOC_ID }, { $setOnInsert: state }, { upsert: true });
 }
