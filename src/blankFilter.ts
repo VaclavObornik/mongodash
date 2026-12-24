@@ -1,3 +1,4 @@
+import { inspect, types } from 'util';
 import { clientError } from './clientError';
 import { hasSentKeys } from './reactiveTasks/queryFilter';
 
@@ -15,13 +16,27 @@ export function refuseBlankFields(filter: object): void {
     refuseFields(Object.entries(filter).flatMap(([name, value]) => (isBlank(value) ? name : [])));
 }
 
-function findUndefined(value: unknown, path: string): string[] {
-    if (value === undefined) return [path];
-    if (!Array.isArray(value) && !hasSentKeys(value)) return [];
-    return Object.entries(value).flatMap(([key, part]) => findUndefined(part, `${path}.${key}`));
+/** The values without the objects and the lists around them. The driver writes a Map as an object. */
+function listValues(filter: unknown, path = ''): [path: string, value: unknown][] {
+    const parts = types.isMap(filter) ? Object.fromEntries(filter) : filter;
+    if (!Array.isArray(parts) && !hasSentKeys(parts)) return [[path, parts]];
+    return Object.entries(parts).flatMap(([key, part]) => listValues(part, path ? `${path}.${key}` : key));
 }
 
 /** The driver reads an undefined value as `null`, or drops the condition when the client has `ignoreUndefined`. */
 export function refuseUndefinedParts(filter: object): void {
-    refuseFields(Object.entries(filter).flatMap(([name, value]) => findUndefined(value, name)));
+    refuseFields(listValues(filter).flatMap(([path, value]) => (value === undefined ? path : [])));
+}
+
+/** The driver drops a function and, up to version 7, a symbol without a word. A condition that is missing selects more. */
+const isDropped = (value: unknown): boolean => ['function', 'symbol'].includes(typeof value) && typeof (value as { toBSON?: unknown }).toBSON !== 'function';
+
+/** The driver writes a promise as an empty object and an Invalid Date as 1970. */
+const isMistaken = (value: unknown): boolean => types.isPromise(value) || (types.isDate(value) && Number.isNaN(value.getTime()));
+
+export function refuseUnsentParts(filter: object): void {
+    for (const [path, value] of listValues(filter)) {
+        if (!isDropped(value) && !isMistaken(value)) continue;
+        throw clientError(400, `'${path}' is ${inspect(value)}, which cannot be sent to MongoDB. Write the value itself.`);
+    }
 }

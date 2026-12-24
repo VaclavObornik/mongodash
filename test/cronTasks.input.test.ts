@@ -37,7 +37,7 @@ describe('cronTask - arguments', () => {
     ])('refuses a task whose id is of the type %s', async (type, taskId) => {
         const registration = mongodash.cronTask(taskId as string, distantFuture, handler);
 
-        await expect(registration).rejects.toThrow(`The id of a cron task must be a string, not a value of the type ${type}.`);
+        await expect(registration).rejects.toThrow(`The id of a cron task must be a string or a number, not a value of the type ${type}.`);
         await expectNothingRegistered();
     });
 
@@ -54,7 +54,7 @@ describe('cronTask - arguments', () => {
     });
 
     it('refuses null as the id', async () => {
-        await expect(mongodash.cronTask(null as any, distantFuture, handler)).rejects.toThrow('The id of a cron task must be a string, not null.');
+        await expect(mongodash.cronTask(null as any, distantFuture, handler)).rejects.toThrow('The id of a cron task must be a string or a number, not null.');
         await expectNothingRegistered();
     });
 
@@ -96,7 +96,9 @@ describe('cronTask - arguments', () => {
     });
 
     it('a registration that failed can be repeated with the same id', async () => {
-        await expect(mongodash.cronTask('task', 'every now and then', handler)).rejects.toThrow('Invalid interval');
+        await expect(mongodash.cronTask('task', 'every now and then', handler)).rejects.toThrow(
+            "Cron task 'task': Invalid interval. 'every now and then' is not a duration.",
+        );
 
         await mongodash.cronTask('task', distantFuture, handler);
 

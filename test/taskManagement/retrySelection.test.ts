@@ -137,6 +137,16 @@ describe('tasks selected by retryReactiveTasks, getReactiveTasks and countReacti
         await expectRefused(query, message);
     });
 
+    const getId = () => 0;
+
+    it.each<[string, unknown]>([
+        ['_id', { _id: getId }],
+        ['sourceDocFilter._id', { task: 'charge', sourceDocFilter: { _id: getId } }],
+        ['sourceDocFilter.customerId.$in.0', { sourceDocFilter: { region: 'EU', customerId: { $in: [getId] } } }],
+    ])('refuses a function as %s', async (path, query) => {
+        await expectRefused(query, `'${path}' is [Function: getId], which cannot be sent to MongoDB. Write the value itself.`);
+    });
+
     it('refuses an undefined condition also when it is a getter of a class', async () => {
         class ChargeQuery {
             task = 'charge';

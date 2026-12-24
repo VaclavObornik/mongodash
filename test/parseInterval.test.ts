@@ -88,7 +88,7 @@ describe('createIntervalFunction', () => {
         });
 
         it('should throw for invalid duration string', () => {
-            expect(() => createIntervalFunction('1M')).toThrow("Error: Invalid interval. '1M' can mean minutes or months.");
+            expect(() => createIntervalFunction('1M')).toThrow("Invalid interval. '1M' can mean minutes or months.");
         });
 
         it('should throw for zero or negative durations (would busy-loop)', () => {
@@ -164,14 +164,23 @@ describe('createIntervalFunction', () => {
             expect(getNext1().getTime()).toBeGreaterThan(now);
             expect(getNext2().getTime()).toBeGreaterThan(now);
         });
+    });
 
-        it('should throw for invalid cron expression', () => {
-            expect(() => createIntervalFunction('CRON invalid')).toThrow(/Invalid interval/);
-        });
+    describe('wrong intervals', () => {
+        const KINDS = `It must be a number of milliseconds, a duration such as '5m' or a cron expression such as 'CRON 0 3 * * *'`;
 
-        it('should NOT treat string with spaces as cron without CRON prefix', () => {
-            // Without CRON prefix, spaces in string should be treated as duration (and fail)
-            expect(() => createIntervalFunction('0 3 * * *')).toThrow(/Invalid interval/);
+        it.each<[unknown, string]>([
+            [0, 'It must be a positive, finite number of milliseconds, got 0.'],
+            [NaN, 'It must be a positive, finite number of milliseconds, got NaN.'],
+            [Infinity, 'It must be a positive, finite number of milliseconds, got Infinity.'],
+            [1e18, '1000000000000000000 milliseconds from now is too far for a date.'],
+            [null, `${KINDS}, got null.`],
+            [{}, `${KINDS}, got {}.`],
+            ['-1h', "Duration '-1h' must be positive."],
+            ['CRON 61 * * * *', "'CRON 61 * * * *': Constraint error, got value 61 expected range 0-59."],
+            [' 0 3 * * *', "Cron expressions must start with 'CRON ': write 'CRON 0 3 * * *'."],
+        ])('explains what is wrong with %p', (interval, reason) => {
+            expect(() => createIntervalFunction(interval as string)).toThrow(new Error(`Invalid interval. ${reason}`));
         });
     });
 });

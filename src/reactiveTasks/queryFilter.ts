@@ -135,7 +135,7 @@ function hasOnlyConditions(value: unknown): boolean {
 /** @param arrayField The field with the documents when the query stands in its `$elemMatch`. */
 function assertQuery(query: unknown, arrayField?: string): void {
     if (!isContainer(query)) {
-        throw new Error(`${JSON.stringify(query)} is not a query. An aggregation expression belongs inside $expr.`);
+        throw new Error(`${inspect(query)} is not a query. An aggregation expression belongs inside $expr.`);
     }
     for (const [key, value] of Object.entries(query)) {
         assertSupported(key);

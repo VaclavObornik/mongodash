@@ -78,8 +78,8 @@ describe('dashboard API input', () => {
 
         it('scheduleCronTaskImmediately throws for a non-string id', async () => {
             const { scheduleCronTaskImmediately } = mongodash;
-            await expect(scheduleCronTaskImmediately({ $ne: null } as unknown as string)).rejects.toThrow('taskId must be a string');
-            await expect(scheduleCronTaskImmediately(undefined as unknown as string)).rejects.toThrow('taskId must be a string');
+            await expect(scheduleCronTaskImmediately({ $ne: null } as unknown as string)).rejects.toThrow('taskId must be a string or a number');
+            await expect(scheduleCronTaskImmediately(undefined as unknown as string)).rejects.toThrow('taskId must be a string or a number');
             await expect(scheduleCronTaskImmediately(123 as unknown as string)).rejects.toThrow('No task with id "123" is registered.');
             expect(await countFlagged()).toBe(0);
         });

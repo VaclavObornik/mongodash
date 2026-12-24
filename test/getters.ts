@@ -64,20 +64,20 @@ describe('getters', () => {
             const instance1 = getNewInstance();
             await assert.rejects(
                 () => instance1.mongodash.init({ mongoClient: new MongoClient(getConnectionString()), uri: 'aaa' }),
-                /Error: It is not possible use uri with ready mongoClient instance./,
+                /init\(\): give either 'uri' or 'mongoClient', not both\./,
             );
 
             const instance2 = getNewInstance();
             await assert.rejects(
                 () => instance2.mongodash.init({ mongoClient: new MongoClient(getConnectionString()), clientOptions: {} }),
-                /Error: It is not possible use clientOptions with ready mongoClient instance./,
+                /init\(\): 'clientOptions' cannot change a ready 'mongoClient'\./,
             );
 
             const instance3 = getNewInstance();
             await assert.rejects(
                 // @ts-ignore
                 () => instance3.mongodash.init({ clientOptions: {} }),
-                /Error: The `mongoClient` or the connection `uri` parameter has to be specified./,
+                /init\(\): 'uri' or 'mongoClient' is required\./,
             );
         });
 

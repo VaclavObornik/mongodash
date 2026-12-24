@@ -70,7 +70,7 @@ describe('init - options passed as undefined or null', () => {
         ['undefined enabled', { enabled: undefined, pushIntervalMs: 10 }],
         ['null enabled', { enabled: null }],
     ])('refuses monitoring with %s, which 2.x turned on', async (_name, monitoring) => {
-        await expect(startWith({ monitoring })).rejects.toThrow("The option 'monitoring' needs 'enabled: true' or 'enabled: false'.");
+        await expect(startWith({ monitoring })).rejects.toThrow("init(): 'monitoring' needs 'enabled: true' or 'enabled: false'.");
     });
 
     it('connects with the uri when mongoClient is undefined', async () => {
@@ -88,7 +88,7 @@ describe('init - options passed as undefined or null', () => {
     });
 
     it('says what is missing when uri is undefined', async () => {
-        await expect(init({ uri: undefined })).rejects.toThrow('The `mongoClient` or the connection `uri` parameter has to be specified.');
+        await expect(init({ uri: undefined })).rejects.toThrow("init(): 'uri' or 'mongoClient' is required.");
     });
 
     it.each([undefined, null])('runs cron and reactive tasks when every other option is %s', async (missing) => {

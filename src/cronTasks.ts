@@ -22,6 +22,7 @@ import { repeatWrite } from './repeatWrite';
 import { TaskFilter } from './taskFilter';
 import { toFailure } from './toFailure';
 import { refuseUnknownValues } from './unknownValues';
+import { withContext } from './withContext';
 
 export interface InitOptions {
     /** With `false`, no cron task starts on its own until `startCronTasks()` is called. Default: `true`. */
@@ -237,7 +238,8 @@ export interface CronTaskFilter {
 const minNextRunMs = 200;
 
 function getNextTime(taskId: TaskId, interval: ScalarInterval, lastRun?: EndedRun): Date {
-    const getNext = createIntervalFunction(interval, { cronOptions: state.cronExpressionParserOptions, hashSeed: `${taskId}` });
+    const options = { cronOptions: state.cronExpressionParserOptions, hashSeed: `${taskId}` };
+    const getNext = withContext(`Cron task '${taskId}'`, () => createIntervalFunction(interval, options));
     return lastRun && isCronExpression(interval) ? getNextCronTime(getNext, lastRun) : getNext(lastRun?.finishedAt);
 }
 
@@ -261,7 +263,7 @@ async function getNextDate({ taskId, intervalFunction }: Task, lastRun?: EndedRu
     const value: StaticInterval = await intervalFunction();
     const next = value instanceof Date ? value : getNextTime(taskId, value, lastRun);
     // The driver stores an Invalid Date as 1970.
-    if (Number.isNaN(next.getTime())) throw new Error('The interval function returned an Invalid Date.');
+    if (Number.isNaN(next.getTime())) throw new Error(`Cron task '${taskId}': the interval function returned an Invalid Date.`);
     return next;
 }
 
@@ -753,7 +755,7 @@ export function startCronTasks(): void {
 export async function scheduleCronTaskImmediately(taskId: TaskId): Promise<void> {
     // An object would act as a query operator. Numbers pass: untyped callers may have registered numeric ids.
     if (typeof taskId !== 'string' && typeof taskId !== 'number') {
-        throw clientError(400, 'taskId must be a string');
+        throw clientError(400, 'taskId must be a string or a number');
     }
     const { matchedCount } = await state.collection.updateOne({ _id: taskId }, { $set: { runImmediately: true } }, replyWithin());
     if (!matchedCount) {
@@ -778,7 +780,7 @@ async function insertTask(task: Task): Promise<void> {
 export async function cronTask(taskId: TaskId, interval: Interval, task: TaskFunction): Promise<void> {
     // Numbers and booleans pass: they work for untyped callers. Other ids come back from the database changed.
     if (!['string', 'number', 'boolean'].includes(typeof taskId)) {
-        throw new TypeError(`The id of a cron task must be a string, not ${taskId === null ? 'null' : `a value of the type ${typeof taskId}`}.`);
+        throw new TypeError(`The id of a cron task must be a string or a number, not ${taskId === null ? 'null' : `a value of the type ${typeof taskId}`}.`);
     }
     if (typeof task !== 'function') {
         throw new TypeError(`The cron task '${taskId}' must be a function, not a value of the type ${typeof task}.`);
