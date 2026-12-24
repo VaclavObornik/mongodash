@@ -10,6 +10,7 @@ let mongoClientInstance: MongoClient;
  */
 let clientIsSelfCreated = false;
 
+/** Returns the client that `init()` uses. */
 export function getMongoClient(): MongoClient {
     if (!mongoClientInstance) {
         throw Error('The mongodash.init() has to be called first.');
@@ -17,8 +18,16 @@ export function getMongoClient(): MongoClient {
     return mongoClientInstance;
 }
 
-type ReadyClientOptions = { mongoClient: MongoClient };
-type UriOptions = { uri: string; clientOptions?: MongoClientOptions };
+type ReadyClientOptions = {
+    /** Your own client, instead of `uri`. */
+    mongoClient: MongoClient;
+};
+type UriOptions = {
+    /** Connection string. Mongodash works in the database that is named in it. */
+    uri: string;
+    /** Options of the driver. */
+    clientOptions?: MongoClientOptions;
+};
 export type InitOptions = ReadyClientOptions | UriOptions;
 
 function refuseUnacknowledgedWrites(client: MongoClient): void {

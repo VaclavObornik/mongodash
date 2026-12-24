@@ -24,10 +24,7 @@ export interface AssertNoReactiveTaskErrorsOptions {
      */
     excludeErrors?: (string | RegExp)[];
 
-    /**
-     * Optional: ReactiveTaskScheduler instance to use.
-     * Essential for isolated testing where multiple schedulers might exist.
-     */
+    /** @internal */
     scheduler?: ReactiveTaskScheduler;
 }
 

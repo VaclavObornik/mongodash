@@ -106,11 +106,15 @@ let initCalled = false;
 let subsystemsConfigured = false;
 
 type PackageOptions = {
+    /** Gets the errors that no call of yours can throw, such as a failed task. Default: `console.error`. */
     onError?: OnError;
+    /** Gets events such as a started task. Their `code` is one of the `CODE_*` constants. Default: prints the message with `console.log`. */
     onInfo?: OnInfo;
+    /** Wraps every run of a task. `cronTaskCaller` and `reactiveTaskCaller` replace it for their tasks. */
     taskCaller?: TaskCaller;
 };
 
+/** Must call the task and return its promise. */
 export interface TaskCaller {
     <T>(task: () => Promise<T>): Promise<T> | T;
 }
@@ -120,9 +124,11 @@ export type InitOptions = PackageOptions &
     Partial<CronTasksInitOptions> &
     Partial<GetCollectionInitOptions> &
     Partial<Omit<ReactiveTasksInitOptions, 'globalsCollection'>> & {
+        /** Where the instances elect the leader of reactive tasks. Different apps in one database need different ones. Default: `_mongodash_globals`. */
         globalsCollection?: string | Collection;
     };
 
+/** Connects to MongoDB and sets the options. Call it once, before everything else. After a failed connection you can call it again. */
 export async function init(options: InitOptions): Promise<void> {
     if (initCalled) {
         throw new Error('init method can be called only once.');

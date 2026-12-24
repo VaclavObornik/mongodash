@@ -24,25 +24,21 @@ import { toFailure } from './toFailure';
 import { refuseUnknownValues } from './unknownValues';
 
 export interface InitOptions {
+    /** With `false`, no cron task starts on its own until `startCronTasks()` is called. Default: `true`. */
     runCronTasks: boolean;
     /**
-     * Maximum number of cron tasks this instance will execute in parallel.
-     *
-     * The default of `1` preserves the historical behaviour: one task is
-     * processed at a time per instance. Raise it when you have many
-     * independent cron tasks and want to avoid head-of-line blocking (a
-     * long-running task delaying unrelated ones).
-     *
-     * Tasks with the same id are always serialised via the per-task lock
-     * (`lockedTill`), so raising this does not cause a single task to run
-     * twice in parallel.
-     *
-     * From 1 up. For an instance that should run no cron tasks, use `runCronTasks: false`.
+     * How many different cron tasks this instance runs at the same time, from 1 up. Default: 1, so one long task holds up the others.
+     * For an instance that should run no cron tasks, use `runCronTasks: false`.
      */
     cronTaskConcurrency: number;
-    /** `tz` also counts for `reactiveTaskCleanupInterval` and for the retry policy of the type `cron`. */
+    /**
+     * Options of `cron-parser` for all CRON expressions, e.g. `{ tz: 'Europe/Prague' }`.
+     * `tz` also counts for `reactiveTaskCleanupInterval` and for the retry policy of the type `cron`.
+     */
     cronExpressionParserOptions: CronExpressionOptions;
+    /** Wraps every run of a cron task. */
     cronTaskCaller: CronTaskCaller;
+    /** Returns `false` for a task that must not run on this instance. `runCronTask()` ignores it. */
     cronTaskFilter: CronTaskFilter;
 }
 
@@ -111,7 +107,9 @@ export interface CronTaskRecord {
 }
 
 export interface CronTaskQuery {
-    filter?: string; // Search by task ID
+    /** A regular expression for the task id. It ignores upper and lower case. */
+    filter?: string;
+    /** Default: 50. */
     limit?: number;
     skip?: number;
     /** `lastRun` means the start of the last run. Tasks with equal values are sorted by `_id`. */
@@ -743,7 +741,10 @@ export function stopCronTasks(): Promise<void> {
     return isCalledByCronHandler() ? Promise.resolve() : (state.runnerStopPromise ?? Promise.resolve());
 }
 
-/** After `stopCronTasks()`, new tasks start only when the running ones have finished. */
+/**
+ * Lets the registered tasks run on their own, after `stopCronTasks()` or with `runCronTasks: false`. After a stop, new tasks start only
+ * when the running ones have finished.
+ */
 export function startCronTasks(): void {
     state.runCronTasks = true;
     if (state.tasks.size) {
@@ -751,6 +752,7 @@ export function startCronTasks(): void {
     }
 }
 
+/** Runs a task as soon as possible, on any instance that has registered it, and does not wait for it. */
 export async function scheduleCronTaskImmediately(taskId: TaskId): Promise<void> {
     // An object would act as a query operator. Numbers pass: untyped callers may have registered numeric ids.
     if (typeof taskId !== 'string' && typeof taskId !== 'number') {
@@ -772,6 +774,10 @@ async function insertTask(task: Task): Promise<void> {
     await state.collection.updateOne({ _id }, { $setOnInsert: { ...documentWithoutId, ...firstRun } }, { upsert: true, ...replyWithin() });
 }
 
+/**
+ * Registers a cron task. `interval`: milliseconds, `'5m 20s'`, `'CRON 0 3 * * *'`, or a function that returns one of them or a `Date`.
+ * It counts from the end of a run. When a process dies during a run, the run is repeated, so the task must be safe to run again.
+ */
 export async function cronTask(taskId: TaskId, interval: Interval, task: TaskFunction): Promise<void> {
     // Numbers and booleans pass: they work for untyped callers. Other ids come back from the database changed.
     if (!['string', 'number', 'boolean'].includes(typeof taskId)) {

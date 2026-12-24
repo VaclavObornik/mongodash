@@ -83,12 +83,6 @@ export {
     TaskConditionFailedError,
     UntypedDocumentFilter,
 } from './ReactiveTaskTypes';
-/**
- * @internal
- * Exported only for the built-in OperationalTaskController / dashboard bridge
- * and for advanced testing. Not part of the public API contract: fields and
- * methods on the scheduler instance can change between minor versions.
- */
 export { scheduler as _scheduler };
 
 import { onError } from '../OnError';
@@ -561,6 +555,7 @@ export class ReactiveTaskScheduler {
 }
 
 // --- SINGLETON INSTANCE ---
+/** @internal Only for the dashboard and for the tests of mongodash. It can change in any version. */
 const scheduler = new ReactiveTaskScheduler();
 
 // --- PUBLIC INITIALIZATION FUNCTION ---
@@ -572,6 +567,10 @@ export function init(initOptions: InitOptions): void {
     scheduler.configure(schedulerOptions);
 }
 
+/**
+ * Registers a task. Call it before `startReactiveTasks()`. A new task also runs for all documents that already exist and match its
+ * `filter`.
+ */
 export async function reactiveTask<T extends Document = Document>(taskDef: ReactiveTask<T>): Promise<void> {
     await scheduler.addTask(taskDef);
 }
@@ -592,7 +591,10 @@ export async function stopReactiveTasks(): Promise<void> {
     await waitOutsideOfHandlers(scheduler.stop());
 }
 
-/** Resolves when the first scan has ended. Inside a handler or `reactiveTaskCaller`, it only begins the start and resolves at once. */
+/**
+ * Starts the tasks. Call it once, after all of them are registered. On the instance that becomes the leader it resolves after the first
+ * scan of the collections, which can take long. Inside a handler or `reactiveTaskCaller`, it only begins the start and resolves at once.
+ */
 export async function startReactiveTasks(): Promise<void> {
     await waitOutsideOfHandlers(scheduler.start());
 }
@@ -609,25 +611,19 @@ export async function getPrometheusMetrics<TRegistry extends PrometheusRegistry 
     return scheduler.getPrometheusMetrics() as Promise<TRegistry | null>;
 }
 
-/**
- * List tasks matching the criteria.
- */
+/** Lists the records of the tasks that are registered in this process, 50 at a time by default. */
 export async function getReactiveTasks(query: ReactiveTaskQuery, pagination: PaginationOptions = {}): Promise<PagedResult<ReactiveTaskRecord>> {
     if (query.status) refuseUnknownStatus(query.status);
     return scheduler.getTaskManager().getTasks(query, pagination);
 }
 
-/**
- * Count tasks matching criteria.
- */
+/** Counts the records of the tasks that are registered in this process. */
 export async function countReactiveTasks(query: ReactiveTaskQuery): Promise<number> {
     if (query.status) refuseUnknownStatus(query.status);
     return scheduler.getTaskManager().countTasks(query);
 }
 
-/**
- * Retries/Retriggers tasks matching the query.
- */
+/** Runs the selected tasks again. `{}` selects all tasks, also the completed ones. */
 export async function retryReactiveTasks(query: ReactiveTaskQuery): Promise<{ modifiedCount: number }> {
     return scheduler.getTaskManager().retryTasks(query);
 }

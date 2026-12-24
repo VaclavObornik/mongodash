@@ -3,30 +3,23 @@ import { _scheduler } from '../reactiveTasks';
 
 export interface ConfigureForTestingOptions {
     /**
-     * Sets the debounce time for all tasks (new and existing).
+     * The `debounce` of all tasks (ms), also of the ones that are registered already.
      * Default: 10ms
      */
     debounce?: number;
     /**
-     * Sets the minimum polling interval for source collections.
+     * The shortest pause between two looks of a worker for tasks (ms). An idle worker waits longer and longer.
      * Default: 10ms
      */
     minPollMs?: number;
     /**
-     * Sets the minimum batch processing interval options.
+     * The shortest time that the leader collects changes before it plans them (ms).
      * Default: 10ms
      */
     minBatchIntervalMs?: number;
 }
 
-/**
- * optimized configuration for testing environments.
- * Reduces all intervals to minimal values (10ms) to make tests run fast.
- *
- * Can be called before or after task registration.
- *
- * @param options Overrides for the default test configuration.
- */
+/** Makes the waiting times of all reactive tasks short (10 ms), so that tests run fast. Call it before or after the registration of the tasks. */
 export function configureForTesting(options: ConfigureForTestingOptions = {}): void {
     const config = {
         debounce: 10,

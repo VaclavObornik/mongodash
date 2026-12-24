@@ -1,6 +1,6 @@
 # Cleanup Policy
 
-The Cleanup Policy controls automatic deletion of orphaned task records — tasks whose source documents have been deleted or no longer match the configured filter.
+For every document, a task keeps a record in the collection `<collection>_tasks`. The cleanup policy says when this record is deleted: after its document is gone, or also when the document does not match the `filter` any more.
 
 ## Configuration
 
@@ -14,7 +14,7 @@ cleanupPolicy?: {
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
 | `deleteWhen` | `string` | `'sourceDocumentDeleted'` | When to trigger task deletion |
-| `keepFor` | `string \| number` | `'24h'` | Grace period before deletion (e.g., `'1h'`, `'7d'`, `'3mo'` for 3 months, or `86400000` ms) |
+| `keepFor` | `string \| number` | `'24h'` | Grace period before deletion: a [duration string](../cron-tasks.md#valid-values-for-interval-argument) such as `'1h'`, `'7d'` or `'3mo'` (3 months), or milliseconds |
 
 ### Deletion Strategies (`deleteWhen`)
 
@@ -33,13 +33,11 @@ The `keepFor` grace period is measured from the later of these two times of the 
 
 It does **not** start when the source document is deleted. The record of a document that nobody has changed for a week is deleted right after the document.
 
-This ensures tasks are protected if either:
-1. The source data changed recently, OR
-2. A worker processed the task recently
-
 ### Example: Records of finished orders
 
 ```typescript
+import { reactiveTask } from 'mongodash';
+
 await reactiveTask({
     task: 'reserve-stock',
     collection: 'orders',
@@ -73,7 +71,7 @@ await init({
 Supported formats:
 - Duration string: `'1h'`, `'24h'`, `'7d'`
 - Milliseconds: `86400000`
-- Cron expression: `'CRON 0 3 * * *'` (e.g., daily at 3 AM). The `CRON ` prefix is required.
+- Cron expression: `'CRON 0 3 * * *'` (e.g., daily at 3 AM). The `CRON ` prefix is required. The time zone is the same as [for cron tasks](../cron-tasks.md#valid-values-for-interval-argument).
 
 ### The first cleanup
 
@@ -87,10 +85,9 @@ The first regular cleanup runs one `reactiveTaskCleanupInterval` after the first
 
 - It is due when the interval since the last cleanup is over.
 - It deletes the selected records in **every status**. This includes `failed` records, and `pending` records that have not run yet. Only the record of a task that runs right now stays until a later cleanup, so that the result of the run is not lost.
-- It deletes only records of tasks that are registered in your code. When you remove a task from the code, delete its records yourself: `db.getCollection('orders_tasks').deleteMany({ task: 'old-task' })`.
+- It deletes only records of tasks that are registered in your code. When you remove a task from the code or move it to another collection, delete its old records yourself: `db.getCollection('orders_tasks').deleteMany({ task: 'old-task' })`.
 - When a document comes back while its record is being deleted, the task can run once more for it.
-- See also [jobs that drop and refill the collection](#a-job-that-drops-and-refills-the-collection).
-- It goes through all task records, 1000 at a time, and works for about 3 seconds in a row. Then it pauses until the next heartbeat of the leader (10 seconds). A large collection therefore takes several minutes.
+- It works for about 3 seconds in a row, then it pauses for up to 10 seconds. So a large collection takes several minutes, and longer when many tasks share it.
 - After a restart or a change of the leader it continues where it ended.
 - `CODE_REACTIVE_TASK_CLEANUP` reports the number of deleted records. Errors go to [`onError`](../error-handling.md#onerror), and the cleanup tries again after 5 minutes.
 
@@ -103,6 +100,8 @@ db.getCollection('orders_tasks').aggregate([
     { $match: {
         task: 'my-task',
         $expr: { $lt: [{ $max: ['$updatedAt', { $ifNull: ['$lastFinalizedAt', '$createdAt'] }] }, new Date(Date.now() - keepForMs)] },
+        // The record of a running task stays until its lock expires.
+        $or: [{ status: { $nin: ['processing', 'processing_dirty'] } }, { nextRunAt: { $lt: new Date() } }],
     } },
     { $lookup: {
         from: 'orders',
@@ -126,4 +125,4 @@ For the tasks of such a collection, do one of these:
 - Set `deleteWhen: 'never'`, and delete old records yourself.
 - Run the cleanup at another time than the job, for example `reactiveTaskCleanupInterval: 'CRON 0 15 * * *'`. The interval is the same for all tasks.
 
-A job that empties the collection with `deleteMany()` deletes the records at once, together with the documents. Only `deleteWhen: 'never'` helps then.
+A job that empties the collection with `deleteMany()` deletes the records together with the documents, if the records are older than `keepFor`. Only `deleteWhen: 'never'` helps then.

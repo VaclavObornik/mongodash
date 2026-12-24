@@ -14,12 +14,15 @@ export default defineConfig({
             { text: 'GitHub', link: 'https://github.com/VaclavObornik/mongodash' }
         ],
 
+        search: { provider: 'local' },
+
         sidebar: [
             {
                 text: 'Introduction',
                 items: [
                     { text: 'Getting Started', link: '/getting-started' },
-                    { text: 'Initialization', link: '/initialization' }
+                    { text: 'Initialization', link: '/initialization' },
+                    { text: 'Upgrading to 3.0', link: '/upgrade-3' }
                 ]
             },
             {
@@ -31,31 +34,33 @@ export default defineConfig({
                         items: [
                             { text: 'Overview', link: '/reactive-tasks/' },
                             { text: 'Getting Started', link: '/reactive-tasks/getting-started' },
-                            { text: 'Examples', link: '/reactive-tasks/examples' },
+                            { text: 'Core Concepts', link: '/reactive-tasks/core-concepts' },
                             { text: 'Guides', link: '/reactive-tasks/guides' },
+                            // After Guides: before it, VitePress leaves Guides out of the links to the previous and the next page
+                            { text: 'Delivery Guarantees', link: '/reactive-tasks/guides#delivery-guarantees' },
+                            { text: 'Examples', link: '/reactive-tasks/examples' },
                             { text: 'Configuration', link: '/reactive-tasks/configuration' },
                             { text: 'Retry Policy', link: '/reactive-tasks/policy-retry' },
                             { text: 'Cleanup Policy', link: '/reactive-tasks/policy-cleanup' },
-                            { text: 'Task Evolution', link: '/reactive-tasks/evolution' },
+                            { text: 'Changing a Task', link: '/reactive-tasks/evolution' },
                             { text: 'Reconciliation', link: '/reactive-tasks/reconciliation' },
-                            { text: 'Task Management & DLQ', link: '/reactive-tasks/management' },
+                            { text: 'Finding and Retrying Tasks', link: '/reactive-tasks/management' },
                             { text: 'Monitoring', link: '/reactive-tasks/monitoring' },
-                            { text: 'Core Concepts', link: '/reactive-tasks/core-concepts' },
+                            { text: 'Before Production', link: '/reactive-tasks/production' },
                         ]
                     },
                     { text: 'Cron Tasks', link: '/cron-tasks' },
                     { text: 'Dashboard', link: '/dashboard' },
-                    { text: 'Concurrency Control', link: '/with-lock' },
+                    { text: 'Locks (withLock)', link: '/with-lock' },
                     { text: 'Transactions', link: '/with-transaction' },
+                    { text: 'Error Handling', link: '/error-handling' },
                 ]
             },
             {
                 text: 'Utilities',
                 items: [
-                    { text: 'Upgrading to 3.0', link: '/upgrade-3' },
                     { text: 'Process In Batches', link: '/process-in-batches' },
-                    { text: 'Getters', link: '/getters' },
-                    { text: 'Error Handling', link: '/error-handling' }
+                    { text: 'Getters', link: '/getters' }
                 ]
             },
             {

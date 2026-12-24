@@ -5,7 +5,7 @@
 A modern JavaScript & Typescript MongoDB-based utility library. Includes [**Reactive Tasks**](https://vaclavobornik.github.io/mongodash/reactive-tasks), [**Cron Tasks**](https://vaclavobornik.github.io/mongodash/cron-tasks), [**Distributed Locks**](https://vaclavobornik.github.io/mongodash/with-lock), [**Transactions**](https://vaclavobornik.github.io/mongodash/with-transaction), and a [**Dashboard**](https://vaclavobornik.github.io/mongodash/dashboard).
 
 [![Coverage Status](https://coveralls.io/repos/github/VaclavObornik/mongodash/badge.svg?branch=master)](https://coveralls.io/github/VaclavObornik/mongodash?branch=master)
-![Types](https://badgen.net/npm/types/tslib)
+![Types](https://badgen.net/npm/types/mongodash)
 
 
 See full documentation [here](https://vaclavobornik.github.io/mongodash/getting-started)
@@ -16,19 +16,19 @@ See full documentation [here](https://vaclavobornik.github.io/mongodash/getting-
 
 Installation:
 ```bash
-npm install mongodash
+npm install mongodash mongodb@8
 ```
+Mongodash uses the `mongodb` driver of your app. With Node.js older than 22.24, install `mongodb@7`. If you do not install a driver, npm adds the newest version.
 
 Requirements:
 - MongoDB server 7, 8 or 9.
   - Reactive tasks need a replica set. They do not work on a sharded cluster: `startReactiveTasks()` throws there. A single server works when you start it as a replica set with one member.
   - `withTransaction` needs a replica set or a sharded cluster.
-  - Reactive tasks read documents and their own records from the primary, also with `readPreference=secondaryPreferred` in the connection string. A secondary may not have the newest change yet.
   - Cron tasks, `withLock` and the rest work with every type of deployment.
 - MongoDB Node.js driver 4.9 or newer (tested with 4.9, 4.17, 5.x, 6.x, 7.x and 8.x).
-- Node.js 20 or newer. Driver 8 itself needs Node.js 22.24 or newer.
+- Node.js 20 or newer. Driver 8 itself needs Node.js 22.24 or newer, and driver 7 needs 20.19.
 
-**Upgrading from 2.x?** Read [Upgrading to 3.0](https://vaclavobornik.github.io/mongodash/upgrade-3) first. The first start of 3.0 deletes old task records.
+**Upgrading from 2.x?** Read [Upgrading to 3.0](https://vaclavobornik.github.io/mongodash/upgrade-3) first. 3.0 deletes old task records, by default for the first time 24 hours after its first start.
 
 Initialization
 ```typescript
@@ -40,6 +40,8 @@ await init({
 ```
 See more initialization options [here](https://vaclavobornik.github.io/mongodash/initialization).
 
+The examples are ES modules. In a CommonJS file, put the code into an `async` function.
+
 <br>
 
 ## Reactive Tasks
@@ -47,9 +49,9 @@ See more initialization options [here](https://vaclavobornik.github.io/mongodash
 ```typescript
 import { reactiveTask, startReactiveTasks } from 'mongodash';
 
-// Trigger a task when a user is updated
+// Runs for every new or changed user, and once for the users that already exist
 await reactiveTask({
-    task: 'on-user-update', 
+    task: 'on-user-change',
     collection: 'users',
     handler: async ({ docId }) => {
         console.log('User changed:', docId);
@@ -174,7 +176,7 @@ import { requireAdmin } from './auth'; // your own login check
 const app = express();
 
 app.use('/dashboard', requireAdmin, async (req, res, next) => {
-    // Check if mongodash handled the request
+    // Check if Mongodash handled the request
     const handled = await serveDashboard(req, res);
     if (!handled) {
         next();
@@ -231,11 +233,15 @@ docker exec mongodash-test-mongo mongosh --quiet --eval \
     "rs.initiate({_id:'rs0',members:[{_id:0,host:'127.0.0.1:27017'}]})"
 ```
 
-Then run the suite:
+Then install, build and run the suite:
 
 ```bash
+npm ci
+npm run build
 npm test
 ```
+
+The export checks need the built package. For a first quick run, `npm run test:simple` is enough.
 
 By default the tests connect to `127.0.0.1:27017` and every Jest worker uses
 its own database. To use another replica set, set `MONGODB_URI`. All workers
@@ -250,7 +256,7 @@ MONGODB_URI='mongodb://127.0.0.1:27017/mongodashTesting?replicaSet=rs0' \
 
 | Command | What it does |
 | :--- | :--- |
-| `npm test` | Full suite: lint, coverage, export checks. |
+| `npm test` | Full suite: lint, coverage, export checks (needs a build). |
 | `npm run test:simple` | Jest only (fastest inner loop). |
 | `npm run test:watch` | Jest watch mode with coverage. |
 | `npm run test:lint` | ESLint. |

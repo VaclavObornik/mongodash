@@ -34,12 +34,13 @@ export interface ServeDashboardOptions {
      * The same origin is always allowed. `'any'` allows every page. Default: only the same origin.
      */
     frameAncestors?: readonly string[] | 'any';
+    /** @internal */
     scheduler?: ReactiveTaskScheduler;
 }
 
 /**
  * Serve the mongodash dashboard.
- * Framework-agnostic: Works with Express, Koa, or native Node.js http.
+ * Works with Express, Koa, Fastify and the native Node.js http server. It has no login of its own, so put it behind yours.
  * Returns true if the request was handled, also when your application has already answered it.
  */
 export async function serveDashboard(req: IncomingMessage, res: ServerResponse, options: ServeDashboardOptions = {}): Promise<boolean> {

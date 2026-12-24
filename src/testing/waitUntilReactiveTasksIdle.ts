@@ -14,6 +14,8 @@ export interface WaitUntilReactiveTasksIdleOptions extends Partial<WaitUntilOpti
      * The workers may be busy with tasks of other tests, but the planner must have planned all its changes.
      */
     whitelist?: WhitelistRule[];
+    /** How long everything must stay idle (ms). Default: 200. */
+    stabilityDurationMs?: number;
 }
 
 /**

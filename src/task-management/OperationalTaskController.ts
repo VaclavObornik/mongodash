@@ -79,6 +79,7 @@ export function buildRetryQuery(scheduler: ReactiveTaskScheduler, filter: Reacti
     return buildReactiveTaskQuery(scheduler, apiRoutes.retryReactiveTasks, filter);
 }
 
+/** Does the work behind the dashboard. Prefer `getReactiveTasks()`, `retryReactiveTasks()` or the HTTP API, which check more. */
 export class OperationalTaskController {
     constructor(private scheduler: ReactiveTaskScheduler) {}
 
