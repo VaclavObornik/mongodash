@@ -1,162 +1,158 @@
-# Error handling
+---
+description: Where the errors of tasks, locks and background work arrive, how to get an alert for lost work, and which errors your code can recognise.
+---
 
-You can give two functions to `init()`: `onError` gets the errors, and `onInfo` gets events such as a started task. Without them, Mongodash prints both to the console.
+# Errors and events
 
-## `onError`
-
-Called with an `Error` when something fails in the background, where no call of yours can throw it. For example: a cron task or a reactive task has failed, the change stream keeps failing, or a [reactive task cannot be evaluated for a document](./reactive-tasks/guides.md#expressions-that-fail-on-a-document). Mongodash goes on after such an error.
-
-A function that you call throws its errors itself. For example, `init()` rejects when the database is down, and `runCronTask()` rejects when the task fails. These errors do not go to `onError`.
+Mongodash does much of its work in the background, where none of your calls could catch an error. Two functions that you give to `init()` tell you about it: `onError` gets the errors, and `onInfo` gets events, such as the start or the failure of a run.
 
 ```typescript
-import { init, type OnError } from 'mongodash';
+import { CODE_CRON_TASK_FAILED, CODE_REACTIVE_TASK_FAILED, init } from 'mongodash';
 
-const onError: OnError = (err) => {
-    sentry.captureException(err);
-    logger.error({ err }, 'mongodash runtime error');
-};
-
-await init({ uri: '...', onError });
-```
-
-### Signature
-
-```typescript
-type OnError = (error: Error) => void;
-```
-
--   **It always gets an `Error`.** When your code throws something else, for example a text or `{ code: 5 }`, you get an `Error` with its text, and the original value is in `error.cause`.
--   **Pass a function that calls your logger**: `onError: (err) => logger.error(err)`. Many loggers do not work as `onError: logger.error`, because their methods need `this`.
--   **It cannot stop Mongodash.** When your `onError` throws or rejects, Mongodash goes on. It prints the original error and the failure of `onError` with `console.error`, so no error gets lost.
-
-## `onInfo`
-
-Called with an event, for example when a task starts, ends or fails, or when a scan of a collection begins. Every event has a `code`, which stays the same between versions, and a `message` for people. In your code, compare only the `code`:
-
-```typescript
-import {
-    init,
-    type OnInfo,
-    CODE_CRON_TASK_FAILED,
-    CODE_REACTIVE_TASK_FAILED,
-    CODE_REACTIVE_TASK_LOCK_LOST,
-} from 'mongodash';
-
-const onInfo: OnInfo = (event) => {
-    switch (event.code) {
-        case CODE_CRON_TASK_FAILED:
-            metrics.increment('cron_tasks.failed', { task: event.taskId });
-            break;
-        case CODE_REACTIVE_TASK_FAILED:
-            metrics.increment('reactive_tasks.failed', { task: event.task, status: event.status });
-            break;
-        case CODE_REACTIVE_TASK_LOCK_LOST:
-            metrics.increment('reactive_tasks.lock_lost', { task: event.task });
-            break;
-    }
-    logger.info(event);
-};
-
-await init({ uri: '...', onInfo });
-```
-
-**The name of the task** is in `taskId` for cron tasks, and in `task` for reactive tasks. For reactive tasks, `taskId` is the `_id` of the task record, a different value for every document, so do not use it as a metric label.
-
-An event comes once for each thing that has happened, so you can count the events by their `code`.
-
-### Signature
-
-```typescript
-type OnInfo = (event: { message: string; code: string; [key: string]: unknown }) => void;
-```
-
-When your `onInfo` throws or rejects, Mongodash goes on and prints only the first failure with `console.error`.
-
-### Event catalog
-
-| Code constant | Subsystem | When it fires |
-| :--- | :--- | :--- |
-| `CODE_CRON_TASK_...` | cron | See [the events of cron tasks](./cron-tasks.md#monitoring). |
-| `CODE_REACTIVE_TASK_STARTED` | reactive | A reactive task starts. |
-| `CODE_REACTIVE_TASK_FINISHED` | reactive | A reactive task has finished without an error, or it was [skipped](#taskconditionfailederror). |
-| `CODE_REACTIVE_TASK_FAILED` | reactive | A run has failed, or the task was [abandoned](./reactive-tasks/policy-retry.md#runs-that-never-finish). The field `status` says [what happens next](#a-failed-run). `onError` gets the same error, a moment earlier. |
-| `CODE_REACTIVE_TASK_LOCK_LOST` | reactive | A run could not renew its lock in time, so another worker can take the task. The result of this run is not stored. |
-| `CODE_REACTIVE_TASK_RUN_LOST` | reactive | A task runs again, because its last run [never finished](./reactive-tasks/policy-retry.md#runs-that-never-finish). |
-| `CODE_REACTIVE_TASK_YIELDED` | reactive | A task was left to an instance with the same `filter`, `watchProjection` and `handlerVersion` as the leader. Normal during a [rolling deploy](./reactive-tasks/evolution.md#rolling-deploys). |
-| `CODE_REACTIVE_TASK_THREW_AFTER_COMPLETION` | reactive | The handler threw after `markCompleted()`. The task stays completed. |
-| `CODE_REACTIVE_TASK_DEFER_IGNORED` | reactive | The handler called `deferCurrent()` after `markCompleted()`. The task stays completed. |
-| `CODE_REACTIVE_TASK_LEGACY_MIGRATION` | reactive | Task records from a version older than 2.3.1 were converted. |
-| `CODE_REACTIVE_TASK_CLEANUP` | reactive | The [cleanup](./reactive-tasks/policy-cleanup.md) has deleted old task records. |
-| `CODE_REACTIVE_TASK_CLEANUP_SCHEDULED` | reactive | The date of the [first regular cleanup](./reactive-tasks/policy-cleanup.md#the-first-cleanup) (`nextRunDate`). Reported once. |
-| `CODE_REACTIVE_TASK_INITIALIZED` | reactive | A reactive task was registered. |
-| `CODE_REACTIVE_TASK_PLANNER_STARTED` | reactive | This instance plans the tasks now, because it became the leader or after an error. |
-| `CODE_REACTIVE_TASK_PLANNER_STOPPED` | reactive | This instance does not plan the tasks any more. |
-| `CODE_REACTIVE_TASK_PLANNER_STREAM_ERROR` | reactive | The change stream was interrupted. A single interruption heals on its own. When the stream fails again and again, `onError` gets a report too, at once and then every hour. |
-| `CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_STARTED` | reactive | The leader checks whether a [scan](./reactive-tasks/reconciliation.md) is missing, and runs it. The event comes at every start of a leader, also when there is nothing to scan. |
-| `CODE_REACTIVE_TASK_PLANNER_RECONCILIATION_FINISHED` | reactive | No scan is missing any more. |
-| `CODE_REACTIVE_TASK_LEADER_LOCK_LOST` | reactive | This instance is not the leader any more: the lock expired on it, or it waited too long for a reply of MongoDB. |
-| `CODE_MANUAL_TRIGGER` | dashboard | Somebody retried reactive tasks or triggered a cron task in the dashboard. |
-
-To learn about a lost history of the change stream, use `onError`, not one of the reconciliation events. See also the [Prometheus metrics](./reactive-tasks/monitoring.md) of reactive tasks.
-
-#### A failed run
-
-The `status` in `CODE_REACTIVE_TASK_FAILED` says what happens with the task:
-
-| `status` | Meaning |
-| :--- | :--- |
-| `pending` | The task runs again. |
-| `failed` | No attempt is left. Use this one for an alert on lost work. |
-| `completed` | The handler threw after `markCompleted()`. |
-| missing | The run could not store its result, for example because it lost its lock. See [Runs that never finish](./reactive-tasks/policy-retry.md#runs-that-never-finish). |
-
-## Typed errors
-
-Your code can recognise two errors:
-
-### `TaskConditionFailedError`
-
-`context.getDocument()` throws it in the handler of a **reactive task** when the document is gone, does not match the `filter` any more, or a watched field has changed since the task was planned.
-
-Let the error leave your handler, and do not wrap it in another one. The run then ends as skipped: the task is `completed`, and nothing goes to `onError`. See [`getDocument` & Safety Checks](./reactive-tasks/guides.md#getdocument-safety-checks). When you have a `try` block around `getDocument()`, pass the error on or return:
-
-```typescript
-import { reactiveTask, TaskConditionFailedError } from 'mongodash';
-
-await reactiveTask({
-    task: 'send-invoice',
-    collection: 'orders',
-    handler: async (ctx) => {
-        try {
-            const doc = await ctx.getDocument();
-            // ...
-        } catch (err) {
-            if (err instanceof TaskConditionFailedError) {
-                // The document has changed or is gone, so there is nothing to do
-                return;
-            }
-            throw err;
+await init({
+    uri: 'mongodb://localhost:27017/shop',
+    onError: (error) => logger.error(error),
+    onInfo: (event) => {
+        if (event.code === CODE_REACTIVE_TASK_FAILED && event.status === 'failed') {
+            alerts.send(`The reactive task ${event.task} has given up: ${event.reason}`);
+        }
+        if (event.code === CODE_CRON_TASK_FAILED) {
+            alerts.send(`The cron task ${event.taskId} has failed: ${event.reason}`);
         }
     },
 });
 ```
 
-### `LockAlreadyAcquiredError` / `isLockAlreadyAcquiredError`
+Set both before you go to production. Without them, Mongodash prints errors with `console.error` and events with `console.log`.
 
-`withLock` throws it when it does not get the lock within `maxWaitForLock` (3 seconds by default). Use `isLockAlreadyAcquiredError(err)` to recognise it, or `isLockAlreadyAcquiredError(err, key)` for one key.
+## Where an error arrives
+
+As a rule, a function that you call yourself rejects, and `onError` gets nothing. What fails in the background goes to `onError`.
+
+| What fails | Where you see it |
+| :--- | :--- |
+| `init()`, `withLock()`, `withTransaction()` and your other calls | The call rejects. |
+| A run of a reactive task | `onError`, and the event `CODE_REACTIVE_TASK_FAILED` |
+| A run of a cron task | `onError`, and the event `CODE_CRON_TASK_FAILED` |
+| A cron task that you started with `runCronTask()` | The call rejects, and the same event is sent. |
+| A post-commit hook of a transaction | `onError`. The transaction stays committed. |
+| A lock that was lost while your callback worked | `onError`, after the callback has ended |
+| The leader, a scan, the cleanup, the metrics | `onError` |
+
+`reactiveTask()` and `cronTask()` reject when a definition is wrong. Await them: Node.js ends the process when nobody handles a rejected promise.
+
+If MongoDB cannot be reached while `reactiveTask()` checks a filter, the call still resolves, and the check is repeated after the start. A mistake that it finds then goes to `onError`, and the task is taken out.
+
+## onError
 
 ```typescript
-import { withLock, isLockAlreadyAcquiredError } from 'mongodash';
+type OnError = (error: Error) => void;
+```
 
-async function rollup() {
-    try {
-        await withLock('nightly-rollup', async () => { /* ... */ });
-    } catch (err) {
-        if (isLockAlreadyAcquiredError(err)) {
-            // Another instance is already running the rollup - that's fine.
-            return;
+You always get an `Error`. If your code throws something else, such as a string or `{ code: 5 }`, Mongodash makes an `Error` with its text and puts the original value into `cause`. An error of MongoDB reaches you unchanged, with its `code`, or in the `cause` of a report from Mongodash. In 2.x, a thrown value that was not an error arrived unchanged.
+
+**The error of a failed task does not say which task it was.** Mongodash passes on exactly what your handler threw. The name of the task is in the event of the failed run, together with the text of the error, so build your alerts on the event. If you want the name, the document and the stack in one log record, log the error in the handler and throw it again, as in [the example below](#taskconditionfailederror).
+
+Not every call of `onError` means lost work. With the default `retryPolicy`, a task that keeps failing calls it five times, and another attempt follows the first four. The event says [what happens next](#a-failed-run).
+
+A problem that lasts, such as a change stream that cannot be opened, is reported once for each cause and again every hour until it is over. An outage of MongoDB is different: each instance reports every failed request, several in a minute.
+
+Pass a function that calls your logger. With `onError: logger.error`, many loggers lose their `this` and throw. When `onError` throws or rejects, Mongodash continues and prints both errors with `console.error`.
+
+## onInfo
+
+```typescript
+type OnInfo = (event: { message: string; code: string } & Record<string, unknown>) => void;
+```
+
+Every event has a `code` for your program and a `message` for people. Compare the `code` with the exported constants, because the text of a `message` can change in any version. An event is sent once for each thing that has happened, so you can count events by their `code`. [Events of onInfo](./reference/events.md) lists all of them with their fields.
+
+The name of the task is in a different field for each kind of task:
+
+| Kind | Name of the task | `taskId` |
+| :--- | :--- | :--- |
+| Cron task | `taskId` | the id that you gave to `cronTask()` |
+| Reactive task | `task` | the `_id` of the task record, a different one for each document |
+
+Therefore do not use the `taskId` of a reactive task as a label of a metric. It would create a new time series for every document. [Prometheus metrics](./reactive-tasks/monitoring.md) for reactive tasks are built in; cron tasks have only these events.
+
+The start and the end of each run are events of their own, so a busy app gets many. If `onInfo` throws or rejects, Mongodash continues and prints only the first failure.
+
+### A failed run
+
+`CODE_REACTIVE_TASK_FAILED` is sent after the result of the run is stored, a moment after `onError`. Its field `status` says what happens to the task now:
+
+| `status` | Meaning |
+| :--- | :--- |
+| `pending` | The task runs again, usually after the pause of its `retryPolicy`. |
+| `failed` | No attempt is left. The work for this document is not done. |
+| `completed` | The handler threw after `markCompleted()`. The task does not run again. |
+| missing | The result was not stored, for example after a lost lock. Mongodash treats the run like one that crashed. |
+
+Alert on `failed`. Such a task waits until a watched field of its document changes or until you [retry it](./reactive-tasks/management.md).
+
+With `maxAttempts: -1` and no `maxDuration`, a task never becomes `failed`. With `maxDuration` alone, it does after errors, but a handler that kills its process is repeated without end. In both cases, also watch the event `CODE_REACTIVE_TASK_RUN_LOST`. It is sent when a task runs again because its last run [never finished](./reactive-tasks/policy-retry.md#runs-that-never-finish).
+
+A cron task has no retries, so each `CODE_CRON_TASK_FAILED` means that this run is lost and that the next one starts [as planned](./cron-tasks.md#when-a-run-fails).
+
+## Errors that your code can recognise
+
+Two classes of errors are meant for your `catch` blocks. Errors of MongoDB pass through unchanged, so you can check their `code` as usual.
+
+### TaskConditionFailedError
+
+In a reactive task, `getDocument()` throws a `TaskConditionFailedError` if the document is gone, no longer matches the `filter`, or has a new value in a watched field. There is nothing to do for this state, so the error is not a failure. Let it leave the handler, or return. The run then ends as skipped, and `onError` gets nothing.
+
+Remember it in every `catch` around `getDocument()`. If you wrap this error in another one, the skip turns into a failed run with retries.
+
+```typescript
+import { reactiveTask, TaskConditionFailedError } from 'mongodash';
+
+await reactiveTask({
+    task: 'sync-user-to-crm',
+    collection: 'users',
+    watchProjection: { name: 1, email: 1 },
+    handler: async ({ docId, getDocument }) => {
+        try {
+            const user = await getDocument();
+            await crm.saveContact(user._id, { name: user.name, email: user.email }, { timeout: 10_000 });
+        } catch (error) {
+            if (!(error instanceof TaskConditionFailedError)) {
+                logger.error({ error, task: 'sync-user-to-crm', userId: docId });
+            }
+            throw error;
         }
-        throw err;
+    },
+});
+```
+
+[Write a safe handler](./reactive-tasks/handlers.md#read-the-document-with-getdocument) explains the check itself.
+
+### LockAlreadyAcquiredError
+
+`withLock()` throws a `LockAlreadyAcquiredError` with the message `The lock is already acquired.` if it does not get the lock within `maxWaitForLock`, 3 seconds by default. The callback has not run then. The error has the key of the lock in `key`.
+
+`isLockAlreadyAcquiredError(error, key)` recognises it. Give it the key, because the callback can use other locks, and their errors come out of the same call:
+
+```typescript
+import { isLockAlreadyAcquiredError, withLock } from 'mongodash';
+
+async function importStock(supplierId: string): Promise<'done' | 'already running'> {
+    const key = `stock-import-${supplierId}`;
+    try {
+        await withLock(key, () => readSupplierFile(supplierId), { maxWaitForLock: 0 });
+        return 'done';
+    } catch (error) {
+        if (isLockAlreadyAcquiredError(error, key)) return 'already running';
+        throw error;
     }
 }
 ```
+
+This suits an import that a user starts with a button: a second click gets an answer immediately. It does not make a scheduled job run once, because an instance that asks a moment later finds the lock free again. Use a [cron task](./cron-tasks.md) for that.
+
+In a handler of a reactive task, this error is an ordinary failure and costs an attempt.
+
+### Errors with a statusCode
+
+`getReactiveTasks()`, `retryReactiveTasks()`, `getCronTasksList()` and `scheduleCronTaskImmediately()` often get their input from an HTTP request. If this input names an unknown task or status, or a field by which `getCronTasksList()` cannot sort, the error has the field `statusCode`: `400`, or `404` for a cron task that does not exist. Your HTTP handler can answer with this status.

@@ -1,101 +1,96 @@
-# Retry Policy
+---
+description: How often and how long a failed reactive task is tried again, the five kinds of retry policies, and what happens to runs that never finish.
+---
 
-You can configure the retry behavior using the `retryPolicy` option.
+# Retry failed runs
 
-Without this option, a task has 5 attempts. The pauses between them are 10, 20, 40 and 80 seconds. Each pause can be [up to about 10 seconds longer](./core-concepts.md#when-a-task-starts).
+When a handler throws, the task runs again. By default it has 5 attempts, with pauses of 10, 20, 40 and 80 seconds between them, so it gives up about 2.5 minutes after the first error. Then it is `failed` and waits until a watched field of its document changes or until you [retry it](./management.md).
 
-So a task gives up **about 2.5 minutes after its first error**, plus the time of the runs. Then it is `failed` and waits for a change of its document or for [a retry by hand](#retrying-a-failed-task-by-hand). If the service that your handler calls can be down for longer, set a policy with a longer time, such as the first example below.
-
-## General Options
-
-| Option | Type | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `type` | `string` | **Required** | `'fixed'`, `'linear'`, `'exponential'`, `'series'`, or `'cron'` |
-| `maxAttempts` | `number` | `5`* | Maximum total attempts (use `-1` for unlimited). |
-| `maxDuration` | `string` | `undefined` | Stop retrying if elapsed time since the **first failure** in the current sequence exceeds this value. |
-| `resetRetriesOnDataChange` | `boolean` | `true` | Reset attempt count if the source document changes. |
-
-*\* If `maxDuration` is specified, `maxAttempts` defaults to unlimited.*
-
-With `resetRetriesOnDataChange: false`, a change of the document does not reset the count or the time of the first failure. A success does. The change still runs the task, but it adds no new retries: when the limit is already used up, the task runs once for the change, and it is marked as `failed` again if that run fails.
-
-### Policy Specific Settings
-
-| Policy | Property | Default | Description |
-| :--- | :--- | :--- | :--- |
-| **`fixed`** | `interval` | **Required** | Delay between retries: a [duration string](../cron-tasks.md#valid-values-for-interval-argument) such as `'10s'`. |
-| **`linear`** | `interval` | **Required** | Base delay multiplied by `attempt` number. |
-| **`exponential`** | `min` | **Required** | Delay before the first retry (duration string or ms). |
-| **`exponential`** | `max` | **Required** | The longest delay (duration string or ms). |
-| **`exponential`** | `factor` | `2` | Multiplication factor per attempt. |
-| **`series`** | `intervals` | **Required** | Array of fixed delays (e.g., `['1m', '5m', '15m']`). |
-| **`cron`** | `expression` | **Required** | The times of the retries, for example `'0 * * * *'`. The format and the time zone are the same as [for cron tasks](../cron-tasks.md#valid-values-for-interval-argument), but without the `CRON ` prefix. `H` depends on the name of the task. |
-
-### Examples
+If your handler calls another service, 2.5 minutes is often too short. This policy keeps trying for almost a day:
 
 ```typescript
-// 1. Give up after 24 hours (infinite attempts within that window)
-retryPolicy: {
-    maxDuration: '24h',
-    type: 'exponential',
-    min: '10s',
-    max: '1h'
-}
+import { reactiveTask } from 'mongodash';
 
-// 2. Exact retry ladder (try after 1m, then 5m, then 15m, then fail)
-retryPolicy: {
-    maxAttempts: 4, // 1st run + 3 retries
-    type: 'series',
-    intervals: ['1m', '5m', '15m']
-}
-
-// 3. Series with last interval reuse
-// Sequence: 1m, 5m, 5m, 5m ... (last one repeats)
-retryPolicy: {
-    maxAttempts: 10,
-    type: 'series',
-    intervals: ['1m', '5m']
-}
-
-// 4. Permanent retries every hour
-retryPolicy: {
-    maxAttempts: -1,
-    type: 'fixed',
-    interval: '1h'
-}
+await reactiveTask({
+    task: 'sync-order-to-erp',
+    collection: 'orders',
+    filter: { paidAt: { $ne: null } },
+    watchProjection: { items: 1, shippingAddress: 1 },
+    retryPolicy: { type: 'exponential', min: '10s', max: '1h', maxAttempts: 30 },
+    handler: async ({ getDocument }) => {
+        const order = await getDocument();
+        await erp.putOrder(order._id, order, { timeout: 10_000 });
+    },
+});
 ```
 
-## Retrying a failed task by hand
+## Policies
 
-A retry by hand starts a new count, like a change of a watched field. The task has **all its attempts again**, and `maxDuration` counts from its next error. The last error and the history stay in the record.
+The `type` is required and says how long the pauses are.
 
-This is true for [`retryReactiveTasks`](./management.md#retrying-tasks), for the [dashboard](../dashboard.md#what-a-retry-does) and for the [evolution policies](./evolution.md) `reprocess_failed` and `reprocess_all`.
+| `type` | Its options | Pauses |
+| :--- | :--- | :--- |
+| `'exponential'` | `min`, `max`, `factor` (default `2`) | `min`, then each one `factor` times longer, up to `max` |
+| `'linear'` | `interval` | `interval`, twice `interval`, three times `interval`, ... |
+| `'fixed'` | `interval` | Always `interval` |
+| `'series'` | `intervals`, such as `['1m', '5m', '15m']` | One after another. The last one repeats |
+| `'cron'` | `expression`, such as `'0 * * * *'` | Until the next time that matches |
 
-Fix the cause before you retry many tasks. A task that still fails makes all its attempts again before it is `failed`.
+Times are strings with a unit, such as `'500ms'`, `'10s'`, `'5m'` or `'1h'`. The cron expression has no `CRON ` prefix here, unlike in a cron task, and it uses the time zone from `cronExpressionParserOptions`.
 
-## Runs that never finish
+The limits are the same for all types:
 
-A run can end without a result: the process crashes, is killed, or loses the database for longer than the lock lasts. A handler that blocks the event loop for longer than the lock (1 minute by default, `visibilityTimeoutMs`) looks the same, although it finishes: while it blocks, nothing can renew the lock. Such a run counts as an attempt too.
+| Option | Default | Meaning |
+| :--- | :--- | :--- |
+| `maxAttempts` | `5`, or no limit if `maxDuration` is set | Runs in total, including the first one. `-1` is no limit |
+| `maxDuration` | no limit | Give up when this time has passed since the first error |
+| `resetRetriesOnDataChange` | `true` | A change to a watched field starts the count from zero |
 
-- If an attempt is left, another worker runs the task again after the lock expires. The lost run is a `failed` entry in `executionHistory`, and `onInfo` gets the event `CODE_REACTIVE_TASK_RUN_LOST`. Alert on this event when you use `maxAttempts: -1`: a handler that kills its process repeats without a limit.
-- If `maxAttempts` is used up, the task is marked as `failed` without another run. Its `lastError` starts with `Abandoned:`, and `onError` and the metrics report it like any other failure. Its `attempts` are one higher than the number of runs.
-- If the document changed during the lost run, the task runs once more for the new data.
+With both limits, the one that is reached first applies. `maxDuration` is checked when a run has failed, so the last run can start up to one pause later. Each pause can be up to about 10 seconds longer than it says, because a worker has to find the task.
 
-A crash costs an attempt of **every** task that ran in the process at that moment, not only of the one that caused it. So a document that kills its process again and again can use up the attempts of the tasks that run beside it.
+Here are two more examples. The first one tries four times and then gives up; the second one never gives up:
 
-The attempt is counted when a worker takes the task, a moment before the handler starts. When the process dies in between, the attempt is used up, although the handler did not run. When only the connection is lost, or the database does not confirm in time, the worker gives the task back and no attempt is used up.
+```typescript
+retryPolicy: { type: 'series', intervals: ['1m', '5m', '15m'], maxAttempts: 4 }
+retryPolicy: { type: 'fixed', interval: '1h', maxAttempts: -1 }
+```
 
-So do not use `maxAttempts: 1`: when the process dies, the task is `failed`, perhaps without a single run. Use at least 2. Also call `stopReactiveTasks()` before the process exits, so that running tasks can finish.
+## When the document changes in the meantime {#when-the-document-changes-meanwhile}
 
-Lost runs have no limit in these cases:
+A change to a watched field is new work, so the task runs for the new state after its `debounce`, with all its attempts.
 
-- `maxAttempts: -1`, or `maxDuration` alone.
-- The handler changes a watched field of its own document and then its process stops. Every change of the document gets its own run, also with `resetRetriesOnDataChange: false`. Leave such fields out of the `watchProjection`.
+With `resetRetriesOnDataChange: false`, the count and the time of the first error stay until a run succeeds. Use it when a changed document fails for the same reason as before. If the limit is already used up, each change still gets one run.
 
-To run abandoned tasks again:
+## Retry a failed task by hand
+
+A `failed` task keeps its last error and its last runs. After you have fixed the cause, run it again from the [dashboard](../dashboard.md) or with [`retryReactiveTasks()`](./management.md):
 
 ```typescript
 import { retryReactiveTasks } from 'mongodash';
 
-await retryReactiveTasks({ status: 'failed', errorMessage: 'Abandoned:' });
+const { modifiedCount } = await retryReactiveTasks({ task: 'sync-order-to-erp', status: 'failed' });
+console.log(`${modifiedCount} tasks will run again`);
+```
+
+Each of them has all its attempts again, and `maxDuration` counts from its next error.
+
+## Runs that never finish
+
+A run can end without a result: the process crashes or is killed, or the handler blocks the event loop for longer than the lock lasts. The lost run counts as an attempt, because Mongodash counts when a worker claims the task.
+
+While attempts are left, another worker runs the task again after the lock has expired, and `onInfo` gets the event `CODE_REACTIVE_TASK_RUN_LOST`. When no attempt is left, the task becomes `failed` without another run. Its `lastError` then starts with `Abandoned:`. This stops a document that kills every process that touches it.
+
+Four things follow from this:
+
+- Use at least 2 attempts. With `maxAttempts: 1`, a crash makes the task `failed`, perhaps before your handler has started.
+- With `maxAttempts: -1` or with `maxDuration` alone, lost runs have no limit. Set an alert on `CODE_REACTIVE_TASK_RUN_LOST` then.
+- A crash costs an attempt of every task that was running in the process, not only of the one that caused it.
+- A change to a watched field during a lost run always gets its own run, even if no attempt is left. A handler that changes a watched field of its own document and then kills its process is therefore repeated without end. Leave such fields out of the `watchProjection`.
+
+To run the abandoned tasks again after you have fixed the crash:
+
+```typescript
+import { retryReactiveTasks } from 'mongodash';
+
+await retryReactiveTasks({ status: 'failed', errorMessage: '^Abandoned:' });
 ```

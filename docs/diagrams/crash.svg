@@ -1,0 +1,32 @@
+<svg class="md-diagram" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 420" role="img" aria-label="A worker takes a task and its process dies. The lock expires, and a worker of another instance runs the task again.">
+<style>
+.md-diagram{--bg:#fff;--card:#f6f8fa;--line:#cfd7de;--text:#1f2933;--muted:#5d6975;--db:#edf9f1;--db-line:#8fcfa9;--accent:#12814a;--accent-soft:#d3f2df;--warn:#b4540a;--warn-soft:#fdebd3;--bad:#c0322b;font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:16px}
+@media (prefers-color-scheme:dark){.md-diagram{--bg:#1b1b1f;--card:#26262b;--line:#45454d;--text:#e6e6ea;--muted:#a5a5b0;--db:#16291f;--db-line:#2f6b48;--accent:#5fd394;--accent-soft:#1d4730;--warn:#f0a85c;--warn-soft:#4b3214;--bad:#ff8a80}}
+.md-diagram .bg{fill:var(--bg)}.md-diagram .card{fill:var(--card);stroke:var(--line)}.md-diagram .db{fill:var(--db);stroke:var(--db-line)}.md-diagram .row{fill:var(--bg);stroke:var(--line)}
+.md-diagram text{fill:var(--text)}.md-diagram .muted{fill:var(--muted)}.md-diagram .title{font-weight:600}.md-diagram .code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px}
+.md-diagram .arrow{stroke:var(--accent);stroke-width:2;fill:none}.md-diagram .head{fill:var(--accent)}.md-diagram .dot{fill:var(--accent)}.md-diagram .num{fill:var(--bg);font-weight:700;font-size:14px;text-anchor:middle}
+.md-diagram .chip{fill:var(--accent-soft)}.md-diagram .chip-warn{fill:var(--warn-soft)}.md-diagram .t-accent{fill:var(--accent);font-weight:600}.md-diagram .t-warn{fill:var(--warn);font-weight:600}
+.md-diagram .until,.md-diagram .token{opacity:0}
+.md-diagram .dead{fill:var(--bad);fill-opacity:.12;stroke:var(--bad)}.md-diagram .bad{fill:var(--bad)}.md-diagram .t-bad{fill:var(--bad);font-weight:600}
+.md-diagram .track{fill:var(--line)}.md-diagram .lock{fill:var(--warn);transform:scaleX(0);transform-box:fill-box;transform-origin:left}
+[data-step="1"] .md-diagram .lock,[data-step="4"] .md-diagram .lock{transform:scaleX(1);transition:transform .4s .8s}
+[data-step="2"] .md-diagram .lock{transform:scaleX(.45);transition:transform 2.4s linear}
+[data-step="3"] .md-diagram .lock{transform:scaleX(0);transition:transform 1.6s linear}
+</style>
+<rect class="bg" width="760" height="420" rx="12"/>
+<rect class="card" x="20" y="20" width="224" height="118" rx="10"/><text class="title" x="36" y="46">Your app, instance 1</text><rect class="chip" x="36" y="60" width="68" height="26" rx="13"/><text class="t-accent" x="70.0" y="78" text-anchor="middle">leader</text>
+<g class="node-2"><rect class="card" x="268" y="20" width="224" height="118" rx="10"/><text class="title" x="284" y="46">Your app, instance 2</text><rect class="chip" x="284" y="60" width="74" height="26" rx="13"/><text class="t-accent" x="321.0" y="78" text-anchor="middle">worker</text><text class="code from-1" x="284" y="112">sendInvoice(order)</text></g>
+<g class="from-2"><rect class="dead" x="268" y="20" width="224" height="118" rx="10"/><circle class="bad" cx="396" cy="73" r="13"/><text class="num" x="396" y="78">2</text><text class="t-bad" x="416" y="79">dies</text></g>
+<rect class="card" x="516" y="20" width="224" height="118" rx="10"/><text class="title" x="532" y="46">Your app, instance 3</text><rect class="chip" x="532" y="60" width="74" height="26" rx="13"/><text class="t-accent" x="569.0" y="78" text-anchor="middle">worker</text><text class="code from-4" x="532" y="112">sendInvoice(order)</text>
+<rect class="db" x="20" y="244" width="720" height="156" rx="12"/><text class="title" x="38" y="270">MongoDB</text>
+<rect class="card" x="38" y="284" width="684" height="98" rx="8"/><text class="code title" x="54" y="308">orders_tasks</text>
+<rect class="row" x="54" y="322" width="652" height="42" rx="6"/><text class="code" x="68" y="348">send-invoice, 17</text>
+<g class="until until-0"><rect class="chip chip-warn" x="222" y="330" width="110" height="26" rx="13"/><text class="t-warn" x="277.0" y="348" text-anchor="middle">pending</text></g><g class="until from-1 until-4"><rect class="chip chip-warn" x="222" y="330" width="110" height="26" rx="13"/><text class="t-warn" x="277.0" y="348" text-anchor="middle">processing</text></g><g class="from-5"><rect class="chip" x="222" y="330" width="110" height="26" rx="13"/><text class="t-accent" x="277.0" y="348" text-anchor="middle">completed</text></g>
+<text class="muted until from-1 until-3" x="348" y="348">attempt 1</text><text class="muted from-4" x="348" y="348">attempt 2</text>
+<text class="muted" x="470" y="348">lock</text><rect class="track" x="512" y="338" width="130" height="10" rx="5"/><rect class="lock" x="512" y="338" width="130" height="10" rx="5"/>
+<g class="from-3"><circle class="bad" cx="668" cy="343" r="13"/><text class="num" x="668" y="348">3</text></g>
+<g class="from-1 on-1"><path class="arrow" d="M330 284V146"/><path class="head" d="M330 138l-6 11h12z"/><circle class="dot" cx="330" cy="194" r="13"/><text class="num" x="330" y="199">1</text><text x="350" y="199">takes the task</text></g>
+<g class="from-4 on-4"><path class="arrow" d="M590 284V146"/><path class="head" d="M590 138l-6 11h12z"/><circle class="dot" cx="590" cy="194" r="13"/><text class="num" x="590" y="199">4</text><text x="610" y="199">runs it</text></g>
+<g class="from-5 on-5"><path class="arrow" d="M676 138V276"/><path class="head" d="M676 284l-6-11h12z"/><circle class="dot" cx="676" cy="194" r="13"/><text class="num" x="676" y="199">5</text><text x="696" y="199">done</text></g>
+<circle class="token dot go-1" cx="330" cy="276" r="7" style="--dx:0px;--dy:-124px"/><circle class="token dot go-4" cx="590" cy="276" r="7" style="--dx:0px;--dy:-124px"/><circle class="token dot go-5" cx="676" cy="146" r="7" style="--dx:0px;--dy:124px"/>
+</svg>

@@ -1,279 +1,163 @@
+---
+description: Run a function at fixed times or after a pause, on one instance of your app at a time, with the schedule stored in MongoDB.
+---
+
 # Cron tasks
 
-A cron task is a function that runs again and again, at fixed times or after a pause. When your app runs on several instances, only one of them at a time runs a task.
-
-The tasks are stored in the collection `cronTasks`. This name is fixed. You can see a short history of the last runs there, or [start a task by hand](#manual-task-run). The [Dashboard](./dashboard.md) shows the tasks in a browser.
-
-## cronTask(taskId, interval, taskFunction) => Promise
+A cron task is a function that runs at fixed times or after a pause. Every instance of your app registers it, and for each planned time one of them runs it. The schedule and the lock are stored in MongoDB, in the collection `cronTasks`.
 
 ```typescript
-import { cronTask, init } from 'mongodash';
+import { cronTask, getCollection, init } from 'mongodash';
 
-await init({ uri: 'mongodb://localhost:27017/my-app' });
+const DAY = 24 * 60 * 60 * 1000;
 
-await cronTask('my-task-id', '5m 20s', async () => {
-    console.log('Hurray the task is running!');
+await init({
+    uri: 'mongodb://localhost:27017/shop',
+    cronExpressionParserOptions: { tz: 'Europe/Prague' },
+});
+
+await cronTask('delete-old-carts', 'CRON 0 3 * * *', async () => {
+    await getCollection('carts').deleteMany({ updatedAt: { $lt: new Date(Date.now() - 30 * DAY) } });
 });
 ```
 
-The task runs every 5 minutes and 20 seconds. The id is a text of your choice.
+This task runs every night at 3:00 Prague time. There is nothing to start: from the first `cronTask()` call on, the instance runs the tasks that are due.
 
-**Await `cronTask`, `scheduleCronTaskImmediately` and `runCronTask`**, as in the examples. Their promises are rejected when something is wrong, and Node.js ends the process when nobody handles that. `cronTask` rejects when the id is already used, when the interval is not valid, or when `taskFunction` is not a function.
+The first argument is the id of the task. It is the key in the database, so do not change it later, because a new id is a new task. All apps in one database share the collection `cronTasks`. If two apps use the same id, each planned run happens in only one of them.
 
-You can also call `cronTask` before `init()`. Its promise waits for `init()`, so await it after that:
+Await `cronTask()`. It rejects if the id is already used in this process, if the interval is not valid or if the third argument is not a function.
+
+## Intervals
+
+<Diagram name="cron">
+
+![With the interval 5m, a run of two minutes starts every seven minutes. With a cron expression, it starts every five minutes. The number says which instance runs it.](./diagrams/cron.svg)
+
+</Diagram>
+
+An interval counts from the end of the last run. A task with the interval `'5m'` that works for 2 minutes starts every 7 minutes. For fixed times, use a cron expression. The numbers in the picture say which instance did the work; it can be a different one each time.
+
+| Interval | Example | Notes |
+| :--- | :--- | :--- |
+| Cron expression | `'CRON */5 * * * *'` | The prefix `CRON ` is required. 5 fields, or 6 with seconds first |
+| Duration | `'30s'`, `'5m 20s'`, `'1.5h'`, `'7d'` | `m` is minutes, `mo` is months of 30.4 days |
+| Number | `5 * 60 * 1000` | Milliseconds |
+| Function | `() => '5m'` | Returns one of the above or a `Date`, and can be async |
+
+A cron expression uses the time zone of the process, which is UTC in most containers. Set `cronExpressionParserOptions: { tz: 'Europe/Prague' }` in `init()` to choose one. The names `CRON @daily` and `CRON @hourly` also work. The letter `H`, as in `'CRON H 3 * * *'`, is a fixed value that differs from task to task, so many tasks do not all start in the same minute.
+
+When the clocks go back in autumn, a task with one fixed time in the repeated hour, such as `CRON 30 2 * * *`, runs once. With several times in that hour, some runs can be repeated; use UTC if that matters.
+
+A new task runs for the first time after one interval, not at the registration. The time of the next run is stored in the database, so a restart does not change it. This also means that a new interval applies only after the run that is already planned. To apply it now, call `scheduleCronTaskImmediately()`.
+
+If no instance was running when a task was due, it runs once after the start, however many runs were missed.
+
+## Calculate the next run
+
+The interval can be a function. It is called at the registration and after every run, and it returns one of the values above or a `Date`. Here an admin can change the interval in the database:
 
 ```typescript
-import { cronTask, init } from 'mongodash';
+import { cronTask, getCollection } from 'mongodash';
 
-const registration = cronTask('my-task-id', '5m 20s', async () => { /* ... */ });
-await init({ uri: 'mongodb://localhost:27017/my-app' });
-await registration;
+const readInterval = async () => {
+    const settings = await getCollection('settings').findOne({ key: 'import-stock' });
+    return settings?.interval ?? '1h';
+};
+
+await cronTask('import-stock', readInterval, async () => importStock());
 ```
 
-## When a task runs
+The function is not called between two runs, so a new interval counts after the run that is already planned. Call `scheduleCronTaskImmediately('import-stock')` to apply it now.
 
--   **The interval counts from the end of a run.** A task with the interval `5m` that takes 2 minutes starts every 7 minutes. Use a [CRON expression](#valid-values-for-interval-argument) if you need fixed times.
--   **The first run** of a new task comes after the first interval, not right after the registration.
--   **The time of the next run is stored in the database.** When you deploy a new interval, the task still waits for the time that is already stored. The new interval applies after that run. To apply it at once, run the task with [`scheduleCronTaskImmediately`](#schedulecrontaskimmediately-taskid-promise).
--   **Missed runs are not repeated one by one.** If no instance was running for a day, an overdue task runs once after the start.
--   **A task that does not run although its time should have come** can have a wrong time in the database. Look at its next run in the [dashboard](./dashboard.md#cron-tasks). If it is far in the future, a wrong clock has probably moved it. See [how to repair it](./with-lock.md#the-time-of-the-next-run).
+For a time that is stored in each document, such as the date of a reminder, use a reactive task that [waits until then](./reactive-tasks/flow-control.md). Each document then has its own run with retries, and one that fails does not hold up the others.
 
-What you can rely on:
+If the function returns a `Date`, it should be a later one after each run:
+
+| The function | What happens |
+| :--- | :--- |
+| returns a date in the future | The task runs at that time |
+| returns a new date that has passed, such as `new Date()` | The task runs again immediately, even after an error |
+| returns the same past date after a success | The task runs again after 5 seconds, and `onError` gets a report, at most once an hour |
+| returns the same past date after an error | The task runs again after 5 seconds, then after longer pauses of up to 5 minutes |
+| throws or returns a wrong value after a run | The task does not run. `onError` gets the error, and the function is called again after the same pauses |
+| throws or returns a wrong value at the registration | `cronTask()` rejects |
+
+Give the function a time limit if it asks another service, because the task runs on no instance until it has answered.
+
+To run a task only once at a fixed time, return a date far in the future afterwards: `() => (new Date() < launch ? launch : new Date('2100-01-01'))`.
+
+## When a run fails
+
+A cron task that throws is not retried. The error goes to [`onError`](./error-handling.md), and the task runs next at its planned time. For a task that runs every five minutes this is what you want. For a nightly job it means a day without a result. In that case, repeat the critical part yourself, or let the cron task only insert a document and do the work in a [reactive task](./reactive-tasks/index.md), which has retries. The [recipes](./recipes.md#clean-up-every-night) show such a pair.
+
+If a run goes through many items, catch the error of each item, or one that always fails holds up all the items after it. If the process dies during a run, the run is repeated from the start on any instance when the lock has expired, 5 minutes later at most. The function must therefore be safe to run again.
 
 | Situation | What happens |
 | :--- | :--- |
-| The task throws | It is not repeated. The next run comes at the usual time. The error goes to [`onError`](./error-handling.md#onerror). |
-| The process dies during a run, also one that you started with `scheduleCronTaskImmediately` | The run is repeated from the start when the lock of the task expires, 5 minutes later at most. So the task must be safe to run again. |
-| The process dies during a run that you started with `runCronTask` | The run is not repeated. The task runs next at its stored time. Use `scheduleCronTaskImmediately` for work that must not get lost. |
-| The interval function fails, or returns the same past date again | See [Interval as a function](#interval-as-a-function). |
-| A connection to the database is lost | The request is sent again on another connection, after about 30 seconds when the connection was cut without a word. The task is late, but not lost. |
-| The database is away when a run ends | The result is stored when the database is back, if this takes less than about 4 minutes. After that, the run is repeated. |
+| The task throws | `onError` gets the error. The next run starts at the planned time |
+| The process dies during a run | The run is repeated within about 5 minutes |
+| The process dies during `runCronTask()` | The run is not repeated |
+| The database is away at the end of a run | The result is stored later, for up to about 4 minutes. After that, the run is repeated |
 
-## When the tasks begin to run
+A run that you request with `scheduleCronTaskImmediately()` is repeated after a crash like a planned one, so use it for work that must not be lost.
 
-The first `cronTask()` also starts the work: from then on, this instance runs the tasks that are due. To prevent it, set [`runCronTasks: false`](#initialization-options-optional) in `init()`, or call [`stopCronTasks()`](#stopcrontasks-promise) after `init()` and before you register the first task.
+## Long and parallel runs
 
-## Valid values for interval argument
+A run may take as long as it needs, because the instance renews the lock of the task every minute. Mongodash sets no limit, so a task that waits for a dead service never ends. It then runs on no other instance either, and nothing reports it. By default an instance runs one cron task at a time, so such a task also blocks all the others on this instance. Give calls to other services [a time limit](./reactive-tasks/handlers.md#set-time-limits), and set `cronTaskConcurrency` in `init()` if long tasks hold up short ones.
 
-The interval can be specified in several formats:
+`cronTaskConcurrency` lets different tasks run side by side. One task still never runs twice at the same time, on one instance or on several, with three exceptions. The instance could not renew the lock for 5 minutes, for example because it lost the connection to the database. Your own [task caller](./reference/init-options.md#wrap-every-run) gave up a run that is still working. Or MongoDB lost the lock in a failover, because the [write concern](./initialization.md#write-concern) is `w: 1`.
 
-*   **Duration string**: numbers with units, for example `'500ms'`, `'30s'`, `'5m 20s'`, `'1.5h'`, `'7d'` or `'3mo'`. Write `m` for minutes and `mo` for months. A number without a unit, such as `'90'`, is refused.
-    ```typescript
-    "5m 20s"
-    ```
-*   **Number**: milliseconds
-    ```typescript
-    5 * 60 * 1000
-    ```
-*   **CRON expression**: read by [cron-parser](https://www.npmjs.com/package/cron-parser), with 5 fields, or with 6 when the first one is for seconds. Names such as `CRON @daily` work too. **Must start with the `CRON ` prefix**.
-    ```typescript
-    "CRON */5 * * * *"
-    ```
-
-A CRON expression counts in the time zone of the process. To choose another one, set `cronExpressionParserOptions: { tz: 'Europe/Athens' }` in [`init()`](#initialization-options-optional). This time zone is used for cron tasks, for `reactiveTaskCleanupInterval` and for the retry policy `cron` of reactive tasks.
-
-In a CRON expression, `H` stands for a fixed value that depends on the task id, for example `"CRON H 3 * * *"`. With it, many tasks do not start at the same moment.
-
-When the clocks go back, a task with one time in the repeated hour runs once. With several times in that hour, one of them can run again. Use the time zone UTC to avoid that.
-
-### Interval as a function
-
-The interval can also be a function that returns one of the values above, or a `Date`. It can be async.
+## Control the runs
 
 ```typescript
-() => "5m 20s"
-```
+import { runCronTask, scheduleCronTaskImmediately, startCronTasks, stopCronTasks } from 'mongodash';
 
-```typescript
-() => new Date(Date.now() + 60 * 60 * 1000) // in one hour
-```
-
-The function is called at the registration and after every run. Return a **later** date each time.
-
--   **When it returns `new Date()`**, the task runs again at once. A function that always does this keeps the task running without a pause.
--   **When it returns the same past date again**, the task runs again after 5 seconds. After a successful run, `onError` also gets a report, at most once an hour. After a failed run, the pauses get longer and longer, up to 5 minutes.
--   **When it fails**, the task does not run. `onError` gets a report with the id of the task, and the error of the function is in its `cause`. The function is called again after 5 seconds, then after longer and longer pauses of up to 5 minutes.
--   **Give it a time limit** when it asks another service. The task does not run anywhere until the function has answered.
-
-**Does your task handle one item in each run?** Then many items can have the same time, and there is a pause of 5 seconds between them. So handle all due items in one run, or return `new Date()` while something is still due:
-
-```typescript
-async () => {
-    const next = await reminders.findOne({ sentAt: null }, { sort: { at: 1 } });
-    if (!next) return '1h';
-    return next.at > new Date() ? next.at : new Date();
-}
-```
-
-**To run a task only once**, at a fixed date, return a date far in the future afterwards:
-
-```typescript
-() => (new Date() < launch ? launch : new Date('2100-01-01'))
-```
-
-## scheduleCronTaskImmediately(taskId) => Promise
-
-Runs a task as soon as possible, on any instance that has registered it. Use it, for example, when an API call or another task needs the work to be done soon.
-
-```typescript
-import { scheduleCronTaskImmediately } from 'mongodash';
-await scheduleCronTaskImmediately('my-task-id');
-```
-
-The promise is resolved when the order is stored, not when the task is done. It is rejected when the database has no task with this id. The task does not have to be registered in this process.
-
-## runCronTask(taskId) => Promise
-
-Runs a task in this process and waits until it is done. Use it mainly in [tests](./testing.md#cron-tasks).
-
-```typescript
-import { runCronTask } from 'mongodash';
-await runCronTask('my-task-id');
-```
-
-The promise is rejected when:
-
--   The task throws. This error goes only to the promise, not to `onError`.
--   Your `cronTaskCaller` rejects, for example because of a time limit. The task can still be running then.
--   The task is not registered in this process.
--   Another instance is running the task, or another worker of this instance. When a process has died during the task, this lasts until the lock expires, 5 minutes at most.
--   [`stopCronTasks()`](#stopcrontasks-promise) is called before the task has started.
-
-When all workers of this instance are busy, the call waits for a free one. By default there is only one worker. So a second call during a run is **not** rejected: it waits, and then the task runs once more. Do not use the function as a guard against a double click.
-
-## Do not use the runCronTask method inside a cron task
-
-Use [`scheduleCronTaskImmediately`](#schedulecrontaskimmediately-taskid-promise) instead. It does not wait for the other task.
-
-The called task needs a free worker, and by default there is only one: the one that runs the calling task. So every such call is rejected with an error, also when the calling task does not wait for it, and also in `cronTaskCaller` and in the function that computes the interval of a task. Code that is still running after the task has ended may call `runCronTask`.
-
-## stopCronTasks() => Promise
-
-After this call, no task starts on its own on this instance. The promise resolves when the running tasks have finished and their results are stored, so you can then close the database connection. It never rejects: errors of the running tasks go to `onError` as usual.
-
-```typescript
-import { stopCronTasks } from 'mongodash';
+await scheduleCronTaskImmediately('delete-old-carts');
+await runCronTask('delete-old-carts');
 await stopCronTasks();
-```
-
-It waits for running tasks however long they take. When the database does not answer, the write of a result can take about a minute more. When nothing runs, the call waits for 2 seconds at most.
-
-A call before the first `cronTask()` prevents that any task starts. It also works while `init()` is still running, but not before `init()`.
-
-Inside a cron task and in `cronTaskCaller` the promise resolves at once, because the task would wait for itself.
-
-## startCronTasks() => void
-
-Lets the registered tasks run on their own on this instance. You need it only after `stopCronTasks()` or with `runCronTasks: false`. After `stopCronTasks()`, new tasks start only when the running ones have finished.
-
-```typescript
-import { startCronTasks } from 'mongodash';
 startCronTasks();
 ```
 
-## Initialization options (optional)
+`scheduleCronTaskImmediately()` requests a run as soon as possible, on any instance that has registered the task. The promise resolves when the request is stored, and other instances see it within about 5 seconds. A call while the task is running leads to one more run. It rejects if the database has no task with this id. Without your app, you can do the same by setting `runImmediately: true` in the document of the task.
 
-```typescript
-import { init } from 'mongodash';
+`runCronTask()` runs the task in this process and waits for its end, which is useful in [tests](./testing.md) and scripts. It rejects if the task throws, and then `onError` gets nothing. It also rejects if another instance is running the task at the moment. It is not a guard against double clicks: with the default `cronTaskConcurrency`, a second call on the same instance waits and then runs the task again.
 
-await init({
-    // database connection
-    uri: 'mongodb://mongodb0.example.com:27017/myDatabase',
+> [!WARNING]
+> Do not call `runCronTask()` inside a cron task. It would wait for a worker that the calling task occupies, so it always rejects there. Call `scheduleCronTaskImmediately()`, which does not wait.
 
-    // true by default
-    runCronTasks: false,
+`stopCronTasks()` lets no more tasks start on this instance and resolves when the running ones have finished and their results are stored. Call it [before the process ends](./production.md#stop-before-the-process-ends). It never rejects. Inside a cron task it resolves immediately, because the task would wait for itself. In 2.x this function returned nothing.
 
-    // How many cron tasks this instance runs at the same time, 1 by default.
-    // See "Parallel execution within one instance" below.
-    cronTaskConcurrency: 5,
+`startCronTasks()` lets the registered tasks run again. You need it only after `stopCronTasks()` or with `runCronTasks: false`.
 
-    // Run only some of the registered tasks on this instance.
-    // runCronTask() ignores this filter.
-    cronTaskFilter: ({ taskId }) => taskId !== 'nightly-report',
+## Choose where tasks run
 
-    // Wraps every run, for example to set a correlation id.
-    // It must call the task and return its promise.
-    cronTaskCaller: (task) => task(),
+These options of [`init()`](./reference/init-options.md) decide what an instance does:
 
-    // The time zone of all CRON expressions, also of the ones for reactive tasks.
-    // For more options, see https://www.npmjs.com/package/cron-parser
-    cronExpressionParserOptions: {
-        tz: 'Europe/Athens',
-    },
-});
-```
-
-An example of a caller is in [Task caller](./initialization.md#task-caller).
-
-## Manual task run
-
-You can also start a task without your app: set `runImmediately` to `true` in its document in the collection `cronTasks`. An instance that has registered the task then runs it.
-
-```typescript
-// In cronTasks collection
-{
-    _id: "my-task-id",
-    runImmediately: true
-}
-```
-
-## Performance & Scalability
-
-### Distributed Locking
-
-An instance locks a task in MongoDB for 5 minutes before it runs it, and renews the lock every minute while the task runs. So a task can run much longer than 5 minutes. One wrong clock cannot break the lock, see [Clocks](./with-lock.md#clocks).
-
-### Parallel execution within one instance
-
-By default, an instance runs one cron task at a time, so one long task holds up the others. To run several different tasks at the same time, set [`cronTaskConcurrency`](#initialization-options-optional).
-
-One task still does **not** run twice at the same time, on one instance or on several. There are two exceptions, when the task can start again although a run still works:
-
-- An instance cannot renew the lock for 5 minutes, for example because it lost the database.
-- A [caller with a time limit](./initialization.md#task-caller) gives up a run that still works.
-
-## Monitoring
-
-Cron tasks have no Prometheus metrics. Use the events that [`onInfo`](./error-handling.md#oninfo) gets, as in the example there. The errors of failed tasks go to [`onError`](./error-handling.md#onerror) too.
-
-| Code constant | When it fires | Payload |
+| Option | Default | Meaning |
 | :--- | :--- | :--- |
-| `CODE_CRON_TASK_STARTED` | A task starts. | `{ taskId, code }` |
-| `CODE_CRON_TASK_FINISHED` | A task has finished without an error. | `{ taskId, code, duration }` |
-| `CODE_CRON_TASK_FAILED` | A task has failed. The same error also goes to `onError`, or to the caller of `runCronTask()`. | `{ taskId, code, reason, duration }` |
-| `CODE_CRON_TASK_SCHEDULED` | The next run of a task was planned. | `{ taskId, code, nextRunDate }` |
-| `CODE_CRON_TASK_LOCK_LOST` | The lock of a running task was lost, for example after a long database outage. Another instance may run the task at the same time. The result of this run is not stored. | `{ taskId, code }` |
+| `runCronTasks` | `true` | With `false`, tasks do not start on their own here. `runCronTask()` still works |
+| `cronTaskConcurrency` | `1` | How many different cron tasks run at the same time on this instance |
+| `cronTaskFilter` | all tasks | `({ taskId }) => boolean`, leaves tasks to other instances |
+| `cronExpressionParserOptions` | the time zone of the process | `{ tz: 'Europe/Prague' }` sets the time zone of all cron expressions |
 
-## Task Management
+`cronTask()` can also be called before `init()`, for example when tasks register themselves in their modules. Its promise waits for `init()`, so do not await it before you call `init()`.
 
-### getCronTasksList(query?) => Promise<CronPagedResult\<CronTaskRecord\>>
+## List cron tasks
 
-Lists the tasks that are registered **in this process**. In a process without them, such as a separate admin app, the list is empty. Register the same tasks there, and set [`runCronTasks: false`](#initialization-options-optional) if they should not run there.
+`getCronTasksList()` returns the tasks that are registered in this process, with their next run and their last five runs. The [dashboard](./dashboard.md) shows the same in a browser.
 
 ```typescript
 import { getCronTasksList } from 'mongodash';
 
-const page = await getCronTasksList({
-    filter: 'daily', // a regular expression for the task id, ignores upper and lower case
-    limit: 20,
-    skip: 0,
-    sort: { field: 'nextRunAt', direction: 1 },
-});
+const { items, total } = await getCronTasksList({ filter: 'carts', limit: 20 });
 
-for (const task of page.items) {
-    console.log(task._id, task.status, task.lastRun?.error);
+for (const task of items) {
+    console.log(task._id, task.status, task.nextRunAt, task.lastRun?.error);
 }
 ```
 
-- **`filter`** is a regular expression. Escape the text first if it comes from a user. The [dashboard](./dashboard.md) does this, so its search is plain text.
-- **`sort`** accepts `_id`, `nextRunAt`, `lastRun` (the start of the last run), `lockedTill` and `runImmediately`. Tasks with equal values are sorted by `_id`.
-- **`status`** of a returned task is `'idle'`, `'running'`, `'scheduled'` (a manual run waits for its start) or `'failed'` (the last run has failed). You cannot filter by it: filter the returned items.
-- **`lastRuns`** has the last runs, at most 5, the newest one first. `lastRun` is the first of them. A run without `finishedAt` is running now, or it never finished because its process ended.
+`filter` is a regular expression for the id. [Escape a string](./reactive-tasks/management.md#select-tasks) that comes from a user. There is no filter for the status, so look at the returned `items`: `status` is `idle`, `running`, `scheduled` (a run was requested by hand) or `failed` (the last run threw). After a crash, a task can look `running` for up to 5 minutes. The [API reference](./reference/api.md#getcrontaskslist) has all options.
 
-### getRegisteredCronTaskIds() => string[]
+Nothing deletes a task from the database. After you have removed one from your code, delete its document from `cronTasks` yourself.
 
-Returns the ids of the tasks that are registered in this process.
-
-## Testing
-
-See [Testing: Cron tasks](./testing.md#cron-tasks).
+Cron tasks have no Prometheus metrics. To count runs and errors, use the [events](./reference/events.md) that `onInfo` gets, such as `CODE_CRON_TASK_FAILED`.

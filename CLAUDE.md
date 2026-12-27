@@ -803,8 +803,26 @@ of your checkout.
   (`apiInput.ts`) and `dist/openapi.json` (`npm run build:openapi`) come from
   it. Do not check a field or add a route anywhere else.
   `openApiContract.test.ts` compares it with real responses.
-- **Getting Started**: `docs/getting-started.md` is made from `README.md` by
-  `npm run docs:sync`. Edit the README.
+
+## Documentation
+
+`docs/` is a VitePress site and is also shipped in the package, so each page
+must make sense as plain Markdown. `CONTRIBUTING.md` says how to build and check
+it. `docs/AGENTS.md` is for agents of our users, not for work on this repository.
+
+- **One idea carries the docs**: a reactive task is a rule about the data that
+  Mongodash keeps true. New pages build on it and on the same example, the
+  invoice for a paid order.
+- **A rule is explained in one place.** Guides give the short answer and link to
+  it; every option and export is in `docs/reference/`.
+- **Write paragraphs.** No lists with bold labels, no "See X" sentences, at most
+  two callouts per page, sentence case in headings, no marketing words.
+- **An example must be safe to copy**: a fixed date in the `filter` when old
+  documents must not be handled, idempotent work, a time limit for each call.
+- **Addresses are public.** Error messages of released versions and the
+  changelog link to pages and headings. Move one only with an entry in
+  `docs/.vitepress/redirects.ts`. The headings `#koa` and
+  `#bundled-applications` of the dashboard page must stay.
 
 ## Things I deliberately did NOT do
 

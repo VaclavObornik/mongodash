@@ -1,0 +1,16 @@
+<svg class="md-diagram" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 250" role="img" aria-label="Three instances call withLock with the same key. One callback runs at a time, and in the end all three have run.">
+<style>
+.md-diagram{--bg:#fff;--card:#f6f8fa;--line:#cfd7de;--text:#1f2933;--muted:#5d6975;--db:#edf9f1;--db-line:#8fcfa9;--accent:#12814a;--accent-soft:#d3f2df;--warn:#b4540a;--warn-soft:#fdebd3;--bad:#c0322b;font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:16px}
+@media (prefers-color-scheme:dark){.md-diagram{--bg:#1b1b1f;--card:#26262b;--line:#45454d;--text:#e6e6ea;--muted:#a5a5b0;--db:#16291f;--db-line:#2f6b48;--accent:#5fd394;--accent-soft:#1d4730;--warn:#f0a85c;--warn-soft:#4b3214;--bad:#ff8a80}}
+.md-diagram .bg{fill:var(--bg)}.md-diagram .card{fill:var(--card);stroke:var(--line)}.md-diagram .db{fill:var(--db);stroke:var(--db-line)}.md-diagram .row{fill:var(--bg);stroke:var(--line)}
+.md-diagram text{fill:var(--text)}.md-diagram .muted{fill:var(--muted)}.md-diagram .title{font-weight:600}.md-diagram .code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14.5px}
+.md-diagram .arrow{stroke:var(--accent);stroke-width:2;fill:none}.md-diagram .head{fill:var(--accent)}.md-diagram .dot{fill:var(--accent)}.md-diagram .num{fill:var(--bg);font-weight:700;font-size:14px;text-anchor:middle}
+.md-diagram .chip{fill:var(--accent-soft)}.md-diagram .chip-warn{fill:var(--warn-soft)}.md-diagram .t-accent{fill:var(--accent);font-weight:600}.md-diagram .t-warn{fill:var(--warn);font-weight:600}
+.md-diagram .axis{stroke:var(--line);stroke-width:2}.md-diagram .axishead{fill:var(--line)}.md-diagram .run{fill:var(--accent-soft);stroke:var(--accent)}.md-diagram .waiting{stroke:var(--warn);stroke-width:2;stroke-dasharray:4 5}
+</style>
+<rect class="bg" width="760" height="250" rx="12"/>
+<text class="title" x="24" y="56">Instance 1</text><rect class="run" x="120" y="30" width="176" height="40" rx="6"/><text class="code" x="210.0" y="55" text-anchor="middle">callback</text>
+<text class="title" x="24" y="116">Instance 2</text><path class="waiting" d="M140 110H300"/><text class="muted" x="148" y="100">waits</text><rect class="run" x="300" y="90" width="156" height="40" rx="6"/><text class="code" x="380.0" y="115" text-anchor="middle">callback</text>
+<text class="title" x="24" y="176">Instance 3</text><path class="waiting" d="M180 170H460"/><text class="muted" x="188" y="160">waits</text><rect class="run" x="460" y="150" width="176" height="40" rx="6"/><text class="code" x="550.0" y="175" text-anchor="middle">callback</text>
+<text class="muted" x="736" y="230" text-anchor="end">time</text><path class="axis" d="M120 225H690"/><path class="axishead" d="M698 225l-10-5v10z"/>
+</svg>

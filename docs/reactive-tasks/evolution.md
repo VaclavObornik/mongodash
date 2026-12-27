@@ -1,83 +1,127 @@
-# Changing a Task
+---
+description: Which documents run again after you deploy a task with a new filter, watchProjection, handler, name or collection, and how to control it.
+---
 
-You deploy a new version of your app, and a task has a new `filter`, a new `watchProjection` or a new `handler`. This page says what happens with the existing documents and tasks. The option `evolution` controls it:
+# Change a deployed task
+
+Mongodash stores in the database how each task was configured and which documents it has handled. After a deploy it compares the two versions and runs only what the change makes necessary. This page says what that is, so that a small change does not send an e-mail to every customer.
+
+| You change | What runs because of the deploy |
+| :--- | :--- |
+| `filter` | Documents that only the new filter selects, including old ones |
+| `watchProjection` | Nearly every document that matches the filter |
+| `handler` | Nothing, unless `handlerVersion` and `onHandlerVersionChange` ask for it |
+| `task`, the name | Every document that matches, because this is a new task |
+| `collection` | Every matching document of the new collection |
+| Another option, such as `debounce` or `retryPolicy` | Nothing |
+
+The new value of any option applies from the next change or run on. A longer `retryPolicy`, for example, does not bring back tasks that are already `failed`; [retry them by hand](./management.md).
+
+## A new filter or watchProjection
+
+Each new leader compares the `filter` and the `watchProjection` with those of the last leader. If they differ, it looks for documents that need a run, and it [scans the collection](./reconciliation.md) if that is necessary.
+
+With a wider filter, the task runs for the documents that only the new filter selects, however old they are. When `amount > 100` becomes `amount > 50`, these are all orders in between, back to the first one. Add a condition with a fixed date if you want new documents only.
+
+A narrower filter starts nothing. If a task still waits for a document that does not match any more, `getDocument()` ends its run as skipped. A handler that does not call `getDocument()` runs to the end. The task records stay in the database until the [cleanup policy](./policy-cleanup.md) allows their deletion.
+
+A new `watchProjection` changes the values that Mongodash compares. The task runs again for every matching document whose watched values now differ from the stored ones. After you add or remove a field, that is every document that has this field. For a field inside an object, such as `'address.city'`, it can be every matching document.
+
+Even a new order of the same fields has an effect. Nothing runs at the deploy, but a document then runs once more at its next change, although no watched field has changed.
+
+> [!WARNING]
+> A filter with a calculated value, such as `new Date()`, is a new filter after every restart. Waiting tasks can then [end as skipped](./filters.md#a-filter-must-stay-the-same).
+
+### Turn the scan off
+
+Set `reconcileOnTriggerChange: false` if old documents do not need another run. Here the CRM gets the phone number of a user only at the next change to that user:
 
 ```typescript
 import { reactiveTask } from 'mongodash';
 
 await reactiveTask({
-    task: 'process-order',
-    collection: 'orders',
-    filter: { status: 'paid', amount: { $gt: 100 } },
-    handler: async (context) => { /* ... */ },
-
-    evolution: {
-        // Look for documents after a change of the filter or the watchProjection. Default: true
-        reconcileOnTriggerChange: true,
-
-        // Raise it to run existing tasks again with a new handler. Default: 1
-        handlerVersion: 2,
-        // Which tasks run again then: 'none' (default), 'reprocess_failed' or 'reprocess_all'
-        onHandlerVersionChange: 'reprocess_failed',
+    task: 'sync-user-to-crm',
+    collection: 'users',
+    watchProjection: { name: 1, email: 1, phone: 1 }, // phone is new
+    evolution: { reconcileOnTriggerChange: false },
+    handler: async ({ getDocument }) => {
+        const { _id, name, email, phone } = await getDocument();
+        await crm.saveContact(_id, { name, email, phone }, { timeout: 10_000 });
     },
 });
 ```
 
-> [!WARNING]
-> A `filter` must change only when you change the code. A date that is calculated at the start, such as `new Date()`, is a new filter after every restart, and waiting tasks can [finish without a run](./guides.md#a-filter-must-stay-the-same).
+The new configuration then applies to each document from its next change on, and to tasks that are already waiting.
 
-## A New Filter or watchProjection
+This option saves work, but it does not protect old documents. A new task still runs for all existing documents, whatever the option says. Mongodash also scans if it has missed changes, for example because the last leader did not know the task. The next new `filter` or `watchProjection` that you deploy without the option scans the whole collection. If a task must never run for old documents, put a fixed date into its filter.
 
-When an instance becomes the [leader](./core-concepts.md#the-leader-planner), it compares the `filter` and the `watchProjection` with the ones of the last leader. When they are different, it [scans the collection](./reconciliation.md#when-does-it-run) if this is needed.
+## A new handler
 
-| Change | What happens |
+A new handler is used from the next run on. Documents that were handled before stay as they are. If they have to run again, for example after you have fixed a bug, raise `handlerVersion` and choose the tasks with `onHandlerVersionChange`:
+
+```typescript
+import { reactiveTask } from 'mongodash';
+
+await reactiveTask({
+    task: 'create-thumbnail',
+    collection: 'photos',
+    watchProjection: { file: 1 },
+    evolution: { handlerVersion: 2, onHandlerVersionChange: 'reprocess_failed' },
+    handler: async ({ getDocument }) => {
+        const photo = await getDocument();
+        await storage.createThumbnail(photo.file, `thumbnails/${photo._id}`, { timeout: 10_000 });
+    },
+});
+```
+
+| `onHandlerVersionChange` | What runs again |
 | :--- | :--- |
-| A wider filter, for example `amount > 100` becomes `amount > 50` | The task runs for **all** documents that only the new filter selects, also for old ones. |
-| A narrower filter, for example `amount > 50` becomes `amount > 100` | A document that does not match any more starts no new run. If its task still waits, `getDocument()` ends the run, and the task is skipped. A handler that does not call `getDocument()` [runs to the end](./guides.md#state-based-consistency-vs-event-based). The task records stay, see [Cleanup Policy](./policy-cleanup.md). |
-| A new `watchProjection` | The task runs again for every matching document whose watched values are not the same as the stored ones. These are usually all of them. |
+| `'none'`, the default | Nothing |
+| `'reprocess_failed'` | Every task that is `failed` |
+| `'reprocess_all'` | Every finished task, `failed` and `completed` |
 
-With `reconcileOnTriggerChange: false` there is no scan. The new config then counts for each document from its next change on. Tasks that still wait are the exception: they already run with the new config and the new `watchedValues`. Mongodash still [scans](./reconciliation.md#when-does-it-run) when changes were missed, for example because the last leader did not have the task. The task then also runs for old documents that match and have no task record yet.
+**With `'reprocess_all'`, the whole handler runs again for every document**, and so do its e-mails and payments. A task that is running at that moment runs once more after it has ended. With both policies, the tasks that run again have all their attempts, and a task that waits for its next attempt keeps waiting.
 
-### Rolling deploys
+`handlerVersion` is a whole number, 1 by default. Only a number higher than all earlier ones starts a reset, so a restart or a second deploy of the same version does not. Choose the policy in the same deploy in which you raise the number, because Mongodash looks at it only then.
 
-During a rolling deploy, old and new instances run at the same time. Only the leader plans tasks, so its `filter` and `watchProjection` decide which documents get a task.
+The leader resets the task records at its start, before it plans anything else. This takes a few seconds for 100,000 records and minutes for many millions. New changes for all tasks wait in the meantime, and `startReactiveTasks()` does not resolve on this instance. No change is lost. After an interruption, such as a restart, the next leader with this version finishes the reset.
 
--   An instance with another config runs such a task only when the document matches its own `filter` too, and when the watched values are the same for both.
--   Otherwise it leaves the task to an instance with the config of the leader. `onInfo` reports this with the code `CODE_REACTIVE_TASK_YIELDED`.
--   An old instance can lead again, for example after a crash of the first new one. Then old instances can finish tasks without a run, when only the new `filter` selects their documents. These tasks are planned again as soon as a new instance leads. This needs `reconcileOnTriggerChange: true`, the default.
+To run a few failed tasks again without a deploy, use the dashboard or [`retryReactiveTasks()`](./management.md).
 
-In the database, a task that was left to others has a `nextRunAt` 50 years in the past. `getReactiveTasks()` and the dashboard show the real time.
+## A new name or collection
 
-> [!IMPORTANT]
-> This works only when **every** instance has Mongodash 2.12.0 or newer. An older instance finishes such a task without a run. So first deploy the new version of Mongodash, and change a `filter` or a `watchProjection` in a later deploy.
+The name is the identity of a task. A task with a new name has no history, so it runs for every existing document that matches its filter. Keep the old name if you do not want that, or give the new task a filter with a fixed date.
 
-**A task waits for the right instance for about an hour.** When no instance has started such a task for an hour, the others run it. The document does not match there, so `getDocument()` ends the run, and usually **the task is finished without any work**. `onError` reports it once per task and instance. The next change of the document or the next scan plans the task again.
+If you keep the name and change the `collection`, the matching documents of the new collection run. `reconcileOnTriggerChange: false` prevents that.
 
-This can happen in two cases:
+In both cases, and when you remove a task from your code, its old records stay in the database. Tasks that were still waiting there never run, and the cleanup ignores them. Delete them in `mongosh` when the last instance with the old code has stopped:
 
--   The leader has no workers of its own (`reactiveTaskConcurrency: 0`), and all other instances have another config. If some of your instances have no workers, update the ones with workers first, or finish the deploy within an hour.
--   All workers with the right config are busy with other tasks for more than an hour, or pause the task with `throttleAll()`.
+```javascript
+db.getCollection('orders_tasks').deleteMany({ task: 'old-task' });
+```
 
-Two deployments must not use one task name with different filters all the time. Give such tasks different names and register both in every process, or give each deployment its own [`globalsCollection`](./configuration.md#advanced-initialization).
+## Rolling deploys
 
-## A New Handler
+During a rolling deploy, old and new instances run side by side. You do not have to prepare anything for this, except in the deploy that [upgrades from 2.x](../upgrade-3.md#rolling-deploy): do not change a `filter`, a `watchProjection` or a `handlerVersion` there.
 
-A new handler works for the next runs. To run finished tasks again with it, for example after you have fixed a bug, raise `handlerVersion` (an integer) and choose the tasks with `onHandlerVersionChange`:
+The leader decides which documents get a task. While an old instance leads, a new task does not start and a new filter finds no additional documents. If this lasts longer than 15 minutes, the new instances report to `onError` that nobody plans the new task. The first new instance that becomes the leader plans everything that was missed.
 
--   `'none'` (default): no task runs again.
--   `'reprocess_failed'`: all `failed` tasks run again.
--   `'reprocess_all'`: all finished tasks run again, `failed` and `completed`. The whole handler runs for each of them, so its e-mails and payments happen again too.
+An old instance can lead once more, for example after a crash of the first new one. Its workers may then skip tasks that only the new filter selects. The next new leader plans them again, unless you have set `reconcileOnTriggerChange: false`.
 
-Each of them has [all its attempts](./policy-retry.md#retrying-a-failed-task-by-hand) again. With `'reprocess_all'`, a task that is running at that moment runs once more. A lower version than the last one does nothing.
+The workers check whether a task is meant for them. If their `filter` or `watchProjection` differs from that of the leader, they run a task only if the document matches their own filter too and the watched values are the same. Otherwise they leave the task to an instance with the configuration of the leader. In the same way, instances with the old handler leave the tasks that were reset for a new `handlerVersion`.
 
-The leader resets the task records when it starts. This takes a few seconds for 100,000 records, and minutes for many millions. Meanwhile, new changes of all tasks can wait, and `startReactiveTasks()` of this instance does not resolve. No change is lost. When the reset is interrupted, for example by a restart, the next leader with this version finishes it.
+`onInfo` reports a task that was left to others with the code `CODE_REACTIVE_TASK_YIELDED`. In the database, such a task has a `nextRunAt` 50 years in the past; `getReactiveTasks()` and the dashboard show the real time.
 
-### The old handler during a deploy
+Other tasks, such as one for a new order, can run with the old handler until the last old instance has stopped. If that would do harm, deploy the new handler first and raise `handlerVersion` in the next deploy.
 
-In a rolling deploy, instances with the old handler leave the tasks that have to run again to instances with the new one. `onInfo` reports this with the code `CODE_REACTIVE_TASK_YIELDED`. This has limits:
+### Finish within an hour
 
--   **Instances of 2.12 do not do it.** So do not raise `handlerVersion` in the [deploy from 2.12 to 3.0](../upgrade-3.md#rolling-deploy).
--   All other tasks, for example of a new document, can still run with the old handler. If that matters, first deploy the new handler, and raise `handlerVersion` in the next deploy.
--   When no instance with the new handler starts such a task for an hour, the old ones run it. `onError` reports it once per task and instance.
+A task does not wait for the right instance without end. If no instance with the right configuration has started such a task for an hour, the others take it, and `onError` reports this once for each task and instance. After a new `filter` or `watchProjection`, the document does not match there, so `getDocument()` ends the run. The work is then not done until the next change to the document or the next scan. After a new `handlerVersion`, the old handler does the work.
 
-After a rollback, the old handler runs the tasks that still wait. When you deploy the new version again, they run once more with the new handler.
+This can happen if the deploy stops halfway, or if the new workers are busy for more than an hour or pause the task with `throttleAll()`. It can also happen if some of your instances have no workers (`reactiveTaskConcurrency: 0`). One of them can lead with the new configuration while all workers still have the old one, so update the instances with workers first.
+
+Two deployments must therefore not permanently use one task name with different filters. Give the tasks different names and register both in every process, or [separate the two apps](../production.md#several-apps-on-one-database).
+
+### Roll back
+
+After a rollback, the instances with the old handler run the reset tasks that are still waiting. When you deploy the new version again, these tasks run once more with the new handler. Those that the new handler had finished before the rollback do not.

@@ -1,271 +1,98 @@
-<br>
+<img src="logo.png" alt="Mongodash" height="120" />
 
-<img src="logo.png" alt="Mongodash" height="150" />
+**Save a document, and the work starts.** Mongodash runs background jobs in your Node.js app when your data in MongoDB changes. They retry after errors, survive crashes and run on any instance of your app. MongoDB is the only service you need.
 
-A modern JavaScript & Typescript MongoDB-based utility library. Includes [**Reactive Tasks**](https://vaclavobornik.github.io/mongodash/reactive-tasks), [**Cron Tasks**](https://vaclavobornik.github.io/mongodash/cron-tasks), [**Distributed Locks**](https://vaclavobornik.github.io/mongodash/with-lock), [**Transactions**](https://vaclavobornik.github.io/mongodash/with-transaction), and a [**Dashboard**](https://vaclavobornik.github.io/mongodash/dashboard).
+[Documentation](https://vaclavobornik.github.io/mongodash/) · [Quickstart](https://vaclavobornik.github.io/mongodash/getting-started) · [Upgrade to 3.0](https://vaclavobornik.github.io/mongodash/upgrade-3) · [Changelog](CHANGELOG.md)
 
 [![Coverage Status](https://coveralls.io/repos/github/VaclavObornik/mongodash/badge.svg?branch=master)](https://coveralls.io/github/VaclavObornik/mongodash?branch=master)
 ![Types](https://badgen.net/npm/types/mongodash)
 
+## A task is a rule about your data
 
-See full documentation [here](https://vaclavobornik.github.io/mongodash/getting-started)
-
----
-
-<br>
-
-Installation:
-```bash
-npm install mongodash mongodb@8
-```
-Mongodash uses the `mongodb` driver of your app. With Node.js older than 22.24, install `mongodb@7`. If you do not install a driver, npm adds the newest version.
-
-Requirements:
-- MongoDB server 7, 8 or 9.
-  - Reactive tasks need a replica set. They do not work on a sharded cluster: `startReactiveTasks()` throws there. A single server works when you start it as a replica set with one member.
-  - `withTransaction` needs a replica set or a sharded cluster.
-  - Cron tasks, `withLock` and the rest work with every type of deployment.
-- MongoDB Node.js driver 4.9 or newer (tested with 4.9, 4.17, 5.x, 6.x, 7.x and 8.x).
-- Node.js 20 or newer. Driver 8 itself needs Node.js 22.24 or newer, and driver 7 needs 20.19.
-
-**Upgrading from 2.x?** Read [Upgrading to 3.0](https://vaclavobornik.github.io/mongodash/upgrade-3) first. 3.0 deletes old task records, by default for the first time 24 hours after its first start.
-
-Initialization
-```typescript
-import { init } from 'mongodash';
-
-await init({
-    uri: 'mongodb://mongodb0.example.com:27017/myDatabase' 
-});
-```
-See more initialization options [here](https://vaclavobornik.github.io/mongodash/initialization).
-
-The examples are ES modules. In a CommonJS file, put the code into an `async` function.
-
-<br>
-
-## Reactive Tasks
+"Every paid order gets an invoice." You write the rule once:
 
 ```typescript
-import { reactiveTask, startReactiveTasks } from 'mongodash';
+import { init, reactiveTask, startReactiveTasks } from 'mongodash';
 
-// Runs for every new or changed user, and once for the users that already exist
+await init({ uri: 'mongodb://localhost:27017/shop' });
+
 await reactiveTask({
-    task: 'on-user-change',
-    collection: 'users',
-    handler: async ({ docId }) => {
-        console.log('User changed:', docId);
-    }
+    task: 'send-invoice',
+    collection: 'orders',
+    // Which documents: paid and not cancelled. The date leaves out old orders
+    filter: { paidAt: { $gte: new Date('2026-01-01') }, cancelledAt: null },
+    // Which change starts the work
+    watchProjection: { paidAt: 1 },
+    // What to do. The key lets the service recognize a repeated call
+    handler: async ({ getDocument }) => {
+        const order = await getDocument();
+        const idempotencyKey = String(order._id);
+        await billing.sendInvoice(order, { idempotencyKey, timeout: 10_000 });
+    },
+    // How long to keep trying: 30 attempts take almost a day
+    retryPolicy: { type: 'exponential', min: '10s', max: '1h', maxAttempts: 30 },
 });
 
-// Call it once, after you have registered all tasks
 await startReactiveTasks();
 ```
-See detailed description [here](https://vaclavobornik.github.io/mongodash/reactive-tasks).
 
-<br>
-
-## cronTask
-```typescript
-import { cronTask } from 'mongodash';
-
-await cronTask('my-task-id', '5m 20s', async () => {
-  
-    console.log('Hurray the task is running!');
-
-});
-```
-See detailed description and more cron tasks methods [here](https://vaclavobornik.github.io/mongodash/cron-tasks).
-
-<br>
-
-## withLock
+From then on, your app only saves its data:
 
 ```typescript
-import { withLock } from 'mongodash';
-
-await withLock('my-lock-id', async () => {
-  
-  // only one callback with this key runs at a time, on all your instances
-  const data = await loadFromDatabase();
-  data.counter += 1;
-  await saveToDatabase(data);
-  
-});
-```
-See detailed description [here](https://vaclavobornik.github.io/mongodash/with-lock).
-
-<br>
-
-## withTransaction
-```typescript
-import { withTransaction, getCollection } from 'mongodash';
-
-const createdDocuments = await withTransaction(async (session) => {
-    
-  const myDocument1 = { value: 1 };
-  const myDocument2 = { value: 2 };
-  
-  const collection = getCollection('myCollection');
-  await collection.insertOne(myDocument1, { session });
-  await collection.insertOne(myDocument2, { session });
-  
-  return [myDocument1, myDocument2];
-});
-```
-See detailed description [here](https://vaclavobornik.github.io/mongodash/with-transaction).
-
-<br>
-
-## getCollection
-```typescript
-import { getCollection } from 'mongodash';
-
-const myCollection = getCollection('myCollectionName');
-```
-See detailed description [here](https://vaclavobornik.github.io/mongodash/getters).
-
-<br>
-
-## getMongoClient
-```typescript
-import { getMongoClient } from 'mongodash';
-
-const mongoClient = getMongoClient();
-```
-See detailed description [here](https://vaclavobornik.github.io/mongodash/getters).
-
-<br>
-
-## processInBatches
-
-```typescript
-import { getCollection, processInBatches } from 'mongodash';
-
-await processInBatches(
-    getCollection('users'), 
-    { status: 'active' }, 
-    async (user) => {
-        // Transform user data
-        return {
-            updateOne: {
-                filter: { _id: user._id },
-                update: { $set: { processed: true } }
-            }
-        };
-    },
-    async (batchOps) => {
-        // Execute batch
-        await getCollection('users').bulkWrite(batchOps);
-    }
-);
-```
-See detailed description [here](https://vaclavobornik.github.io/mongodash/process-in-batches).
-
-<br>
-
-## Dashboard
-
-![Dashboard Screenshot](docs/assets/dashboard.png)
-
-```typescript
-import express from 'express';
-import { serveDashboard } from 'mongodash';
-import { requireAdmin } from './auth'; // your own login check
-
-const app = express();
-
-app.use('/dashboard', requireAdmin, async (req, res, next) => {
-    // Check if Mongodash handled the request
-    const handled = await serveDashboard(req, res);
-    if (!handled) {
-        next();
-    }
-});
-
-app.listen(3000);
+await orders.updateOne({ _id }, { $set: { paidAt: new Date() } });
 ```
 
-**The dashboard has no login of its own.** Always put it behind the login check of your application. Anyone who can open it can read your tasks and run them again.
+![A saved order becomes a task that one instance of the app runs: the app saves the order, the leader sees the change and stores a task in MongoDB, a worker of any instance runs it and stores the result.](docs/diagrams/change-to-task.svg)
 
-The dashboard also has an HTTP API. The package contains its OpenAPI document: `node_modules/mongodash/dist/openapi.json`.
+- If the app crashes right after the save, the task still runs, because the saved order itself starts it.
+- If a process dies during the handler, another instance runs it again, about a minute later.
+- If no instance runs for an hour, the changes wait in MongoDB and are processed after the next start.
+- If the order is cancelled before the task runs, `getDocument()` notices this and ends the run.
+- If a task has used up its attempts, you find it in the dashboard with its error and can run it again.
 
-See detailed description [here](https://vaclavobornik.github.io/mongodash/dashboard).
+A handler can be called twice for the same state, so a second run must do no harm. [Guarantees](https://vaclavobornik.github.io/mongodash/guarantees) lists exactly what you can rely on, and [When to use Mongodash](https://vaclavobornik.github.io/mongodash/when-to-use) says where it does not fit.
 
-<br>
+## What is in the package
 
-## getPrometheusMetrics
-
-Install `prom-client` or `@prometheus-io/client` and turn monitoring on with `monitoring: { enabled: true }` in the `init` options.
-
-```typescript
-import { getPrometheusMetrics } from 'mongodash';
-
-app.get('/metrics', async (req, res) => {
-    const registry = await getPrometheusMetrics();
-    if (!registry) {
-        // monitoring is off, or startReactiveTasks() has not been called yet
-        res.status(503).end();
-        return;
-    }
-    res.set('Content-Type', registry.contentType);
-    res.end(await registry.metrics());
-});
-```
-See detailed description [here](https://vaclavobornik.github.io/mongodash/reactive-tasks/monitoring).
-
-<br>
-
-## Contributing
-
-### Running the test suite locally
-
-The test suite talks to a real MongoDB — a replica set is required for
-change-stream-backed features (reactive tasks, transactions). The quickest
-way to get one running is Docker:
-
-```bash
-docker run -d --name mongodash-test-mongo -p 27017:27017 \
-    mongo:7 --replSet rs0 --bind_ip_all
-
-# Wait a moment, then initiate the replica set:
-docker exec mongodash-test-mongo mongosh --quiet --eval \
-    "rs.initiate({_id:'rs0',members:[{_id:0,host:'127.0.0.1:27017'}]})"
-```
-
-Then install, build and run the suite:
-
-```bash
-npm ci
-npm run build
-npm test
-```
-
-The export checks need the built package. For a first quick run, `npm run test:simple` is enough.
-
-By default the tests connect to `127.0.0.1:27017` and every Jest worker uses
-its own database. To use another replica set, set `MONGODB_URI`. All workers
-then share that one database, so run Jest serially:
-
-```bash
-MONGODB_URI='mongodb://127.0.0.1:27017/mongodashTesting?replicaSet=rs0' \
-    npm run test:simple -- --runInBand
-```
-
-### Useful scripts
-
-| Command | What it does |
+| | |
 | :--- | :--- |
-| `npm test` | Full suite: lint, coverage, export checks (needs a build). |
-| `npm run test:simple` | Jest only (fastest inner loop). |
-| `npm run test:watch` | Jest watch mode with coverage. |
-| `npm run test:lint` | ESLint. |
-| `npm run test:ts` | Type-check both `src/` and `test/`. |
-| `npm run test:types` | Type-check an example app against the packed library with every supported driver line. |
-| `npm run docs:dev` | Run the VitePress docs on `localhost:5173`. |
-| `npm run test:stryker` | Mutation testing (slow — run before major releases). |
+| [Reactive tasks](https://vaclavobornik.github.io/mongodash/reactive-tasks/) | Jobs that start when a document changes |
+| [Cron tasks](https://vaclavobornik.github.io/mongodash/cron-tasks) | Jobs that run at fixed times, on one instance |
+| [Locks](https://vaclavobornik.github.io/mongodash/with-lock) | `withLock()`: one caller at a time, across all instances |
+| [Transactions](https://vaclavobornik.github.io/mongodash/with-transaction) | `withTransaction()` with hooks that run after the commit |
+| [Batch processing](https://vaclavobornik.github.io/mongodash/process-in-batches) | `processInBatches()` for large collections |
+| [Dashboard](https://vaclavobornik.github.io/mongodash/dashboard) | A web page that shows all tasks and runs them again |
+| [Metrics](https://vaclavobornik.github.io/mongodash/reactive-tasks/monitoring) | Prometheus metrics and a Grafana dashboard |
+| [Test helpers](https://vaclavobornik.github.io/mongodash/testing) | `mongodash/testing` waits until all tasks are done |
 
-### Reporting issues
+![The dashboard with a list of reactive tasks, their status and their last error](docs/assets/dashboard.png)
 
-File issues at https://github.com/VaclavObornik/mongodash/issues. Include
-the Node version, MongoDB server version, and a minimal reproduction.
+## Install
+
+```bash
+npm install mongodash mongodb
+```
+
+- MongoDB server 7, 8 or 9. Reactive tasks need a replica set, and one member is enough. They do not run on a sharded cluster; cron tasks and locks do.
+- Node.js 20 or newer. The newest driver, `mongodb` 8, needs Node.js 22.24; with an older Node.js, install `mongodb@7`.
+- The `mongodb` driver 4.9 or newer. TypeScript types are included.
+
+The [Quickstart](https://vaclavobornik.github.io/mongodash/getting-started) starts a local replica set in Docker and runs the first task in about five minutes.
+
+> [!WARNING]
+> Coming from 2.x? Read [Upgrade to 3.0](https://vaclavobornik.github.io/mongodash/upgrade-3) first. Version 3.0 deletes old task records of documents that no longer exist. It does this for the first time 24 hours after its first start.
+
+## Use it with a coding agent
+
+The package contains the documentation of the installed version as Markdown. Add this to the `AGENTS.md` or `CLAUDE.md` of your project:
+
+```md
+## mongodash
+See how this project calls `init()` first. Then, before you write mongodash code,
+read `node_modules/mongodash/docs/AGENTS.md` and the page it names for your task.
+These docs match the installed version; your training data may describe 2.x.
+```
+
+## Contribute
+
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to run the tests. Report bugs in the [issues](https://github.com/VaclavObornik/mongodash/issues), with your versions of Node.js, MongoDB and Mongodash. MIT license.
