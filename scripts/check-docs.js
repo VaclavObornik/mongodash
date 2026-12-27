@@ -7,6 +7,7 @@
 const fs = require('fs');
 const path = require('path');
 const ts = require('typescript');
+const moved = require('../docs/.vitepress/moved.json');
 
 const ROOT = path.join(__dirname, '..');
 const DOCS = path.join(ROOT, 'docs');
@@ -134,7 +135,7 @@ function checkLinks() {
             if (url.startsWith(SITE_URL)) checkUrl(relative(file), url.slice(SITE_URL.length - 1));
         }
     }
-    for (const [from, to] of Object.entries(require('../docs/.vitepress/moved.json'))) {
+    for (const [from, to] of Object.entries(moved)) {
         const [page, hash] = from.split('#');
         if (headings.get(page)?.has(hash)) report('docs/.vitepress/moved.json', `The heading ${from} still exists.`);
         checkUrl('docs/.vitepress/moved.json', to);
@@ -149,7 +150,8 @@ function checkLinks() {
     ]);
     for (const file of [...sources, path.join(ROOT, 'README.md'), path.join(ROOT, 'CHANGELOG.md')]) {
         for (const [url] of fs.readFileSync(file, 'utf8').matchAll(new RegExp(`${SITE_URL}[\\w/#.-]*`, 'g'))) {
-            checkUrl(relative(file), url.replace(/\.$/, '').slice(SITE_URL.length - 1));
+            const address = url.replace(/\.$/, '').slice(SITE_URL.length - 1);
+            checkUrl(relative(file), moved[address] ?? address);
         }
     }
     return pages.length;
