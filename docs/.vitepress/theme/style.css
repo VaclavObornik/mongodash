@@ -1,21 +1,82 @@
-/**
- * Custom Theme Colors - Vibrant Violet/Purple
- */
+/* Colors of the logo */
 :root {
-  --vp-c-brand-1: #8e44ad;
-  --vp-c-brand-2: #9b59b6;
-  --vp-c-brand-3: #a569bd;
-  --vp-c-brand-soft: rgba(142, 68, 173, 0.16);
+    --vp-c-brand-1: #12814a;
+    --vp-c-brand-2: #17935a;
+    --vp-c-brand-3: #12814a;
+    --vp-c-brand-soft: rgba(18, 129, 74, 0.12);
 
-  --vp-home-hero-name-color: transparent;
-  --vp-home-hero-name-background: -webkit-linear-gradient(120deg, #bd34fe 30%, #41d1ff);
+    --vp-home-hero-name-color: transparent;
+    --vp-home-hero-name-background: linear-gradient(120deg, #0f7a6c 20%, #5bb544);
 }
 
-.VPImage.image-src {
-  filter: drop-shadow(0 0 2em #bd34feaa);
+.dark {
+    --vp-c-brand-1: #5fd394;
+    --vp-c-brand-2: #3fae74;
+    --vp-c-brand-3: #1f8a55;
+    --vp-c-brand-soft: rgba(95, 211, 148, 0.16);
 }
 
 .VPNavBarTitle .logo {
-  height: auto;
-  width: 150px;
+    height: auto;
+    width: 150px;
+}
+
+/* The letters of the logo are dark blue. */
+.dark .VPNavBarTitle .logo {
+    filter: brightness(0) invert(1) opacity(0.9);
+}
+
+/* The diagram in the first screen of the home page */
+.VPHome .VPHero .image {
+    order: 2;
+    margin: 32px 0 0;
+}
+
+.VPHome .VPHero .image-container {
+    display: block;
+    width: 100%;
+    height: auto;
+    transform: none;
+}
+
+.VPHome .VPHero .image-bg {
+    display: none;
+}
+
+.VPHome .VPHero .diagram {
+    margin: 0;
+    text-align: left;
+}
+
+@media (min-width: 960px) {
+    .VPHome .VPHero .container {
+        align-items: center;
+        gap: 40px;
+    }
+
+    .VPHome .VPHero .main {
+        flex: 0 1 480px;
+        width: auto;
+    }
+
+    .VPHome .VPHero .image {
+        flex: 1 1 0;
+        min-width: 0;
+        min-height: 0;
+        margin: 0;
+    }
+
+    .VPHome .VPHero :is(.name, .text) {
+        font-size: 48px;
+        line-height: 56px;
+    }
+
+    .VPHome .VPHero .tagline {
+        font-size: 20px;
+        line-height: 30px;
+    }
+}
+
+.VPHome .vp-doc {
+    max-width: 860px;
 }

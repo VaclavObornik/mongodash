@@ -1,0 +1,75 @@
+/* The steps of the diagrams in docs/diagrams. `data-step` is set by Diagram.vue, without it a diagram shows the complete picture. */
+
+.diagram .md-diagram [class] {
+    animation: none;
+}
+
+.diagram[data-step] .md-diagram :is([class*='from-'], [class*='until-']) {
+    opacity: 1;
+    transition: opacity 0.5s;
+}
+
+.diagram[data-step='0'] .md-diagram :is(.from-1, .from-2, .from-3, .from-4, .from-5, .from-6),
+.diagram[data-step='1'] .md-diagram :is(.from-2, .from-3, .from-4, .from-5, .from-6),
+.diagram[data-step='2'] .md-diagram :is(.from-3, .from-4, .from-5, .from-6),
+.diagram[data-step='3'] .md-diagram :is(.from-4, .from-5, .from-6),
+.diagram[data-step='4'] .md-diagram :is(.from-5, .from-6),
+.diagram[data-step='5'] .md-diagram :is(.from-6),
+.diagram[data-step='1'] .md-diagram :is(.until-0),
+.diagram[data-step='2'] .md-diagram :is(.until-0, .until-1),
+.diagram[data-step='3'] .md-diagram :is(.until-0, .until-1, .until-2),
+.diagram[data-step='4'] .md-diagram :is(.until-0, .until-1, .until-2, .until-3),
+.diagram[data-step='5'] .md-diagram :is(.until-0, .until-1, .until-2, .until-3, .until-4),
+.diagram[data-step='6'] .md-diagram :is(.until-0, .until-1, .until-2, .until-3, .until-4, .until-5) {
+    opacity: 0;
+}
+
+.diagram[data-step='1'] .md-diagram .go-1,
+.diagram[data-step='2'] .md-diagram .go-2,
+.diagram[data-step='3'] .md-diagram .go-3,
+.diagram[data-step='4'] .md-diagram .go-4,
+.diagram[data-step='5'] .md-diagram .go-5,
+.diagram[data-step='6'] .md-diagram .go-6 {
+    opacity: 1;
+    transform: translate(var(--dx), var(--dy));
+    transition: transform 1.2s ease-in-out 0.2s, opacity 0.2s;
+}
+
+/* Steps that are over step back. */
+.diagram[data-step='2'] .md-diagram :is(.on-1),
+.diagram[data-step='3'] .md-diagram :is(.on-1, .on-2),
+.diagram[data-step='4'] .md-diagram :is(.on-1, .on-2, .on-3),
+.diagram[data-step='5'] .md-diagram :is(.on-1, .on-2, .on-3, .on-4),
+.diagram[data-step='6'] .md-diagram :is(.on-1, .on-2, .on-3, .on-4, .on-5) {
+    opacity: 0.35;
+}
+
+/* The site has its own switch for the dark theme, so it decides here and not the system. */
+html:not(.dark) .md-diagram {
+    --bg: #fff;
+    --card: #f6f8fa;
+    --line: #cfd7de;
+    --text: #1f2933;
+    --muted: #5d6975;
+    --db: #edf9f1;
+    --db-line: #8fcfa9;
+    --accent: #12814a;
+    --accent-soft: #d3f2df;
+    --warn: #b4540a;
+    --warn-soft: #fdebd3;
+    --bad: #c0322b;
+}
+html.dark .md-diagram {
+    --bg: #1b1b1f;
+    --card: #26262b;
+    --line: #45454d;
+    --text: #e6e6ea;
+    --muted: #a5a5b0;
+    --db: #16291f;
+    --db-line: #2f6b48;
+    --accent: #5fd394;
+    --accent-soft: #1d4730;
+    --warn: #f0a85c;
+    --warn-soft: #4b3214;
+    --bad: #ff8a80;
+}

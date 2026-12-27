@@ -1,4 +1,4 @@
-import { range } from 'lodash';
+import { range, uniq } from 'lodash';
 import { Binary, BSONRegExp, Collection, Document, MongoClient, MongoClientOptions, MongoNetworkError, MongoServerError } from 'mongodb';
 import { CODE_REACTIVE_TASK_YIELDED, PLANNER_STATE_DOC_ID, REACTIVE_TASK_META_DOC_ID, ReactiveTask, ReactiveTaskContext } from '../../src/reactiveTasks';
 import { DOCUMENT_VERSION } from '../../src/reactiveTasks/ReactiveTaskOps';
@@ -370,7 +370,8 @@ describe('Reactive tasks - instances with different filters at the same time', (
             await source.insertOne({ _id: 1, n: 1, active: true });
             await waitForCount(1, { status: 'pending', yieldedSince: { $exists: true } });
 
-            expect(statuses).toEqual(['processing']);
+            // Another worker may take the task once more before the test sees it.
+            expect(uniq(statuses)).toEqual(['processing']);
         });
 
         it('notices a new leader that plans a skipped task just before its end', async () => {

@@ -2,7 +2,7 @@
     "name": "mongodash",
     "version": "3.0.0",
     "type": "commonjs",
-    "description": "An utility library delivering super-useful and super-simple tools using MongoDB",
+    "description": "Background jobs for Node.js that start when your data in MongoDB changes, with retries and crash recovery. Also cron tasks, distributed locks, transactions and a dashboard.",
     "main": "./dist/lib/index.js",
     "types": "dist/types/index.d.ts",
     "exports": {
@@ -28,6 +28,7 @@
     "files": [
         "dist",
         "docs/**/*.md",
+        "!docs/.vitepress",
         "CHANGELOG.md",
         "grafana"
     ],
@@ -55,10 +56,10 @@
         "clean-testing-database": "ts-node tools/clean-testing-databases.ts",
         "precommit": "lint-staged",
         "prepare": "husky && cd dashboard && npm install",
-        "docs:dev": "npm run docs:sync && vitepress dev docs",
-        "docs:build": "npm run docs:sync && vitepress build docs",
+        "docs:dev": "vitepress dev docs",
+        "docs:build": "vitepress build docs",
+        "docs:check": "node scripts/check-docs.js",
         "docs:preview": "vitepress preview docs",
-        "docs:sync": "node scripts/sync-docs.js",
         "playground": "(sleep 2 && open http://localhost:3000/dashboard) & node --watch --no-warnings -r ts-node/register playground/server.ts",
         "playground:monitoring": "(sleep 5 && open http://localhost:9090 && open http://localhost:3001) & docker-compose -f playground/monitoring/docker-compose.yml up"
     },
@@ -132,17 +133,17 @@
     "keywords": [
         "mongodb",
         "mongo",
-        "utility",
-        "library",
+        "background jobs",
+        "job queue",
         "queue",
-        "pubsub",
         "message queue",
+        "change streams",
         "reactive tasks",
+        "outbox",
         "cron",
+        "scheduler",
+        "distributed lock",
         "lock",
-        "scheduling",
-        "schedule",
-        "critical section",
         "transaction"
     ],
     "author": {

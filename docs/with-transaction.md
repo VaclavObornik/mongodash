@@ -1,77 +1,64 @@
-# withTransaction
+---
+description: Store several writes together or not at all, and run work such as e-mails only after the transaction is committed.
+---
 
-Runs your code in a transaction of MongoDB: all its writes are stored together, or none of them. It needs a replica set or a sharded cluster.
+# Transactions
 
-## withTransaction(callback) => Promise
+`withTransaction()` runs your code in a MongoDB transaction: all its writes are stored together, or none of them. It opens the session, commits, and closes the session even if your code throws. It needs a replica set or a sharded cluster.
 
 ```typescript
-import { withTransaction, getCollection } from 'mongodash';
-import { ClientSession } from 'mongodb';
+import { getCollection, withTransaction } from 'mongodash';
 
-const createdDocuments = await withTransaction(async (session: ClientSession) => {
-    const collection = getCollection('myCollection');
-    const myDocument1 = { value: 1 };
-    const myDocument2 = { value: 2 };
-    
-    await collection.insertOne(myDocument1, { session });
-    await collection.insertOne(myDocument2, { session });
-    
-    return [myDocument1, myDocument2];
+const order = { customerId: 'c-1', items: [{ sku: 'A-1', amount: 2 }], total: 40 };
+
+const orderId = await withTransaction(async (session) => {
+    const { insertedId } = await getCollection('orders').insertOne(order, { session });
+    await getCollection('products').updateOne({ sku: 'A-1' }, { $inc: { stock: -2 } }, { session });
+    return insertedId;
 });
 ```
 
-It starts a session, runs the callback in a transaction, commits it and ends the session, also after an error. It returns what the callback returns.
+Pass the `session` to every operation. An operation without it is not part of the transaction and stays even if the rest is rolled back. `withTransaction()` returns what the callback returns, and rejects with its error.
 
-::: warning The callback can run more than once
-The driver runs the callback again after a temporary error, for example when another write changed the same document. Do not send e-mails or call other services from the callback. Use a [post commit hook](#post-commit-hooks) for that.
+## The callback can run more than once
 
-Await everything that you start in the callback. Otherwise work of an earlier run can still go on in the next run. Its hooks then run too, so an e-mail can be sent twice.
-:::
+The driver repeats the callback after a temporary error, for example when another write changed the same document at the same moment. The callback must therefore contain only work with the database. An e-mail or a call to another service would also be repeated.
 
-## Post Commit Hooks
+Await everything that you start in the callback. Otherwise, work of the first attempt can still be running during the second one.
 
-You can register hooks that will be executed **only after the transaction successfully commits**.
+## Work after the commit
 
-### registerPostCommitHook(session, callback) => void
+`registerPostCommitHook()` stores a function that runs after the commit, and only then:
 
 ```typescript
-registerPostCommitHook(session: ClientSession, callback: () => void | Promise<void>) => void
-```
-
-Use them for work that belongs outside the transaction and makes sense only when it was committed, such as:
-- Sending emails
-- Invalidating caches
-- Triggering webhooks
-
-::: warning A hook can get lost
-A hook exists only in the memory of the process. When the process ends after the commit, the hook does not run, and nothing repeats it. For work that must not get lost, use a [reactive task](./reactive-tasks/index.md) on the stored document.
-:::
-
-```typescript
-import { getCollection, withTransaction, registerPostCommitHook } from 'mongodash';
+import { getCollection, registerPostCommitHook, withTransaction } from 'mongodash';
 
 await withTransaction(async (session) => {
-    // 1. Modify DB inside transaction
-    await getCollection('orders').insertOne({ status: 'created' }, { session });
-    
-    // 2. Register side-effect
+    await getCollection('users').updateOne({ email: 'joe@example.com' }, { $set: { plan: 'pro' } }, { session });
+
     registerPostCommitHook(session, async () => {
-        // This runs ONLY if transaction commits successfully
-        await emailService.sendOrderConfirmation();
+        await cache.delete('user:joe@example.com');
     });
 });
 ```
 
-When a hook fails:
+Hooks do not run if the transaction is rolled back. If the callback was repeated, only the hooks of the last attempt run. All hooks start at the same time, and `withTransaction()` returns after the last one has ended.
 
-- The transaction is already committed, so `withTransaction` still returns the value from the callback. It does not throw.
-- The error goes to [`onError`](./error-handling.md#onerror). It does not matter whether the hook throws or returns a rejected promise.
-- The other hooks still run.
+By then the transaction is committed, so an error in a hook changes nothing: it goes to [`onError`](./error-handling.md), the other hooks continue, and `withTransaction()` still returns its value.
 
-Hooks do not run when the transaction is aborted. This includes a callback that calls `session.abortTransaction()` itself and then returns.
+> [!WARNING]
+> A hook lives only in the memory of the process. If the process dies after the commit, the hook does not run and nothing repeats it. For work that must not be lost, let a [reactive task](./reactive-tasks/index.md) watch the document that you have stored.
+
+## Transactions in a reactive task
+
+A handler can store its writes and the completion of its task in one transaction, so that they take effect exactly once. [Write a safe handler](./reactive-tasks/handlers.md#save-the-work-and-the-completion-together) shows how.
 
 ## When the connection is lost
 
--   **During the commit**: `withTransaction` can reject although the transaction was committed. The hooks do not run then. So check the stored data before you repeat the work.
--   **Without a word**, for example because a firewall drops the connection: `withTransaction` can hang for a very long time, because the driver has no limit for the reply by default. Set [`socketTimeoutMS`](./initialization.md#when-mongodb-does-not-answer). The driver then asks again, and `withTransaction` returns the real result.
--   **Because your app closes the client**: nothing of a running transaction is stored, and `withTransaction` rejects.
+If the connection breaks during the commit, `withTransaction()` can reject although MongoDB has committed. The hooks do not run then. Check the stored data before you repeat the work.
+
+The driver sets no limit for a reply by default. If a firewall drops the connection silently, `withTransaction()` can hang for a very long time. With [`socketTimeoutMS`](./initialization.md#when-mongodb-does-not-answer) set, the driver asks again and returns the real result.
+
+If your app closes the client during a transaction, none of its writes are stored and `withTransaction()` rejects.
+
+`withTransaction()` has no options. It always reads from the primary.

@@ -1,165 +1,162 @@
-# Initialization
+---
+description: Call init() with a connection string or your own client, see what each feature needs from MongoDB, and what Mongodash stores there.
+---
 
-## Installation
+# Connect to MongoDB
+
+`init()` connects Mongodash to your database and sets the options of the whole process. Call it once, before the other functions of Mongodash. Only `cronTask()` can be called earlier.
+
+```typescript
+import { init } from 'mongodash';
+
+await init({
+    uri: 'mongodb://localhost:27017/shop?replicaSet=rs0',
+    onError: (error) => logger.error(error),
+});
+```
+
+The examples in this documentation are ES modules, which allow `await` at the top level. In a CommonJS file, put the code into an `async` function.
+
+Put the name of your database into the connection string. Mongodash works in this one database, with its own collections and with yours. Without a name, the driver uses the database `test`.
+
+If your app already has a client, pass it in, and both share one connection pool:
+
+```typescript
+import { init } from 'mongodash';
+import { MongoClient } from 'mongodb';
+
+const client = new MongoClient('mongodb://localhost:27017/shop?replicaSet=rs0');
+await client.connect();
+
+await init({ mongoClient: client });
+```
+
+After that, `getCollection('orders')` and `getMongoClient()` give you the same connection anywhere in your code, so no other module needs a client of its own. Mongodash never closes the client. Close it yourself with `await getMongoClient().close()`, after [the tasks have stopped](./production.md#stop-before-the-process-ends).
+
+A process has one connection and one set of options: a second `init()` throws. An option with a wrong name or value throws too, before anything has happened. [Options of init()](./reference/init-options.md) describes all of them.
+
+## What each feature needs
+
+Mongodash runs on Node.js 20 or newer, with the `mongodb` driver 4.9 or newer, and on MongoDB server 7, 8 or 9. The tests run with the drivers 4.9, 4.17, 5.x, 6.x, 7.x and 8.x. Driver 8 itself needs Node.js 22.24, and driver 7 needs 20.19. What you can use also depends on how your MongoDB is deployed:
+
+| Feature | Single server | Replica set | Sharded cluster |
+| :--- | :--- | :--- | :--- |
+| Reactive tasks | no | yes | no |
+| `withTransaction()` | no | yes | yes |
+| Cron tasks, `withLock()`, `processInBatches()` | yes | yes | yes |
+
+A replica set with one member is enough. Without a replica set, `startReactiveTasks()` throws `Reactive tasks can only be started when connected to a MongoDB Replica Set.` The other features keep working in that process.
+
+Mongodash is tested only with MongoDB itself. Services that imitate its protocol, such as Amazon DocumentDB or Azure Cosmos DB, are not tested.
+
+## A replica set for local development
+
+With Docker, start one server and make it a replica set. The second command is needed only once. Give the server a few seconds to start before you run it.
 
 ```bash
-npm install mongodash mongodb@8
+docker run -d --name shop-mongo -p 27017:27017 mongo:8 --replSet rs0
+
+docker exec shop-mongo mongosh --quiet --eval \
+    "rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: '127.0.0.1:27017' }] })"
 ```
 
-With Node.js older than 22.24, install `mongodb@7`. See also the [requirements](./getting-started.md).
+The driver connects to the `host` that you write here, whatever the connection string says. `127.0.0.1` is right for an app that runs directly on your computer. For an app in another container, use the name of the MongoDB container, such as `shop-mongo:27017`.
 
-## init(options) => Promise
+## MongoDB Atlas
 
-Connects Mongodash to your database. Call it before you use the other functions. Only [`cronTask`](./cron-tasks.md#crontask-taskid-interval-taskfunction-promise) can be called earlier. Call `init` only once: a second call throws. If the connection to the database fails, you can call it again.
+Copy the connection string from Atlas and add the name of your database to it: `mongodb+srv://user:password@cluster0.example.mongodb.net/shop`.
 
-```typescript
-import { init } from 'mongodash';
+Free and Flex clusters are replica sets and cannot be sharded, so they meet the needs of all features. A dedicated cluster does too, unless you turn on sharding, because reactive tasks cannot start then. Atlas slows down a [Free cluster](https://www.mongodb.com/docs/atlas/reference/free-shared-limitations/) above 100 operations per second and a [Flex cluster](https://www.mongodb.com/docs/atlas/reference/flex-limitations/) above 500. Many tasks that run at the same time can reach these limits.
 
-// Initialize with connection string
-await init({
-    uri: 'mongodb://localhost:27017/my-app',
-    // ...other options
-});
+## When MongoDB does not answer
 
-// OR initialize with existing MongoClient
-await init({
-    mongoClient: myExistingClient,
-    // ...other options
-});
-```
+With `uri`, `init()` rejects with the driver's error if it finds no server within 30 seconds. You can call `init()` again after that. With `mongoClient`, it sends no request, so an outage shows only in the first call that needs the database. Connect your client before you pass it, because a client whose first request fails stays unusable until you call its `connect()`.
 
-Named imports are the recommended style. The default import (`import mongodash from 'mongodash'`) gives you an object with the same functions.
+A connection can also break silently, for example when a firewall drops it. The driver then waits for the reply without any limit by default. Mongodash limits the requests for its locks and tasks to 30 seconds, so they continue after that time. If the leader of the reactive tasks gets no reply, new changes can wait for [about 5 minutes](./guarantees.md#when-mongodb-is-slow-or-away).
 
-### Options Reference
-
-`init()` throws when an option has an unknown name or a value that cannot work. `undefined` and `null` mean that the option is not given.
-
-#### Connection Options
-
-| Option | Type | Description |
-| :--- | :--- | :--- |
-| `uri` | `string` | **Required** (if `mongoClient` is not provided). The MongoDB connection string. Mongodash connects on its own. Put the name of your database in it: Mongodash works in the default database of the connection. |
-| `mongoClient` | `MongoClient` | **Required** (if `uri` is not provided). An existing, connected `MongoClient` instance. |
-| `clientOptions` | `MongoClientOptions` | Optional. Options of the MongoDB driver, such as `maxPoolSize`. Only together with `uri`: with `mongoClient`, `init()` throws. |
-
-See also [Connection settings](#connection-settings).
-
-#### General Options
-
-| Option | Type | Description |
-| :--- | :--- | :--- |
-| `globalsCollection` | `string` \| `Collection` | The collection where the instances coordinate reactive tasks: the leader lock, the change stream position, the reconciliation state and the metrics. Different apps in one database need [different ones](./reactive-tasks/core-concepts.md#several-apps-or-process-types-on-one-database). Default: `_mongodash_globals`. |
-| `onError` | `(err: Error) => void` | Global error handler. Default: `console.error`. |
-| `onInfo` | `(info: { message: string; code: string; ... }) => void` | Called with every [event](./error-handling.md#oninfo), such as a started task. The default prints the message with `console.log`. |
-| `taskCaller` | `(task) => Promise` | Wraps every run of a cron task and of a reactive task. See [Task caller](#task-caller). |
-
-#### Cron Tasks Options
-
-See [Cron Tasks](./cron-tasks.md#initialization-options-optional) for the options of cron tasks (e.g. `runCronTasks`, `cronExpressionParserOptions`).
-
-#### Reactive Tasks Options
-
-See [Reactive Tasks](./reactive-tasks/configuration.md#advanced-initialization) for the options of reactive tasks (e.g. `reactiveTaskConcurrency`, `monitoring`).
-
-## Connection settings
-
-### When MongoDB does not answer
-
-A connection can be cut without a word, for example by a firewall. By default, the driver has no limit for the reply, so a call can hang for a very long time.
-
-Mongodash has limits for its own requests, so its locks and tasks usually go on after about 30 seconds. When the leader of reactive tasks gets no reply, new changes can wait for [about 5 minutes](./reactive-tasks/guides.md#delivery-guarantees). **Your own queries have no limit**, also inside a task or in `withTransaction()`. Set one for the whole client:
+**Your own queries have no such limit**, even inside a handler or `withTransaction()`. Set one for the whole client:
 
 ```typescript
 import { init } from 'mongodash';
 
 await init({
-    uri: 'mongodb://localhost:27017/my-app',
+    uri: 'mongodb://localhost:27017/shop?replicaSet=rs0',
     clientOptions: { socketTimeoutMS: 10 * 60 * 1000 }, // 10 minutes
 });
 ```
 
-The limit must be **longer than your slowest query**, because a longer query fails. This is also true for the [scans of reactive tasks](./reactive-tasks/reconciliation.md#large-collections) in large collections.
+The time must be longer than your slowest query, because a slower one fails. This includes the [scans of large collections](./reactive-tasks/reconciliation.md#large-collections), which Mongodash does not limit itself.
 
-When the time is over, the driver closes the connection and sends most requests once more. It does not repeat `updateMany`, `deleteMany` and the next batch of a long read: they fail with an error. MongoDB may have carried out such a write all the same, so make this work safe to repeat.
+After this time, the driver closes the connection and sends most requests once more. It does not repeat `updateMany`, `deleteMany` and the next batch of a long read, so these fail with an error. MongoDB may have done such a write anyway, so make it safe to repeat.
 
-### Read preference
+## Read preference
 
-Mongodash chooses the read preference and the read concern for its own work. Tasks always see the newest data, whatever your connection string says. Your own queries are not affected.
+Mongodash reads its own state and the documents of your tasks from the primary, whatever the connection string says. Your own queries keep their setting.
 
-Only the change stream of reactive tasks follows the `readPreference` of the connection. If it reads from a secondary, tasks start as late as this secondary is behind.
+The change stream of reactive tasks is an exception, because it follows the `readPreference` of the client. If it reads from a secondary, tasks are delayed by as much as this secondary is behind the primary. The queries for the metrics have [an option of their own](./reference/init-options.md#monitoring).
 
-### Write concern
+## Write concern
 
-Use `w: majority`, the default of most replica sets. A replica set with an arbiter uses `w: 1` if you do not set it. With `w: 1`, a failover of MongoDB can let a second caller into a [lock](./with-lock.md) or repeat a run of a task. No reactive task gets lost, because Mongodash always waits for the majority when it plans them.
+Use `w: majority`. MongoDB does so by default, except in most replica sets with an arbiter, where the default is `w: 1`.
 
-`w: 0` is refused, because Mongodash needs the answers of MongoDB to its writes.
+With `w: 1`, a failover can undo a write that MongoDB has already confirmed. A second caller can then get a [lock](./with-lock.md) that is still held, and a run of a task can be repeated. No reactive task is lost, because Mongodash waits for the majority whenever it plans one, even if your client uses `w: 1`.
 
-### A client from mongoose or another package
+This has a drawback in a replica set of two data members and an arbiter. While one of the two data members is down, no write reaches a majority, so MongoDB reports no changes and reactive tasks wait until it is back. A third data member instead of the arbiter avoids this.
 
-The client must come from the same major version of `mongodb` that Mongodash uses. Otherwise `reactiveTask()` refuses it. Check it with `npm ls mongodb`, and install the major version of the other package in your app, for example `npm install mongodb@7`. Cron tasks and `withLock()` also work with another version.
+`w: 0` is refused, because Mongodash needs the answers to its writes.
 
-### Automatic encryption
+## A client from mongoose or another package
 
-Reactive tasks do not work with a client that has `autoEncryption`, because the driver cannot open their change stream then. `onError` reports it. Give Mongodash a client that has `bypassAutoEncryption: true` in its `autoEncryption` options. It still decrypts what it reads, but it does not encrypt what it writes. Write encrypted fields with your own client.
-
-## Task caller
-
-The option `taskCaller` wraps every run of a cron task and of a reactive task. Use it, for example, to give every run its own correlation id for the logs:
+You can use the client of another package:
 
 ```typescript
-import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
 import { init } from 'mongodash';
+import mongoose from 'mongoose';
 
-const runContext = new AsyncLocalStorage<{ correlationId: string }>();
-
-await init({
-    uri: 'mongodb://localhost:27017/my-app',
-    taskCaller: (task) => runContext.run({ correlationId: randomUUID() }, task),
-});
-
-// Anywhere in the code of a task, for example in your logger
-const correlationId = runContext.getStore()?.correlationId;
+await mongoose.connect('mongodb://localhost:27017/shop?replicaSet=rs0');
+await init({ mongoClient: mongoose.connection.getClient() });
 ```
 
-To wrap only one kind of tasks, or to wrap them in different ways, use `cronTaskCaller` and `reactiveTaskCaller`. They replace `taskCaller` for their tasks.
+For reactive tasks, this client must come from the same major version of `mongodb` that Mongodash uses; otherwise `reactiveTask()` throws. `npm ls mongodb` shows both versions. If they differ, install the major version of the other package in your app, for example `npm install mongodb@7`. Cron tasks and `withLock()` accept a client from any version.
 
--   **The caller must call the task and return its promise.** When it needs the result, write `const result = await task();` and then `return result;`.
--   **To leave tasks out, use a filter**, not the caller: [`cronTaskFilter`](./cron-tasks.md#initialization-options-optional) or [`reactiveTaskFilter`](./reactive-tasks/configuration.md#advanced-initialization).
--   **To log failed tasks, use [`onError`](./error-handling.md#onerror)**, not the caller. The promise of a failed cron task does not reject here.
--   **A time limit in the caller does not stop the task.** When the caller rejects, Mongodash gives the run up and can start the task again, while your code of the first run still works. So the task must stop its own work too.
+Mongodash works in the default database of this client. Mongoose keeps its option `dbName` to itself, so the client does not know it. If you use this option, put the name into the connection string too.
 
-## What Mongodash creates in your database
+## Automatic encryption
 
-Mongodash creates these collections and indexes in the default database of the connection, when you first use the feature:
+Reactive tasks do not work with a client that has `autoEncryption`, because the driver cannot open the change stream that they need. `onError` reports this.
+
+Give Mongodash a separate client that has `bypassAutoEncryption: true` in its `autoEncryption` options. It decrypts what it reads but does not encrypt what it writes. Your handlers must therefore write encrypted fields with your own client.
+
+## What Mongodash creates
+
+Mongodash creates its collections and indexes in the same database, each when you first use the feature:
 
 | Collection | Used by | Indexes |
 | :--- | :--- | :--- |
-| `<collection>_tasks`, for example `orders_tasks` | Reactive tasks. One for every collection with a reactive task. | `polling_idx`: `{ task: 1, nextRunAt: 1 }`, partial<br/>`sourceDocId_1_task_1`: `{ sourceDocId: 1, task: 1 }`, unique |
-| `_mongodash_globals` | Reactive tasks. You can change the name with `globalsCollection`. | none |
-| `cronTasks` | Cron tasks. | `runSinceIndex`: `{ runSince: 1, _id: 1, lockedTill: 1 }`<br/>`runImmediatelyIndex`: `{ runImmediately: 1, _id: 1, lockedTill: 1 }`, partial |
-| `locks` | `withLock`, and the cleanup of reactive tasks. | `expiresAtIndex`: `{ expiresAt: 1 }`, **TTL**, documents are deleted when they expire |
+| `<collection>_tasks`, such as `orders_tasks` | Reactive tasks on that collection | `polling_idx` `{ task: 1, nextRunAt: 1 }`, partial<br/>`{ sourceDocId: 1, task: 1 }`, unique |
+| `_mongodash_globals` | The leader of reactive tasks, metrics | none |
+| `cronTasks` | Cron tasks | `runSinceIndex` `{ runSince: 1, _id: 1, lockedTill: 1 }`<br/>`runImmediatelyIndex` `{ runImmediately: 1, _id: 1, lockedTill: 1 }`, partial |
+| `locks` | `withLock()`, cleanup of reactive tasks | `expiresAtIndex` `{ expiresAt: 1 }`, TTL |
 
-The names `cronTasks`, `locks` and `<collection>_tasks` are fixed. Do not use these collections for your own data.
+Do not store anything else in them. You can rename only `_mongodash_globals`, with the option `globalsCollection`. All apps in one database share `cronTasks` and `locks`, so [several apps](./production.md#several-apps-on-one-database) need different names for their tasks and lock keys.
 
-::: danger Does your app already have a collection named `locks`?
-The TTL index on `locks.expiresAt` applies to the whole collection. MongoDB would delete **your** documents too, as soon as the date in their `expiresAt` field has passed. Documents without a date in this field stay.
+The largest of them is usually `<collection>_tasks`. It has one record for each document and task, with a copy of the watched fields, and the [cleanup policy](./reactive-tasks/policy-cleanup.md) says when a record is deleted.
 
-Rename your collection before you use `withLock` or reactive tasks in the same database.
-:::
+> [!WARNING]
+> If your app already has a collection named `locks`, rename it before you use `withLock()` or reactive tasks in the same database. The TTL index applies to the whole collection, so MongoDB would delete your documents when the date in their field `expiresAt` has passed.
 
-## Database permissions
+## Permissions
 
-The built-in role `readWrite` on the database is enough.
-
-If you want to give fewer permissions, create a role with these privileges:
+The built-in role `readWrite` on the database is enough. For a role with fewer rights, use these privileges:
 
 | Resource | Actions |
 | :--- | :--- |
-| The database (all collections) | `find`, `changeStream` |
+| The database, all collections | `find`, `changeStream` |
 | Every `<collection>_tasks` | `insert`, `update`, `remove`, `createIndex` |
 | `_mongodash_globals` | `insert`, `update` |
 | `locks` | `insert`, `update`, `remove`, `createIndex` |
 | `cronTasks` | `insert`, `update`, `createIndex` |
 
-Reactive tasks open the change stream on the database, so `changeStream` and `find` on single collections are not enough. An app that uses no reactive tasks does not need `changeStream`. Your own code needs its own privileges on your collections.
+Reactive tasks open one change stream for the whole database, so `find` and `changeStream` on single collections are not enough. Without reactive tasks, `changeStream` is not needed. Add the privileges that your own code needs on your collections.
+
+`reactiveTask()` refuses a view, because MongoDB reports no changes for it. To recognise a view, Mongodash needs the action `listCollections`, which `readWrite` contains. Without this action, a task on a view is accepted, but later changes do not start it.

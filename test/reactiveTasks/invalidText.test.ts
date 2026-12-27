@@ -36,6 +36,12 @@ describe('Reactive tasks - text that the driver refuses to read', () => {
         });
     const waitForRuns = (...ids: string[]) => waitUntil(() => ids.every((id) => handled.includes(id)), { timeoutMs: 10_000, message: `${ids} were handled` });
 
+    /** The report can come after the runs of the other documents. */
+    async function expectErrors(...expected: unknown[]) {
+        await waitUntil(() => errors.length >= expected.length, { timeoutMs: 10_000, message: `${expected.length} errors were reported` });
+        expect(errors).toEqual(expected);
+    }
+
     /** Before the start, a scan finds the documents, and after it the change stream. */
     async function startAndInsert(way: string, insert: () => Promise<unknown>) {
         if (way === 'scan') await insert();
@@ -52,7 +58,7 @@ describe('Reactive tasks - text that the driver refuses to read', () => {
         });
         await waitForRuns('a', 'valid \uFFFD', '日');
 
-        expect(errors).toEqual([unreadable('bad \uFFFD')]);
+        await expectErrors(unreadable('bad \uFFFD'));
     });
 
     it('reports every such document once', async () => {
@@ -66,7 +72,7 @@ describe('Reactive tasks - text that the driver refuses to read', () => {
         await source.insertOne({ _id: 'a' });
         await waitForRuns('a');
 
-        expect(errors).toEqual([unreadable('scanned 1 \uFFFD'), unreadable('scanned 2 \uFFFD'), unreadable('inserted \uFFFD')]);
+        await expectErrors(unreadable('scanned 1 \uFFFD'), unreadable('scanned 2 \uFFFD'), unreadable('inserted \uFFFD'));
     });
 
     it('handles the copy of such a document under the _id that the driver has read, also when the original is deleted right after', async () => {
@@ -105,7 +111,7 @@ describe('Reactive tasks - text that the driver refuses to read', () => {
             );
             await waitForRuns('good');
 
-            expect(errors).toEqual([expect.stringContaining(`document 'bad': Error parsing date string 'září'`)]);
+            await expectErrors(expect.stringContaining(`document 'bad': Error parsing date string 'září'`));
         });
 
         it.each<[string, Partial<ReactiveTask<any>>]>([
