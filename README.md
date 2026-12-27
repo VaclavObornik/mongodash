@@ -23,7 +23,7 @@ await reactiveTask({
     filter: { paidAt: { $gte: new Date('2026-01-01') }, cancelledAt: null },
     // Which change starts the work
     watchProjection: { paidAt: 1 },
-    // What to do. The key lets the service recognize a repeated call
+    // What to do. The key lets the service recognise a repeated call
     handler: async ({ getDocument }) => {
         const order = await getDocument();
         const idempotencyKey = String(order._id);
@@ -84,7 +84,7 @@ The [Quickstart](https://vaclavobornik.github.io/mongodash/getting-started) star
 
 ## Use it with a coding agent
 
-The package contains the documentation of the installed version as Markdown. Add this to the `AGENTS.md` or `CLAUDE.md` of your project:
+From 3.0.1 on, the package has a guide for agents next to the documentation of the installed version. Add this to the `AGENTS.md` or `CLAUDE.md` of your project:
 
 ```md
 ## mongodash

@@ -1,10 +1,17 @@
-import type { Theme } from 'vitepress'
+import { withBase, type Theme } from 'vitepress'
 import DefaultTheme from 'vitepress/theme'
 import { h } from 'vue'
+import moved from '../moved.json'
 import Diagram from './Diagram.vue'
 import MarkdownLink from './MarkdownLink.vue'
 import './style.css'
 import './diagrams.css'
+
+function followMovedHeading() {
+    const page = location.pathname.slice(import.meta.env.BASE_URL.length - 1).replace(/\.html$/, '')
+    const target = (moved as Record<string, string>)[page + location.hash]
+    if (location.hash && target) location.replace(withBase(target))
+}
 
 export default {
     extends: DefaultTheme,
@@ -17,5 +24,6 @@ export default {
         app.component('Diagram', Diagram)
         // Without this, the build ignores a broken component.
         app.config.throwUnhandledErrorInProduction = import.meta.env.SSR
+        if (!import.meta.env.SSR) followMovedHeading()
     },
 } satisfies Theme

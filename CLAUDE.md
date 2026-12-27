@@ -821,7 +821,7 @@ it. `docs/AGENTS.md` is for agents of our users, not for work on this repository
   documents must not be handled, idempotent work, a time limit for each call.
 - **Addresses are public.** Error messages of released versions and the
   changelog link to pages and headings. Move one only with an entry in
-  `docs/.vitepress/redirects.ts`. The headings `#koa` and
+  `docs/.vitepress/moved.json`. The headings `#koa` and
   `#bundled-applications` of the dashboard page must stay.
 
 ## Things I deliberately did NOT do

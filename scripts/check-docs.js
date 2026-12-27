@@ -129,13 +129,15 @@ function checkLinks() {
     };
 
     for (const { file, url: pageUrl, html } of pages) {
-        // The second form is the list of old headings in a page that has moved.
-        const links = [...html.matchAll(/<a [^>]*href="([^"]+)"|"#[^"]+":"([^"]+)"/g)].map(
-            ([, link, target]) => new URL(link ?? target, SITE_URL + pageUrl.slice(1)).href,
-        );
+        const links = [...html.matchAll(/<a [^>]*href="([^"]+)"/g)].map(([, link]) => new URL(link, SITE_URL + pageUrl.slice(1)).href);
         for (const url of new Set(links)) {
             if (url.startsWith(SITE_URL)) checkUrl(relative(file), url.slice(SITE_URL.length - 1));
         }
+    }
+    for (const [from, to] of Object.entries(require('../docs/.vitepress/moved.json'))) {
+        const [page, hash] = from.split('#');
+        if (headings.get(page)?.has(hash)) report('docs/.vitepress/moved.json', `The heading ${from} still exists.`);
+        checkUrl('docs/.vitepress/moved.json', to);
     }
     for (const [, page] of fs.readFileSync(path.join(DOCS, 'AGENTS.md'), 'utf8').matchAll(/`([\w/-]+\.md)`/g)) {
         if (!fs.existsSync(path.join(DOCS, page))) report('docs/AGENTS.md', `The file ${page} does not exist.`);

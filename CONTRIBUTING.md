@@ -51,7 +51,7 @@ npm run docs:check
 
 The check compiles every TypeScript example that has an import, follows all links including those in error messages, and looks for exports that the API reference does not name. It runs in CI too. Names that examples use without a definition, such as `mailer`, are declared in `scripts/docs-examples.d.ts`.
 
-If a page moves, add its old address to `docs/.vitepress/redirects.ts`, because released versions and other sites link to it.
+If a page or a heading moves, add its old address to `docs/.vitepress/moved.json`, because released versions and other sites link to it.
 
 The diagrams are SVG files in `docs/diagrams/`, shown with `<Diagram name="...">`. Classes say when a part is visible: `from-2` from step 2 on, `until-3` up to step 3, `on-2` is highlighted in step 2, and `go-2` moves in step 2 by `--dx` and `--dy`. Write the same steps as a numbered list below the picture, because that list is all that a screen reader or a coding agent gets.
 

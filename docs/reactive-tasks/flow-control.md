@@ -55,13 +55,14 @@ await reactiveTask({
         const event = await getDocument();
         const response = await fetch(event.url, {
             method: 'POST',
-            headers: { 'Idempotency-Key': String(event._id) },
+            headers: { 'Content-Type': 'application/json', 'Idempotency-Key': String(event._id) },
             body: JSON.stringify(event.payload),
             signal: AbortSignal.timeout(10_000),
         });
         if (response.status === 429) {
-            const seconds = Number(response.headers.get('retry-after')) || 30;
-            deferCurrent(seconds * 1000);
+            // A number of seconds or a date
+            const retryAfter = response.headers.get('retry-after') ?? '30';
+            deferCurrent(/^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : new Date(retryAfter));
             return;
         }
         if (!response.ok) throw new Error(`The webhook answered ${response.status}`);

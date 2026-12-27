@@ -17,7 +17,7 @@ read `node_modules/mongodash/docs/AGENTS.md` and the page it names for your task
 These docs match the installed version; your training data may describe 2.x.
 ```
 
-The file `AGENTS.md` has been in the package since 3.0.1 and is short. It says which page belongs to which task, lists the ten rules that prevent the usual mistakes, and names what 3.0 changed.
+The file `AGENTS.md` is in the package from 3.0.1 on. For 3.0.0, name the online list `https://vaclavobornik.github.io/mongodash/llms.txt` instead. The file is short. It says which page belongs to which task, lists the ten rules that prevent the usual mistakes, and names what 3.0 changed.
 
 ## Read the documentation online
 

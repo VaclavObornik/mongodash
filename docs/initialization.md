@@ -119,7 +119,7 @@ await init({ mongoClient: mongoose.connection.getClient() });
 
 For reactive tasks, this client must come from the same major version of `mongodb` that Mongodash uses; otherwise `reactiveTask()` throws. `npm ls mongodb` shows both versions. If they differ, install the major version of the other package in your app, for example `npm install mongodb@7`. Cron tasks and `withLock()` accept a client from any version.
 
-Mongodash looks for the name of the database only in the connection string. If you have given it to the other package as an option, such as `dbName`, put it into the connection string too.
+Mongodash works in the default database of this client. Mongoose keeps its option `dbName` to itself, so the client does not know it. If you use this option, put the name into the connection string too.
 
 ## Automatic encryption
 

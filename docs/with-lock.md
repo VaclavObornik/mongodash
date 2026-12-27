@@ -92,7 +92,7 @@ If the lock cannot be released after the callback, `onError` gets that error, an
 
 ## When MongoDB does not answer
 
-Each request that takes or releases a lock has a limit of 6 seconds with the default `expireIn`, and the driver sends it at most twice. After that, `withLock()` rejects with the driver's error, and the callback does not run. In total this can take half a minute, or more than a minute if MongoDB does not answer at all. `maxWaitForLock: Infinity` does not change this.
+Each request that takes or releases a lock has a limit of 6 seconds with the default `expireIn`, and the driver sends it at most twice. If it cannot take the lock after that, `withLock()` rejects with the driver's error, and the callback does not run. In total this can take half a minute, or more than a minute if MongoDB does not answer at all. `maxWaitForLock: Infinity` does not change this.
 
 ## Clocks
 

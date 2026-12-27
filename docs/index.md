@@ -34,7 +34,7 @@ await reactiveTask({
     filter: { paidAt: { $gte: new Date('2026-01-01') }, cancelledAt: null },
     // Which change starts the work
     watchProjection: { paidAt: 1 },
-    // What to do. The key lets the service recognize a repeated call
+    // What to do. The key lets the service recognise a repeated call
     handler: async ({ getDocument }) => {
         const order = await getDocument();
         const idempotencyKey = String(order._id);
