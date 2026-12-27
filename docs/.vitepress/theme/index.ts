@@ -24,6 +24,9 @@ export default {
         app.component('Diagram', Diagram)
         // Without this, the build ignores a broken component.
         app.config.throwUnhandledErrorInProduction = import.meta.env.SSR
-        if (!import.meta.env.SSR) followMovedHeading()
+        if (!import.meta.env.SSR) {
+            followMovedHeading()
+            addEventListener('hashchange', followMovedHeading)
+        }
     },
 } satisfies Theme

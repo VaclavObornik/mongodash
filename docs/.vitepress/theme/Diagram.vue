@@ -43,7 +43,7 @@ function go(to: number) {
     observer?.disconnect()
     playing.value = false
     clearTimeout(timer)
-    step.value = Math.min(Math.max(to, 1), steps)
+    step.value = to
 }
 
 watch(step, (current) => {
@@ -74,8 +74,8 @@ onBeforeUnmount(() => {
         <div class="picture" v-html="svg" />
         <div v-if="steps" class="controls">
             <button type="button" class="play" @click="toggle">{{ label }}</button>
-            <button type="button" :aria-disabled="!step || step <= 1" aria-label="Previous step" @click="go((step ?? 1) - 1)">←</button>
-            <button type="button" :aria-disabled="step === steps" aria-label="Next step" @click="go((step ?? 0) + 1)">→</button>
+            <button type="button" :aria-disabled="!step || step <= 1" aria-label="Previous step" @click="step && step > 1 && go(step - 1)">←</button>
+            <button type="button" :aria-disabled="step === steps" aria-label="Next step" @click="step !== steps && go((step ?? 0) + 1)">→</button>
             <span class="position" :aria-live="playing ? 'off' : 'polite'">{{ step ? `Step ${step} of ${steps}` : `${steps} steps` }}</span>
         </div>
         <slot />

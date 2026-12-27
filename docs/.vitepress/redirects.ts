@@ -23,7 +23,7 @@ export async function writeRedirects({ outDir, site, pages }: SiteConfig) {
 <meta charset="utf-8">
 <meta name="robots" content="noindex">
 <title>This page has moved</title>
-<script>location.replace(${JSON.stringify(headings)}[location.hash] || ${JSON.stringify(target)})</script>
+<script>location.replace(${JSON.stringify(headings)}[location.hash] || ${JSON.stringify(target)}${target.includes('#') ? '' : ' + location.hash'})</script>
 <p>This page has moved to <a href="${target}">${target}</a>.</p>
 </html>
 `
