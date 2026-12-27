@@ -108,7 +108,7 @@
         "lint-staged": "^17.7.1",
         "lodash": "^4.18.1",
         "mongodb": "^8.0.0",
-        "npm-run-all2": "^8.0.4",
+        "npm-run-all2": "^9.1.0",
         "organize-imports-cli": "^1.0.3",
         "prettier": "^3.10.3",
         "prom-client": "^15.1.3",
